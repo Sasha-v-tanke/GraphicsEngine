@@ -10,6 +10,7 @@
 #include <GraphicsEngine/application/application_config.h>
 #include <GraphicsEngine/application/service_manager.h>
 #include <GraphicsEngine/application/view_registry.h>
+#include <GraphicsEngine/assets/asset_meta.h>
 #include <GraphicsEngine/ecs/entity_ref.h>
 #include <GraphicsEngine/ecs/name_component.h>
 #include <GraphicsEngine/ecs/world.h>
@@ -98,6 +99,22 @@ private:
 };
 
 int main() {
+    {
+        const auto root = std::filesystem::current_path() / "asset-metadata-sdk-fixture";
+        if (!std::filesystem::create_directory(root))
+            return 1;
+        std::ofstream(root / "first") << "source";
+        std::ofstream(root / "second") << "source";
+        const NAssets::AssetMeta meta{.Id = *NAssets::AssetId::Parse("0123456789abcdef0123456789abcdef"),
+                                      .Importer = "sdk",
+                                      .Settings = {}};
+        const auto created = NAssets::CreateMeta(root, "first", meta);
+        const auto duplicate = NAssets::CreateMeta(root, "second", meta);
+        const auto read = NAssets::ReadMeta(root / "first");
+        std::filesystem::remove_all(root);
+        if (!created || duplicate || !read || *read != meta)
+            return 1;
+    }
     {
         NResources::ResourceManager memory{NResources::ResourceMemoryBudget{sizeof(int)}};
         auto pending = memory.ReserveDecode("package", sizeof(int));

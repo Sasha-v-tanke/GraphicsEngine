@@ -27,6 +27,7 @@ TEST(AssetMetaTest, CreateThenRenameAndMovePreservesIdentity) {
     std::ofstream(source) << "source";
     const auto id = *AssetId::Parse("0123456789abcdef0123456789abcdef");
     ASSERT_TRUE(NAssets::CreateMeta(
+            root,
             source,
             AssetMeta{.Id = id, .Importer = "obj", .SchemaVersion = 1, .Settings = {{"scale", "1"}}}));
     std::filesystem::rename(source, root / "moved" / "renamed.obj");
@@ -60,8 +61,9 @@ TEST(AssetMetaTest, RejectsUnserializableFieldsWithoutPublishingMetadata) {
     const auto source = root / "asset.bin";
     std::ofstream(source) << "asset";
     const auto id = *AssetId::Parse("0123456789abcdef0123456789abcdef");
-    EXPECT_FALSE(NAssets::CreateMeta(source, AssetMeta{.Id = id, .Importer = "obj", .Settings = {{"scale", ""}}}));
-    EXPECT_FALSE(NAssets::CreateMeta(source, AssetMeta{.Id = id, .Importer = "obj\nother", .Settings = {}}));
+    EXPECT_FALSE(
+            NAssets::CreateMeta(root, source, AssetMeta{.Id = id, .Importer = "obj", .Settings = {{"scale", ""}}}));
+    EXPECT_FALSE(NAssets::CreateMeta(root, source, AssetMeta{.Id = id, .Importer = "obj\nother", .Settings = {}}));
     EXPECT_FALSE(std::filesystem::exists(NAssets::MetaPathFor(source)));
     std::filesystem::remove_all(root);
 }
@@ -77,11 +79,13 @@ TEST(AssetMetaTest, ConcurrentCreatePublishesExactlyOneIdentity) {
     std::expected<void, std::string> one = std::unexpected("not run");
     std::expected<void, std::string> two = std::unexpected("not run");
     std::thread firstThread([&] {
-        one = NAssets::CreateMeta(source,
+        one = NAssets::CreateMeta(root,
+                                  source,
                                   AssetMeta{.Id = first, .Importer = "obj", .SchemaVersion = 1, .Settings = {}});
     });
     std::thread secondThread([&] {
-        two = NAssets::CreateMeta(source,
+        two = NAssets::CreateMeta(root,
+                                  source,
                                   AssetMeta{.Id = second, .Importer = "obj", .SchemaVersion = 1, .Settings = {}});
     });
     firstThread.join();
@@ -99,18 +103,25 @@ TEST(AssetMetaTest, CopyPreservesIdentityAndExistingSidecarCannotBeReplaced) {
     std::filesystem::create_directories(root);
     const auto source = root / "first.obj";
     const auto copy = root / "second.obj";
+    std::ofstream(source) << "source";
+    std::filesystem::copy_file(source, copy);
     const AssetMeta meta{.Id = *AssetId::Parse("0123456789abcdef0123456789abcdef"), .Importer = "obj", .Settings = {}};
-    ASSERT_TRUE(NAssets::CreateMeta(source, meta));
+    ASSERT_TRUE(NAssets::CreateMeta(root, source, meta));
     std::filesystem::copy_file(NAssets::MetaPathFor(source), NAssets::MetaPathFor(copy));
     ASSERT_TRUE(NAssets::ReadMeta(copy));
     EXPECT_EQ(NAssets::ReadMeta(copy)->Id, meta.Id);
     auto replacement = meta;
     replacement.Id = *AssetId::Parse("fedcba9876543210fedcba9876543210");
-    EXPECT_FALSE(NAssets::CreateMeta(copy, replacement));
+    EXPECT_FALSE(NAssets::CreateMeta(root, copy, replacement));
     EXPECT_EQ(NAssets::ReadMeta(copy)->Id, meta.Id);
-    // A per-sidecar codec cannot detect a duplicate ID at another source path.
-    ASSERT_TRUE(NAssets::CreateMeta(root / "third.obj", meta));
-    EXPECT_EQ(NAssets::ReadMeta(root / "third.obj")->Id, meta.Id);
+    std::ofstream(root / "third.obj") << "source";
+    const auto duplicate = NAssets::CreateMeta(root, root / "third.obj", replacement);
+    ASSERT_FALSE(duplicate);
+    EXPECT_NE(duplicate.error().find("duplicate AssetId"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(NAssets::MetaPathFor(root / "third.obj")));
+    std::filesystem::remove(NAssets::MetaPathFor(copy));
+    EXPECT_FALSE(NAssets::CreateMeta(root, copy, meta));
+    EXPECT_TRUE(NAssets::CreateMeta(root, copy, replacement));
     std::filesystem::remove_all(root);
 }
 
@@ -130,7 +141,7 @@ TEST(AssetMetaTest, RejectsControlCharactersAndBoundViolations) {
     AssetMeta meta{.Id = *AssetId::Parse("0123456789abcdef0123456789abcdef"), .Importer = "obj", .Settings = {}};
     for (std::size_t index = 0; index <= NAssets::MaxMetaSettings; ++index)
         meta.Settings.emplace(std::to_string(index), "value");
-    EXPECT_FALSE(NAssets::CreateMeta(source, meta));
+    EXPECT_FALSE(NAssets::CreateMeta(root, source, meta));
     std::ofstream output(NAssets::MetaPathFor(source));
     output << prefix << "importer=obj\n";
     for (const auto& [key, value]: meta.Settings)
@@ -139,7 +150,7 @@ TEST(AssetMetaTest, RejectsControlCharactersAndBoundViolations) {
     EXPECT_FALSE(NAssets::ReadMeta(source));
     meta.Settings.clear();
     meta.Settings.emplace("large", std::string(NAssets::MaxMetaLineBytes, 'x'));
-    EXPECT_FALSE(NAssets::CreateMeta(source, meta));
+    EXPECT_FALSE(NAssets::CreateMeta(root, source, meta));
     std::filesystem::remove_all(root);
 }
 
