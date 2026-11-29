@@ -1,31 +1,33 @@
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from starlette.concurrency import run_in_threadpool
 
+from performance_hub.adapters.storage import StorageAdapter
+from performance_hub.application.jobs import JobsService
 from performance_hub.config import Settings
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
-
     logger.info("Starting Performance Hub backend")
-
     if not settings.repository_root.is_dir():
-        raise RuntimeError(f"Repository directory does not exist: {settings.repository_root}")
+        raise RuntimeError("Repository directory does not exist")
+    settings.data_root.mkdir(parents=True, exist_ok=True)
 
-    settings.data_root.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    logger.info("Data directory: %s", settings.data_root)
-
+    storage = StorageAdapter(settings)
+    jobs = JobsService(settings.heartbeat_seconds, settings.max_event_clients)
+    app.state.storage = storage
+    app.state.jobs = jobs
     try:
+        await run_in_threadpool(storage.start)
         yield
     finally:
+        jobs.close()
+        storage.close()
         logger.info("Stopping Performance Hub backend")
