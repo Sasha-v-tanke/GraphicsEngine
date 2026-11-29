@@ -151,7 +151,6 @@ def test_asgi_reconnect_refreshes_snapshot(app: FastAPI) -> None:
         assert b": heartbeat\n\n" in body
         assert app.state.jobs.active_clients == 0
 
-
     async def scenario() -> None:
         async with app.router.lifespan_context(app):
             await connect(False)
