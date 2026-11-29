@@ -2,6 +2,39 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
+from uuid import UUID
+
+JobStatus = Literal[
+    "queued",
+    "preparing",
+    "building",
+    "running",
+    "importing",
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "unsupported",
+]
+JobSort = Literal["created_at", "-created_at"]
+
+
+@dataclass(frozen=True)
+class JobRecord:
+    id: UUID
+    status: JobStatus
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class JobsSnapshot:
+    items: tuple[JobRecord, ...]
+    total: int
+
+
+class RunnerUnavailable(Exception):
+    """The runner has not been installed."""
 
 
 @dataclass(frozen=True)
@@ -20,6 +53,18 @@ class JobsService:
         self._max_clients = max_clients
         self._active = 0
         self._closed = asyncio.Event()
+
+    async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
+        return JobsSnapshot(items=(), total=0)
+
+    async def get_job(self, job_id: UUID) -> JobRecord:
+        raise RunnerUnavailable
+
+    async def create_job(self, preset_id: UUID, revision: int) -> JobRecord:
+        raise RunnerUnavailable
+
+    async def cancel_job(self, job_id: UUID) -> JobRecord:
+        raise RunnerUnavailable
 
     @property
     def active_clients(self) -> int:

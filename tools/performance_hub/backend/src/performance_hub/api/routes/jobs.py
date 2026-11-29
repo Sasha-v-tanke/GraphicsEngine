@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query
@@ -9,7 +9,7 @@ from starlette.types import Receive, Scope, Send
 from performance_hub.api.contracts import Job, JobEvent, JobRequest, JobsPage
 from performance_hub.api.dependencies import JobsDep
 from performance_hub.api.errors import ApiError
-from performance_hub.application.jobs import JobsService
+from performance_hub.application.jobs import JobSort, JobsService
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
 
@@ -19,9 +19,16 @@ async def list_jobs(
     jobs: JobsDep,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
-    sort: Literal["created_at", "-created_at"] = "-created_at",
+    sort: JobSort = "-created_at",
 ) -> JobsPage:
-    return JobsPage(items=[], total=0, offset=offset, limit=limit, available=jobs.available)
+    snapshot = await jobs.list_jobs(offset, limit, sort)
+    return JobsPage(
+        items=[Job.model_validate(record, from_attributes=True) for record in snapshot.items],
+        total=snapshot.total,
+        offset=offset,
+        limit=limit,
+        available=jobs.available,
+    )
 
 
 async def event_stream(jobs: JobsService) -> AsyncIterator[str]:
@@ -76,14 +83,15 @@ async def job_events(jobs: JobsDep) -> StreamingResponse:
 
 @router.get("/{job_id}", response_model=Job)
 async def get_job(job_id: UUID, jobs: JobsDep) -> Job:
-    raise ApiError(503, "runner_unavailable", "Job runner is not installed")
+    return Job.model_validate(await jobs.get_job(job_id), from_attributes=True)
 
 
 @router.post("", response_model=Job, status_code=202)
 async def create_job(request: JobRequest, jobs: JobsDep) -> Job:
-    raise ApiError(503, "runner_unavailable", "Job runner is not installed")
+    record = await jobs.create_job(request.preset_id, request.revision)
+    return Job.model_validate(record, from_attributes=True)
 
 
 @router.post("/{job_id}/cancel", response_model=Job)
 async def cancel_job(job_id: UUID, jobs: JobsDep) -> Job:
-    raise ApiError(503, "runner_unavailable", "Job runner is not installed")
+    return Job.model_validate(await jobs.cancel_job(job_id), from_attributes=True)

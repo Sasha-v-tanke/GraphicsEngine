@@ -4,19 +4,9 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
+from performance_hub.application.jobs import JobStatus
+
 T = TypeVar("T")
-JobStatus = Literal[
-    "queued",
-    "preparing",
-    "building",
-    "running",
-    "importing",
-    "completed",
-    "failed",
-    "cancelled",
-    "interrupted",
-    "unsupported",
-]
 
 
 class ErrorDetail(BaseModel):

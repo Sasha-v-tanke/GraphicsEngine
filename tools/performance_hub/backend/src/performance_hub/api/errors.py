@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
 from performance_hub.api.contracts import ErrorDetail, ErrorResponse
+from performance_hub.application.jobs import RunnerUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,10 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     async def api_error(request: Request, exc: ApiError) -> JSONResponse:
         return error_response(exc.status, exc.code, str(exc))
+
+    @app.exception_handler(RunnerUnavailable)
+    async def runner_unavailable(request: Request, exc: RunnerUnavailable) -> JSONResponse:
+        return error_response(503, "runner_unavailable", "Job runner is not installed")
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:

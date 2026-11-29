@@ -11,8 +11,9 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Message, Scope
 
 from performance_hub.api.contracts import Job
+from performance_hub.api.dependencies import get_jobs
 from performance_hub.api.routes.jobs import EventResponse, event_stream
-from performance_hub.application.jobs import JobsService
+from performance_hub.application.jobs import JobRecord, JobSort, JobsService, JobsSnapshot
 
 FIXTURES = Path(__file__).parents[1] / "contracts" / "fixtures.json"
 
@@ -107,49 +108,72 @@ def test_sse_disconnect_releases_slot() -> None:
 
 
 def test_asgi_reconnect_refreshes_snapshot(app: FastAPI) -> None:
+    async def connect(reconnect: bool) -> None:
+        disconnect = asyncio.Event()
+        messages: list[Message] = []
+        first_request = True
+
+        async def receive() -> Message:
+            nonlocal first_request
+            if first_request:
+                first_request = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            messages.append(message)
+            if message.get("body") == b": heartbeat\n\n":
+                disconnect.set()
+
+        headers = [(b"host", b"localhost")]
+        if reconnect:
+            headers.append((b"last-event-id", b"old-session:3"))
+        scope: Scope = {
+            "type": "http",
+            "asgi": {"spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/v1/jobs/events",
+            "raw_path": b"/api/v1/jobs/events",
+            "root_path": "",
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 1234),
+            "server": ("localhost", 8000),
+        }
+        await asyncio.wait_for(app(scope, receive, send), 2)
+        assert messages[0]["status"] == 200
+        body = b"".join(message.get("body", b"") for message in messages)
+        assert b"event: refresh" in body
+        assert b'"available":false' in body
+        assert b": heartbeat\n\n" in body
+        assert app.state.jobs.active_clients == 0
+
+
     async def scenario() -> None:
         async with app.router.lifespan_context(app):
-            for reconnect in (False, True):
-                disconnect = asyncio.Event()
-                messages: list[Message] = []
-                first_request = True
-
-                async def receive() -> Message:
-                    nonlocal first_request
-                    if first_request:
-                        first_request = False
-                        return {"type": "http.request", "body": b"", "more_body": False}
-                    await disconnect.wait()
-                    return {"type": "http.disconnect"}
-
-                async def send(message: Message) -> None:
-                    messages.append(message)
-                    if message.get("body") == b": heartbeat\n\n":
-                        disconnect.set()
-
-                headers = [(b"host", b"localhost")]
-                if reconnect:
-                    headers.append((b"last-event-id", b"old-session:3"))
-                scope: Scope = {
-                    "type": "http",
-                    "asgi": {"spec_version": "2.3"},
-                    "http_version": "1.1",
-                    "method": "GET",
-                    "scheme": "http",
-                    "path": "/api/v1/jobs/events",
-                    "raw_path": b"/api/v1/jobs/events",
-                    "root_path": "",
-                    "query_string": b"",
-                    "headers": headers,
-                    "client": ("127.0.0.1", 1234),
-                    "server": ("localhost", 8000),
-                }
-                await asyncio.wait_for(app(scope, receive, send), 2)
-                assert messages[0]["status"] == 200
-                body = b"".join(message.get("body", b"") for message in messages)
-                assert b"event: refresh" in body
-                assert b'"available":false' in body
-                assert b": heartbeat\n\n" in body
-                assert app.state.jobs.active_clients == 0
+            await connect(False)
+            await connect(True)
 
     asyncio.run(scenario())
+
+
+def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
+    record = JobRecord(id=uuid4(), status="completed", created_at=datetime.now(UTC))
+
+    class FakeJobs(JobsService):
+        available = True
+
+        async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
+            assert (offset, limit, sort) == (3, 5, "created_at")
+            return JobsSnapshot(items=(record,), total=4)
+
+    app.dependency_overrides[get_jobs] = lambda: FakeJobs(0.01, 1)
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.get("/api/v1/jobs?offset=3&limit=5&sort=created_at")
+    assert response.status_code == 200
+    assert response.json()["available"] is True
+    assert response.json()["items"][0]["id"] == str(record.id)
+    assert response.json()["total"] == 4
