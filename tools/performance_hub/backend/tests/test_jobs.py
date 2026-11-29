@@ -1,0 +1,103 @@
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
+
+from performance_hub.api.contracts import Job
+from performance_hub.api.routes.jobs import EventResponse, event_stream
+from performance_hub.application.jobs import JobsService
+
+FIXTURES = Path(__file__).parents[1] / "contracts" / "fixtures.json"
+
+
+def test_stub_list_and_pagination(client: TestClient) -> None:
+    response = client.get("/api/v1/jobs")
+    assert response.status_code == 200
+    assert response.json() == json.loads(FIXTURES.read_text())["jobs_unavailable"]
+    page = client.get("/api/v1/jobs?offset=5&limit=2&sort=created_at").json()
+    assert page["offset"] == 5
+    assert page["limit"] == 2
+
+
+@pytest.mark.parametrize("query", ["limit=0", "limit=101", "offset=-1", "sort=unknown"])
+def test_invalid_pagination(client: TestClient, query: str) -> None:
+    response = client.get(f"/api/v1/jobs?{query}")
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+def test_runner_unavailable(client: TestClient) -> None:
+    job_id = str(uuid4())
+    requests = [
+        client.get(f"/api/v1/jobs/{job_id}"),
+        client.post(f"/api/v1/jobs/{job_id}/cancel"),
+        client.post("/api/v1/jobs", json={"preset_id": job_id, "revision": 1}),
+    ]
+    for response in requests:
+        assert response.status_code == 503
+        assert response.json() == json.loads(FIXTURES.read_text())["runner_unavailable"]
+
+
+def test_job_input_rejects_paths_and_commands(client: TestClient) -> None:
+    for field in ("path", "command", "args"):
+        response = client.post(
+            "/api/v1/jobs", json={"preset_id": str(uuid4()), "revision": 1, field: "../outside"}
+        )
+        assert response.status_code == 422
+
+
+def test_job_timestamps_are_utc() -> None:
+    job = Job(
+        id=uuid4(), status="queued",
+        created_at=datetime(2026, 1, 1, 12, tzinfo=timezone(timedelta(hours=2))),
+    )
+    assert job.created_at == datetime(2026, 1, 1, 10, tzinfo=UTC)
+
+
+def test_reconnect_refresh_and_heartbeat() -> None:
+    async def scenario() -> None:
+        jobs = JobsService(heartbeat_seconds=0.01, max_clients=1)
+        for _ in range(2):
+            assert jobs.reserve()
+            assert not jobs.reserve()
+            stream = event_stream(jobs)
+            refresh = await anext(stream)
+            payload = json.loads(refresh.split("data: ", 1)[1])
+            assert payload["type"] == "refresh"
+            assert payload["available"] is False
+            assert datetime.fromisoformat(payload["timestamp"]).utcoffset() == timedelta(0)
+            assert await asyncio.wait_for(anext(stream), 1) == ": heartbeat\n\n"
+            await stream.aclose()
+            jobs.release()
+        jobs.close()
+        assert jobs.active_clients == 0
+        assert not jobs.reserve()
+
+    asyncio.run(scenario())
+
+
+def test_sse_disconnect_releases_slot() -> None:
+    async def scenario() -> None:
+        jobs = JobsService(heartbeat_seconds=0.01, max_clients=1)
+        assert jobs.reserve()
+
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                raise OSError("disconnected")
+
+        response = EventResponse(jobs)
+        with pytest.raises(ClientDisconnect):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+        assert jobs.active_clients == 0
+        assert jobs.reserve()
+        jobs.release()
+
+    asyncio.run(scenario())

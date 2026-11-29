@@ -91,3 +91,7 @@ ctest --test-dir <build-dir> -R '^GraphicsEnginePerformanceHubStorageTests$' --o
 ```sh
 python3 tools/performance_hub/benchmark_catalog.py --help
 ```
+
+## Local backend
+
+The standalone FastAPI host and its API contracts are documented in [backend/README.md](backend/README.md).

@@ -2,7 +2,6 @@ import logging
 import sqlite3
 import subprocess
 from contextlib import closing
-from pathlib import Path
 
 from performance_hub.config import Settings
 
@@ -20,9 +19,11 @@ class StorageAdapter:
     def _read_version(self) -> int:
         if self._database.is_symlink() or not self._database.is_file():
             raise OSError("Database is not a regular file")
-        with closing(sqlite3.connect(self._database.as_uri() + "?mode=ro", uri=True,
-                                     timeout=1)) as db:
-            return int(db.execute("PRAGMA user_version").fetchone()[0])
+        with closing(
+            sqlite3.connect(self._database.as_uri() + "?mode=ro", uri=True, timeout=1)
+        ) as db:
+            row = db.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
+            return int(row[0])
 
     def start(self) -> None:
         probe = self._settings.storage_probe

@@ -10,7 +10,7 @@ from performance_hub.api.contracts import ErrorDetail, ErrorResponse
 logger = logging.getLogger(__name__)
 
 
-def error_body(code: str, message: str) -> dict:
+def error_body(code: str, message: str) -> dict[str, object]:
     return ErrorResponse(error=ErrorDetail(code=code, message=message)).model_dump()
 
 

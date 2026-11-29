@@ -72,9 +72,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_roots(self) -> "Settings":
-        if self.data_root == self.repository_root or self.repository_root.is_relative_to(
-            self.data_root
-        ):
+        if self.repository_root.is_relative_to(self.data_root):
             raise ValueError("data_root must not contain repository_root")
         if self.host not in self.allowed_hosts:
             raise ValueError("allowed_hosts must include the bind address")

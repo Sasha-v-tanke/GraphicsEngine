@@ -1,13 +1,21 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Generic, Literal, TypeVar
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 T = TypeVar("T")
 JobStatus = Literal[
-    "queued", "preparing", "building", "running", "importing", "completed",
-    "failed", "cancelled", "interrupted", "unsupported",
+    "queued",
+    "preparing",
+    "building",
+    "running",
+    "importing",
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "unsupported",
 ]
 
 
@@ -24,6 +32,11 @@ class Job(BaseModel):
     id: UUID
     status: JobStatus
     created_at: AwareDatetime
+
+    @field_validator("created_at")
+    @classmethod
+    def normalize_timestamp(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
 
 
 class Page(BaseModel, Generic[T]):
@@ -45,11 +58,10 @@ class JobRequest(BaseModel):
 
 class JobEvent(BaseModel):
     type: Literal["refresh"]
-    timestamp: datetime
+    timestamp: AwareDatetime
     available: bool
 
 
 ERROR_RESPONSES = {
-    code: {"model": ErrorResponse}
-    for code in (400, 403, 404, 405, 413, 422, 500, 503)
+    code: {"model": ErrorResponse} for code in (400, 403, 404, 405, 413, 422, 500, 503)
 }

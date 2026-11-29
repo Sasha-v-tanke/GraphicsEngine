@@ -1,8 +1,13 @@
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from performance_hub.api.contracts import JobEvent
+
+@dataclass(frozen=True)
+class RefreshEvent:
+    timestamp: datetime
+    available: bool
 
 
 class JobsService:
@@ -29,16 +34,15 @@ class JobsService:
     def release(self) -> None:
         self._active -= 1
 
-    async def events(self) -> AsyncIterator[str]:
+    async def events(self) -> AsyncIterator[RefreshEvent | None]:
         # Every connection requests a fresh authoritative snapshot, not historical
         # replay. No unbounded queue or invented job progress is necessary.
-        event = JobEvent(type="refresh", timestamp=datetime.now(UTC), available=self.available)
-        yield f"event: refresh\ndata: {event.model_dump_json()}\n\n"
+        yield RefreshEvent(timestamp=datetime.now(UTC), available=self.available)
         while not self._closed.is_set():
             try:
                 await asyncio.wait_for(self._closed.wait(), timeout=self._heartbeat)
             except TimeoutError:
-                yield ": heartbeat\n\n"
+                yield None
 
     def close(self) -> None:
         self._closed.set()

@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -5,9 +6,10 @@ from fastapi import APIRouter, Query
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from performance_hub.api.contracts import Job, JobRequest, JobsPage
+from performance_hub.api.contracts import Job, JobEvent, JobRequest, JobsPage
 from performance_hub.api.dependencies import JobsDep
 from performance_hub.api.errors import ApiError
+from performance_hub.application.jobs import JobsService
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
 
@@ -22,13 +24,25 @@ async def list_jobs(
     return JobsPage(items=[], total=0, offset=offset, limit=limit, available=jobs.available)
 
 
+async def event_stream(jobs: JobsService) -> AsyncIterator[str]:
+    async for event in jobs.events():
+        if event is None:
+            yield ": heartbeat\n\n"
+        else:
+            payload = JobEvent(
+                type="refresh", timestamp=event.timestamp, available=event.available
+            )
+            yield f"event: refresh\ndata: {payload.model_dump_json()}\n\n"
+
+
 class EventResponse(StreamingResponse):
     """Release the reserved slot even if the client disconnects before iteration."""
 
-    def __init__(self, jobs: JobsDep) -> None:
+    def __init__(self, jobs: JobsService) -> None:
         self._jobs = jobs
+        self._stream = event_stream(jobs)
         super().__init__(
-            jobs.events(),
+            self._stream,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -38,10 +52,14 @@ class EventResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             self._jobs.release()
+            await self._stream.aclose()
 
 
-@router.get("/events", responses={200: {"content": {"text/event-stream": {}}}},
-            response_class=StreamingResponse)
+@router.get(
+    "/events",
+    responses={200: {"content": {"text/event-stream": {}}}},
+    response_class=StreamingResponse,
+)
 async def job_events(jobs: JobsDep) -> StreamingResponse:
     if not jobs.reserve():
         raise ApiError(503, "events_unavailable", "Event subscriber limit reached")
