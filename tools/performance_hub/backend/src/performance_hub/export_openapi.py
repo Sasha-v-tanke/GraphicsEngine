@@ -10,9 +10,13 @@ def main() -> None:
     with TemporaryDirectory() as directory:
         root = Path(directory)
         settings = Settings(
-            _env_file=None, repository_root=root, data_root=root / "data",
-            host="127.0.0.1", allowed_hosts=("127.0.0.1", "localhost"),
-            allowed_origins=(), storage_probe=None,
+            _env_file=None,
+            repository_root=root,
+            data_root=root / "data",
+            host="127.0.0.1",
+            allowed_hosts=("127.0.0.1", "localhost"),
+            allowed_origins=(),
+            storage_probe=None,
         )
         print(json.dumps(create_app(settings).openapi(), indent=2, sort_keys=True))
 

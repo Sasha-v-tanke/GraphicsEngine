@@ -5,8 +5,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
+from starlette.types import Message, Scope
 
 from performance_hub.api.contracts import Job
 from performance_hub.api.routes.jobs import EventResponse, event_stream
@@ -53,7 +55,8 @@ def test_job_input_rejects_paths_and_commands(client: TestClient) -> None:
 
 def test_job_timestamps_are_utc() -> None:
     job = Job(
-        id=uuid4(), status="queued",
+        id=uuid4(),
+        status="queued",
         created_at=datetime(2026, 1, 1, 12, tzinfo=timezone(timedelta(hours=2))),
     )
     assert job.created_at == datetime(2026, 1, 1, 10, tzinfo=UTC)
@@ -99,5 +102,54 @@ def test_sse_disconnect_releases_slot() -> None:
         assert jobs.active_clients == 0
         assert jobs.reserve()
         jobs.release()
+
+    asyncio.run(scenario())
+
+
+def test_asgi_reconnect_refreshes_snapshot(app: FastAPI) -> None:
+    async def scenario() -> None:
+        async with app.router.lifespan_context(app):
+            for reconnect in (False, True):
+                disconnect = asyncio.Event()
+                messages: list[Message] = []
+                first_request = True
+
+                async def receive() -> Message:
+                    nonlocal first_request
+                    if first_request:
+                        first_request = False
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                    await disconnect.wait()
+                    return {"type": "http.disconnect"}
+
+                async def send(message: Message) -> None:
+                    messages.append(message)
+                    if message.get("body") == b": heartbeat\n\n":
+                        disconnect.set()
+
+                headers = [(b"host", b"localhost")]
+                if reconnect:
+                    headers.append((b"last-event-id", b"old-session:3"))
+                scope: Scope = {
+                    "type": "http",
+                    "asgi": {"spec_version": "2.3"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/api/v1/jobs/events",
+                    "raw_path": b"/api/v1/jobs/events",
+                    "root_path": "",
+                    "query_string": b"",
+                    "headers": headers,
+                    "client": ("127.0.0.1", 1234),
+                    "server": ("localhost", 8000),
+                }
+                await asyncio.wait_for(app(scope, receive, send), 2)
+                assert messages[0]["status"] == 200
+                body = b"".join(message.get("body", b"") for message in messages)
+                assert b"event: refresh" in body
+                assert b'"available":false' in body
+                assert b": heartbeat\n\n" in body
+                assert app.state.jobs.active_clients == 0
 
     asyncio.run(scenario())

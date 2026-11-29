@@ -30,8 +30,11 @@ def test_allowed_origin_and_preflight(client: TestClient) -> None:
     assert response.headers["access-control-allow-origin"] == origin
     response = client.options(
         "/api/v1/jobs",
-        headers={"origin": origin, "access-control-request-method": "POST",
-                 "access-control-request-headers": "content-type"},
+        headers={
+            "origin": origin,
+            "access-control-request-method": "POST",
+            "access-control-request-headers": "content-type",
+        },
     )
     assert response.status_code == 204
     assert response.headers["access-control-allow-origin"] == origin
@@ -42,12 +45,15 @@ def test_allowed_origin_and_preflight(client: TestClient) -> None:
     assert response.json()["error"]["code"] == "invalid_preflight"
 
 
-def test_chunked_request_cannot_bypass_size_limit(settings: Settings) -> None:
+@pytest.mark.parametrize("method", ["POST", "OPTIONS"])
+def test_chunked_request_cannot_bypass_size_limit(settings: Settings, method: str) -> None:
     async def scenario() -> None:
-        messages = iter([
-            {"type": "http.request", "body": b"a" * 200, "more_body": True},
-            {"type": "http.request", "body": b"b" * 100, "more_body": False},
-        ])
+        messages = iter(
+            [
+                {"type": "http.request", "body": b"a" * 200, "more_body": True},
+                {"type": "http.request", "body": b"b" * 100, "more_body": False},
+            ]
+        )
         sent = []
 
         async def receive():
@@ -60,10 +66,23 @@ def test_chunked_request_cannot_bypass_size_limit(settings: Settings) -> None:
             pytest.fail("Oversized body reached application")
 
         middleware = LocalSecurityMiddleware(downstream, settings)
+        headers = [(b"host", b"localhost")]
+        if method == "OPTIONS":
+            headers.extend(
+                [
+                    (b"origin", b"http://localhost:5173"),
+                    (b"access-control-request-method", b"POST"),
+                ]
+            )
         await middleware(
-            {"type": "http", "scheme": "http", "method": "POST",
-             "headers": [(b"host", b"localhost")]},
-            receive, send,
+            {
+                "type": "http",
+                "scheme": "http",
+                "method": method,
+                "headers": headers,
+            },
+            receive,
+            send,
         )
         assert sent[0]["status"] == 413
         assert json.loads(sent[1]["body"])["error"]["code"] == "body_too_large"

@@ -29,9 +29,7 @@ async def event_stream(jobs: JobsService) -> AsyncIterator[str]:
         if event is None:
             yield ": heartbeat\n\n"
         else:
-            payload = JobEvent(
-                type="refresh", timestamp=event.timestamp, available=event.available
-            )
+            payload = JobEvent(type="refresh", timestamp=event.timestamp, available=event.available)
             yield f"event: refresh\ndata: {payload.model_dump_json()}\n\n"
 
 
@@ -57,7 +55,17 @@ class EventResponse(StreamingResponse):
 
 @router.get(
     "/events",
-    responses={200: {"content": {"text/event-stream": {}}}},
+    responses={
+        200: {
+            "content": {
+                "text/event-stream": {
+                    "schema": {"type": "string"},
+                    "x-refresh-event-schema": JobEvent.model_json_schema(),
+                }
+            },
+            "description": "Refresh the jobs snapshot on connect; heartbeat comments follow.",
+        }
+    },
     response_class=StreamingResponse,
 )
 async def job_events(jobs: JobsDep) -> StreamingResponse:

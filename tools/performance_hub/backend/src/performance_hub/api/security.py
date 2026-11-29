@@ -26,7 +26,7 @@ class LocalSecurityMiddleware:
             return
 
         origins = headers.getlist("origin")
-        same_origin = f'{scope["scheme"]}://{hosts[0]}'
+        same_origin = f"{scope['scheme']}://{hosts[0]}"
         if len(origins) > 1 or (
             origins
             and origins[0] != same_origin
@@ -42,31 +42,7 @@ class LocalSecurityMiddleware:
                 response_headers.add_vary_header("Origin")
             await send(message)
 
-        if scope["method"] == "OPTIONS" and "access-control-request-method" in headers:
-            requested_headers = {
-                name.strip().lower()
-                for name in headers.get("access-control-request-headers", "").split(",")
-                if name.strip()
-            }
-            if (
-                not origins
-                or headers["access-control-request-method"] not in ("GET", "POST")
-                or not requested_headers <= {"content-type", "last-event-id", "accept"}
-            ):
-                await error_response(403, "invalid_preflight", "CORS preflight rejected")(
-                    scope, receive, cors_send
-                )
-                return
-            await Response(
-                status_code=204,
-                headers={
-                    "Access-Control-Allow-Methods": "GET, POST",
-                    "Access-Control-Allow-Headers": "Content-Type, Last-Event-ID, Accept",
-                    "Access-Control-Max-Age": "600",
-                },
-            )(scope, receive, cors_send)
-            return
-
+        length: int | None = None
         lengths = headers.getlist("content-length")
         if lengths:
             try:
@@ -98,6 +74,37 @@ class LocalSecurityMiddleware:
             body.extend(chunk)
             if not message.get("more_body", False):
                 break
+
+        if length is not None and len(body) != length:
+            await error_response(400, "invalid_length", "Invalid Content-Length")(
+                scope, receive, cors_send
+            )
+            return
+
+        if scope["method"] == "OPTIONS" and "access-control-request-method" in headers:
+            requested_headers = {
+                name.strip().lower()
+                for name in headers.get("access-control-request-headers", "").split(",")
+                if name.strip()
+            }
+            if (
+                not origins
+                or headers["access-control-request-method"] not in ("GET", "POST")
+                or not requested_headers <= {"content-type", "last-event-id", "accept"}
+            ):
+                await error_response(403, "invalid_preflight", "CORS preflight rejected")(
+                    scope, receive, cors_send
+                )
+                return
+            await Response(
+                status_code=204,
+                headers={
+                    "Access-Control-Allow-Methods": "GET, POST",
+                    "Access-Control-Allow-Headers": "Content-Type, Last-Event-ID, Accept",
+                    "Access-Control-Max-Age": "600",
+                },
+            )(scope, receive, cors_send)
+            return
 
         delivered = False
 

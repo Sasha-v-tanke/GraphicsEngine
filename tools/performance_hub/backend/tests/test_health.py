@@ -22,8 +22,7 @@ def test_openapi_contract(client: TestClient) -> None:
     assert "post" in paths["/api/v1/jobs"]
     assert "get" in paths["/api/v1/jobs/{job_id}"]
     assert "post" in paths["/api/v1/jobs/{job_id}/cancel"]
-    assert "text/event-stream" in paths["/api/v1/jobs/events"]["get"]["responses"]["200"]["content"]
-    assert (
-        paths["/api/v1/jobs"]["post"]["responses"]["422"]["content"]["application/json"]["schema"]
-        == {"$ref": "#/components/schemas/ErrorResponse"}
-    )
+    stream = paths["/api/v1/jobs/events"]["get"]["responses"]["200"]["content"]["text/event-stream"]
+    assert stream["x-refresh-event-schema"]["properties"]["type"]["const"] == "refresh"
+    validation = paths["/api/v1/jobs"]["post"]["responses"]["422"]["content"]["application/json"]
+    assert validation["schema"] == {"$ref": "#/components/schemas/ErrorResponse"}

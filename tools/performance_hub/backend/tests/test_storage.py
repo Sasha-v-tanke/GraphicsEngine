@@ -34,3 +34,18 @@ def test_missing_probe_degrades(settings: Settings, tmp_path: Path) -> None:
     with TestClient(create_app(settings), base_url="http://localhost") as client:
         assert client.get("/health").json()["status"] == "degraded"
         assert not (settings.data_root / "performance-hub.sqlite3").exists()
+
+
+def test_storage_symlink_rejected(settings: Settings, tmp_path: Path) -> None:
+    probe = os.environ.get("HUB_TEST_STORAGE_PROBE")
+    if probe is None:
+        pytest.skip("Set HUB_TEST_STORAGE_PROBE to the native probe executable")
+    settings = settings.model_copy(update={"storage_probe": Path(probe).resolve()})
+    settings.data_root.mkdir()
+    target = tmp_path / "outside.sqlite3"
+    target.write_bytes(b"untouched")
+    database = settings.data_root / "performance-hub.sqlite3"
+    database.symlink_to(target)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        assert client.get("/health").json()["status"] == "degraded"
+    assert target.read_bytes() == b"untouched"
