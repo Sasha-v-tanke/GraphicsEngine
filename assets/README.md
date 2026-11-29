@@ -10,6 +10,8 @@ Under that single lock, creation checks target absence, recursively enumerates e
 
 `ReadMeta(source)` only validates and reads one sidecar; it never creates metadata and does not establish global uniqueness. The strict, deterministic text format contains `asset_id`, `importer`, `schema_version`, and lexically ordered `setting.<key>` entries.
 
+The reserved `.meta` suffix is detected ASCII-case-insensitively on every filesystem. Only lowercase `.meta` is canonical: `.META` and mixed-case variants fail creation with an explicit error instead of being skipped by the uniqueness scan. Such names are also rejected as source files. Local `ReadMeta` may still resolve a differently cased filename on a case-insensitive filesystem; it does not bypass root validation.
+
 This module has no runtime resource, GPU, or Vulkan ownership.
 
 Reader and writer enforce limits of 65536 total bytes, 4096 bytes per line (excluding LF), and 256 settings. Empty values, CR/LF inside fields and `=` inside setting keys are rejected. Allocation exceptions propagate; serialization completes before creating the temporary file, whose descriptor and name are then guarded by RAII.

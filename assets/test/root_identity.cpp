@@ -50,6 +50,31 @@ TEST_F(RootIdentityTest, SequentialDuplicateAcrossDirectoriesAndOrphanReserveIde
     EXPECT_FALSE(std::filesystem::exists(Root / "sub/two.meta"));
 }
 
+TEST_F(RootIdentityTest, NonCanonicalMetadataCaseCannotBypassUniquenessScan) {
+    for (const auto* suffix: {".META", ".Meta", ".mEtA"}) {
+        ASSERT_TRUE(NAssets::CreateMeta(Root, "one", Meta));
+        const auto nonCanonical = Root / (std::string("one") + suffix);
+        std::filesystem::rename(Root / "one.meta", nonCanonical);
+        if (std::filesystem::exists(Root / "one.meta")) {
+            const auto localRead = NAssets::ReadMeta(Root / "one");
+            ASSERT_TRUE(localRead);
+            EXPECT_EQ(localRead->Id, Meta.Id);
+        }
+        // The rejection is portable; it must not depend on the host's case sensitivity.
+        const auto result = NAssets::CreateMeta(Root, "sub/two", Meta);
+        ASSERT_FALSE(result);
+        EXPECT_NE(result.error().find("non-canonical metadata suffix"), std::string::npos);
+        EXPECT_FALSE(std::filesystem::exists(Root / "sub/two.meta"));
+        EXPECT_TRUE(std::filesystem::exists(nonCanonical));
+        EXPECT_FALSE(NAssets::CreateMeta(Root, nonCanonical, Meta));
+        std::filesystem::rename(nonCanonical, Root / "one.meta");
+        const auto duplicate = NAssets::CreateMeta(Root, "sub/two", Meta);
+        ASSERT_FALSE(duplicate);
+        EXPECT_NE(duplicate.error().find("duplicate AssetId"), std::string::npos);
+        std::filesystem::remove(Root / "one.meta");
+    }
+}
+
 TEST_F(RootIdentityTest, ThreadsCannotPublishSameIdentityAtDifferentSources) {
     std::barrier start(3);
     auto create = [&](const char* source) {

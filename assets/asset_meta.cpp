@@ -33,6 +33,18 @@ namespace {
     return IsSingleLineField(value) && value.find('=') == std::string::npos;
 }
 
+[[nodiscard]] bool HasMetaSuffix(const std::filesystem::path& path) {
+    const auto name = path.filename().string();
+    if (name.size() < 5)
+        return false;
+    auto suffix = name.substr(name.size() - 5);
+    for (char& character: suffix) {
+        if (character >= 'A' && character <= 'Z')
+            character = static_cast<char>(character - 'A' + 'a');
+    }
+    return suffix == ".meta";
+}
+
 class TemporaryFile final {
 public:
     explicit TemporaryFile(const std::string& path) noexcept
@@ -104,7 +116,7 @@ private:
     struct stat info{};
     if (path == root || ::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1)
         return std::unexpected("source must be an existing unaliased regular file");
-    if (path.extension() == ".meta" || path.filename() == ".asset-meta.lock" ||
+    if (HasMetaSuffix(path) || path.filename() == ".asset-meta.lock" ||
         path.filename().string().find(".meta.tmp.") != std::string::npos)
         return std::unexpected("source uses reserved metadata name");
     return path;
@@ -121,7 +133,9 @@ CheckRoot(const std::filesystem::path& root, const std::filesystem::path& target
         const auto status = iterator->symlink_status();
         if (std::filesystem::is_symlink(status))
             return std::unexpected("symlink in asset root: " + iterator->path().string());
-        if (iterator->path().extension() == ".meta") {
+        if (HasMetaSuffix(iterator->path())) {
+            if (!iterator->path().filename().string().ends_with(".meta"))
+                return std::unexpected("non-canonical metadata suffix (expected .meta): " + iterator->path().string());
             if (!std::filesystem::is_regular_file(status))
                 return std::unexpected("non-regular metadata: " + iterator->path().string());
             paths.push_back(iterator->path());
@@ -195,10 +209,10 @@ std::expected<AssetMeta, std::string> ReadMeta(const std::filesystem::path& sour
         const auto parsed = ParseLine(line);
         if (!parsed)
             return std::unexpected(parsed.error());
-        const auto& [key, value] = *parsed;
-        if (!IsSingleLineField(value) || !IsSingleLineField(key))
+        const auto& [fieldName, value] = *parsed;
+        if (!IsSingleLineField(value) || !IsSingleLineField(fieldName))
             return std::unexpected("metadata fields must be non-empty single-line fields");
-        if (key == "asset_id") {
+        if (fieldName == "asset_id") {
             if (idSeen)
                 return std::unexpected("duplicate asset_id");
             const auto id = AssetId::Parse(value);
@@ -206,12 +220,12 @@ std::expected<AssetMeta, std::string> ReadMeta(const std::filesystem::path& sour
                 return std::unexpected(id.error());
             result.Id = *id;
             idSeen = true;
-        } else if (key == "importer") {
+        } else if (fieldName == "importer") {
             if (importerSeen)
                 return std::unexpected("duplicate importer");
             result.Importer = value;
             importerSeen = true;
-        } else if (key == "schema_version") {
+        } else if (fieldName == "schema_version") {
             if (schemaSeen)
                 return std::unexpected("duplicate schema_version");
             const auto [pointer, error] =
@@ -219,8 +233,8 @@ std::expected<AssetMeta, std::string> ReadMeta(const std::filesystem::path& sour
             if (error != std::errc{} || pointer != value.data() + value.size() || result.SchemaVersion == 0)
                 return std::unexpected("invalid schema_version");
             schemaSeen = true;
-        } else if (key.starts_with("setting.")) {
-            const std::string settingKey = key.substr(8);
+        } else if (fieldName.starts_with("setting.")) {
+            const std::string settingKey = fieldName.substr(8);
             if (result.Settings.size() == MaxMetaSettings || !IsSettingKey(settingKey) ||
                 !result.Settings.emplace(settingKey, value).second)
                 return std::unexpected("duplicate or empty setting key");
@@ -240,19 +254,19 @@ CreateMeta(const std::filesystem::path& assetRoot, const std::filesystem::path& 
         return std::unexpected("metadata importer and schema version are required");
     if (meta.Settings.size() > MaxMetaSettings || meta.Importer.size() > MaxMetaLineBytes - 9)
         return std::unexpected("metadata exceeds field limits");
-    for (const auto& [key, value]: meta.Settings) {
-        if (!IsSettingKey(key) || !IsSingleLineField(value))
+    for (const auto& [settingName, value]: meta.Settings) {
+        if (!IsSettingKey(settingName) || !IsSingleLineField(value))
             return std::unexpected("metadata settings must be non-empty single-line key=value fields");
-        if (key.size() > MaxMetaLineBytes - 9 || value.size() > MaxMetaLineBytes - 9 - key.size())
+        if (settingName.size() > MaxMetaLineBytes - 9 || value.size() > MaxMetaLineBytes - 9 - settingName.size())
             return std::unexpected("metadata exceeds line limit");
     }
     std::string serialized = "asset_id=" + meta.Id.ToString() + "\nimporter=" + meta.Importer +
                              "\nschema_version=" + std::to_string(meta.SchemaVersion) + "\n";
-    for (const auto& [key, value]: meta.Settings) {
-        if (9 + key.size() + value.size() + 1 > MaxMetaBytes - serialized.size())
+    for (const auto& [settingName, value]: meta.Settings) {
+        if (9 + settingName.size() + value.size() + 1 > MaxMetaBytes - serialized.size())
             return std::unexpected("metadata exceeds byte limit");
         serialized += "setting.";
-        serialized += key;
+        serialized += settingName;
         serialized += '=';
         serialized += value;
         serialized += '\n';
