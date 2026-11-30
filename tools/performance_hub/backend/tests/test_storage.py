@@ -49,3 +49,27 @@ def test_storage_symlink_rejected(settings: Settings, tmp_path: Path) -> None:
     with TestClient(create_app(settings), base_url="http://localhost") as client:
         assert client.get("/health").json()["status"] == "degraded"
     assert target.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "DROP TABLE runs",
+        "DROP INDEX runs_started_at_idx",
+        "ALTER TABLE runs ADD COLUMN unexpected TEXT",
+    ],
+)
+def test_storage_schema_change_degrades(settings: Settings, change: str) -> None:
+    probe = os.environ.get("HUB_TEST_STORAGE_PROBE")
+    if probe is None:
+        pytest.skip("Set HUB_TEST_STORAGE_PROBE to the native probe executable")
+    settings = settings.model_copy(update={"storage_probe": Path(probe).resolve()})
+    database = settings.data_root / "performance-hub.sqlite3"
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        assert client.get("/health").json()["status"] == "ok"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            version = connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+            connection.execute(change)
+            current = connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+            assert current == version
+        assert client.get("/health").json()["status"] == "degraded"
