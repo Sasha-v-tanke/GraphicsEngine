@@ -127,6 +127,23 @@ TEST(Logger, EmptyAndThrowingSinksDoNotBreakPublication) {
     EXPECT_EQ(logger.GetSinkFailureCount(), 2U);
 }
 
+TEST(Logger, FlushAndShutdownContinueAfterSinkFailure) {
+    Logger logger;
+    logger.Start();
+    logger.Flush();
+    EXPECT_EQ(logger.GetSinkFailureCount(), 0U);
+    logger.AddSink(std::make_shared<ThrowingSink>());
+    logger.AddSink(std::make_shared<ThrowingSink>());
+    logger.Flush();
+    EXPECT_EQ(logger.GetSinkFailureCount(), 2U);
+    EXPECT_EQ(logger.GetState(), ELoggerState::RUNNING);
+    logger.Shutdown();
+    EXPECT_EQ(logger.GetSinkFailureCount(), 4U);
+    EXPECT_EQ(logger.GetState(), ELoggerState::SHUTDOWN);
+    logger.Shutdown();
+    EXPECT_EQ(logger.GetSinkFailureCount(), 4U);
+}
+
 TEST(Logger, RuntimeFilteringShutdownAndRestart) {
     Logger logger({.MinimumSeverity = ESeverity::WARNING, .DisabledCategories = {"disabled"}});
     const std::shared_ptr<CollectingSink> sink = std::make_shared<CollectingSink>();

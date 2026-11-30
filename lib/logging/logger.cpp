@@ -41,15 +41,7 @@ void Logger::Shutdown() noexcept {
         sinks = m_sinks;
         m_drained.wait(lock, [this] { return m_activePublications == 0; });
     }
-    if (sinks != nullptr) {
-        for (const std::shared_ptr<ILogSink>& sink: *sinks) {
-            try {
-                sink->Flush();
-            } catch (...) {
-                m_sinkFailures.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-    }
+    FlushSinks(sinks);
     {
         std::scoped_lock lock(m_mutex);
         m_state = ELoggerState::SHUTDOWN;
@@ -64,6 +56,10 @@ void Logger::Flush() noexcept {
         std::scoped_lock lock(m_mutex);
         sinks = m_sinks;
     }
+    FlushSinks(sinks);
+}
+
+void Logger::FlushSinks(const std::shared_ptr<const SinkList>& sinks) noexcept {
     if (sinks != nullptr) {
         for (const std::shared_ptr<ILogSink>& sink: *sinks) {
             try {
