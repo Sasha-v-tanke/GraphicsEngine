@@ -92,7 +92,7 @@ Opt-in [генератор metadata](../tools/metadata_codegen/README.md) соз
 
 ## Проверка контракта
 
-[scene_test.cpp](test/scene_test.cpp) покрывает stale/foreign handles, явное пустое active state, owner thread, worker leases после unload/уничтожения менеджера, извлечение старой сцены во время переключения и удержание aliasing World lease до quiescence async systems. Публичный `Scene` предоставляет имя, `GetWorld` и EntityRef facade; сериализация остаётся последующей задачей.
+[scene.cpp](test/scene.cpp) покрывает stale/foreign handles, явное пустое active state, owner thread, worker leases после unload/уничтожения менеджера, извлечение старой сцены во время переключения и удержание aliasing World lease до quiescence async systems. Публичный `Scene` предоставляет имя, `GetWorld` и EntityRef facade; сериализация остаётся последующей задачей.
 
 ## Spatial bounds и records (FEATURE-0115)
 
