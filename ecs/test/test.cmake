@@ -9,9 +9,9 @@ SOURCES(
     adaptive_traversal.cpp
     change_tracking.cpp
     access_coordinator.cpp
-    world_test.cpp
+    world.cpp
     hierarchy.cpp
-    scheduling_test.cpp
+    scheduling.cpp
     scoped_batch.cpp
 )
 
