@@ -4,7 +4,7 @@ TEST(Graphics)
 
 SOURCES(
     submission_uses.cpp
-    graphics_test.cpp
+    graphics.cpp
 )
 
 PRIVATE_DEPENDS(
