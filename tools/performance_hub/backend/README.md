@@ -65,7 +65,11 @@ the runner and preset owners confirm their shared contract.
 GET /api/v1/jobs/events uses SSE. Each new connection, including one carrying
 Last-Event-ID, receives a refresh event; the client then retrieves a fresh jobs
 snapshot. Heartbeat comments do not represent progress. No replay buffer or
-fake jobs are created. The number of simultaneous streams is bounded.
+fake jobs are created. The number of simultaneous streams is bounded. The local launcher closes live
+streams before Uvicorn drains requests during shutdown. Active HTTP requests
+are limited in ASGI middleware (typed 503); the body deadline is five seconds
+(typed 408), including chunked requests. Protocol-level server failures before
+ASGI dispatch are outside the JSON error contract.
 Examples for frontend development are in contracts/fixtures.json.
 
 Export the OpenAPI contract and generate TypeScript types from the backend directory:

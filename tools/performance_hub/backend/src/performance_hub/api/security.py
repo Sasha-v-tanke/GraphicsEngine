@@ -1,3 +1,4 @@
+import asyncio
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers, MutableHeaders
@@ -14,6 +15,7 @@ class LocalSecurityMiddleware:
     def __init__(self, app: ASGIApp, settings: Settings) -> None:
         self.app = app
         self.settings = settings
+        self._active_requests = 0
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -42,6 +44,21 @@ class LocalSecurityMiddleware:
                 response_headers.add_vary_header("Origin")
             await send(message)
 
+        if self._active_requests >= self.settings.max_active_requests:
+            await error_response(503, "server_busy", "Too many active requests")(
+                scope, receive, cors_send
+            )
+            return
+
+        self._active_requests += 1
+        try:
+            await self._handle_request(scope, receive, cors_send, headers, origins)
+        finally:
+            self._active_requests -= 1
+
+    async def _handle_request(
+        self, scope: Scope, receive: Receive, send: Send, headers: Headers, origins: list[str]
+    ) -> None:
         length: int | None = None
         lengths = headers.getlist("content-length")
         if lengths:
@@ -51,33 +68,40 @@ class LocalSecurityMiddleware:
                 length = int(lengths[0])
             except ValueError:
                 await error_response(400, "invalid_length", "Invalid Content-Length")(
-                    scope, receive, cors_send
+                    scope, receive, send
                 )
                 return
             if length > self.settings.max_request_size:
                 await error_response(413, "body_too_large", "Request body too large")(
-                    scope, receive, cors_send
+                    scope, receive, send
                 )
                 return
 
         body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            chunk = message.get("body", b"")
-            if len(body) + len(chunk) > self.settings.max_request_size:
-                await error_response(413, "body_too_large", "Request body too large")(
-                    scope, receive, cors_send
-                )
-                return
-            body.extend(chunk)
-            if not message.get("more_body", False):
-                break
+        try:
+            async with asyncio.timeout(self.settings.request_body_timeout_seconds):
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        return
+                    chunk = message.get("body", b"")
+                    if len(body) + len(chunk) > self.settings.max_request_size:
+                        await error_response(413, "body_too_large", "Request body too large")(
+                            scope, receive, send
+                        )
+                        return
+                    body.extend(chunk)
+                    if not message.get("more_body", False):
+                        break
+        except TimeoutError:
+            await error_response(408, "request_timeout", "Request body deadline exceeded")(
+                scope, receive, send
+            )
+            return
 
         if length is not None and len(body) != length:
             await error_response(400, "invalid_length", "Invalid Content-Length")(
-                scope, receive, cors_send
+                scope, receive, send
             )
             return
 
@@ -93,7 +117,7 @@ class LocalSecurityMiddleware:
                 or not requested_headers <= {"content-type", "last-event-id", "accept"}
             ):
                 await error_response(403, "invalid_preflight", "CORS preflight rejected")(
-                    scope, receive, cors_send
+                    scope, receive, send
                 )
                 return
             await Response(
@@ -103,7 +127,7 @@ class LocalSecurityMiddleware:
                     "Access-Control-Allow-Headers": "Content-Type, Last-Event-ID, Accept",
                     "Access-Control-Max-Age": "600",
                 },
-            )(scope, receive, cors_send)
+            )(scope, receive, send)
             return
 
         delivered = False
@@ -115,7 +139,7 @@ class LocalSecurityMiddleware:
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
             return await receive()
 
-        await self.app(scope, bounded_receive, cors_send)
+        await self.app(scope, bounded_receive, send)
 
     def _valid_host(self, host: str) -> bool:
         try:

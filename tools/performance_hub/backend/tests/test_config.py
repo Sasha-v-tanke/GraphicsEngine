@@ -15,6 +15,8 @@ from performance_hub.config import Settings
         {"allowed_origins": ("*",)},
         {"allowed_origins": ("http://localhost/path",)},
         {"max_request_size": 0},
+        {"request_body_timeout_seconds": 0},
+        {"max_active_requests": 0},
         {"max_event_clients": 0},
     ],
 )

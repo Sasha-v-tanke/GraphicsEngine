@@ -3,6 +3,7 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.types import Message, Receive, Scope, Send
 
 from performance_hub.api.security import LocalSecurityMiddleware
 from performance_hub.config import Settings
@@ -94,3 +95,57 @@ def test_unknown_route_returns_typed_error(client: TestClient) -> None:
     response = client.get("/missing")
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "http_404"
+
+
+def test_body_deadline_and_request_slot_release(settings: Settings) -> None:
+    async def scenario() -> None:
+        configured = settings.model_copy(
+            update={"request_body_timeout_seconds": 0.02, "max_active_requests": 1}
+        )
+        scope: Scope = {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "headers": [(b"host", b"localhost")],
+        }
+        receiving = asyncio.Event()
+        pending = asyncio.Event()
+        first_messages: list[Message] = []
+        rejected: list[Message] = []
+        completed: list[Message] = []
+
+        async def stalled_receive() -> Message:
+            receiving.set()
+            await pending.wait()
+            return {"type": "http.disconnect"}
+
+        async def empty_receive() -> Message:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def first_send(message: Message) -> None:
+            first_messages.append(message)
+
+        async def rejected_send(message: Message) -> None:
+            rejected.append(message)
+
+        async def completed_send(message: Message) -> None:
+            completed.append(message)
+
+        async def downstream(scope: Scope, receive: Receive, send: Send) -> None:
+            await receive()
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        middleware = LocalSecurityMiddleware(downstream, configured)
+        first = asyncio.create_task(middleware(scope, stalled_receive, first_send))
+        await asyncio.wait_for(receiving.wait(), timeout=1)
+        await middleware(scope, empty_receive, rejected_send)
+        assert rejected[0]["status"] == 503
+        assert json.loads(rejected[1]["body"])["error"]["code"] == "server_busy"
+        await asyncio.wait_for(first, timeout=1)
+        assert first_messages[0]["status"] == 408
+        assert json.loads(first_messages[1]["body"])["error"]["code"] == "request_timeout"
+        await middleware(scope, empty_receive, completed_send)
+        assert completed[0]["status"] == 204
+
+    asyncio.run(scenario())

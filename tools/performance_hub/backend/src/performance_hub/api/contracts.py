@@ -53,5 +53,5 @@ class JobEvent(BaseModel):
 
 
 ERROR_RESPONSES = {
-    code: {"model": ErrorResponse} for code in (400, 403, 404, 405, 413, 422, 500, 503)
+    code: {"model": ErrorResponse} for code in (400, 403, 404, 405, 408, 413, 422, 500, 503)
 }

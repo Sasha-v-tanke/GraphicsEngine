@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
     allowed_origins: tuple[str, ...] = ()
     max_request_size: int = Field(default=1024 * 1024, gt=0, le=16 * 1024 * 1024)
+    request_body_timeout_seconds: float = Field(default=5, gt=0, le=60)
+    max_active_requests: int = Field(default=64, ge=1, le=256)
     heartbeat_seconds: float = Field(default=15, gt=0, le=60)
     max_event_clients: int = Field(default=16, ge=1, le=128)
     log_level: Literal["debug", "info", "warning", "error", "critical"] = "info"
