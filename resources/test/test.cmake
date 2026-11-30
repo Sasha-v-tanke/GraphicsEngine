@@ -6,7 +6,7 @@ SOURCES(
     async_resource_loader.cpp
     resource_io.cpp
     mesh_loader.cpp
-    resource_manager_test.cpp
+    resource_manager.cpp
 )
 
 TEST_LABELS(
