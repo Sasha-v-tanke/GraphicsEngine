@@ -1,7 +1,7 @@
-#include "tools/performance_hub/storage.h"
-
 #include <filesystem>
 #include <iostream>
+
+#include <tools/performance_hub/storage.h>
 
 int main(int argc, char** argv) {
     if (argc != 2) {
