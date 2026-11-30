@@ -10,10 +10,17 @@ From this directory, using Python 3.11 or newer:
 ```sh
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[dev]'
+python -m pip install --no-deps -r requirements.lock
+python -m pip install --no-build-isolation --no-deps -e '.[dev]'
+python -m pip check
 cp .env.example .env
 python -m performance_hub
 ```
+
+The lock fixes both runtime and development dependencies, including transitive
+packages and the editable-build backend. Use a fresh virtual environment when
+switching lock versions. To update the lock, resolve the project in a clean
+virtual environment, update every affected pin, and run CI and `pip check`.
 
 On Windows use `.venv\Scripts\Activate.ps1` and copy `.env.example` to `.env`.
 Paths in the environment are resolved relative to the startup working directory.
@@ -44,7 +51,8 @@ Set `PERFORMANCE_HUB_STORAGE_PROBE` in .env to the absolute path of the resultin
 configuration subdirectory). Startup invokes this operator-configured executable
 without a shell and closes it before accepting requests. If absent or failing,
 storage remains degraded. Python opens short-lived read-only connections to check
-the migrated schema version, and never creates or migrates native tables.
+the migrated schema version, schema snapshot, and run metadata readability.
+Python never creates or migrates native tables.
 
 ## API boundary
 
