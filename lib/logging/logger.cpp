@@ -42,7 +42,7 @@ void Logger::Shutdown() noexcept {
         m_drained.wait(lock, [this] { return m_activePublications == 0; });
     }
     if (sinks != nullptr) {
-        for (const auto& sink: *sinks) {
+        for (const std::shared_ptr<ILogSink>& sink: *sinks) {
             try {
                 sink->Flush();
             } catch (...) {
@@ -65,7 +65,7 @@ void Logger::Flush() noexcept {
         sinks = m_sinks;
     }
     if (sinks != nullptr) {
-        for (const auto& sink: *sinks) {
+        for (const std::shared_ptr<ILogSink>& sink: *sinks) {
             try {
                 sink->Flush();
             } catch (...) {
@@ -102,8 +102,9 @@ void Logger::AddSink(std::shared_ptr<ILogSink> sink) {
     if (m_state == ELoggerState::STOPPING) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot add logging sinks during shutdown");
     }
-    const auto current = m_sinks;
-    auto updated = current == nullptr ? std::make_shared<SinkList>() : std::make_shared<SinkList>(*current);
+    const std::shared_ptr<const SinkList> current = m_sinks;
+    std::shared_ptr<SinkList> updated =
+        current == nullptr ? std::make_shared<SinkList>() : std::make_shared<SinkList>(*current);
     updated->push_back(std::move(sink));
     std::shared_ptr<const SinkList> published = std::move(updated);
     m_sinks = std::move(published);
@@ -143,7 +144,7 @@ bool Logger::Publish(LogRecord record) noexcept {
         sinks = m_sinks;
     }
     if (sinks != nullptr) {
-        for (const auto& sink: *sinks) {
+        for (const std::shared_ptr<ILogSink>& sink: *sinks) {
             try {
                 sink->Consume(record);
             } catch (...) {
