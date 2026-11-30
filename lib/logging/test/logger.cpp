@@ -23,6 +23,7 @@ public:
         std::scoped_lock lock(Mutex);
         Records.push_back(record);
     }
+
 public:
     std::mutex Mutex;
     std::vector<LogRecord> Records;
