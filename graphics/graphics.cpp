@@ -98,98 +98,6 @@ private:
     bool m_active = true;
 };
 
-class BufferCreationGuard final {
-public:
-    BufferCreationGuard(NBackend::IGraphicsBackend& backend, std::uint64_t value) noexcept
-        : m_backend(backend)
-        , m_value(value) {
-    }
-
-    ~BufferCreationGuard() noexcept {
-        if (m_active) {
-            m_backend.DestroyBuffer(m_value, std::nullopt);
-        }
-    }
-
-    void Release() noexcept {
-        m_active = false;
-    }
-
-private:
-    NBackend::IGraphicsBackend& m_backend;
-    std::uint64_t m_value = 0;
-    bool m_active = true;
-};
-
-class ImageCreationGuard final {
-public:
-    ImageCreationGuard(NBackend::IGraphicsBackend& backend, std::uint64_t value) noexcept
-        : m_backend(backend)
-        , m_value(value) {
-    }
-
-    ~ImageCreationGuard() noexcept {
-        if (m_active) {
-            m_backend.DestroyImage(m_value, std::nullopt);
-        }
-    }
-
-    void Release() noexcept {
-        m_active = false;
-    }
-
-private:
-    NBackend::IGraphicsBackend& m_backend;
-    std::uint64_t m_value = 0;
-    bool m_active = true;
-};
-
-class ImageViewCreationGuard final {
-public:
-    ImageViewCreationGuard(NBackend::IGraphicsBackend& backend, std::uint64_t value) noexcept
-        : m_backend(backend)
-        , m_value(value) {
-    }
-
-    ~ImageViewCreationGuard() noexcept {
-        if (m_active) {
-            m_backend.DestroyImageView(m_value, std::nullopt);
-        }
-    }
-
-    void Release() noexcept {
-        m_active = false;
-    }
-
-private:
-    NBackend::IGraphicsBackend& m_backend;
-    std::uint64_t m_value = 0;
-    bool m_active = true;
-};
-
-class SamplerCreationGuard final {
-public:
-    SamplerCreationGuard(NBackend::IGraphicsBackend& backend, std::uint64_t value) noexcept
-        : m_backend(backend)
-        , m_value(value) {
-    }
-
-    ~SamplerCreationGuard() noexcept {
-        if (m_active) {
-            m_backend.DestroySampler(m_value, std::nullopt);
-        }
-    }
-
-    void Release() noexcept {
-        m_active = false;
-    }
-
-private:
-    NBackend::IGraphicsBackend& m_backend;
-    std::uint64_t m_value = 0;
-    bool m_active = true;
-};
-
 } // namespace
 
 Graphics::Graphics(const GraphicsConfig& config)
@@ -291,7 +199,11 @@ BufferHandle Graphics::CreateBuffer(const BufferDescriptor& descriptor) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Graphics backend returned invalid buffer handle");
     }
 
-    BufferCreationGuard creationGuard{*m_backend, value};
+    BackendObjectCreationGuard creationGuard{
+            *m_backend,
+            value,
+            &NBackend::IGraphicsBackend::DestroyBuffer,
+    };
 
     const std::uint64_t generation = m_nextBufferGeneration;
     const auto [it, inserted] = m_buffers.emplace(value,
@@ -448,7 +360,11 @@ ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Graphics backend returned invalid image handle");
     }
 
-    ImageCreationGuard creationGuard{*m_backend, value};
+    BackendObjectCreationGuard creationGuard{
+            *m_backend,
+            value,
+            &NBackend::IGraphicsBackend::DestroyImage,
+    };
 
     const std::uint64_t generation = m_nextImageGeneration;
     const auto [it, inserted] = m_images.emplace(value,
@@ -536,7 +452,11 @@ ImageViewHandle Graphics::CreateImageView(const ImageViewDescriptor& descriptor)
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Graphics backend returned invalid image view handle");
     }
 
-    ImageViewCreationGuard creationGuard{*m_backend, value};
+    BackendObjectCreationGuard creationGuard{
+            *m_backend,
+            value,
+            &NBackend::IGraphicsBackend::DestroyImageView,
+    };
 
     const std::uint64_t generation = m_nextImageViewGeneration;
     const auto [it, inserted] = m_imageViews.emplace(value,
@@ -590,7 +510,11 @@ SamplerHandle Graphics::CreateSampler(const SamplerDescriptor& descriptor) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Graphics backend returned invalid sampler handle");
     }
 
-    SamplerCreationGuard creationGuard{*m_backend, value};
+    BackendObjectCreationGuard creationGuard{
+            *m_backend,
+            value,
+            &NBackend::IGraphicsBackend::DestroySampler,
+    };
 
     const std::uint64_t generation = m_nextSamplerGeneration;
     const auto [it, inserted] = m_samplers.emplace(value,
