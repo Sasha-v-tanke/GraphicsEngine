@@ -1,0 +1,30 @@
+{
+  "health_degraded": {
+    "status": "degraded",
+    "version": "0.1.0",
+    "detail": "Storage unavailable"
+  },
+  "health_ok": {
+    "status": "ok",
+    "version": "0.1.0",
+    "detail": "Storage available"
+  },
+  "jobs_unavailable": {
+    "items": [],
+    "offset": 0,
+    "limit": 50,
+    "total": 0,
+    "available": false
+  },
+  "runner_unavailable": {
+    "error": {
+      "code": "runner_unavailable",
+      "message": "Job runner is not installed"
+    }
+  },
+  "refresh": {
+    "type": "refresh",
+    "timestamp": "2026-01-01T00:00:00Z",
+    "available": false
+  }
+}

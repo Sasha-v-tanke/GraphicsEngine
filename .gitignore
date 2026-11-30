@@ -13,3 +13,13 @@ CMakeUserPresets.json
 
 __pycache__/
 *.pyc
+.env
+
+tools/performance_hub/backend/.venv
+tools/performance_hub/backend/src/graphics_engine_performance_hub.egg-info/
+tools/performance_hub/backend/data/
+
+/tools/performance_hub/backend/.pytest_cache/
+/tools/performance_hub/backend/.ruff_cache/
+/tools/performance_hub/backend/openapi.json
+/tools/performance_hub/backend/api.generated.ts

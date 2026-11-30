@@ -1,0 +1,33 @@
+# Resolved from successful backend CI for PR #152 (Python 3.12).
+# Install in a clean virtual environment with --no-deps; pip check verifies closure.
+# Platform-specific dependencies are marked explicitly.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+fastapi==0.165.0
+h11==0.16.0
+httpcore2==2.16.2
+httpx2==2.16.2
+idna==3.20
+iniconfig==2.3.1
+opentelemetry-api==1.45.2
+packaging==26.4
+pluggy==1.7.0
+pydantic==2.14.4
+pydantic-core==2.50.5
+pydantic-settings==2.16.3
+pygments==2.21.0
+pytest==9.2.0
+python-dotenv==1.2.4
+ruff==0.17.6
+starlette==1.10.0
+truststore==0.10.5
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+uvicorn==0.55.0
+setuptools==80.9.0
+wheel==0.45.1
+colorama==0.4.6; sys_platform == "win32"
+importlib-metadata==8.7.0; python_version < "3.12"
+zipp==3.23.0; python_version < "3.12"

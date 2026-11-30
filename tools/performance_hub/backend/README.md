@@ -1,0 +1,96 @@
+# Performance Hub local backend
+
+Local FastAPI host for the Performance Hub. It does not install or run the engine,
+Editor, GPU code, or benchmarks. Jobs are explicitly unavailable until FEATURE-0667.
+
+## Quick start
+
+From this directory, using Python 3.11 or newer:
+
+```sh
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --no-deps -r requirements.lock
+python -m pip install --no-build-isolation --no-deps -e '.[dev]'
+python -m pip check
+cp .env.example .env
+python -m performance_hub
+```
+
+The lock fixes both runtime and development dependencies, including transitive
+packages and the editable-build backend. Use a fresh virtual environment when
+switching lock versions. To update the lock, resolve the project in a clean
+virtual environment, update every affected pin, and run CI and `pip check`.
+
+On Windows use `.venv\Scripts\Activate.ps1` and copy `.env.example` to `.env`.
+Paths in the environment are resolved relative to the startup working directory.
+The supported launcher binds IPv4 loopback only; do not expose this service
+through a remote proxy. No HTTP request can select an executable or filesystem path.
+
+Open http://127.0.0.1:8000/docs. GET /health returns HTTP 200 with a typed
+`ok` or `degraded` state; the latter means the native storage is unavailable.
+The Jobs list exposes `available: false`; creation, lookup and cancellation return
+typed 503 responses until the runner is integrated.
+
+For a separate frontend dev server, set
+`PERFORMANCE_HUB_ALLOWED_ORIGINS=["http://localhost:5173"]` explicitly.
+
+## Storage
+
+The optional native probe uses the existing Storage::Open contract, including
+migration and schema validation. It requires only a C++23 compiler, CMake and
+SQLite3 development headers, not a GraphicsEngine build:
+
+```sh
+cmake -S native -B build-storage
+cmake --build build-storage
+```
+
+Set `PERFORMANCE_HUB_STORAGE_PROBE` in .env to the absolute path of the resulting
+`performance-hub-storage-probe` executable (on Windows, locate the .exe in the
+configuration subdirectory). Startup invokes this operator-configured executable
+without a shell and closes it before accepting requests. If absent or failing,
+storage remains degraded. Python opens short-lived read-only connections to check
+the migrated schema version, schema snapshot, and run metadata readability.
+Python never creates or migrates native tables.
+
+## API boundary
+
+Versioned routes use /api/v1. Jobs pages use zero-based offset, limit 1–100
+(default 50), and sort created_at or -created_at (default descending).
+Errors use a single ErrorResponse object with error.code and error.message.
+Timestamps are UTC; IDs are UUIDs. Job request fields are provisional until
+the runner and preset owners confirm their shared contract.
+
+GET /api/v1/jobs/events uses SSE. Each new connection, including one carrying
+Last-Event-ID, receives a refresh event; the client then retrieves a fresh jobs
+snapshot. Heartbeat comments do not represent progress. No replay buffer or
+fake jobs are created. The number of simultaneous streams is bounded. The local launcher closes live
+streams before Uvicorn drains requests during shutdown. Active HTTP requests
+are limited in ASGI middleware (typed 503); the body deadline is five seconds
+(typed 408), including chunked requests. Protocol-level server failures before
+ASGI dispatch are outside the JSON error contract.
+Examples for frontend development are in contracts/fixtures.json.
+
+Export the OpenAPI contract and generate TypeScript types from the backend directory:
+
+```sh
+python -m performance_hub.export_openapi > openapi.json
+npx --yes openapi-typescript@7.6.1 openapi.json -o api.generated.ts
+```
+
+Frontend code can consume the generated paths using openapi-fetch. The frontend
+owner controls where the generated client is installed; this backend does not edit
+frontend files.
+
+## Verification
+
+```sh
+python -m pytest
+ruff check .
+ruff format --check .
+```
+
+Set HUB_TEST_STORAGE_PROBE to the built native executable to enable the real
+storage integration test. The backend CI workflow builds that probe and runs
+the tests and OpenAPI generation without compiling GraphicsEngine.

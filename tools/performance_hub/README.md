@@ -1,46 +1,97 @@
 # Performance Hub
 
-## Storage
+## Хранилище
 
-`GraphicsEnginePerformanceHubStorage` is an optional host-only SQLite backend. It is not
-linked into the GraphicsEngine SDK, editor, or runtime.
+`GraphicsEnginePerformanceHubStorage` — опциональный модуль хранения данных на основе SQLite, предназначенный исключительно для хост-системы. Он не включается в состав GraphicsEngine SDK, редактора или среды выполнения (Runtime).
 
-`Storage::Open(root)` owns `root/performance-hub.sqlite3`, applies explicit transactional
-migrations, enables foreign keys, and creates `staging/` and `runs/`. A staged run receives a
-UUID and can become either `Completed` or `Failed`; completed rows cannot be changed. `Complete`
-copies bounded regular files to an isolated staging directory, validates and canonicalizes relative artifact paths,
-then starts a SQLite transaction before publishing that directory by rename. Any failed transaction removes the
-directory published by that attempt before releasing the writer lock. Status is rechecked under that lock,
-and an existing published directory is never replaced. Recovery acquires the same lock and leaves directories
-untouched on database read errors. Failed writes never alter an existing completed run. Artifact paths are always
-relative to that run directory; absolute paths and `..` components are rejected.
+`Storage::Open(root)` управляет базой данных `root/performance-hub.sqlite3`, выполняет явные транзакционные миграции, включает поддержку внешних ключей и создаёт директории `staging/` и `runs/`.
 
-All timestamps stored by this component are UTC ISO-8601 strings. Schema changes are only made by
-numbered migrations in `storage.cpp`; a database newer than this binary is rejected.
-Every open compares the v1 table and index definitions with an in-memory reference schema, including
-primary keys, foreign keys and CHECK constraints; incompatible definitions are rejected rather than repaired.
-The copy loop enforces 64 MiB against bytes actually read and records bytes actually written.
+Подготовленный запуск получает UUID и может перейти в одно из двух конечных состояний:
 
-`CreateStage`, `Read` and `List` return the saved job ID, git revision, environment/build fingerprints
-and immutable configuration; terminal failures also expose their saved reason. `Read` verifies each
-completed run's recorded artifact against the actual byte count and stored content hash, rejecting
-missing files/directories with `artifact_missing` and mismatches or unsafe file types/paths with
-`artifact_corrupt`. Verification streams at most 64 MiB per file without buffering the file in memory.
-It reports the observed filesystem state and does not modify completed data or repair files.
-`List` deliberately returns metadata only, so unavailable artifacts do not remove runs from history;
-consumers requiring integrity verification must use `Read`. Staged/failed runs are returned without
-completed-artifact verification. External modification after a successful read is not prevented.
+- `Completed` — успешно завершён;
+- `Failed` — завершён с ошибкой.
 
-The `Small / Linux` CI job explicitly enables this optional module and runs
-`GraphicsEnginePerformanceHubStorageTests`. Locally:
+Записи завершённых запусков неизменяемы.
+
+Метод `Complete` копирует обычные файлы с ограничением размера в изолированную временную директорию, проверяет и канонизирует относительные пути артефактов. Затем открывает транзакцию SQLite и публикует директорию посредством её переименования.
+
+При неудачном завершении транзакции опубликованная в рамках текущей операции директория удаляется до освобождения блокировки записи. Состояние запуска повторно проверяется под этой блокировкой. Уже опубликованная директория никогда не перезаписывается.
+
+Механизм восстановления использует ту же блокировку и оставляет директории неизменными при возникновении ошибок чтения базы данных. Неудачные операции записи не изменяют существующие завершённые запуски.
+
+Все пути к артефактам задаются относительно директории соответствующего запуска. Абсолютные пути и компоненты `..` запрещены.
+
+### Формат данных и миграции
+
+Все временные метки хранятся в формате ISO 8601 в часовом поясе UTC.
+
+Изменения схемы базы данных выполняются исключительно посредством нумерованных миграций, определённых в `storage.cpp`. Базы данных с версией схемы новее поддерживаемой текущей сборкой отклоняются.
+
+При каждом открытии базы данных определения таблиц и индексов схемы `v1` сравниваются с эталонной схемой, созданной в оперативной памяти. Проверяются:
+
+- первичные ключи (`PRIMARY KEY`);
+- внешние ключи (`FOREIGN KEY`);
+- ограничения (`CHECK`);
+- определения таблиц и индексов.
+
+Несовместимые схемы отклоняются без попыток автоматического исправления.
+
+При копировании файлов ограничение в 64 МиБ применяется к фактически прочитанным данным. В хранилище фиксируется фактическое количество записанных байтов.
+
+### Чтение данных и проверка целостности
+
+Методы `CreateStage`, `Read` и `List` возвращают сохранённые данные:
+
+- идентификатор задачи (Job ID);
+- ревизию Git;
+- отпечаток окружения;
+- отпечаток сборки;
+- неизменяемую конфигурацию запуска.
+
+Для запусков, завершившихся ошибкой, дополнительно возвращается сохранённая причина ошибки.
+
+Метод `Read` проверяет целостность каждого зарегистрированного артефакта завершённого запуска, сравнивая фактический размер файла и хеш его содержимого с сохранёнными значениями.
+
+Возможные ошибки:
+
+| Код ошибки | Причина |
+|---|---|
+| `artifact_missing` | Отсутствует файл или директория артефакта. |
+| `artifact_corrupt` | Нарушена целостность артефакта либо обнаружен небезопасный путь или тип файла. |
+
+Проверка выполняется потоково, с ограничением в 64 МиБ на файл, без загрузки всего файла в оперативную память.
+
+Метод отражает фактическое состояние файловой системы на момент проверки. Он не изменяет данные завершённых запусков и не восстанавливает повреждённые файлы.
+
+Метод `List` намеренно возвращает только метаданные. Таким образом, недоступность артефактов не приводит к исчезновению запусков из истории. Для проверки целостности необходимо использовать метод `Read`.
+
+Для подготовленных запусков и запусков, завершившихся ошибкой, проверка артефактов завершённого запуска не выполняется.
+
+Внешнее изменение файлов после успешного выполнения `Read` не предотвращается.
+
+### Тестирование
+
+Задача CI `Small / Linux` явно включает данный опциональный модуль и запускает набор тестов `GraphicsEnginePerformanceHubStorageTests`.
+
+Для локальной сборки и запуска тестов:
 
 ```sh
 cmake --build <build-dir> --target GraphicsEnginePerformanceHubStorageTests
 ctest --test-dir <build-dir> -R '^GraphicsEnginePerformanceHubStorageTests$' --output-on-failure
 ```
 
-## Benchmark catalog host adapter
+## Хост-адаптер каталога бенчмарков
 
-`benchmark_catalog.py` reads declared CMake build presets and an already-built
-`GraphicsEngineBenchmarks` executable. It never configures, builds, or runs a
-benchmark. Run `python3 tools/performance_hub/benchmark_catalog.py --help`.
+Скрипт `benchmark_catalog.py` считывает объявленные пресеты сборки CMake и использует уже собранный исполняемый файл `GraphicsEngineBenchmarks`.
+
+Скрипт не выполняет конфигурирование проекта, сборку или запуск бенчмарков.
+
+Для получения справочной информации:
+
+```sh
+python3 tools/performance_hub/benchmark_catalog.py --help
+```
+
+## Local backend
+
+The standalone FastAPI host and its API contracts are documented in [backend/README.md](backend/README.md).
