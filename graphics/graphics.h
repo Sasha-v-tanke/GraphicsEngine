@@ -94,6 +94,10 @@ private:
     [[nodiscard]] const GraphicsPipelineRecord& ResolveGraphicsPipeline(GraphicsPipelineHandle pipeline) const;
     void ValidateCompletionOwner(CompletionPoint completion) const;
 
+    friend Graphics NBackend::CreateGraphicsForBackend(std::unique_ptr<NBackend::IGraphicsBackend> backend,
+                                                       const RequiredGraphicsCapabilities& requiredCapabilities);
+
+private:
     std::unique_ptr<NBackend::IGraphicsBackend> m_backend;
     GraphicsCapabilities m_capabilities;
     std::uint64_t m_ownerId = 0;
@@ -107,9 +111,6 @@ private:
     std::unordered_map<std::uint64_t, ImageRecord> m_images;
     std::unordered_map<std::uint64_t, ImageViewRecord> m_imageViews;
     std::unordered_map<std::uint64_t, SamplerRecord> m_samplers;
-
-    friend Graphics NBackend::CreateGraphicsForBackend(std::unique_ptr<NBackend::IGraphicsBackend> backend,
-                                                       const RequiredGraphicsCapabilities& requiredCapabilities);
 };
 
 } // namespace NGraphics
