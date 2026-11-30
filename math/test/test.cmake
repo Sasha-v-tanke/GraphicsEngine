@@ -1,7 +1,7 @@
 TEST_SUITE(Math)
 
 SOURCES(
-    math_test.cpp
+    math.cpp
 )
 
 PRIVATE_DEPENDS(
