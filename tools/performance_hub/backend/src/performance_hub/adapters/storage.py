@@ -34,13 +34,12 @@ class StorageAdapter:
             db.execute("BEGIN")
             row = db.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
             entries = db.execute(
-                "SELECT type, name, tbl_name, sql FROM sqlite_schema "
+                "SELECT type, name, tbl_name, substr(sql, 1, ?) FROM sqlite_schema "
                 "WHERE substr(name, 1, 7) != 'sqlite_' ORDER BY type, name LIMIT ?",
-                (MAX_SCHEMA_OBJECTS + 1,),
+                (MAX_SCHEMA_SQL_LENGTH + 1, MAX_SCHEMA_OBJECTS + 1),
             ).fetchall()
             if len(entries) > MAX_SCHEMA_OBJECTS or any(
-                entry[3] is not None and len(entry[3]) > MAX_SCHEMA_SQL_LENGTH
-                for entry in entries
+                entry[3] is not None and len(entry[3]) > MAX_SCHEMA_SQL_LENGTH for entry in entries
             ):
                 raise ValueError("Storage schema exceeds health check limits")
             # Verify that required storage data is readable without scanning its history.
