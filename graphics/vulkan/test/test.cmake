@@ -8,13 +8,13 @@ PRIVATE_DEPENDS(
 SOURCES(
     upload_layout.cpp
     rendering_scope.cpp
-    device_test.cpp
-    frame_context_test.cpp
-    instance_test.cpp
-    physical_device_test.cpp
-    resource_state_test.cpp
-    submission_manager_test.cpp
-    swapchain_test.cpp
+    device.cpp
+    frame_context.cpp
+    instance.cpp
+    physical_device.cpp
+    resource_state.cpp
+    submission_manager.cpp
+    swapchain.cpp
 )
 
 if (GRAPHICS_ENGINE_BUILD_GLFW)
@@ -23,7 +23,7 @@ if (GRAPHICS_ENGINE_BUILD_GLFW)
     )
 
     SOURCES(
-        glfw_surface_test.cpp
+        glfw_surface.cpp
     )
 endif ()
 
