@@ -7,6 +7,7 @@ from starlette.concurrency import run_in_threadpool
 
 from performance_hub.adapters.storage import StorageAdapter
 from performance_hub.application.jobs import JobsService
+from performance_hub.application.presets import PresetsService
 from performance_hub.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -22,9 +23,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     storage = StorageAdapter(settings)
     jobs = JobsService(settings.heartbeat_seconds, settings.max_event_clients)
+    presets = PresetsService(settings.data_root, settings.repository_root)
     app.state.storage = storage
     app.state.jobs = jobs
+    app.state.presets = presets
     try:
+        await run_in_threadpool(presets.start)
         await run_in_threadpool(storage.start)
         yield
     finally:
