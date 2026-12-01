@@ -461,6 +461,7 @@ TEST_F(GraphicsTest, CreatesBufferAndPreservesDescriptor) {
     EXPECT_EQ(m_state.CreatedBuffers[0].Access, descriptor.Access);
     EXPECT_EQ(m_state.CreatedBuffers[0].Lifetime, descriptor.Lifetime);
     EXPECT_EQ(graphics.GetBufferDescriptor(buffer).SizeBytes, descriptor.SizeBytes);
+    EXPECT_TRUE(m_state.DestroyedBuffers.empty());
 }
 
 TEST_F(GraphicsTest, RejectsInvalidBufferDescriptor) {
@@ -670,6 +671,9 @@ TEST_F(GraphicsTest, CreatesImageViewAndSamplerAndPreservesDescriptors) {
     EXPECT_EQ(graphics.GetImageDescriptor(image).ArrayLayers, 1U);
     EXPECT_EQ(graphics.GetImageViewDescriptor(view).BaseMipLevel, 1U);
     EXPECT_EQ(graphics.GetSamplerDescriptor(sampler).AddressModeV, NGraphics::ESamplerAddressMode::ClampToEdge);
+    EXPECT_TRUE(m_state.DestroyedImages.empty());
+    EXPECT_TRUE(m_state.DestroyedImageViews.empty());
+    EXPECT_TRUE(m_state.DestroyedSamplers.empty());
 }
 
 TEST_F(GraphicsTest, RejectsInvalidImageDescriptors) {

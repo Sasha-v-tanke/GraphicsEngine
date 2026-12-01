@@ -5,8 +5,8 @@ TEST(Application)
 SOURCES(
     view_registry.cpp
     main_executor.cpp
-    application_test.cpp
-    runtime_mvp_test.cpp
+    application.cpp
+    runtime_mvp.cpp
     presentation_runtime.cpp
     scene_runtime.cpp
     game_frame_bridge.cpp

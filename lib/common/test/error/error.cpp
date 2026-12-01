@@ -74,7 +74,7 @@ TEST(Exception, CapturesSourceLocation) {
         const std::source_location& location = exception.GetLocation();
 
         EXPECT_NE(location.line(), 0);
-        EXPECT_TRUE(std::string_view{location.file_name()}.ends_with("error_test.cpp"));
+        EXPECT_TRUE(std::string_view{location.file_name()}.ends_with("error.cpp"));
         EXPECT_FALSE(std::string_view{location.function_name()}.empty());
 
         return;
@@ -116,7 +116,7 @@ TEST(Assertion, FailedAssertionThrowsAssertionFailure) {
         GRAPHICS_ENGINE_ASSERT(false);
     } catch (const NCommon::AssertionFailure& error) {
         EXPECT_STREQ(error.what(), "Assertion failed: false");
-        EXPECT_TRUE(std::string_view{error.GetLocation().file_name()}.ends_with("error_test.cpp"));
+        EXPECT_TRUE(std::string_view{error.GetLocation().file_name()}.ends_with("error.cpp"));
 
         return;
     }

@@ -3,7 +3,7 @@ TEST_SUITE(Window)
 TEST(Window)
 
 SOURCES(
-    window_test.cpp
+    window.cpp
 )
 
 PRIVATE_DEPENDS(

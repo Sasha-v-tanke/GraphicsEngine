@@ -14,7 +14,7 @@ _GRAPHICS_ENGINE_APPLY_PROJECT_OPTIONS(GraphicsEnginePerformanceHubStorage)
 
 if (GRAPHICS_ENGINE_BUILD_TESTS)
     add_executable(GraphicsEnginePerformanceHubStorageTests
-        "${CMAKE_CURRENT_LIST_DIR}/test/storage_tests.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/test/storage.cpp"
     )
     target_compile_features(GraphicsEnginePerformanceHubStorageTests PRIVATE cxx_std_23)
     target_link_libraries(GraphicsEnginePerformanceHubStorageTests PRIVATE GraphicsEnginePerformanceHubStorage SQLite::SQLite3)

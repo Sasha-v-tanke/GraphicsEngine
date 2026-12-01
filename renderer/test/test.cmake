@@ -8,7 +8,7 @@ SOURCES(
     execution_validation.cpp
     model.cpp
     render_graph.cpp
-    render_world_test.cpp
+    render_world.cpp
 )
 
 PRIVATE_DEPENDS(

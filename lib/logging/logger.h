@@ -101,7 +101,9 @@ private:
 
     [[nodiscard]] bool IsEnabledLocked(ESeverity severity, std::string_view category) const noexcept;
     void ReleasePublication() noexcept;
+    void FlushSinks(const std::shared_ptr<const SinkList>& sinks) noexcept;
 
+private:
     mutable std::mutex m_mutex;
     std::condition_variable m_drained;
     std::condition_variable m_shutdownComplete;

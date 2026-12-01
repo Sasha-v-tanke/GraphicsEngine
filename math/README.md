@@ -33,4 +33,4 @@ GLM остаётся внутренней деталью реализации. �
 
 ## Проверка контракта
 
-[math_test.cpp](test/math_test.cpp) проверяет порядок scale→rotation→translation, направление `-Z`, диапазон глубины `0..1`, dot/cross и нормализацию. Пользовательская навигация: [docs](../docs/README.md).
+[math.cpp](test/math.cpp) проверяет порядок scale→rotation→translation, направление `-Z`, диапазон глубины `0..1`, dot/cross и нормализацию. Пользовательская навигация: [docs](../docs/README.md).

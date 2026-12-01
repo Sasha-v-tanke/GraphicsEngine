@@ -289,7 +289,7 @@ stale child, cache hits, несколько views, 10k bamboo, reparent modes, �
 
 ## Проверка и сохранение контрактов
 
-Контракты сверяются с [world.h](world.h), [world.cpp](world.cpp) и тестами [world](test/world_test.cpp), [scheduling](test/scheduling_test.cpp), [structural commit](test/structural_commit.cpp), [async fault/retirement](test/run_fault/allocation.cpp), [hierarchy](test/hierarchy.cpp), [coordinator](test/access_coordinator.cpp), [scoped access](test/scoped_batch.cpp), [traversal](test/adaptive_traversal.cpp) и [resolver](test/transform_resolver.cpp).
+Контракты сверяются с [world.h](world.h), [world.cpp](world.cpp) и тестами [world](test/world.cpp), [scheduling](test/scheduling.cpp), [structural commit](test/structural_commit.cpp), [async fault/retirement](test/run_fault/allocation.cpp), [hierarchy](test/hierarchy.cpp), [coordinator](test/access_coordinator.cpp), [scoped access](test/scoped_batch.cpp), [traversal](test/adaptive_traversal.cpp) и [resolver](test/transform_resolver.cpp).
 
 При консолидации прежние документы целиком перенесены в разделы этого README; исторические ограничения иерархии/resolver уточнены по реализованному incremental extraction и `Queue*` commit.
 
