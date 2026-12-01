@@ -83,6 +83,25 @@ Frontend code can consume the generated paths using openapi-fetch. The frontend
 owner controls where the generated client is installed; this backend does not edit
 frontend files.
 
+## Run presets
+
+`/api/v1/presets` provides create, list, get, update, delete, clone and validation.
+Updates and deletes require `If-Match: "<revision>"`; successful reads and writes
+return an ETag. A stale revision yields typed 409, and a missing precondition yields
+428. `GET /api/v1/presets/{id}/revisions/{revision}/resolve` returns the immutable
+selection and measurement snapshot persisted with that revision, including the
+exact filter, catalog version and benchmark binary fingerprint. Deleted presets
+disappear from the list, but old revision snapshots stay readable. This is a
+configuration snapshot; the future runner must verify the binary fingerprint
+when it starts and persist the actual used configuration in its Run record.
+
+Cases must match an already built, ready benchmark catalog for the chosen CMake
+build preset. No extra Google Benchmark flags or workload references are accepted
+yet. The `build_if_needed` field records intent for the future runner but does not
+build anything in this service. Presets live in a separate versioned
+`presets.sqlite3` database under the configured data directory; the native Run
+storage schema remains owned by the C++ storage module.
+
 ## Verification
 
 ```sh
