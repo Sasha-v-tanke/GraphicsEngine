@@ -100,7 +100,7 @@ void Logger::AddSink(std::shared_ptr<ILogSink> sink) {
     }
     const std::shared_ptr<const SinkList> current = m_sinks;
     std::shared_ptr<SinkList> updated =
-        current == nullptr ? std::make_shared<SinkList>() : std::make_shared<SinkList>(*current);
+            current == nullptr ? std::make_shared<SinkList>() : std::make_shared<SinkList>(*current);
     updated->push_back(std::move(sink));
     std::shared_ptr<const SinkList> published = std::move(updated);
     m_sinks = std::move(published);
