@@ -29,6 +29,12 @@ through a remote proxy. No HTTP request can select an executable or filesystem p
 
 Open http://127.0.0.1:8000/docs. GET /health returns HTTP 200 with a typed
 `ok` or `degraded` state; the latter means the native storage is unavailable.
+To serve the optional web UI from the same origin, run `npm ci && npm run build`
+in `tools/performance_hub/frontend` before starting the backend. The backend
+reads `tools/performance_hub/frontend/dist` under `PERFORMANCE_HUB_REPOSITORY_ROOT`;
+its `/`, `/status`, `/benchmarks`, `/run-presets` and `/runs` routes serve the
+SPA entry point and `/assets` serves the compiled files. Without a build these
+routes are unavailable while `/health` and `/api/v1` continue to work.
 The Jobs list exposes `available: false`; creation, lookup and cancellation return
 typed 503 responses until the runner is integrated.
 
