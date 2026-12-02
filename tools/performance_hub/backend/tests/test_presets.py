@@ -16,13 +16,20 @@ def preset_client(settings: Settings, tmp_path: Path):
     catalog = repository / "tools/performance_hub/benchmark_catalog.py"
     catalog.parent.mkdir(parents=True)
     shutil.copyfile(Path(__file__).parents[2] / "benchmark_catalog.py", catalog)
-    (repository / "CMakePresets.json").write_text(json.dumps({
-        "configurePresets": [{
-            "name": "benchmark", "binaryDir": "${sourceDir}/build",
-            "cacheVariables": {"GRAPHICS_ENGINE_BUILD_BENCHMARKS": "ON"},
-        }],
-        "buildPresets": [{"name": "benchmark", "configurePreset": "benchmark"}],
-    }))
+    (repository / "CMakePresets.json").write_text(
+        json.dumps(
+            {
+                "configurePresets": [
+                    {
+                        "name": "benchmark",
+                        "binaryDir": "${sourceDir}/build",
+                        "cacheVariables": {"GRAPHICS_ENGINE_BUILD_BENCHMARKS": "ON"},
+                    }
+                ],
+                "buildPresets": [{"name": "benchmark", "configurePreset": "benchmark"}],
+            }
+        )
+    )
     binary = repository / "build/GraphicsEngineBenchmarks"
     binary.parent.mkdir()
     binary.write_text(
@@ -33,17 +40,24 @@ def preset_client(settings: Settings, tmp_path: Path):
         "print('\\n'.join(n for n in names if not filters or re.fullmatch(filters[0], n)))\n"
     )
     binary.chmod(0o755)
-    app = create_app(settings.model_copy(update={
-        "repository_root": repository, "max_request_size": 4096,
-    }))
+    app = create_app(
+        settings.model_copy(
+            update={
+                "repository_root": repository,
+                "max_request_size": 4096,
+            }
+        )
+    )
     with TestClient(app, base_url="http://localhost") as client:
         yield client, binary
 
 
 def preset_payload() -> dict:
     return {
-        "name": "Standard", "cases": ["BM_A/1", "BM_B/2"],
-        "build_profile": "benchmark", "measurement": {"repetitions": 3},
+        "name": "Standard",
+        "cases": ["BM_A/1", "BM_B/2"],
+        "build_profile": "benchmark",
+        "measurement": {"repetitions": 3},
     }
 
 
@@ -58,21 +72,23 @@ def test_preset_revision_snapshot_survives_edit_delete_and_restart(preset_client
     assert original["exact_filter"] == "^(BM_A/1|BM_B/2)$"
 
     edited = preset_payload() | {"name": "Quick", "cases": ["BM_A/1"]}
-    updated = client.put(
-        f"/api/v1/presets/{preset_id}", json=edited, headers={"If-Match": '"1"'}
-    )
+    updated = client.put(f"/api/v1/presets/{preset_id}", json=edited, headers={"If-Match": '"1"'})
     assert updated.status_code == 200
     assert updated.json()["revision"] == 2
-    assert client.put(
-        f"/api/v1/presets/{preset_id}", json=edited, headers={"If-Match": '"1"'}
-    ).json()["error"]["code"] == "revision_conflict"
+    assert (
+        client.put(f"/api/v1/presets/{preset_id}", json=edited, headers={"If-Match": '"1"'}).json()[
+            "error"
+        ]["code"]
+        == "revision_conflict"
+    )
     clone = client.post(f"/api/v1/presets/{preset_id}/clone")
     assert clone.status_code == 201
     assert clone.json()["preset_id"] != preset_id
     assert client.get("/api/v1/presets").json()["total"] == 2
-    assert client.delete(
-        f"/api/v1/presets/{preset_id}", headers={"If-Match": '"2"'}
-    ).status_code == 204
+    assert (
+        client.delete(f"/api/v1/presets/{preset_id}", headers={"If-Match": '"2"'}).status_code
+        == 204
+    )
     assert client.get("/api/v1/presets").json()["total"] == 1
     binary.unlink()
     assert client.get(f"/api/v1/presets/{preset_id}/revisions/1/resolve").json() == original
