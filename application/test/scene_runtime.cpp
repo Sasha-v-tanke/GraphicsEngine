@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <application/runtime/scene_runtime.h>
+#include <ecs/system_context.h>
 #include <graphics/material.h>
 #include <gtest/gtest.h>
 #include <renderer/render_components.h>
@@ -100,6 +101,50 @@ struct GpuConsumer {
 };
 
 class SceneSwitching: public testing::TestWithParam<std::size_t> {};
+
+struct SpawnCameraSystem {
+    using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<NRenderer::CameraComponent>,
+                                         NEcs::NSystem::Write<NRenderer::TransformComponent>>;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        context.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
+    }
+};
+
+TEST(SceneRuntime, InitialAndSystemCreatesAreCommittedBeforeExtraction) {
+    for (std::size_t workers: {1U, 2U, 8U}) {
+        NResources::ResourceManager resources;
+        NScene::SceneManager scenes;
+        const auto scene = scenes.CreateScene("pending");
+        auto source = scenes.Acquire(scene);
+        const auto initial = source->CreateEntity()
+                                     .AddComponent<NRenderer::TransformComponent>()
+                                     .AddComponent<NRenderer::CameraComponent>();
+        source->AddSystem<SpawnCameraSystem>();
+        EXPECT_TRUE(initial.IsPending());
+        GpuConsumer gpu;
+        auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                resources,
+                [&](const auto& frame, const auto& publication, const auto& snapshot, const auto& plan) {
+                    gpu.Consume(frame, publication, snapshot, plan);
+                },
+                [&] { gpu.Drain(); });
+        auto* host = runtime.get();
+        auto engine = NEngine::NRuntime::EngineFactory::Create({1, workers}, std::move(runtime));
+        engine->Start();
+        const auto frame = host->TryBeginFrame(*engine, scenes, [&](auto& registry) { registry.Activate(scene); });
+        ASSERT_TRUE(frame);
+        ASSERT_TRUE(engine->CompleteUserUpdate(*frame));
+        ASSERT_TRUE(engine->Draw());
+        ASSERT_TRUE(Eventually([&] { return gpu.Count() == 1 || engine->GetLastError().has_value(); }));
+        ASSERT_FALSE(engine->GetLastError());
+        ASSERT_EQ(gpu.Get(0)->Snapshot->GetViews().size(), 2U);
+        EXPECT_FALSE(initial.IsPending());
+        engine->Stop();
+        EXPECT_FALSE(engine->GetLastError());
+    }
+}
 
 TEST_P(SceneSwitching, DelayedIoSwitchUnloadAndEmptyStateWithThreeActiveSlots) {
     NResources::ResourceManager resources;

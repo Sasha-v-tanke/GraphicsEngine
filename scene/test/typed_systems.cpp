@@ -127,6 +127,169 @@ TEST(TypedSystems, AccessAndLifetimeMatchForSerialAndAsyncRuns) {
     }
 }
 
+using CreateAccess = NEcs::NSystem::Access<NEcs::NSystem::Write<Position>>;
+using CreateContext = NEcs::NSystem::SystemContext<CreateAccess>;
+
+class CreateSystem {
+public:
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    explicit CreateSystem(NEcs::EntityRef& created)
+        : m_created(created) {
+    }
+
+    void Update(CreateContext& context) {
+        m_created = context.CreateEntity().AddComponent<Position>(12.0);
+        EXPECT_TRUE(m_created.IsPending());
+        EXPECT_FALSE(m_created.TryGetComponent<Position>());
+    }
+
+private:
+    NEcs::EntityRef& m_created;
+};
+
+class ExhaustCreateSystem {
+public:
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    explicit ExhaustCreateSystem(NEcs::EntityRef& created)
+        : m_created(created) {
+    }
+
+    void Update(CreateContext& context) {
+        m_created = context.CreateEntity();
+        static_cast<void>(context.CreateEntity());
+    }
+
+private:
+    NEcs::EntityRef& m_created;
+};
+
+class NamedCreateSystem {
+public:
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    NamedCreateSystem(NScene::Scene& scene, NEcs::EntityReference& created)
+        : m_scene(scene)
+        , m_created(created) {
+    }
+
+    void Update(CreateContext&) {
+        m_created = m_scene.CreateEntity("from system").AddComponent<Position>(4.0).GetReference();
+    }
+
+private:
+    NScene::Scene& m_scene;
+    NEcs::EntityReference& m_created;
+};
+
+class NoCreateSystem {
+public:
+    using Access = CreateAccess;
+    using Before = NEcs::NSystem::Before<CreateSystem>;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 3;
+
+    void Update(CreateContext&) {
+    }
+};
+
+TEST(TypedSystems, ReservedCreatesPublishAfterUpdateAndExhaustionRollsBack) {
+    for (unsigned workers: {0U, 1U, 2U, 8U}) {
+        NScene::Scene scene;
+        NEcs::EntityRef created;
+        scene.AddSystem<CreateSystem>(created);
+        if (workers == 0) {
+            scene.GetWorld().RunSystems();
+        } else {
+            NCommon::TaskSystem tasks{workers};
+            scene.GetWorld().RunSystems(tasks);
+        }
+        const auto published = scene.GetWorld().GetEntityRef(created.GetReference());
+        EXPECT_DOUBLE_EQ(published.GetComponent<Position>().Value, 12.0);
+        EXPECT_EQ(scene.GetWorld().GetAliveEntityCount(), 1U);
+
+        NScene::Scene failing;
+        NEcs::EntityRef cancelled;
+        failing.AddSystem<ExhaustCreateSystem>(cancelled);
+        const auto run = [&] {
+            if (workers == 0) {
+                failing.GetWorld().RunSystems();
+            } else {
+                NCommon::TaskSystem tasks{workers};
+                failing.GetWorld().RunSystems(tasks);
+            }
+        };
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, run);
+        EXPECT_EQ(failing.GetWorld().GetAliveEntityCount(), 0U);
+        NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                           [&] { static_cast<void>(failing.GetWorld().GetEntityRef(cancelled.GetReference())); });
+        EXPECT_FALSE(failing.GetWorld().IsExecutionPoisoned());
+    }
+}
+
+TEST(TypedSystems, ParallelSystemCreatesHaveStableIdentitiesAcrossRegistrationOrder) {
+    std::optional<std::pair<NEcs::Entity, NEcs::Entity>> baseline;
+    for (unsigned workers: {1U, 2U, 8U}) {
+        for (bool reverse: {false, true}) {
+            NScene::Scene scene;
+            NEcs::EntityRef first;
+            NEcs::EntityReference second;
+            if (reverse) {
+                scene.AddSystem<NamedCreateSystem>(scene, second);
+                scene.AddSystem<CreateSystem>(first);
+            } else {
+                scene.AddSystem<CreateSystem>(first);
+                scene.AddSystem<NamedCreateSystem>(scene, second);
+            }
+            NCommon::TaskSystem tasks{workers};
+            scene.GetWorld().RunSystems(tasks);
+            const auto entities = std::pair{first.GetReference().Identity, second.Identity};
+            if (!baseline) {
+                baseline = entities;
+            } else {
+                EXPECT_EQ(entities, *baseline);
+            }
+            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(second).GetComponent<Position>().Value, 4.0);
+            EXPECT_EQ(scene.GetWorld().GetEntityRef(second).GetComponent<NEcs::NameComponent>().Value, "from system");
+        }
+    }
+}
+
+TEST(TypedSystems, UnusedReservationsDoNotLeaveHolesOrBlockNextRun) {
+    NScene::Scene scene;
+    NEcs::EntityRef created;
+    scene.AddSystem<NoCreateSystem>();
+    scene.AddSystem<CreateSystem>(created);
+    NCommon::TaskSystem tasks{2};
+    scene.GetWorld().RunSystems(tasks);
+    EXPECT_EQ(scene.GetWorld().GetAliveEntityCount(), 1U);
+    EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(created.GetReference()).GetComponent<Position>().Value, 12.0);
+    scene.GetWorld().RunSystems(tasks);
+    EXPECT_EQ(scene.GetWorld().GetAliveEntityCount(), 2U);
+}
+
+TEST(TypedSystems, CancelBeforePublicationReleasesSystemReservations) {
+    auto scene = std::make_shared<NScene::Scene>();
+    NEcs::EntityRef created;
+    scene->AddSystem<CreateSystem>(created);
+    NCommon::TaskSystem tasks{1};
+    std::promise<NEcs::NInternal::SystemRunOutcome> finished;
+    auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+    auto prepared =
+            NEcs::NInternal::PrepareSystems(world, tasks, [&](const NEcs::NInternal::SystemRunOutcome& outcome) {
+                finished.set_value(outcome);
+            });
+    prepared.GetHandle().RequestCancel();
+    prepared.Start();
+    EXPECT_EQ(finished.get_future().get().Status, NEcs::NInternal::ESystemRunStatus::CANCELLED);
+    EXPECT_EQ(world->GetAliveEntityCount(), 0U);
+    world->RunSystems(tasks);
+    EXPECT_EQ(world->GetAliveEntityCount(), 1U);
+}
+
 constexpr std::uint32_t LARGE_QUERY_COUNT = 16384;
 
 struct LargeQuerySystem {
