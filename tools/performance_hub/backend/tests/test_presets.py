@@ -1,11 +1,15 @@
 import json
 import shutil
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
+from performance_hub.api.errors import ApiError
+from performance_hub.application.presets import PresetInput
 from performance_hub.config import Settings
 from performance_hub.main import create_app
 
@@ -123,3 +127,22 @@ def test_unsupported_schema_rejects_startup(preset_client):
     with pytest.raises(RuntimeError, match="Unsupported preset database schema"):
         with TestClient(client.app, base_url="http://localhost"):
             pass
+
+
+def test_concurrent_updates_only_publish_one_revision(preset_client):
+    client, _ = preset_client
+    created = client.post("/api/v1/presets", json=preset_payload()).json()
+    service = client.app.state.presets
+    preset_id = UUID(created["preset_id"])
+    value = PresetInput.model_validate(preset_payload())
+
+    def update() -> int | str:
+        try:
+            return service.update(preset_id, 1, value).revision
+        except ApiError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: update(), range(2)))
+    assert sorted(results, key=str) == [2, "revision_conflict"]
+    assert service.get(preset_id).revision == 2
