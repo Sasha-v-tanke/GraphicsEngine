@@ -105,7 +105,9 @@ class PresetsService:
         try:
             result = subprocess.run(command, capture_output=True, timeout=25, check=False)
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise ApiError(503, "catalog_unavailable", "Benchmark catalog is unavailable") from error
+            raise ApiError(
+                503, "catalog_unavailable", "Benchmark catalog is unavailable"
+            ) from error
         if result.returncode != 0:
             raise ApiError(422, "invalid_selection", "Build profile or benchmark cases are invalid")
         if len(result.stdout) > 1024 * 1024:
@@ -119,10 +121,10 @@ class PresetsService:
         if len(value.cases) != len(set(value.cases)) or any(
             not name.strip() for name in value.cases
         ):
-            raise ApiError(422, "invalid_selection", "Benchmark cases must be distinct and nonempty")
-        if len(value.tags) != len(set(value.tags)) or any(
-            not tag.strip() for tag in value.tags
-        ):
+            raise ApiError(
+                422, "invalid_selection", "Benchmark cases must be distinct and nonempty"
+            )
+        if len(value.tags) != len(set(value.tags)) or any(not tag.strip() for tag in value.tags):
             raise ApiError(422, "invalid_tags", "Tags must be distinct and nonempty")
         if value.measurement.flags:
             raise ApiError(422, "unsupported_flags", "No additional benchmark flags are supported")
@@ -170,8 +172,10 @@ class PresetsService:
                 db.execute(
                     "INSERT INTO presets VALUES (?, ?, ?, ?, 0)",
                     (
-                        str(preset.preset_id), preset.revision,
-                        preset.model_dump_json(), snapshot.model_dump_json(),
+                        str(preset.preset_id),
+                        preset.revision,
+                        preset.model_dump_json(),
+                        snapshot.model_dump_json(),
                     ),
                 )
         return preset
@@ -205,12 +209,16 @@ class PresetsService:
                 if current["revision"] != revision:
                     raise ApiError(409, "revision_conflict", "Preset revision has changed")
                 updated = Preset(**value.model_dump(), preset_id=preset_id, revision=revision + 1)
-                snapshot = snapshot.model_copy(update={"preset_id": preset_id, "revision": revision + 1})
+                snapshot = snapshot.model_copy(
+                    update={"preset_id": preset_id, "revision": revision + 1}
+                )
                 db.execute(
                     "INSERT INTO presets VALUES (?, ?, ?, ?, 0)",
                     (
-                        str(preset_id), updated.revision,
-                        updated.model_dump_json(), snapshot.model_dump_json(),
+                        str(preset_id),
+                        updated.revision,
+                        updated.model_dump_json(),
+                        snapshot.model_dump_json(),
                     ),
                 )
                 return updated
