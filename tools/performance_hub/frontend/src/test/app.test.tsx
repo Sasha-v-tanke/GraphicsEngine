@@ -24,7 +24,7 @@ afterEach(() => {
 
 describe('Performance Hub shell', () => {
   it('does not repeat the health request after its result rerenders the app', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ status: 'ok' }), { status: 200 }))
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ status: 'ok', version: '0.1.0', detail: 'Storage available' }), { status: 200 }))
     const { root } = render(<App />)
     await act(async () => { root.render(<App />) })
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -32,7 +32,7 @@ describe('Performance Hub shell', () => {
 
   it('renders an API error and retries health on demand', async () => {
     window.history.replaceState({}, '', '/status')
-    const api: PerformanceHubApi = { health: vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ status: 'ok' }) }
+    const api: PerformanceHubApi = { health: vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ status: 'ok', version: '0.1.0', detail: 'Storage available' }) }
     const { host } = render(<App api={api} />)
     await act(async () => {})
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('offline')
@@ -42,7 +42,7 @@ describe('Performance Hub shell', () => {
   })
 
   it('keeps keyboard-visible navigation limited to enabled routes', async () => {
-    const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'ok' }) }
+    const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }) }
     const { host } = render(<App api={api} />)
     await act(async () => {})
     const skip = host.querySelector('.skip-link') as HTMLAnchorElement
@@ -54,7 +54,7 @@ describe('Performance Hub shell', () => {
 
   it('opens the service status page from the backend indicator', async () => {
     window.history.replaceState({}, '', '/benchmarks')
-    const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'degraded', detail: 'Storage unavailable' }) }
+    const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'degraded', version: '0.1.0', detail: 'Storage unavailable' }) }
     const { host } = render(<App api={api} />)
     await act(async () => {})
     await act(async () => (host.querySelector('.status-link') as HTMLButtonElement).click())
@@ -62,13 +62,13 @@ describe('Performance Hub shell', () => {
     expect(host.querySelector('.health')?.textContent).toContain('Storage unavailable')
   })
 
-  it('redirects disabled and unknown direct links to benchmarks', async () => {
+  it.each(['/compare', '/metrics', '/dashboards', '/profiler'])('redirects disabled direct link %s to benchmarks', async (path) => {
     expect(normalizeRoute('/compare')).toBe('/benchmarks')
     expect(normalizeRoute('/profiler')).toBe('/benchmarks')
     expect(normalizeRoute('/unknown')).toBe('/benchmarks')
     expect(normalizeRoute('/runs')).toBe('/runs')
-    window.history.replaceState({}, '', '/compare')
-    const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'ok' }) }
+    window.history.replaceState({}, '', path)
+    const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }) }
     const { host } = render(<App api={api} />)
     await act(async () => {})
     expect(window.location.pathname).toBe('/benchmarks')
@@ -77,7 +77,7 @@ describe('Performance Hub shell', () => {
 
   it('synchronizes benchmark and run filters after browser history navigation', async () => {
     window.history.replaceState({}, '', '/benchmarks?q=renderer')
-    const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'ok' }) }
+    const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }) }
     const { host } = render(<App api={api} />)
     await act(async () => {})
     expect((host.querySelector('input[type="search"]') as HTMLInputElement).value).toBe('renderer')

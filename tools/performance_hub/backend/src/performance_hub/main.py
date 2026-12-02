@@ -35,6 +35,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async def frontend_index() -> FileResponse:
             return FileResponse(frontend / "index.html")
 
-        for path in ("/", "/status", "/benchmarks", "/run-presets", "/runs"):
+        for path in (
+            "/",
+            "/status",
+            "/benchmarks",
+            "/run-presets",
+            "/runs",
+            "/compare",
+            "/metrics",
+            "/dashboards",
+            "/profiler",
+        ):
             app.add_api_route(path, frontend_index, methods=["GET"], include_in_schema=False)
     return app

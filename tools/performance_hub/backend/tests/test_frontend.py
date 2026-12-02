@@ -11,7 +11,17 @@ def test_built_frontend_serves_assets_and_direct_routes(settings: Settings) -> N
     (dist / "assets" / "app.js").write_text("const app = true;")
 
     with TestClient(create_app(settings), base_url="http://localhost") as client:
-        for path in ("/", "/status", "/benchmarks", "/run-presets", "/runs"):
+        for path in (
+            "/",
+            "/status",
+            "/benchmarks",
+            "/run-presets",
+            "/runs",
+            "/compare",
+            "/metrics",
+            "/dashboards",
+            "/profiler",
+        ):
             response = client.get(path)
             assert response.status_code == 200
             assert "/assets/app.js" in response.text
