@@ -12,6 +12,17 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from performance_hub.api.errors import ApiError
 
+MAX_REVISION = (1 << 63) - 1
+
+
+def validate_revision(revision: int) -> None:
+    if (
+        not isinstance(revision, int)
+        or isinstance(revision, bool)
+        or not 1 <= revision <= MAX_REVISION
+    ):
+        raise ApiError(422, "invalid_revision", "Revision must be a positive SQLite integer")
+
 
 class MeasurementProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -201,6 +212,7 @@ class PresetsService:
             )
 
     def update(self, preset_id: UUID, revision: int, value: PresetInput) -> Preset:
+        validate_revision(revision)
         snapshot = self.validate(value)
         with closing(self._connect()) as db:
             with db:
@@ -208,6 +220,8 @@ class PresetsService:
                 current = self._latest(db, preset_id)
                 if current["revision"] != revision:
                     raise ApiError(409, "revision_conflict", "Preset revision has changed")
+                if revision == MAX_REVISION:
+                    raise ApiError(422, "invalid_revision", "Preset revision cannot be incremented")
                 updated = Preset(**value.model_dump(), preset_id=preset_id, revision=revision + 1)
                 snapshot = snapshot.model_copy(
                     update={"preset_id": preset_id, "revision": revision + 1}
@@ -224,18 +238,22 @@ class PresetsService:
                 return updated
 
     def delete(self, preset_id: UUID, revision: int) -> None:
+        validate_revision(revision)
         with closing(self._connect()) as db:
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 current = self._latest(db, preset_id)
                 if current["revision"] != revision:
                     raise ApiError(409, "revision_conflict", "Preset revision has changed")
+                if revision == MAX_REVISION:
+                    raise ApiError(422, "invalid_revision", "Preset revision cannot be incremented")
                 db.execute(
                     "INSERT INTO presets VALUES (?, ?, ?, NULL, 1)",
                     (str(preset_id), revision + 1, current["payload"]),
                 )
 
     def resolve(self, preset_id: UUID, revision: int) -> RunConfig:
+        validate_revision(revision)
         with closing(self._connect()) as db:
             row = db.execute(
                 "SELECT snapshot, deleted FROM presets WHERE preset_id=? AND revision=?",
