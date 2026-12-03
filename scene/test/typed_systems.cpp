@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -255,6 +256,142 @@ TEST(TypedSystems, ParallelSystemCreatesHaveStableIdentitiesAcrossRegistrationOr
             EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(second).GetComponent<Position>().Value, 4.0);
             EXPECT_EQ(scene.GetWorld().GetEntityRef(second).GetComponent<NEcs::NameComponent>().Value, "from system");
         }
+    }
+}
+
+using IndependentCreateAccess = NEcs::NSystem::Access<NEcs::NSystem::Write<Velocity>>;
+using IndependentCreateContext = NEcs::NSystem::SystemContext<IndependentCreateAccess>;
+
+struct ReverseCompletion {
+    std::promise<void> FirstEntered;
+    std::promise<void> SecondEntered;
+    std::shared_future<void> FirstReady = FirstEntered.get_future().share();
+    std::shared_future<void> SecondReady = SecondEntered.get_future().share();
+    std::atomic_uint NextCompletion = 0;
+    std::atomic_uint FirstCompletion = 0;
+    std::atomic_uint SecondCompletion = 0;
+};
+
+struct FirstIndependentProducer {
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    FirstIndependentProducer(ReverseCompletion& order, NEcs::EntityReference& created)
+        : Order(order)
+        , Created(created) {
+    }
+
+    void Update(CreateContext& context) {
+        Created = context.CreateEntity().AddComponent<Position>(12.0).GetReference();
+        Order.FirstEntered.set_value();
+        if (Order.SecondReady.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+            throw std::runtime_error{"independent producer did not overlap"};
+        }
+        Order.FirstCompletion = ++Order.NextCompletion;
+    }
+
+    ReverseCompletion& Order;
+    NEcs::EntityReference& Created;
+};
+
+struct SecondIndependentProducer {
+    using Access = IndependentCreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    SecondIndependentProducer(ReverseCompletion& order, NEcs::EntityReference& created)
+        : Order(order)
+        , Created(created) {
+    }
+
+    void Update(IndependentCreateContext& context) {
+        if (Order.FirstReady.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+            throw std::runtime_error{"first producer did not start"};
+        }
+        Created = context.CreateEntity().AddComponent<Velocity>(8.0).GetReference();
+        Order.SecondCompletion = ++Order.NextCompletion;
+        Order.SecondEntered.set_value();
+    }
+
+    ReverseCompletion& Order;
+    NEcs::EntityReference& Created;
+};
+
+TEST(TypedSystems, IndependentProducersOverlapAndFinishInReverseOrder) {
+    for (unsigned workers: {2U, 8U}) {
+        NScene::Scene scene;
+        ReverseCompletion order;
+        NEcs::EntityReference first;
+        NEcs::EntityReference second;
+        scene.AddSystem<FirstIndependentProducer>(order, first);
+        scene.AddSystem<SecondIndependentProducer>(order, second);
+        NCommon::TaskSystem tasks{workers};
+        scene.GetWorld().RunSystems(tasks);
+        EXPECT_EQ(order.FirstCompletion.load(), 2U);
+        EXPECT_EQ(order.SecondCompletion.load(), 1U);
+        EXPECT_NE(first.Identity, second.Identity);
+        EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(first).GetComponent<Position>().Value, 12.0);
+        EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(second).GetComponent<Velocity>().Value, 8.0);
+    }
+}
+
+struct GatedCreateSystem {
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    GatedCreateSystem(std::promise<void>& queued, std::shared_future<void> release, NEcs::EntityReference& created)
+        : Queued(queued)
+        , Release(std::move(release))
+        , Created(created) {
+    }
+
+    void Update(CreateContext& context) {
+        Created = context.CreateEntity().AddComponent<Position>(12.0).GetReference();
+        if (!HasQueued.exchange(true)) {
+            Queued.set_value();
+        }
+        if (Release.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+            throw std::runtime_error{"cancelled producer was not released"};
+        }
+    }
+
+    std::promise<void>& Queued;
+    std::atomic_bool HasQueued = false;
+    std::shared_future<void> Release;
+    NEcs::EntityReference& Created;
+};
+
+TEST(TypedSystems, ActiveCancellationAfterEnqueueDiscardsAndReleasesReservations) {
+    for (unsigned workers: {1U, 2U, 8U}) {
+        auto scene = std::make_shared<NScene::Scene>();
+        auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+        std::promise<void> queued;
+        auto queuedFuture = queued.get_future();
+        std::promise<void> release;
+        auto releaseFuture = release.get_future().share();
+        NEcs::EntityReference created;
+        scene->AddSystem<GatedCreateSystem>(queued, releaseFuture, created);
+        NCommon::TaskSystem tasks{workers};
+        std::promise<NEcs::NInternal::SystemRunOutcome> finished;
+        auto finishedFuture = finished.get_future();
+        auto prepared = NEcs::NInternal::PrepareSystems(world, tasks, [&](const auto& outcome) {
+            finished.set_value(outcome);
+        });
+        auto handle = prepared.GetHandle();
+        prepared.Start();
+        const bool enqueued = queuedFuture.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
+        if (enqueued) {
+            handle.RequestCancel();
+        }
+        release.set_value();
+        ASSERT_TRUE(enqueued);
+        ASSERT_EQ(finishedFuture.wait_for(std::chrono::seconds{5}), std::future_status::ready);
+        EXPECT_EQ(finishedFuture.get().Status, NEcs::NInternal::ESystemRunStatus::CANCELLED);
+        EXPECT_EQ(world->GetAliveEntityCount(), 0U);
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { static_cast<void>(world->GetEntityRef(created)); });
+        world->RunSystems(tasks);
+        EXPECT_EQ(world->GetAliveEntityCount(), 1U);
+        EXPECT_DOUBLE_EQ(world->GetEntityRef(created).GetComponent<Position>().Value, 12.0);
+        EXPECT_FALSE(world->IsExecutionPoisoned());
     }
 }
 

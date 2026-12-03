@@ -10,9 +10,12 @@
 #include <vector>
 
 #include <application/runtime/scene_runtime.h>
+#include <ecs/internal/system_run.h>
 #include <ecs/system_context.h>
+#include <engine/controller/frame_scheduler.h>
 #include <graphics/material.h>
 #include <gtest/gtest.h>
+#include <renderer/extraction.h>
 #include <renderer/render_components.h>
 #include <resources/async_resource_loader.h>
 #include <resources/mesh_loader.h>
@@ -107,42 +110,114 @@ struct SpawnCameraSystem {
                                          NEcs::NSystem::Write<NRenderer::TransformComponent>>;
     static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
 
-    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+    static void Update(NEcs::NSystem::SystemContext<Access>& context) {
         context.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
     }
 };
 
 TEST(SceneRuntime, InitialAndSystemCreatesAreCommittedBeforeExtraction) {
     for (std::size_t workers: {1U, 2U, 8U}) {
+        for (std::size_t slots: {1U, 2U, 3U}) {
+            NResources::ResourceManager resources;
+            NScene::SceneManager scenes;
+            const auto scene = scenes.CreateScene("pending");
+            auto source = scenes.Acquire(scene);
+            const auto initial = source->CreateEntity()
+                                         .AddComponent<NRenderer::TransformComponent>()
+                                         .AddComponent<NRenderer::CameraComponent>();
+            source->AddSystem<SpawnCameraSystem>();
+            EXPECT_TRUE(initial.IsPending());
+            GpuConsumer gpu;
+            auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                    resources,
+                    [&](const auto& frame, const auto& publication, const auto& snapshot, const auto& plan) {
+                        gpu.Consume(frame, publication, snapshot, plan);
+                    },
+                    [&] { gpu.Drain(); });
+            auto* host = runtime.get();
+            auto engine = NEngine::NRuntime::EngineFactory::Create({slots, workers}, std::move(runtime));
+            engine->Start();
+            const auto frame = host->TryBeginFrame(*engine, scenes, [&](auto& registry) { registry.Activate(scene); });
+            ASSERT_TRUE(frame);
+            ASSERT_TRUE(engine->CompleteUserUpdate(*frame));
+            ASSERT_TRUE(engine->Draw());
+            ASSERT_TRUE(Eventually([&] { return gpu.Count() == 1 || engine->GetLastError().has_value(); }));
+            ASSERT_FALSE(engine->GetLastError());
+            ASSERT_EQ(gpu.Get(0)->Snapshot->GetViews().size(), 2U);
+            EXPECT_FALSE(initial.IsPending());
+            engine->Stop();
+            EXPECT_FALSE(engine->GetLastError());
+        }
+    }
+}
+
+struct GatedSpawnCameraSystem {
+    using Access = SpawnCameraSystem::Access;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    GatedSpawnCameraSystem(std::promise<void>& queued, std::shared_future<void> release, NEcs::EntityReference& created)
+        : Queued(queued)
+        , Release(std::move(release))
+        , Created(created) {
+    }
+
+    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        Created = context.CreateEntity()
+                          .AddComponent<NRenderer::TransformComponent>()
+                          .AddComponent<NRenderer::CameraComponent>()
+                          .GetReference();
+        Queued.set_value();
+        if (Release.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+            throw std::runtime_error{"cancelled camera producer was not released"};
+        }
+    }
+
+    std::promise<void>& Queued;
+    std::shared_future<void> Release;
+    NEcs::EntityReference& Created;
+};
+
+TEST(SceneRuntime, CancelledSystemCreateIsAbsentFromExtraction) {
+    for (std::size_t workers: {1U, 2U, 8U}) {
         NResources::ResourceManager resources;
-        NScene::SceneManager scenes;
-        const auto scene = scenes.CreateScene("pending");
-        auto source = scenes.Acquire(scene);
-        const auto initial = source->CreateEntity()
-                                     .AddComponent<NRenderer::TransformComponent>()
-                                     .AddComponent<NRenderer::CameraComponent>();
-        source->AddSystem<SpawnCameraSystem>();
-        EXPECT_TRUE(initial.IsPending());
-        GpuConsumer gpu;
-        auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
-                resources,
-                [&](const auto& frame, const auto& publication, const auto& snapshot, const auto& plan) {
-                    gpu.Consume(frame, publication, snapshot, plan);
-                },
-                [&] { gpu.Drain(); });
-        auto* host = runtime.get();
-        auto engine = NEngine::NRuntime::EngineFactory::Create({1, workers}, std::move(runtime));
-        engine->Start();
-        const auto frame = host->TryBeginFrame(*engine, scenes, [&](auto& registry) { registry.Activate(scene); });
-        ASSERT_TRUE(frame);
-        ASSERT_TRUE(engine->CompleteUserUpdate(*frame));
-        ASSERT_TRUE(engine->Draw());
-        ASSERT_TRUE(Eventually([&] { return gpu.Count() == 1 || engine->GetLastError().has_value(); }));
-        ASSERT_FALSE(engine->GetLastError());
-        ASSERT_EQ(gpu.Get(0)->Snapshot->GetViews().size(), 2U);
-        EXPECT_FALSE(initial.IsPending());
-        engine->Stop();
-        EXPECT_FALSE(engine->GetLastError());
+        auto scene = std::make_shared<NScene::Scene>();
+        auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+        std::promise<void> queued;
+        auto queuedFuture = queued.get_future();
+        std::promise<void> release;
+        NEcs::EntityReference created;
+        scene->AddSystem<GatedSpawnCameraSystem>(queued, release.get_future().share(), created);
+        NCommon::TaskSystem tasks{workers};
+        std::promise<NEcs::NInternal::SystemRunOutcome> finished;
+        auto finishedFuture = finished.get_future();
+        auto prepared = NEcs::NInternal::PrepareSystems(world, tasks, [&](const auto& outcome) {
+            finished.set_value(outcome);
+        });
+        auto handle = prepared.GetHandle();
+        prepared.Start();
+        const bool enqueued = queuedFuture.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
+        if (enqueued) {
+            handle.RequestCancel();
+        }
+        release.set_value();
+        ASSERT_TRUE(enqueued);
+        ASSERT_EQ(finishedFuture.wait_for(std::chrono::seconds{5}), std::future_status::ready);
+        EXPECT_EQ(finishedFuture.get().Status, NEcs::NInternal::ESystemRunStatus::CANCELLED);
+        EXPECT_EQ(world->GetAliveEntityCount(), 0U);
+        for (std::size_t slots: {1U, 2U, 3U}) {
+            NEngine::NController::FrameScheduler scheduler{NEngine::EngineConfig{.MaxActiveFrames = slots}};
+            const auto frame = *scheduler.TryAcquireFrame();
+            scheduler.ArmFrame(frame);
+            scheduler.BeginUpdate(frame);
+            scheduler.EndUpdate(frame);
+            scheduler.SignalDraw(frame);
+            scheduler.BeginFinalize(frame);
+            const auto& snapshot =
+                    NRenderer::NInternal::ExtractRenderWorld(*world, resources, scheduler.GetFrameStorage(frame));
+            EXPECT_TRUE(snapshot.GetViews().empty());
+            scheduler.CompleteFrame(frame);
+            scheduler.RecycleFrame(frame);
+        }
     }
 }
 
