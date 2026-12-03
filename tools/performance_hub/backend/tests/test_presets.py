@@ -9,7 +9,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from performance_hub.api.errors import ApiError
-from performance_hub.application.presets import PresetInput
+from performance_hub.api.routes.presets import revision_header
+from performance_hub.application.presets import MAX_REVISION, PresetInput
 from performance_hub.config import Settings
 from performance_hub.main import create_app
 
@@ -117,6 +118,94 @@ def test_rejects_bad_selection_flags_and_preconditions(preset_client):
     assert client.put(uri, json=preset_payload()).status_code == 428
     assert client.delete(uri, headers={"If-Match": '"999"'}).status_code == 409
     assert client.get(f"{uri}/revisions/999/resolve").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [
+        '"²"',
+        '"１"',
+        '"0"',
+        '"-1"',
+        '"1.0"',
+        '""',
+        "1",
+        f'"{MAX_REVISION + 1}"',
+        '"' + "9" * 4300 + '"',
+    ],
+)
+@pytest.mark.parametrize("method", ["put", "delete"])
+def test_invalid_if_match_is_client_error(preset_client, revision, method):
+    client, _ = preset_client
+    created = client.post("/api/v1/presets", json=preset_payload()).json()
+    uri = f"/api/v1/presets/{created['preset_id']}"
+    request = getattr(client, method)
+    kwargs = {"json": preset_payload()} if method == "put" else {}
+    response = request(uri, headers={"If-Match": revision.encode("utf-8")}, **kwargs)
+    assert response.status_code == 428
+    assert response.json()["error"]["code"] == "revision_required"
+    assert client.get(uri).json()["revision"] == 1
+
+
+def test_unicode_digits_are_not_valid_revision_headers():
+    for value in ('"²"', '"１"'):
+        with pytest.raises(ApiError) as error:
+            revision_header(value)
+        assert error.value.code == "revision_required"
+
+
+def test_revision_boundaries_for_header_and_resolve(preset_client):
+    client, _ = preset_client
+    created = client.post("/api/v1/presets", json=preset_payload()).json()
+    uri = f"/api/v1/presets/{created['preset_id']}"
+    for revision in (MAX_REVISION - 1, MAX_REVISION):
+        response = client.delete(uri, headers={"If-Match": f'"{revision}"'})
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "revision_conflict"
+        assert client.get(f"{uri}/revisions/{revision}/resolve").status_code == 404
+    for revision in (0, -1, MAX_REVISION + 1):
+        response = client.get(f"{uri}/revisions/{revision}/resolve")
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "invalid_revision"
+
+
+def test_service_revision_validation_precedes_database_access(preset_client):
+    client, _ = preset_client
+    created = client.post("/api/v1/presets", json=preset_payload()).json()
+    service = client.app.state.presets
+    preset_id = UUID(created["preset_id"])
+    value = PresetInput.model_validate(preset_payload())
+    for revision in (0, -1, MAX_REVISION + 1):
+        for method in ("update", "delete", "resolve"):
+            args = (preset_id, revision, value) if method == "update" else (preset_id, revision)
+            with pytest.raises(ApiError) as error:
+                getattr(service, method)(*args)
+            assert error.value.code == "invalid_revision"
+    assert service.get(preset_id).revision == 1
+
+
+def test_current_revision_at_sqlite_limit_cannot_be_incremented(preset_client):
+    client, _ = preset_client
+    created = client.post("/api/v1/presets", json=preset_payload()).json()
+    service = client.app.state.presets
+    preset_id = created["preset_id"]
+    with sqlite3.connect(service._database) as db:
+        db.execute(
+            "UPDATE presets SET revision=? WHERE preset_id=? AND revision=1",
+            (MAX_REVISION, preset_id),
+        )
+    uri = f"/api/v1/presets/{preset_id}"
+    response = client.put(uri, json=preset_payload(), headers={"If-Match": f'"{MAX_REVISION}"'})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_revision"
+    response = client.delete(uri, headers={"If-Match": f'"{MAX_REVISION}"'})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_revision"
+    with sqlite3.connect(service._database) as db:
+        assert (
+            db.execute("SELECT COUNT(*) FROM presets WHERE preset_id=?", (preset_id,)).fetchone()[0]
+            == 1
+        )
 
 
 def test_unsupported_schema_rejects_startup(preset_client):

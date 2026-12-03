@@ -6,18 +6,32 @@ from starlette.concurrency import run_in_threadpool
 
 from performance_hub.api.dependencies import PresetsDep
 from performance_hub.api.errors import ApiError
-from performance_hub.application.presets import Preset, PresetInput, PresetPage, RunConfig
+from performance_hub.application.presets import (
+    MAX_REVISION,
+    Preset,
+    PresetInput,
+    PresetPage,
+    RunConfig,
+)
 
 router = APIRouter(prefix="/presets", tags=["Presets"])
 
 
 def revision_header(value: str) -> int:
-    if not (value.startswith('"') and value.endswith('"') and value[1:-1].isdigit()):
+    if not (value.startswith('"') and value.endswith('"')):
         raise ApiError(428, "revision_required", "If-Match must contain a quoted revision")
-    revision = int(value[1:-1])
-    if revision < 1:
+    digits = value[1:-1]
+    if not digits or any(char < "0" or char > "9" for char in digits):
+        raise ApiError(428, "revision_required", "If-Match must contain ASCII decimal digits")
+    normalized = digits.lstrip("0")
+    maximum = str(MAX_REVISION)
+    if (
+        not normalized
+        or len(normalized) > len(maximum)
+        or (len(normalized) == len(maximum) and normalized > maximum)
+    ):
         raise ApiError(428, "revision_required", "If-Match must contain a positive revision")
-    return revision
+    return int(normalized)
 
 
 @router.get("", response_model=PresetPage)
@@ -85,6 +99,4 @@ async def clone_preset(preset_id: UUID, response: Response, presets: PresetsDep)
 
 @router.get("/{preset_id}/revisions/{revision}/resolve", response_model=RunConfig)
 async def resolve_preset(preset_id: UUID, revision: int, presets: PresetsDep) -> RunConfig:
-    if revision < 1:
-        raise ApiError(422, "invalid_revision", "Revision must be positive")
     return await run_in_threadpool(presets.resolve, preset_id, revision)
