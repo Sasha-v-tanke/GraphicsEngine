@@ -14,10 +14,10 @@ h1 { font-size: 1.3rem; margin: 0 0 2rem; }
 h2 { margin-top: 0; }
 nav ul, .tree ul { list-style: none; padding: 0; }
 nav li + li { margin-top: .3rem; }
-nav a, nav span { border-radius: .35rem; display: block; padding: .55rem .7rem; text-decoration: none; }
+nav a, aside nav span { border-radius: .35rem; display: block; padding: .55rem .7rem; text-decoration: none; }
 nav a { color: #fff; }
 nav a[aria-current="page"] { background: #3567c9; font-weight: 700; }
-nav span { color: #aeb9cc; cursor: not-allowed; }
+aside nav span { color: #aeb9cc; cursor: not-allowed; }
 .status-link { background: transparent; border: 1px solid #71809a; border-radius: .35rem; color: inherit; margin-top: 2rem; padding: .5rem; text-align: left; width: 100%; }
 main { background: #f7f9fc; color: #142039; padding: clamp(1.5rem, 4vw, 4rem); }
 main > header { border-bottom: 1px solid #d5ddeb; margin-bottom: 1.5rem; }
