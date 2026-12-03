@@ -259,78 +259,88 @@ TEST(TypedSystems, ParallelSystemCreatesHaveStableIdentitiesAcrossRegistrationOr
     }
 }
 
-using IndependentCreateAccess = NEcs::NSystem::Access<NEcs::NSystem::Write<Velocity>>;
-using IndependentCreateContext = NEcs::NSystem::SystemContext<IndependentCreateAccess>;
+class ProducerOrder {
+public:
+    void Mark(bool early, unsigned& marker) {
+        if (early) {
+            Wait(m_lateQueued);
+            marker = 1;
+            m_earlyMarked.set_value();
+        } else {
+            // Both producers have enqueued their creates before either records its marker.
+            m_lateQueued.set_value();
+            Wait(m_earlyMarked);
+            marker = 2;
+        }
+    }
 
-struct ReverseCompletion {
-    std::promise<void> FirstEntered;
-    std::promise<void> SecondEntered;
-    std::shared_future<void> FirstReady = FirstEntered.get_future().share();
-    std::shared_future<void> SecondReady = SecondEntered.get_future().share();
-    std::atomic_uint NextCompletion = 0;
-    std::atomic_uint FirstCompletion = 0;
-    std::atomic_uint SecondCompletion = 0;
+private:
+    static void Wait(std::promise<void>& signal) {
+        if (signal.get_future().wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+            throw std::runtime_error{"independent producers did not overlap"};
+        }
+    }
+
+    std::promise<void> m_lateQueued;
+    std::promise<void> m_earlyMarked;
 };
 
-struct FirstIndependentProducer {
-    using Access = CreateAccess;
+struct ProducerResult {
+    NEcs::EntityReference Created;
+    unsigned Marker = 0;
+};
+
+template<typename TComponent>
+class IndependentProducer {
+public:
+    using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<TComponent>>;
     static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
 
-    FirstIndependentProducer(ReverseCompletion& order, NEcs::EntityReference& created)
-        : Order(order)
-        , Created(created) {
+    IndependentProducer(ProducerOrder& order, ProducerResult& result, bool early, double value)
+        : m_order(order)
+        , m_result(result)
+        , m_early(early)
+        , m_value(value) {
     }
 
-    void Update(CreateContext& context) {
-        Created = context.CreateEntity().AddComponent<Position>(12.0).GetReference();
-        Order.FirstEntered.set_value();
-        if (Order.SecondReady.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
-            throw std::runtime_error{"independent producer did not overlap"};
-        }
-        Order.FirstCompletion = ++Order.NextCompletion;
+    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        m_result.Created = context.CreateEntity().template AddComponent<TComponent>(m_value).GetReference();
+        m_order.Mark(m_early, m_result.Marker);
     }
 
-    ReverseCompletion& Order;
-    NEcs::EntityReference& Created;
+private:
+    ProducerOrder& m_order;
+    ProducerResult& m_result;
+    bool m_early;
+    double m_value;
 };
 
-struct SecondIndependentProducer {
-    using Access = IndependentCreateAccess;
-    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
-
-    SecondIndependentProducer(ReverseCompletion& order, NEcs::EntityReference& created)
-        : Order(order)
-        , Created(created) {
-    }
-
-    void Update(IndependentCreateContext& context) {
-        if (Order.FirstReady.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
-            throw std::runtime_error{"first producer did not start"};
-        }
-        Created = context.CreateEntity().AddComponent<Velocity>(8.0).GetReference();
-        Order.SecondCompletion = ++Order.NextCompletion;
-        Order.SecondEntered.set_value();
-    }
-
-    ReverseCompletion& Order;
-    NEcs::EntityReference& Created;
-};
-
-TEST(TypedSystems, IndependentProducersOverlapAndFinishInReverseOrder) {
+TEST(TypedSystems, IndependentOverlappingProducersKeepIdentitiesAcrossOppositeMarkerOrders) {
+    std::optional<std::pair<NEcs::Entity, NEcs::Entity>> baseline;
     for (unsigned workers: {2U, 8U}) {
-        NScene::Scene scene;
-        ReverseCompletion order;
-        NEcs::EntityReference first;
-        NEcs::EntityReference second;
-        scene.AddSystem<FirstIndependentProducer>(order, first);
-        scene.AddSystem<SecondIndependentProducer>(order, second);
-        NCommon::TaskSystem tasks{workers};
-        scene.GetWorld().RunSystems(tasks);
-        EXPECT_EQ(order.FirstCompletion.load(), 2U);
-        EXPECT_EQ(order.SecondCompletion.load(), 1U);
-        EXPECT_NE(first.Identity, second.Identity);
-        EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(first).GetComponent<Position>().Value, 12.0);
-        EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(second).GetComponent<Velocity>().Value, 8.0);
+        for (bool positionFirst: {true, false}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", positionFirst=" << positionFirst);
+            ProducerOrder order;
+            ProducerResult position;
+            ProducerResult velocity;
+            NScene::Scene scene;
+            scene.AddSystem<IndependentProducer<Position>>(order, position, positionFirst, 12.0);
+            scene.AddSystem<IndependentProducer<Velocity>>(order, velocity, !positionFirst, 8.0);
+            NCommon::TaskSystem tasks{workers};
+            scene.GetWorld().RunSystems(tasks);
+            // Markers are inside Update; they do not measure worker or task retirement.
+            EXPECT_EQ(position.Marker, positionFirst ? 1U : 2U);
+            EXPECT_EQ(velocity.Marker, positionFirst ? 2U : 1U);
+            const auto entities = std::pair{position.Created.Identity, velocity.Created.Identity};
+            EXPECT_NE(entities.first, entities.second);
+            if (baseline) {
+                EXPECT_EQ(entities, *baseline);
+            } else {
+                baseline = entities;
+            }
+            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(position.Created).GetComponent<Position>().Value, 12.0);
+            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(velocity.Created).GetComponent<Velocity>().Value, 8.0);
+        }
     }
 }
 
@@ -362,19 +372,20 @@ struct GatedCreateSystem {
 
 TEST(TypedSystems, ActiveCancellationAfterEnqueueDiscardsAndReleasesReservations) {
     for (unsigned workers: {1U, 2U, 8U}) {
-        auto scene = std::make_shared<NScene::Scene>();
-        auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
         std::promise<void> queued;
         auto queuedFuture = queued.get_future();
         std::promise<void> release;
         auto releaseFuture = release.get_future().share();
         NEcs::EntityReference created;
+        auto scene = std::make_shared<NScene::Scene>();
+        auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
         scene->AddSystem<GatedCreateSystem>(queued, releaseFuture, created);
         NCommon::TaskSystem tasks{workers};
-        std::promise<NEcs::NInternal::SystemRunOutcome> finished;
-        auto finishedFuture = finished.get_future();
-        auto prepared = NEcs::NInternal::PrepareSystems(world, tasks, [&](const auto& outcome) {
-            finished.set_value(outcome);
+        // The completion callback may run while TaskSystem drains after a test timeout.
+        auto finished = std::make_shared<std::promise<NEcs::NInternal::SystemRunOutcome>>();
+        auto finishedFuture = finished->get_future();
+        auto prepared = NEcs::NInternal::PrepareSystems(world, tasks, [finished](const auto& outcome) {
+            finished->set_value(outcome);
         });
         auto handle = prepared.GetHandle();
         prepared.Start();

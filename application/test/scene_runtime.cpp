@@ -180,18 +180,19 @@ struct GatedSpawnCameraSystem {
 TEST(SceneRuntime, CancelledSystemCreateIsAbsentFromExtraction) {
     for (std::size_t workers: {1U, 2U, 8U}) {
         NResources::ResourceManager resources;
-        auto scene = std::make_shared<NScene::Scene>();
-        auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
         std::promise<void> queued;
         auto queuedFuture = queued.get_future();
         std::promise<void> release;
         NEcs::EntityReference created;
+        auto scene = std::make_shared<NScene::Scene>();
+        auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
         scene->AddSystem<GatedSpawnCameraSystem>(queued, release.get_future().share(), created);
         NCommon::TaskSystem tasks{workers};
-        std::promise<NEcs::NInternal::SystemRunOutcome> finished;
-        auto finishedFuture = finished.get_future();
-        auto prepared = NEcs::NInternal::PrepareSystems(world, tasks, [&](const auto& outcome) {
-            finished.set_value(outcome);
+        // The completion callback may run while TaskSystem drains after a test timeout.
+        auto finished = std::make_shared<std::promise<NEcs::NInternal::SystemRunOutcome>>();
+        auto finishedFuture = finished->get_future();
+        auto prepared = NEcs::NInternal::PrepareSystems(world, tasks, [finished](const auto& outcome) {
+            finished->set_value(outcome);
         });
         auto handle = prepared.GetHandle();
         prepared.Start();
