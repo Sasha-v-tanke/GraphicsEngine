@@ -929,7 +929,7 @@ private:
     void ValidateUnscopedAccess() const;
     void PrepareScopedInvocations(std::vector<SystemInvocation>& invocations);
     void ReserveSystemEntities(std::vector<SystemInvocation>& invocations, const SystemExecutionGraph& graph);
-    [[nodiscard]] Entity ReserveSystemEntityLocked(SystemInvocation& invocation);
+    [[nodiscard]] static Entity ReserveSystemEntityLocked(SystemInvocation& invocation);
     [[nodiscard]] std::vector<std::unique_ptr<IDeferredCommand>>& GetCreateCommandsLocked();
     void ReleaseSystemReservations(SystemInvocation& invocation);
     void CollectScopedDirty(std::vector<SystemInvocation>& invocations) noexcept;
