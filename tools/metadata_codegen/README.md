@@ -62,7 +62,7 @@ Compile-time проверки требуют ненулевой ID, сущест
 `TypeDescriptor::GetFields()` возвращает неизменяемые дескрипторы в порядке ID. Реестр отклоняет
 чужие owner types, нулевые или повторные ID, повторные имена и поля, объявленные для enum.
 `FindProperty(PropertyId)` находит дескриптор по ID. Дескриптор с binding предоставляет тип,
-флаги и правила валидации; для `Serializable` по-прежнему нужен отдельный codec.
+флаги и правила валидации. Для `Serializable` по-прежнему нужен отдельный codec.
 
 CMake helper и generator устанавливаются рядом с package config; downstream потребитель получает ту же команду
 после `find_package`. Generated user headers доступны через BUILD_INTERFACE target; install/export собственных
