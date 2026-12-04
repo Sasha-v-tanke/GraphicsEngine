@@ -4,22 +4,9 @@
 #include <type_traits>
 #include <utility>
 
-#include <GraphicsEngine/lib/common/type_registry.h>
+#include <GraphicsEngine/lib/common/property_access.h>
 
 namespace NCommon {
-
-namespace NMetadataInternal {
-
-template<typename T>
-struct MemberTraits;
-
-template<typename Owner, typename Field>
-struct MemberTraits<Field Owner::*> {
-    using OwnerType = Owner;
-    using FieldType = Field;
-};
-
-} // namespace NMetadataInternal
 
 // Portable opt-in annotation usable in handwritten registrations and generated code.
 // Taking a member address validates the C++ declaration, but the pointer is never retained.
@@ -35,6 +22,14 @@ template<typename Owner, auto Member, std::uint64_t Id>
                 .CppType = typeid(typename Traits::FieldType),
                 .OwnerType = typeid(Owner)};
     }
+}
+
+// Only explicit descriptors acquire capabilities to read and edit a member.
+template<typename Owner, auto Member, std::uint64_t Id>
+[[nodiscard]] PropertyDescriptor MakeProperty(std::string name, PropertyOptions options = {}) {
+    PropertyDescriptor descriptor = MakeFieldMetadata<Owner, Member, Id>(std::move(name));
+    descriptor.Binding = NMetadataInternal::PropertyAccess::Bind<Owner, Member>(std::move(options));
+    return descriptor;
 }
 
 } // namespace NCommon

@@ -11,6 +11,9 @@ int main() {
     const auto fields = position->GetFields();
     if (registry.GetTypes().size() != 3 || fields.size() != 2 || fields[0].Id.Value != 11 ||
         fields[0].Name != "Horizontal" || fields[0].CppType != typeid(float) || fields[1].Id.Value != 12 ||
+        fields[0].Binding == nullptr || fields[1].Binding != nullptr ||
+        fields[0].Binding->GetType().front().Kind != NCommon::EPropertyKind::FLOAT ||
+        !NCommon::HasPropertyFlag(fields[0].Binding->GetOptions().Flags, NCommon::EPropertyFlag::PERSISTENT) ||
         position->GetSchemaVersion() != 2 || position->GetCapabilities().Serializable ||
         registry.Get<NMetadataFixture::Label>()->GetFields()[0].Id.Value != 11 ||
         !registry.Get<NMetadataFixture::EMode>()->GetFields().empty() || NMetadataFixture::ReadPosition() != 2 ||

@@ -59,12 +59,25 @@ path без `..`. `cpp_type` — C++ type expression; используйте п�
 `GRAPHICS_ENGINE_METADATA_FIELD(Owner, Member, PropertyId, Name)` для generated и ручных регистраций.
 Compile-time проверки требуют ненулевой ID, существующее non-static data member, точный owner и объявленный
 тип поля. Закрытые/статические поля, методы, bitfields и несовместимый тип не становятся скрытыми raw accessors.
-В `TypeDescriptor::GetFields()` публикуются только immutable ID/name/CppType/OwnerType, отсортированные по ID;
-registry дополнительно отклоняет foreign owners, нулевые/повторные ID, повторные имена и enum object fields.
-Указатели на члены/объекты не сохраняются. Getter/setter, property flags, codecs и доступ к live ECS принадлежат
-следующим задачам; наличие declarations не включает `Serializable`.
+`TypeDescriptor::GetFields()` возвращает неизменяемые дескрипторы в порядке ID. Реестр отклоняет
+чужие owner types, нулевые или повторные ID, повторные имена и поля, объявленные для enum.
+`FindProperty(PropertyId)` находит дескриптор по ID. Дескриптор с binding предоставляет тип,
+флаги и правила валидации; для `Serializable` по-прежнему нужен отдельный codec.
 
 CMake helper и generator устанавливаются рядом с package config; downstream потребитель получает ту же команду
 после `find_package`. Generated user headers доступны через BUILD_INTERFACE target; install/export собственных
 пользовательских libraries/headers задаёт их владелец. Шаг не создаёт второй Asset Pipeline, DDC, cooker или
 runtime scheduler: он остаётся предметным producer metadata Plan II, с explicit inputs/outputs и обычными targets.
+
+Для генерации accessors скалярного поля или последовательности скаляров добавьте
+`"property_flags": []` либо перечислите флаги `TRANSIENT`, `PERSISTENT`, `EDITOR_VISIBLE`,
+`READ_ONLY`. Поля без ключа остаются декларативными. Ручной `MakeProperty` поддерживает
+ссылки на вложенные и enum-схемы, диапазоны, допустимые enum-значения, значения по умолчанию
+и атрибуты. Оба способа регистрации работают в одном реестре.
+
+После `Freeze()` метод `GetSchemaFingerprint()` возвращает детерминированный отпечаток
+зарегистрированной схемы. `EcsPropertyAccess::Read/Write<Component>` принимает `EntityRef`
+из quiescent owner-фазы или текущего `SystemContext`. Путь состоит из `PropertyId` и индексов
+`std::size_t`. Чтение по пути к последовательности возвращает её размер, а чтение по пути к
+листу возвращает копию значения. Запись проверяет тип и ограничения выбранного листа.
+Ошибки содержат TypeId, PropertyId и позицию в пути. Значение по умолчанию хранится в metadata.

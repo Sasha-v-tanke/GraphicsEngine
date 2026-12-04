@@ -12,6 +12,7 @@ import tempfile
 
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 QUALIFIED = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:::[A-Za-z_][A-Za-z_0-9]*)*\Z")
+PROPERTY_FLAGS = {"TRANSIENT", "PERSISTENT", "EDITOR_VISIBLE", "READ_ONLY"}
 CPP_TYPE = re.compile(r"[A-Za-z_][A-Za-z_0-9:<> ,*&\[\]]*\Z")
 
 
@@ -91,12 +92,21 @@ def load_schemas(paths):
                     raise ValueError("fields must be an array; enum declarations cannot contain object fields")
                 normalized_fields = []
                 for field in fields:
-                    keys(field, ("id", "member", "name", "cpp_type"))
+                    keys(field, ("id", "member", "name", "cpp_type"), ("property_flags",))
                     member = text(field["member"])
                     if not IDENTIFIER.fullmatch(member):
                         raise ValueError(f"invalid C++ member identifier {member!r}")
-                    normalized_fields.append({"id": positive_integer(field["id"], 64), "member": member,
-                                              "name": text(field["name"]), "cpp_type": cpp_type(field["cpp_type"])})
+                    normalized = {"id": positive_integer(field["id"], 64), "member": member,
+                                  "name": text(field["name"]), "cpp_type": cpp_type(field["cpp_type"])}
+                    if "property_flags" in field:
+                        flags = field["property_flags"]
+                        if (not isinstance(flags, list)
+                                or any(type(flag) is not str or flag not in PROPERTY_FLAGS for flag in flags)
+                                or len(set(flags)) != len(flags)
+                                or {"TRANSIENT", "PERSISTENT"}.issubset(flags)):
+                            raise ValueError("invalid property_flags")
+                        normalized["property_flags"] = sorted(flags)
+                    normalized_fields.append(normalized)
                 for key in ("id", "member", "name"):
                     unique(normalized_fields, key, "field")
                 types.append({"id": positive_integer(declaration["id"], 64),
@@ -141,8 +151,16 @@ def generate(types, function, header_name):
                        f"                                 {field['cpp_type']}>, \"metadata field type mismatch\");"]
         source += [f"    registry.Register<{alias}>(", f"        {{{item['id']}ULL}}, {literal(item['name'])},",
                    f"        {item['version']}U, ::NCommon::ETypeKind::{item['kind']}, {{"]
-        source += [f"            GRAPHICS_ENGINE_METADATA_FIELD({alias}, {field['member']}, "
-                   f"{field['id']}ULL, {literal(field['name'])})," for field in item["fields"]]
+        for field in item["fields"]:
+            member = field["member"]
+            property_id = field["id"]
+            name = literal(field["name"])
+            if "property_flags" in field:
+                flags = " | ".join(f"::NCommon::EPropertyFlag::{flag}" for flag in field["property_flags"] or ["NONE"])
+                source.append(f"            ::NCommon::MakeProperty<{alias}, &{alias}::{member}, {property_id}ULL>("
+                              f"{name}, {{.Flags = {flags}}}),")
+            else:
+                source.append(f"            GRAPHICS_ENGINE_METADATA_FIELD({alias}, {member}, {property_id}ULL, {name}),")
         source.append("        });")
     source += ["}", ""]
     manifest = {"format_version": 1, "function": function, "types": types}
