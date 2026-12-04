@@ -6,12 +6,14 @@ on:
     paths:
       - 'tools/performance_hub/backend/**'
       - 'tools/performance_hub/storage*'
+      - 'tools/performance_hub/import_cli.cpp'
       - '.github/workflows/performance-hub-backend.yml'
   push:
     branches: [main]
     paths:
       - 'tools/performance_hub/backend/**'
       - 'tools/performance_hub/storage*'
+      - 'tools/performance_hub/import_cli.cpp'
       - '.github/workflows/performance-hub-backend.yml'
 
 permissions:
@@ -41,7 +43,7 @@ jobs:
       - run: python -m pip check
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - run: cmake -S native -B build-storage && cmake --build build-storage
-      - run: HUB_TEST_STORAGE_PROBE="$PWD/build-storage/performance-hub-storage-probe" python -m pytest -v
+      - run: HUB_TEST_STORAGE_PROBE="$PWD/build-storage/performance-hub-storage-probe" HUB_TEST_BENCHMARK_IMPORT="$PWD/build-storage/GraphicsEngineBenchmarkImport" python -m pytest -v
       - run: ruff check .
       - run: ruff format --check .
       - run: python -m performance_hub.export_openapi > openapi.json

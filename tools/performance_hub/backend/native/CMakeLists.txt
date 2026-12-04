@@ -12,3 +12,11 @@ target_include_directories(GraphicsEnginePerformanceHubStorageProbe PRIVATE "${R
 target_compile_features(GraphicsEnginePerformanceHubStorageProbe PRIVATE cxx_std_23)
 target_link_libraries(GraphicsEnginePerformanceHubStorageProbe PRIVATE SQLite::SQLite3 Threads::Threads)
 set_target_properties(GraphicsEnginePerformanceHubStorageProbe PROPERTIES OUTPUT_NAME performance-hub-storage-probe)
+
+add_executable(GraphicsEngineBenchmarkImport
+    "${REPOSITORY_ROOT}/tools/performance_hub/import_cli.cpp"
+    "${REPOSITORY_ROOT}/tools/performance_hub/storage.cpp"
+)
+target_include_directories(GraphicsEngineBenchmarkImport PRIVATE "${REPOSITORY_ROOT}")
+target_compile_features(GraphicsEngineBenchmarkImport PRIVATE cxx_std_23)
+target_link_libraries(GraphicsEngineBenchmarkImport PRIVATE SQLite::SQLite3 Threads::Threads)
