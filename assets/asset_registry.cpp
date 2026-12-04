@@ -1,4 +1,3 @@
-#include "asset_names.h"
 #include "asset_registry.h"
 
 #include <algorithm>
@@ -6,6 +5,8 @@
 #include <set>
 #include <tuple>
 #include <utility>
+
+#include <assets/asset_names.h>
 
 namespace NAssets {
 #ifdef GRAPHICS_ENGINE_ASSETS_FAULT_INJECTION
