@@ -127,18 +127,32 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     std::vector<VkExtensionProperties> extensions(extensionCount);
     ASSERT_EQ(vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, extensions.data()), VK_SUCCESS);
     bool debugUtilsAvailable = false;
+    bool portabilityAvailable = false;
     for (const auto& extension: extensions) {
         debugUtilsAvailable |= std::strcmp(extension.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+        portabilityAvailable |=
+                std::strcmp(extension.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
     }
     const char* validationLayer = "VK_LAYER_KHRONOS_validation";
-    const char* debugUtilsExtension = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
-    const VkInstanceCreateInfo instanceInfo{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-                                            .pApplicationInfo = &app,
-                                            .enabledLayerCount = validationAvailable ? 1U : 0U,
-                                            .ppEnabledLayerNames = validationAvailable ? &validationLayer : nullptr,
-                                            .enabledExtensionCount = debugUtilsAvailable ? 1U : 0U,
-                                            .ppEnabledExtensionNames =
-                                                    debugUtilsAvailable ? &debugUtilsExtension : nullptr};
+    const std::array instanceExtensions{VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
+                                        VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME};
+    const std::uint32_t enabledExtensionCount =
+            static_cast<std::uint32_t>(debugUtilsAvailable) + static_cast<std::uint32_t>(portabilityAvailable);
+    std::array<const char*, 2> enabledExtensions{};
+    if (debugUtilsAvailable) {
+        enabledExtensions[0] = instanceExtensions[0];
+    }
+    if (portabilityAvailable) {
+        enabledExtensions[debugUtilsAvailable ? 1 : 0] = instanceExtensions[1];
+    }
+    const VkInstanceCreateInfo instanceInfo{
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .flags = portabilityAvailable ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0U,
+            .pApplicationInfo = &app,
+            .enabledLayerCount = validationAvailable ? 1U : 0U,
+            .ppEnabledLayerNames = validationAvailable ? &validationLayer : nullptr,
+            .enabledExtensionCount = enabledExtensionCount,
+            .ppEnabledExtensionNames = enabledExtensions.data()};
     const VkResult instanceResult = vkCreateInstance(&instanceInfo, nullptr, &fixture.Instance);
     if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER) {
         GTEST_SKIP() << "No Vulkan ICD";
@@ -193,6 +207,20 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     if (available13.synchronization2 != VK_TRUE || available13.dynamicRendering != VK_TRUE) {
         GTEST_SKIP() << "Sync2 or dynamic rendering unavailable";
     }
+    std::uint32_t deviceExtensionCount = 0;
+    ASSERT_EQ(vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &deviceExtensionCount, nullptr),
+              VK_SUCCESS);
+    std::vector<VkExtensionProperties> deviceExtensions(deviceExtensionCount);
+    ASSERT_EQ(vkEnumerateDeviceExtensionProperties(physicalDevice,
+                                                   nullptr,
+                                                   &deviceExtensionCount,
+                                                   deviceExtensions.data()),
+              VK_SUCCESS);
+    bool portabilitySubsetAvailable = false;
+    for (const auto& extension: deviceExtensions) {
+        portabilitySubsetAvailable |= std::strcmp(extension.extensionName, "VK_KHR_portability_subset") == 0;
+    }
+    const char* portabilitySubset = "VK_KHR_portability_subset";
     const float priority = 1.0F;
     const VkDeviceQueueCreateInfo queueInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                             .queueFamilyIndex = queueFamily,
@@ -204,7 +232,10 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     const VkDeviceCreateInfo deviceInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                                         .pNext = &enabled13,
                                         .queueCreateInfoCount = 1,
-                                        .pQueueCreateInfos = &queueInfo};
+                                        .pQueueCreateInfos = &queueInfo,
+                                        .enabledExtensionCount = portabilitySubsetAvailable ? 1U : 0U,
+                                        .ppEnabledExtensionNames =
+                                                portabilitySubsetAvailable ? &portabilitySubset : nullptr};
     ASSERT_EQ(vkCreateDevice(physicalDevice, &deviceInfo, nullptr, &fixture.Device), VK_SUCCESS);
     volkLoadDevice(fixture.Device);
     VkQueue queue = VK_NULL_HANDLE;
