@@ -46,9 +46,15 @@ TEST(AssetsRegistryFault, MidBuildExceptionPreservesPublishedSnapshot) {
     ASSERT_TRUE(registry.Refresh(root, {{"first.obj", "mesh"}}));
     const auto old = registry.Snapshot();
     NAssets::NDetail::FailAfterFirstRecord = true;
-    EXPECT_THROW(static_cast<void>(registry.Refresh(root, {{"first.obj", "mesh"}, {"second.obj", "mesh"}})),
-                 std::bad_alloc);
+    bool threw = false;
+    try {
+        const auto result = registry.Refresh(root, {{"first.obj", "mesh"}, {"second.obj", "mesh"}});
+        EXPECT_TRUE(result);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
     NAssets::NDetail::FailAfterFirstRecord = false;
+    EXPECT_TRUE(threw);
 
     const auto current = registry.Snapshot();
     EXPECT_EQ(current, old);
