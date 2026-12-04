@@ -60,6 +60,44 @@ storage remains degraded. Python opens short-lived read-only connections to chec
 the migrated schema version, schema snapshot, and run metadata readability.
 Python never creates or migrates native tables.
 
+## Google Benchmark JSON import
+
+Build `GraphicsEngineBenchmarkImport` with
+`GRAPHICS_ENGINE_BUILD_PERFORMANCE_HUB=ON`, then run from the backend directory:
+
+```sh
+python -m performance_hub.application.import_service report.json \
+  --storage-root /path/to/performance-hub-data \
+  --native-import /path/to/GraphicsEngineBenchmarkImport
+```
+
+This is an offline, CPU-only import, not an HTTP endpoint or a benchmark runner.
+It prints the immutable Run ID. Reimporting identical report bytes returns the
+same ID; a changed report creates another Run. The original JSON is kept as a
+Run artifact. The native storage layer publishes metadata, case outcomes,
+metric descriptors, samples, aggregates, and the artifact together on completion.
+Failed imports never publish a partially completed Run.
+
+The parser accepts Google Benchmark JSON schema v1 and explicit time units
+`ns`, `us`, `ms`, `s`. Time samples and time aggregates are normalized to `ns`.
+The `cv` percentage-display aggregate is stored separately as a unitless ratio,
+including for counters. The known throughput rates use `bytes/s` and `items/s`.
+Each iteration is a separate sample; `mean`/`median`/`stddev`/`cv` are aggregate
+rows, not extra samples. Known time metrics are minimized, throughput metrics
+maximized, and unknown numeric counters are neutral. Unknown JSON fields remain
+available in the raw artifact. Malformed JSON, unsupported units/schema,
+non-finite values, and inconsistent repetitions produce typed errors.
+
+For application code, `read_import_snapshot(root, run_id, case_key=...)` returns
+the descriptor catalog and normalized samples/aggregates for a completed
+Google Benchmark import, optionally filtered by case. Descriptors expose
+source and dimension; each observation exposes its original unit, even if
+different repetitions of the same metric use different units. The native v1
+catalog remains unchanged: import-specific metadata is versioned inside the
+immutable Run snapshot (`source='import'`, `origin='google-benchmark-json'`),
+not added to preset or runner configuration. The raw report remains available
+as a separate artifact.
+
 ## API boundary
 
 Versioned routes use /api/v1. Jobs pages use zero-based offset, limit 1–100
