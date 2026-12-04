@@ -89,6 +89,26 @@ def test_invalid_report_does_not_create_run(tmp_path: Path, native_import: Path)
     assert not root.exists()
 
 
+def test_relative_storage_root_reuses_run_and_supports_snapshot(
+    tmp_path: Path, native_import: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    source = Path("source.json")
+    report(source)
+    root = Path("storage #1")
+    first = import_report(source, root, native_import)
+    second = import_report(source, root, native_import)
+    assert not first.already_imported
+    assert second.already_imported and second.run_id == first.run_id
+    assert read_import_snapshot(root, first.run_id) is not None
+    alias = Path("alias")
+    alias.symlink_to(root, target_is_directory=True)
+    with pytest.raises(ImportServiceError, match="Storage root is not a directory"):
+        import_report(source, alias, native_import)
+    with pytest.raises(ImportServiceError, match="Storage root is not a directory"):
+        read_import_snapshot(alias, first.run_id)
+
+
 def test_second_report_reuses_metric_identity(tmp_path: Path, native_import: Path) -> None:
     root = tmp_path / "storage"
     first_path = tmp_path / "first.json"

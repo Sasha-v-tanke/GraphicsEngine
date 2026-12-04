@@ -110,7 +110,7 @@ public:
 
     Result<Run> CreateStage(const RunDraft& draft);
     Result<void> Complete(const std::string& run_id, const std::vector<ArtifactInput>& artifacts);
-    Result<void> CompleteImport(const std::string& run_id,
+    Result<void> CompleteImport(const std::string& runId,
                                 const std::vector<ArtifactInput>& artifacts,
                                 const MeasurementsInput& measurements);
     Result<void> Fail(const std::string& run_id, std::string_view reason);

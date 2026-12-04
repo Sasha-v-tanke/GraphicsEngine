@@ -41,11 +41,21 @@ class ImportSnapshot:
     aggregates: tuple[MetricValue, ...]
 
 
+def _storage_root(root: Path) -> Path:
+    # Anchor relative paths without resolving away symlinks before validation.
+    path = root.absolute()
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise ImportServiceError("storage_unavailable", "Storage root is not a directory")
+    return path
+
+
 def read_import_snapshot(
     root: Path, run_id: str, *, case_key: str | None = None
 ) -> ImportSnapshot | None:
     """Read normalized values with their original units from one completed import."""
-    database = root.resolve() / "performance-hub.sqlite3"
+    database = _storage_root(root) / "performance-hub.sqlite3"
+    if database.is_symlink() or not database.is_file():
+        raise ImportServiceError("storage_unavailable", "Storage database is not a regular file")
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("BEGIN")
@@ -222,8 +232,7 @@ def import_report(path: Path, root: Path, native_import: Path) -> ImportOutcome:
     report = parse_file(path)
     digest = hashlib.sha256(report.raw).hexdigest()
     payload = _wire(report, digest)
-    if root.is_symlink() or (root.exists() and not root.is_dir()):
-        raise ImportServiceError("storage_unavailable", "Storage root is not a directory")
+    root = _storage_root(root)
     if not native_import.is_file():
         raise ImportServiceError("storage_unavailable", "Native import executable unavailable")
     root.mkdir(parents=True, exist_ok=True)
