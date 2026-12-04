@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,8 +39,8 @@ struct LogRecord final {
     std::string TaskTraceContext;
 };
 
-// Implementations must synchronize their own mutable state: Consume/Consume,
-// Consume/Flush and Flush/Flush may overlap, including calls from different loggers.
+// Callbacks from one Logger are serialized. Synchronize shared state when using
+// the same sink with different loggers or accessing it directly.
 // Record references are valid only for the duration of Consume; copy to retain them.
 class ILogSink {
 public:
@@ -56,13 +57,35 @@ enum class ELoggerState : std::uint8_t {
     SHUTDOWN,
 };
 
+// Registration IDs belong to the Logger that issued them and are never reused there.
+enum class LogSinkId : std::uint64_t {
+};
+
+struct LogSinkOptions final {
+    ESeverity MinimumSeverity = ESeverity::TRACE;
+    bool UseByDefault = true;
+};
+
+struct LogCategoryRule final {
+    std::string Prefix;
+    std::optional<ESeverity> MinimumSeverity{};
+    bool Enabled = true;
+    // An engaged empty list routes to no sinks. Disengaged inherits the default.
+    std::optional<std::vector<LogSinkId>> Sinks{};
+};
+
 struct LoggerConfig final {
     ESeverity MinimumSeverity = ESeverity::TRACE;
     bool Enabled = true;
     std::vector<std::string> DisabledCategories;
+    // Longest case-sensitive prefix wins. Equal prefixes use the first rule.
+    std::vector<LogCategoryRule> Categories{};
+    std::optional<std::vector<LogSinkId>> DefaultSinks{};
 };
 
-// Synchronous, application-owned logger. It has no global instance and never invokes a sink while holding its mutex.
+// Synchronous, application-owned logger. Callbacks run without internal locks.
+// Callbacks may change configuration and registrations. Nested Log/Publish is
+// rejected and nested Flush/Stop/Shutdown is ignored on the callback thread.
 class Logger final {
 public:
     explicit Logger(LoggerConfig config = {});
@@ -72,22 +95,26 @@ public:
     Logger& operator=(const Logger&) = delete;
 
     void Start();
+    void Stop() noexcept;
     void Shutdown() noexcept;
-    // Best-effort flush of the current snapshot; does not drain concurrent publications.
-    // May overlap sink callbacks. Shutdown provides the final publication drain.
+    // Flushes preceding publications and retirements in admission order.
     void Flush() noexcept;
 
+    // A publication sees one complete configuration and the registrations at admission.
     void SetConfig(LoggerConfig config);
     [[nodiscard]] LoggerConfig GetConfig() const;
     [[nodiscard]] ELoggerState GetState() const noexcept;
     [[nodiscard]] std::uint64_t GetSinkFailureCount() const noexcept;
 
-    // The shared ownership contract lets an in-flight snapshot safely outlive sink removal.
-    // Throws INVALID_STATE during STOPPING. After SHUTDOWN, configures the next Start.
+    // Registration is rejected during STOPPING. Registrations survive Stop/Start.
+    [[nodiscard]] LogSinkId RegisterSink(std::shared_ptr<ILogSink> sink, LogSinkOptions options = {});
     void AddSink(std::shared_ptr<ILogSink> sink);
+    // Retires from future publications immediately. Final flush and release follow the
+    // last admitted operation using the sink. Flush() can be used to wait for retirement.
+    bool UnregisterSink(LogSinkId id);
     void ClearSinks() noexcept;
 
-    // Returns false when logging is disabled, below the runtime threshold, or not running.
+    // Returns false when filtered, called from a sink callback, or not running.
     bool Publish(LogRecord record) noexcept;
     bool Log(ESeverity severity,
              std::string_view category,
@@ -97,23 +124,33 @@ public:
              std::string_view taskTraceContext = {});
 
 private:
-    using SinkList = std::vector<std::shared_ptr<ILogSink>>;
+    struct SinkRegistration;
+    using SinkList = std::vector<std::shared_ptr<SinkRegistration>>;
 
-    [[nodiscard]] bool IsEnabledLocked(ESeverity severity, std::string_view category) const noexcept;
-    void ReleasePublication() noexcept;
-    void FlushSinks(const std::shared_ptr<const SinkList>& sinks) noexcept;
+    [[nodiscard]] static const LogCategoryRule* FindRule(const LoggerConfig& config,
+                                                         std::string_view category) noexcept;
+    [[nodiscard]] bool
+    IsEnabledLocked(ESeverity severity, std::string_view category, const LogCategoryRule* rule) const noexcept;
+    void WaitForTurn(std::unique_lock<std::mutex>& lock, std::uint64_t operation) noexcept;
+    void CompleteOperation(std::uint64_t operation, bool isShutdown = false) noexcept;
+    void FlushSink(SinkRegistration& registration, std::uint64_t operation) noexcept;
+    void FlushSinks(const std::shared_ptr<const SinkList>& sinks, std::uint64_t operation) noexcept;
+    void RetireLocked(const std::shared_ptr<SinkRegistration>& registration) noexcept;
+    [[nodiscard]] std::uint64_t BeginIdleRetirementLocked() noexcept;
 
 private:
     mutable std::mutex m_mutex;
-    std::condition_variable m_drained;
-    std::condition_variable m_shutdownComplete;
-    LoggerConfig m_config;
+    std::condition_variable m_turn;
+    std::shared_ptr<const LoggerConfig> m_config;
     ELoggerState m_state = ELoggerState::CREATED;
-    std::uint64_t m_shutdownGeneration = 0;
-    std::uint64_t m_completedShutdownGeneration = 0;
-    std::size_t m_activePublications = 0;
     std::shared_ptr<const SinkList> m_sinks;
-    std::atomic_uint64_t m_sequence = 0;
+    std::shared_ptr<SinkRegistration> m_retired;
+    SinkRegistration* m_retiredTail = nullptr;
+    std::uint64_t m_shutdownOperation = 0;
+    std::uint64_t m_admittedOperation = 0;
+    std::uint64_t m_completedOperation = 0;
+    std::uint64_t m_sequence = 0;
+    std::uint64_t m_nextSinkId = 0;
     std::atomic_uint64_t m_sinkFailures = 0;
 };
 

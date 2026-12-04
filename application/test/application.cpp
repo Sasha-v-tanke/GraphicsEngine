@@ -2,11 +2,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -20,6 +23,8 @@
 #include <engine/runtime/frame_runtime.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
+#include <lib/logging/sinks.h>
+#include <tests/common/test_error.h>
 #include <window/engine/engine.h>
 #include <window/engine/event_sink.h>
 #include <window/engine/factory.h>
@@ -715,6 +720,89 @@ private:
         Update();
     }
 };
+
+class LoggingService final {
+public:
+    void Start(const NApplication::ServiceContext&) {
+        Log.Start();
+    }
+
+    void Stop() {
+        Log.Stop();
+    }
+
+    NLogging::Logger Log;
+};
+
+TEST_F(ApplicationTest, LoggingConfigurationSurvivesRunCancellationAndRestart) {
+    using NLogging::ESeverity;
+
+    std::mutex mutex;
+    std::condition_variable_any stopped;
+    std::atomic_bool jobStarted = false;
+    std::optional<NCommon::Job<void>> job;
+    DispatchApplication application{MakeConfig()};
+    NLogging::Logger& logger = application.GetServices().Register<LoggingService>().Log;
+    const std::shared_ptr<NLogging::RingLogSink> first = std::make_shared<NLogging::RingLogSink>(8);
+    const std::shared_ptr<NLogging::RingLogSink> second = std::make_shared<NLogging::RingLogSink>(8);
+    const NLogging::LogSinkId firstId = logger.RegisterSink(first);
+    const NLogging::LogSinkId secondId = logger.RegisterSink(second, {.UseByDefault = false});
+    logger.SetConfig({.MinimumSeverity = ESeverity::WARNING, .DisabledCategories = {}, .DefaultSinks = {{firstId}}});
+    NTest::ExpectError(NCommon::EError::IO_ERROR, [&] {
+        logger.AddSink(std::make_shared<NLogging::FileLogSink>(std::filesystem::temp_directory_path()));
+    });
+
+    application.Update = [&] {
+        if (!job.has_value()) {
+            EXPECT_FALSE(logger.Log(ESeverity::INFO, "app", "filtered"));
+            EXPECT_TRUE(logger.Log(ESeverity::WARNING, "app", "first run"));
+            job.emplace(application.RunAsync([&](const std::stop_token& token) {
+                jobStarted.store(true);
+                {
+                    std::unique_lock lock(mutex);
+                    stopped.wait(lock, token, [] { return false; });
+                }
+                EXPECT_TRUE(token.stop_requested());
+                EXPECT_TRUE(logger.Log(ESeverity::ERROR, "app.job", "cancelled before service stop"));
+            }));
+        }
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    m_state.EventAction = [&] {
+        if (jobStarted.load()) {
+            application.RequestShutdown();
+        } else if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error{"Expected a logger test job to start"};
+        }
+    };
+    application.Run();
+    ASSERT_TRUE(job.has_value());
+    const auto result = job->TryTake();
+    ASSERT_TRUE(result.has_value());
+    ASSERT_FALSE(result->has_value());
+    EXPECT_EQ(result->error().Code, NCommon::EError::CANCELLED);
+    EXPECT_EQ(logger.GetState(), NLogging::ELoggerState::SHUTDOWN);
+    EXPECT_FALSE(logger.Log(ESeverity::FATAL, "app", "between runs"));
+
+    logger.SetConfig({.DisabledCategories = {}, .DefaultSinks = {{secondId}}});
+    m_state.ShouldClose = false;
+    m_state.EventAction = {};
+    application.Update = [&] {
+        EXPECT_TRUE(logger.Log(ESeverity::INFO, "app", "second run"));
+        application.RequestShutdown();
+    };
+    application.Run();
+
+    const std::vector<NLogging::LogRecord> firstRecords = first->Snapshot();
+    const std::vector<NLogging::LogRecord> secondRecords = second->Snapshot();
+    ASSERT_EQ(firstRecords.size(), 2U);
+    EXPECT_EQ(firstRecords[0].Message, "first run");
+    EXPECT_EQ(firstRecords[1].Message, "cancelled before service stop");
+    ASSERT_EQ(secondRecords.size(), 1U);
+    EXPECT_EQ(secondRecords.front().Message, "second run");
+    EXPECT_LT(firstRecords.back().Sequence, secondRecords.front().Sequence);
+    EXPECT_EQ(logger.GetState(), NLogging::ELoggerState::SHUTDOWN);
+}
 
 TEST_F(ApplicationTest, WorkerUpdateMainHandoffAndInputSnapshotMatrix) {
     const auto mainThread = std::this_thread::get_id();

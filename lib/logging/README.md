@@ -2,11 +2,11 @@
 
 `Logging` — backend-neutral synchronous журналирование для CPU-кода. `Logger` принадлежит приложению или зарегистрированному сервису; глобального экземпляра и service locator нет.
 
-`LogRecord` владеет сообщением, категорией, полями и контекстами. Перед вызовом sink запись получает timestamp и монотонную sequence. Sink вызывается без внутреннего lock; исключение sink изолируется и увеличивает счётчик ошибок. Отсутствие sink допустимо. `DisabledCategories` отключает категории до создания owned record в `Log()`.
+При приёме записи под mutex фиксируются timestamp, возрастающая sequence, конфигурация и snapshot регистраций. `LogRecord` владеет сообщением, категорией, полями и контекстами. `Log()` предварительно проверяет фильтры до копирования строк, а окончательное решение принимает `Publish()` по конфигурации на момент приёма.
 
-`ILogSink` обязан синхронизировать собственное mutable состояние: `Consume/Consume`, `Consume/Flush` и `Flush/Flush` могут выполняться одновременно, в том числе через разные Logger. Обычный `std::vector` в sink нужно защищать mutex, как в `CollectingSink` тестов. `Flush()` — best effort для текущего snapshot, без барьера публикаций. Для final drain вызывайте `Shutdown()` после остановки внешних callers `Flush()`.
+Публикации и flush получают порядковый номер под тем же mutex. Следующая операция ожидает своего номера через condition variable. На время вызова sink mutex освобождается, а операции одного Logger сохраняют порядок. Исключение sink увеличивает счётчик ошибок без повторной публикации. Вызовы `Log()`/`Publish()` из callback sink отклоняются до приёма записи. Смена конфигурации доступна из callback.
 
-При входе в `STOPPING` фиксируется snapshot финального flush. `AddSink()` в `STOPPING` отклоняется с `INVALID_STATE`; после `SHUTDOWN` он настраивает следующий `Start()`. `ClearSinks()` не отменяет уже захваченный snapshot final flush.
+Удаление регистрации исключает её из новых snapshots. Отложенный retirement ждёт завершения операций, принятых к моменту удаления, затем сбрасывает буферы и освобождает владение Logger вне mutex. `Flush()` ждёт предыдущие операции и retirement. При входе в `STOPPING` фиксируется snapshot финального flush. Новый sink в `STOPPING` отклоняется с `INVALID_STATE`. Удаление в этом состоянии сохраняет уже принятые операции.
 
 Для compile-time отключения применяйте `GRAPHICS_ENGINE_LOG_COMPILED_MINIMUM_SEVERITY` (0–5) и `GRAPHICS_ENGINE_LOG(...)`: выражения категории и сообщения ниже порога не вычисляются. Измерения разделены в `benchmarks/logging/disabled.cpp`: `BM_LoggingRuntimeDisabledCategory` для runtime category и `BM_LoggingCompileTimeDisabledSeverity` для compiled-out severity.
 
@@ -14,4 +14,6 @@
 
 Воспроизведение: `cmake --preset benchmark`, `cmake --build --preset benchmark --target GraphicsEngineBenchmarks`, затем `./cmake-build-benchmark/GraphicsEngineBenchmarks --benchmark_filter=BM_Logging --benchmark_min_time=0.1s --benchmark_repetitions=3`.
 
-Состояния: `CREATED -> RUNNING -> STOPPING -> SHUTDOWN -> RUNNING`. `Shutdown()` закрывает admission, ждёт всех ранее принятых публикаций, затем вызывает финальный `Flush()` каждого sink. Повторный `Shutdown()` в `STOPPING` ждёт завершения той же lifecycle generation: последующий `Start()` не меняет результат ожидания. `Shutdown()` нельзя вызывать из callback собственного sink: он ожидает завершения этой публикации. Snapshot sinks immutable; удалённый sink живёт до конца уже принятой публикации и уничтожается вне mutex. Путь создаёт owned строковые данные, поэтому его нельзя вызывать из real-time audio callback.
+Состояния: `CREATED → RUNNING → STOPPING → SHUTDOWN → RUNNING`. `Stop()` и `Shutdown()` закрывают приём публикаций, дожидаются принятых операций и выполняют финальный flush. Повторный `Shutdown()` в `STOPPING` ждёт завершения той же операции, независимо от следующего `Start()`. Конфигурация и оставшиеся регистрации сохраняются между запусками.
+
+См. [публичный контракт Logging](../../docs/about/logging.md) и [настройку Logger для Application](../../docs/how_to/configure_logging.md).
