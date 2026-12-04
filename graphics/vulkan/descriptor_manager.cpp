@@ -251,6 +251,35 @@ VulkanDescriptorSetLease VulkanDescriptorManager::Acquire(const VulkanDescriptor
     return VulkanDescriptorSetLease{layout, set};
 }
 
+std::shared_ptr<const VulkanDescriptorSetLease>
+VulkanDescriptorManager::AllocateTransient(const VulkanDescriptorRequest& request) {
+    std::shared_ptr<VulkanDescriptorSetLease> lease(
+            new VulkanDescriptorSetLease,
+            [this](VulkanDescriptorSetLease* set) {
+                if (set->IsValid()) {
+                    const std::scoped_lock lock{m_mutex};
+                    const VkDescriptorSet handle = set->GetSet();
+                    (void)vkFreeDescriptorSets(m_device, m_pool, 1, &handle);
+                    vkDestroyDescriptorSetLayout(m_device, set->GetLayout(), nullptr);
+                }
+                delete set;
+            });
+    const std::scoped_lock lock{m_mutex};
+    ValidateRequest(request);
+    const VkDescriptorSetLayout layout = GetOrCreateLayout(request.Layout);
+    try {
+        *lease = VulkanDescriptorSetLease{layout, AllocateSet(layout, request.Layout)};
+        WriteSet(lease->GetSet(), request.Bindings);
+    } catch (...) {
+        if (!lease->IsValid()) {
+            vkDestroyDescriptorSetLayout(m_device, layout, nullptr);
+        }
+        throw;
+    }
+    ++m_telemetry.Allocations;
+    return lease;
+}
+
 void VulkanDescriptorManager::RetainUntil(VulkanDescriptorSetLease lease, std::uint64_t completionValue) {
     const std::scoped_lock lock{m_mutex};
 

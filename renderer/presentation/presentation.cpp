@@ -5,9 +5,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -29,6 +32,16 @@
 #include <renderer/recording_plan.h>
 
 namespace NRenderer {
+namespace NInternal {
+class GraphDescriptorAccess final {
+public:
+    static std::shared_ptr<const NVulkan::VulkanDescriptorSetLease>
+    Allocate(NVulkan::VulkanDescriptorManager& manager, const NVulkan::VulkanDescriptorRequest& request) {
+        return manager.AllocateTransient(request);
+    }
+};
+} // namespace NInternal
+
 namespace {
 
 [[noreturn]] void Invalid(std::string_view message) {
@@ -120,7 +133,72 @@ void Check(VkResult result) {
                               static_cast<int>(result));
     }
 }
+template<typename T>
+struct ResourceVersion {
+    NResources::ResourceIdentity Identity;
+    NResources::ResourceHandle<T> Handle;
+    std::uint64_t Version = 0;
+
+    friend bool operator==(const ResourceVersion&, const ResourceVersion&) = default;
+};
+
+template<typename T>
+ResourceVersion<T> GetVersion(const NResources::ResourceIdentity& identity, const NResources::ResourceLease<T>& lease) {
+    return {identity, lease.GetResource(), lease.GetVersion()};
+}
+
+template<typename T>
+bool IsCurrent(const NResources::ResourceManager& resources, const ResourceVersion<T>& version) {
+    const NResources::ResourceObservation<T> observed = resources.Observe(version.Handle);
+    return observed.Lease && observed.Lease->GetVersion() == version.Version &&
+           observed.Status.Identity == version.Identity;
+}
+
+template<typename T>
+const NResources::ResourceIdentity* BindingIdentity(const NGraphics::MaterialBinding& binding);
+
+template<>
+const NResources::ResourceIdentity* BindingIdentity<NResources::ImageData>(const NGraphics::MaterialBinding& binding) {
+    switch (binding.Type) {
+    case NGraphics::EMaterialBindingType::SampledImage:
+        return &binding.Image.Resource;
+    case NGraphics::EMaterialBindingType::CombinedImageSampler:
+        return &binding.CombinedImageSampler.Image;
+    default:
+        return nullptr;
+    }
+}
+
+template<>
+const NResources::ResourceIdentity*
+BindingIdentity<NGraphics::SamplerDescriptor>(const NGraphics::MaterialBinding& binding) {
+    switch (binding.Type) {
+    case NGraphics::EMaterialBindingType::Sampler:
+        return &binding.Sampler.Resource;
+    case NGraphics::EMaterialBindingType::CombinedImageSampler:
+        return &binding.CombinedImageSampler.Sampler;
+    default:
+        return nullptr;
+    }
+}
+
+bool SupportsMaterial(const NGraphics::GraphicsPipelineDescriptor& pipeline) {
+    return (pipeline.VertexPushConstantBytes == 0 || pipeline.VertexPushConstantBytes == 64) &&
+           pipeline.Samples == NGraphics::ESampleCount::X1 &&
+           pipeline.DepthAttachmentFormat == NGraphics::EPixelFormat::UNDEFINED &&
+           pipeline.Topology == NGraphics::EPrimitiveTopology::TRIANGLE_LIST &&
+           pipeline.VertexLayout.Bindings ==
+                   std::vector<NGraphics::VertexBindingDescriptor>{
+                           {0, sizeof(NResources::MeshVertex), NGraphics::EVertexInputRate::VERTEX}};
+}
 } // namespace
+
+struct GraphPresentation::Preparation {
+    const RenderWorld& World;
+    NResources::ResourceManager& Resources;
+    const GraphPipelineProvider& Pipelines;
+    std::vector<GraphPreparationDiagnostic>& Diagnostics;
+};
 
 class GraphPresentation::Impl {
 public:
@@ -131,6 +209,8 @@ public:
         , Physical(NVulkan::SelectVulkanPhysicalDevice(Instance, Surface.GetHandle()))
         , Device(Physical)
         , Memory(Instance.GetHandle(), Physical.Handle, Device, States)
+        , UploadSubmissions(Device)
+        , Uploads(Device, Memory, UploadSubmissions, States)
         , Pipelines(std::make_shared<NVulkan::VulkanPipelineManager>(Device, Physical))
         , Descriptors(
                   std::make_shared<NVulkan::VulkanDescriptorManager>(Device.GetHandle(), Device.GetDescriptorLimits()))
@@ -142,39 +222,92 @@ public:
     }
 
     struct Mesh {
-        NResources::ResourceLease<NResources::MeshData> Lease;
+        ResourceVersion<NResources::MeshData> Revision;
+        NResources::ResourceUseRecord Payload;
+        std::shared_ptr<const void> SourceGpu;
+        std::uint32_t IndexCount;
         NVulkan::VulkanBufferAllocation Vertices;
         NVulkan::VulkanBufferAllocation Indices;
+        bool Explicit = false;
+        std::uint64_t LastUse = 0;
     };
-    struct Material {
-        NResources::ResourceLease<NGraphics::Material> Lease;
-        NGraphics::PipelineKey Key;
-        const NVulkan::VulkanGraphicsPipeline* Pipeline;
-        NVulkan::VulkanDescriptorSetLease Descriptors;
-        NGraphics::NBackend::SubmissionUseSet ResourceUses;
-    };
-
     struct Image {
         VkDevice Device = VK_NULL_HANDLE;
-        NResources::ResourceIdentity Identity;
+        ResourceVersion<NResources::ImageData> Revision;
         NResources::ResourceLease<NResources::ImageData> Lease;
         NVulkan::VulkanImageAllocation Allocation;
         VkImageView View = VK_NULL_HANDLE;
+        NVulkan::VulkanQueueCompletion Upload;
+        bool Explicit = false;
+        std::uint64_t LastUse = 0;
         ~Image() {
             vkDestroyImageView(Device, View, nullptr);
         }
     };
     struct Sampler {
         VkDevice Device = VK_NULL_HANDLE;
-        NResources::ResourceIdentity Identity;
+        ResourceVersion<NGraphics::SamplerDescriptor> Revision;
         NResources::ResourceLease<NGraphics::SamplerDescriptor> Lease;
         VkSampler Handle = VK_NULL_HANDLE;
+        bool Explicit = false;
+        std::uint64_t LastUse = 0;
         ~Sampler() {
             vkDestroySampler(Device, Handle, nullptr);
         }
     };
 
-    // Path is destroyed first and drains GPU/WSI before prepared resources disappear.
+    struct BindingVersion {
+        std::uint32_t Binding;
+        std::optional<ResourceVersion<NResources::ImageData>> Image;
+        std::optional<ResourceVersion<NGraphics::SamplerDescriptor>> Sampler;
+
+        friend bool operator==(const BindingVersion&, const BindingVersion&) = default;
+    };
+
+    struct ShaderVersion {
+        NResources::EShaderStage Stage;
+        ResourceVersion<NResources::ShaderArtifact> Revision;
+
+        friend bool operator==(const ShaderVersion&, const ShaderVersion&) = default;
+    };
+
+    struct DependencyVersions {
+        std::vector<ShaderVersion> Shaders;
+        std::vector<BindingVersion> Bindings;
+
+        friend bool operator==(const DependencyVersions&, const DependencyVersions&) = default;
+    };
+
+    struct Material {
+        ResourceVersion<NGraphics::Material> Revision;
+        NResources::ResourceUseRecord Payload;
+        std::shared_ptr<const void> SourceGpu;
+        NGraphics::PipelineKey Key;
+        const NVulkan::VulkanGraphicsPipeline* Pipeline = nullptr;
+        NVulkan::VulkanDescriptorSetLease Descriptor = {};
+        NGraphics::NBackend::SubmissionUseSet BindingOwners = {};
+        std::shared_ptr<const NVulkan::VulkanGraphicsPipeline> PipelineOwner = {};
+        std::shared_ptr<const NVulkan::VulkanDescriptorSetLease> DescriptorOwner = {};
+        std::vector<GraphShaderSnapshot> Shaders = {};
+        std::optional<DependencyVersions> Dependencies = {};
+        std::uint64_t LastUse = 0;
+    };
+
+    struct RenderObjectIdHash {
+        std::size_t operator()(RenderObjectId object) const noexcept {
+            return std::hash<std::size_t>{}(object.Index) ^ (std::hash<std::uint64_t>{}(object.Generation) << 1U);
+        }
+    };
+
+    struct ResolvedDraw {
+        std::shared_ptr<const Mesh> Geometry;
+        std::shared_ptr<const Material> Surface;
+    };
+
+    using ResolvedDraws = std::unordered_map<const DrawCommandData*, ResolvedDraw>;
+
+    // Path drains before asset destruction. Uploads separately owns staging and
+    // destination allocations until its own submission timeline completes.
     NCommon::TaskSystem* Executor;
     NVulkan::VulkanInstance Instance;
     NVulkan::NGlfw::VulkanSurface Surface;
@@ -182,13 +315,14 @@ public:
     NVulkan::VulkanDevice Device;
     NVulkan::VulkanResourceStateTracker States;
     NVulkan::VulkanMemoryAllocator Memory;
+    NVulkan::VulkanSubmissionManager UploadSubmissions;
+    NVulkan::VulkanUploadManager Uploads;
     std::shared_ptr<NVulkan::VulkanPipelineManager> Pipelines;
+    std::shared_ptr<NVulkan::VulkanDescriptorManager> Descriptors;
     std::vector<std::shared_ptr<Image>> Images;
     std::vector<std::shared_ptr<Sampler>> Samplers;
-    // All sets and their resources stay immutable and alive until Path drains.
-    std::shared_ptr<NVulkan::VulkanDescriptorManager> Descriptors;
-    std::vector<Mesh> Meshes;
-    std::vector<Material> Materials;
+    std::vector<std::shared_ptr<Mesh>> Meshes;
+    std::vector<std::shared_ptr<Material>> Materials;
     struct TransientImage {
         VkDevice Device = VK_NULL_HANDLE;
         GraphImageDescription Description;
@@ -213,22 +347,70 @@ public:
         }
     }
 
-    const Mesh& FindMesh(const DrawCommandData& draw) const {
-        const auto found = std::ranges::find_if(Meshes, [&](const Mesh& mesh) {
-            return mesh.Lease.GetResource() == draw.Mesh && mesh.Lease.GetVersion() == draw.MeshVersion;
+    [[nodiscard]] ResolvedDraw FindExplicitDraw(const DrawCommandData& draw) const {
+        const auto mesh = std::ranges::find_if(Meshes, [&](const auto& entry) {
+            return entry->Explicit && entry->Revision.Handle == draw.Mesh &&
+                   entry->Revision.Version == draw.MeshVersion;
         });
-        if (found == Meshes.end())
-            Invalid("Draw mesh version was not prepared");
-        return *found;
-    }
-    const Material& FindMaterial(const DrawCommandData& draw) const {
-        const auto found = std::ranges::find_if(Materials, [&](const Material& material) {
-            return material.Lease.GetResource() == draw.Material && material.Lease.GetVersion() == draw.MaterialVersion;
+        const auto material = std::ranges::find_if(Materials, [&](const auto& entry) {
+            return !entry->Dependencies && entry->Revision.Handle == draw.Material &&
+                   entry->Revision.Version == draw.MaterialVersion;
         });
-        if (found == Materials.end())
-            Invalid("Draw material version was not prepared");
-        return *found;
+        if (mesh == Meshes.end() || material == Materials.end()) {
+            Invalid("Draw mesh or material version was not explicitly prepared");
+        }
+        return {*mesh, *material};
     }
+
+    std::shared_ptr<Mesh> PrepareMesh(const NResources::ResourceLease<NResources::MeshData>& mesh,
+                                      const NResources::ResourceIdentity& identity);
+    std::shared_ptr<Image> PrepareImage(const NResources::ResourceIdentity& identity,
+                                        NResources::ResourceLease<NResources::ImageData> lease,
+                                        bool explicitPreparation);
+    std::shared_ptr<Sampler> PrepareSampler(const NResources::ResourceIdentity& identity,
+                                            NResources::ResourceLease<NGraphics::SamplerDescriptor> lease,
+                                            bool explicitPreparation);
+
+    template<typename FindImage, typename FindSampler>
+    static std::vector<NVulkan::VulkanResolvedMaterialBinding>
+    ResolveBindings(const NGraphics::Material& material,
+                    FindImage&& findImage,
+                    FindSampler&& findSampler,
+                    NGraphics::NBackend::SubmissionUseSet& owners) {
+        std::vector<NVulkan::VulkanResolvedMaterialBinding> bindings;
+        bindings.reserve(material.GetBindings().size());
+        for (const NGraphics::MaterialBinding& binding: material.GetBindings()) {
+            NVulkan::VulkanResolvedMaterialBinding resolved{};
+            resolved.Material = binding;
+            if (binding.Type == NGraphics::EMaterialBindingType::UniformBuffer ||
+                binding.Type == NGraphics::EMaterialBindingType::StorageBuffer) {
+                Invalid("Graph presentation does not prepare material buffers yet");
+            }
+            if (const auto* identity = BindingIdentity<NResources::ImageData>(binding)) {
+                const std::shared_ptr<Image>& image = findImage(binding.Binding, *identity);
+                resolved.Image = {image->View, image->Revision.Version};
+                owners.push_back(image);
+            }
+            if (const auto* identity = BindingIdentity<NGraphics::SamplerDescriptor>(binding)) {
+                const std::shared_ptr<Sampler>& sampler = findSampler(binding.Binding, *identity);
+                resolved.Sampler = {sampler->Handle, sampler->Revision.Version};
+                owners.push_back(sampler);
+            }
+            bindings.push_back(std::move(resolved));
+        }
+        return bindings;
+    }
+
+    struct MaterialSelection {
+        std::shared_ptr<Material> Surface = {};
+        EGraphPreparationStatus Status = EGraphPreparationStatus::UNSUPPORTED;
+        NResources::ResourceStatus Dependency = {};
+    };
+
+    MaterialSelection PrepareAutomaticMaterial(const RenderObject& object,
+                                               const GraphImageDescription& attachment,
+                                               Preparation& preparation);
+    void CollectUnusedAssets();
 
     std::shared_ptr<TransientImage>
     AcquireTransient(std::size_t slot, std::size_t allocation, const GraphImageDescription& description) {
@@ -260,13 +442,17 @@ public:
                                          .image = created->Allocation.GetImage(),
                                          .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                          .format = NVulkan::ToVulkanFormat(image.Format),
+                                         .components = {},
                                          .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         Check(vkCreateImageView(Device.GetHandle(), &view, nullptr, &created->View));
         cached = created;
         return created;
     }
 
-    void RecordDraws(VkCommandBuffer command, VkExtent2D renderExtent, std::span<const DrawCommandData> draws) const {
+    void RecordDraws(VkCommandBuffer command,
+                     VkExtent2D renderExtent,
+                     std::span<const DrawCommandData> draws,
+                     const ResolvedDraws& resolved) const {
         const VkViewport viewport{0,
                                   0,
                                   static_cast<float>(renderExtent.width),
@@ -277,11 +463,15 @@ public:
         vkCmdSetViewport(command, 0, 1, &viewport);
         vkCmdSetScissor(command, 0, 1, &scissor);
         for (const DrawCommandData& draw: draws) {
-            const auto& mesh = FindMesh(draw);
-            const auto& material = FindMaterial(draw);
+            const auto found = resolved.find(&draw);
+            if (found == resolved.end()) {
+                continue;
+            }
+            const Mesh& mesh = *found->second.Geometry;
+            const Material& material = *found->second.Surface;
             vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, material.Pipeline->GetHandle());
-            if (material.Descriptors.IsValid()) {
-                VkDescriptorSet set = material.Descriptors.GetSet();
+            if (material.Descriptor.IsValid()) {
+                VkDescriptorSet set = material.Descriptor.GetSet();
                 vkCmdBindDescriptorSets(command,
                                         VK_PIPELINE_BIND_POINT_GRAPHICS,
                                         material.Pipeline->GetLayout(),
@@ -309,7 +499,7 @@ public:
                                    64,
                                    transform.GetValues().data());
             }
-            vkCmdDrawIndexed(command, static_cast<std::uint32_t>(mesh.Lease->GetIndices().size()), 1, 0, 0, 0);
+            vkCmdDrawIndexed(command, mesh.IndexCount, 1, 0, 0, 0);
         }
     }
 
@@ -319,7 +509,8 @@ public:
         VkCommandBuffer Command = VK_NULL_HANDLE;
     };
 
-    std::vector<RecordingChunk> RecordSecondaries(const CompiledGraph& graph, RenderFrameIdentity frame) {
+    std::vector<RecordingChunk>
+    RecordSecondaries(const CompiledGraph& graph, RenderFrameIdentity frame, const ResolvedDraws& resolved) {
         if (Executor == nullptr) {
             return {};
         }
@@ -339,66 +530,70 @@ public:
         const NCommon::TaskGroupHandle group = Executor->CreateTaskGroup();
         try {
             for (std::size_t worker = 0; worker < std::min(Executor->GetWorkerCount(), workCount); ++worker) {
-                Executor->SubmitToGroup(group, [this, &graph, frame, &chunks, &next](NCommon::TaskContext& task) {
-                    Path.WithWorkerContext(
-                            {frame.ApplicationFrameIndex, frame.FrameSlotIndex},
-                            task,
-                            [&](NVulkan::VulkanWorkerContext& context) {
-                                for (;;) {
-                                    const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
-                                    if (index >= chunks.size()) {
-                                        return;
-                                    }
-                                    RecordingChunk& chunk = chunks[index];
-                                    if (!chunk.Secondary) {
-                                        continue;
-                                    }
-                                    if (task.IsGroupCancellationRequested()) {
-                                        return;
-                                    }
-                                    const auto& pass = graph.GetPasses()[chunk.Range.PassIndex].Description;
-                                    const auto& image =
-                                            graph.GetResource(pass.ColorAttachments[0].Resource).ImageDescription;
-                                    const VkFormat format = VulkanColorFormat(image.Format);
-                                    const VkCommandBufferInheritanceRenderingInfo rendering{
-                                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
-                                            .pNext = nullptr,
-                                            .flags = 0,
-                                            .viewMask = 0,
-                                            .colorAttachmentCount = 1,
-                                            .pColorAttachmentFormats = &format,
-                                            .depthAttachmentFormat = VK_FORMAT_UNDEFINED,
-                                            .stencilAttachmentFormat = VK_FORMAT_UNDEFINED,
-                                            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-                                    };
-                                    const VkCommandBufferInheritanceInfo inheritance{
-                                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
-                                            .pNext = &rendering,
-                                            .renderPass = VK_NULL_HANDLE,
-                                            .subpass = 0,
-                                            .framebuffer = VK_NULL_HANDLE,
-                                            .occlusionQueryEnable = VK_FALSE,
-                                            .queryFlags = 0,
-                                            .pipelineStatistics = 0,
-                                    };
-                                    const VkCommandBufferBeginInfo begin{
-                                            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                            .pNext = nullptr,
-                                            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
-                                                     VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
-                                            .pInheritanceInfo = &inheritance,
-                                    };
-                                    VkCommandBuffer commands = context.AcquireSecondaryCommandBuffer();
-                                    Check(vkBeginCommandBuffer(commands, &begin));
-                                    RecordDraws(commands,
-                                                {image.Extent.Width, image.Extent.Height},
-                                                std::span{pass.DrawCommands}.subspan(chunk.Range.FirstDraw,
-                                                                                     chunk.Range.DrawCount));
-                                    Check(vkEndCommandBuffer(commands));
-                                    chunk.Command = commands;
-                                }
-                            });
-                });
+                Executor->SubmitToGroup(
+                        group,
+                        [this, &graph, frame, &resolved, &chunks, &next](NCommon::TaskContext& task) {
+                            Path.WithWorkerContext(
+                                    {frame.ApplicationFrameIndex, frame.FrameSlotIndex},
+                                    task,
+                                    [&](NVulkan::VulkanWorkerContext& context) {
+                                        for (;;) {
+                                            const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                                            if (index >= chunks.size()) {
+                                                return;
+                                            }
+                                            RecordingChunk& chunk = chunks[index];
+                                            if (!chunk.Secondary) {
+                                                continue;
+                                            }
+                                            if (task.IsGroupCancellationRequested()) {
+                                                return;
+                                            }
+                                            const auto& pass = graph.GetPasses()[chunk.Range.PassIndex].Description;
+                                            const auto& image = graph.GetResource(pass.ColorAttachments[0].Resource)
+                                                                        .ImageDescription;
+                                            const VkFormat format = VulkanColorFormat(image.Format);
+                                            const VkCommandBufferInheritanceRenderingInfo rendering{
+                                                    .sType =
+                                                            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+                                                    .pNext = nullptr,
+                                                    .flags = 0,
+                                                    .viewMask = 0,
+                                                    .colorAttachmentCount = 1,
+                                                    .pColorAttachmentFormats = &format,
+                                                    .depthAttachmentFormat = VK_FORMAT_UNDEFINED,
+                                                    .stencilAttachmentFormat = VK_FORMAT_UNDEFINED,
+                                                    .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+                                            };
+                                            const VkCommandBufferInheritanceInfo inheritance{
+                                                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+                                                    .pNext = &rendering,
+                                                    .renderPass = VK_NULL_HANDLE,
+                                                    .subpass = 0,
+                                                    .framebuffer = VK_NULL_HANDLE,
+                                                    .occlusionQueryEnable = VK_FALSE,
+                                                    .queryFlags = 0,
+                                                    .pipelineStatistics = 0,
+                                            };
+                                            const VkCommandBufferBeginInfo begin{
+                                                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                                    .pNext = nullptr,
+                                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
+                                                             VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+                                                    .pInheritanceInfo = &inheritance,
+                                            };
+                                            VkCommandBuffer commands = context.AcquireSecondaryCommandBuffer();
+                                            Check(vkBeginCommandBuffer(commands, &begin));
+                                            RecordDraws(commands,
+                                                        {image.Extent.Width, image.Extent.Height},
+                                                        std::span{pass.DrawCommands}.subspan(chunk.Range.FirstDraw,
+                                                                                             chunk.Range.DrawCount),
+                                                        resolved);
+                                            Check(vkEndCommandBuffer(commands));
+                                            chunk.Command = commands;
+                                        }
+                                    });
+                        });
             }
             Executor->SealGroup(group);
         } catch (...) {
@@ -424,6 +619,7 @@ public:
                 const NVulkan::VulkanSwapchainPlan& plan,
                 RenderFrameIdentity frame,
                 const BuildGraph& build,
+                Preparation* preparation,
                 NGraphics::NBackend::SubmissionUseSet& uses) {
         auto target = std::make_shared<SwapchainGraphTarget>(
                 ++TargetIdentity,
@@ -438,24 +634,81 @@ public:
             }
         } invalidate{*target};
         const auto graph = build(target);
-        NInternal::ValidateColorExecution(
+        struct MaterialChoice {
+            NResources::ResourceHandle<NGraphics::Material> Handle;
+            std::uint64_t Version;
+            NGraphics::EPixelFormat Format;
+            NGraphics::ESampleCount Samples;
+            MaterialSelection Selection;
+        };
+        std::vector<MaterialChoice> choices;
+        ResolvedDraws resolved;
+        std::unordered_set<const void*> retained;
+        std::unordered_map<RenderObjectId, const RenderObject*, RenderObjectIdHash> objects;
+        if (preparation) {
+            for (const RenderObject& object: preparation->World.GetObjects()) {
+                objects.emplace(object.Id, &object);
+            }
+        }
+        NInternal::ValidatePreparedColorExecution(
                 graph,
                 frame,
                 target,
-                [&](const DrawCommandData& draw) -> const NGraphics::GraphicsPipelineDescriptor& {
-                    (void)FindMesh(draw);
-                    return FindMaterial(draw).Key.GetDescriptor();
+                [&](const DrawCommandData& draw,
+                    const GraphImageDescription& attachment) -> const NGraphics::GraphicsPipelineDescriptor* {
+                    ResolvedDraw selected;
+                    if (preparation) {
+                        const auto found = objects.find(draw.ObjectId);
+                        if (found == objects.end()) {
+                            Invalid("Draw does not refer to an object in the immutable RenderWorld");
+                        }
+                        const RenderObject& object = *found->second;
+                        if (object.Mesh.GetResource() != draw.Mesh || object.Mesh.GetVersion() != draw.MeshVersion ||
+                            object.Material.GetResource() != draw.Material ||
+                            object.Material.GetVersion() != draw.MaterialVersion) {
+                            Invalid("Draw versions do not match the immutable RenderWorld");
+                        }
+                        auto choice = std::ranges::find_if(choices, [&](const MaterialChoice& candidate) {
+                            return candidate.Handle == draw.Material && candidate.Version == draw.MaterialVersion &&
+                                   candidate.Format == attachment.Format && candidate.Samples == attachment.Samples;
+                        });
+                        if (choice == choices.end()) {
+                            choices.push_back({draw.Material,
+                                               draw.MaterialVersion,
+                                               attachment.Format,
+                                               attachment.Samples,
+                                               PrepareAutomaticMaterial(object, attachment, *preparation)});
+                            choice = std::prev(choices.end());
+                        }
+                        selected.Surface = choice->Selection.Surface;
+                        if (!selected.Surface) {
+                            preparation->Diagnostics.push_back(
+                                    {draw.ObjectId, choice->Selection.Status, choice->Selection.Dependency});
+                            return nullptr;
+                        }
+                        try {
+                            selected.Geometry = PrepareMesh(object.Mesh, object.MeshIdentity);
+                        } catch (const NCommon::Exception& error) {
+                            if (error.code() != NCommon::EError::INVALID_ARGUMENT) {
+                                throw;
+                            }
+                            preparation->Diagnostics.push_back({draw.ObjectId, EGraphPreparationStatus::UNSUPPORTED});
+                            return nullptr;
+                        }
+                    } else {
+                        selected = FindExplicitDraw(draw);
+                    }
+                    if (retained.insert(selected.Geometry.get()).second) {
+                        uses.push_back(selected.Geometry);
+                    }
+                    if (retained.insert(selected.Surface.get()).second) {
+                        uses.push_back(selected.Surface);
+                    }
+                    const auto& descriptor = selected.Surface->Key.GetDescriptor();
+                    resolved.emplace(&draw, std::move(selected));
+                    return &descriptor;
                 });
-        for (const auto& pass: graph.GetPasses()) {
-            for (const DrawCommandData& draw: pass.Description.DrawCommands) {
-                const Mesh& mesh = FindMesh(draw);
-                const Material& material = FindMaterial(draw);
-                uses.push_back(mesh.Vertices.GetRetentionToken());
-                uses.push_back(mesh.Indices.GetRetentionToken());
-                uses.insert(uses.end(), material.ResourceUses.begin(), material.ResourceUses.end());
-            }
-        }
-        const auto chunks = RecordSecondaries(graph, frame);
+        const auto chunks = RecordSecondaries(graph, frame, resolved);
         std::vector<std::pair<GraphResourceId, std::shared_ptr<TransientImage>>> transients;
         for (const GraphResourceLifetime& lifetime: graph.GetLifetimes()) {
             if (lifetime.Allocation) {
@@ -527,7 +780,7 @@ public:
                     vkCmdExecuteCommands(command, 1, &secondary);
                 }
             } else {
-                RecordDraws(command, renderExtent, pass.Description.DrawCommands);
+                RecordDraws(command, renderExtent, pass.Description.DrawCommands, resolved);
                 while (chunkIndex < chunks.size() && chunks[chunkIndex].Range.PassIndex == passIndex) {
                     ++chunkIndex;
                 }
@@ -546,30 +799,37 @@ GraphPresentation::GraphPresentation(NWindow::Window& window,
 }
 GraphPresentation::~GraphPresentation() = default;
 
-void GraphPresentation::PrepareMesh(NResources::ResourceLease<NResources::MeshData> mesh) {
-    m_impl->CheckThread();
+std::shared_ptr<GraphPresentation::Impl::Mesh>
+GraphPresentation::Impl::PrepareMesh(const NResources::ResourceLease<NResources::MeshData>& mesh,
+                                     const NResources::ResourceIdentity& identity) {
+    const auto revision = GetVersion(identity, mesh);
+    const auto found = std::ranges::find_if(Meshes, [&](const auto& entry) {
+        return entry->Revision.Handle == revision.Handle && entry->Revision.Version == revision.Version;
+    });
+    if (found != Meshes.end()) {
+        (*found)->LastUse = NextFrame;
+        return *found;
+    }
     if (!mesh.IsValid() || mesh->GetVertices().empty() || mesh->GetIndices().empty() ||
         mesh->GetIndices().size() % 3 != 0 || mesh->GetIndices().size() > std::numeric_limits<std::uint32_t>::max()) {
         Invalid("Invalid prepared indexed triangle mesh");
     }
-    for (const auto& vertex: mesh->GetVertices()) {
+    for (const NResources::MeshVertex& vertex: mesh->GetVertices()) {
         for (float value: vertex.Position) {
-            if (!std::isfinite(value))
+            if (!std::isfinite(value)) {
                 Invalid("Nonfinite mesh position");
+            }
         }
     }
-    for (auto index: mesh->GetIndices()) {
-        if (index >= mesh->GetVertices().size())
+    for (std::uint32_t index: mesh->GetIndices()) {
+        if (index >= mesh->GetVertices().size()) {
             Invalid("Mesh index exceeds vertex count");
+        }
     }
-    for (const auto& entry: m_impl->Meshes) {
-        if (entry.Lease.GetResource() == mesh.GetResource() && entry.Lease.GetVersion() == mesh.GetVersion())
-            return;
-    }
-    auto allocate = [&](auto& data, NGraphics::EBufferUsage usage) {
-        const auto bytes = std::as_bytes(std::span{data});
-        auto buffer = NVulkan::CreateVulkanBuffer(
-                m_impl->Memory,
+    const auto allocate = [&](const auto& data, NGraphics::EBufferUsage usage) {
+        const std::span<const std::byte> bytes = std::as_bytes(std::span{data});
+        NVulkan::VulkanBufferAllocation buffer = NVulkan::CreateVulkanBuffer(
+                Memory,
                 {.SizeBytes = bytes.size(),
                  .Usage = NGraphics::BufferUsage(usage),
                  .Access = NGraphics::EBufferAccess::CpuWrite | NGraphics::EBufferAccess::GpuRead});
@@ -578,133 +838,402 @@ void GraphPresentation::PrepareMesh(NResources::ResourceLease<NResources::MeshDa
         buffer.Unmap();
         return buffer;
     };
-    auto vertices = allocate(mesh->GetVertices(), NGraphics::EBufferUsage::Vertex);
-    auto indices = allocate(mesh->GetIndices(), NGraphics::EBufferUsage::Index);
-    m_impl->Meshes.push_back({std::move(mesh), std::move(vertices), std::move(indices)});
+    auto entry = std::make_shared<Mesh>(Mesh{
+            .Revision = revision,
+            .Payload = mesh.GetUseRecord(),
+            .SourceGpu = mesh.GetGpuRepresentation(),
+            .IndexCount = static_cast<std::uint32_t>(mesh->GetIndices().size()),
+            .Vertices = allocate(mesh->GetVertices(), NGraphics::EBufferUsage::Vertex),
+            .Indices = allocate(mesh->GetIndices(), NGraphics::EBufferUsage::Index),
+            .LastUse = NextFrame,
+    });
+    Meshes.push_back(entry);
+    if (identity.IsValid()) {
+        std::erase_if(Meshes, [&](const auto& old) {
+            return old != entry && !old->Explicit && old->Revision.Handle == revision.Handle;
+        });
+    }
+    return entry;
+}
+
+void GraphPresentation::PrepareMesh(NResources::ResourceLease<NResources::MeshData> mesh) {
+    m_impl->CheckThread();
+    m_impl->PrepareMesh(mesh, {})->Explicit = true;
 }
 
 void GraphPresentation::PrepareMaterial(NResources::ResourceLease<NGraphics::Material> material,
                                         NGraphics::GraphicsPipelineDescriptor pipeline) {
     m_impl->CheckThread();
-    if (!material.IsValid() || (pipeline.VertexPushConstantBytes != 0 && pipeline.VertexPushConstantBytes != 64) ||
-        pipeline.Samples != NGraphics::ESampleCount::X1 ||
-        pipeline.DepthAttachmentFormat != NGraphics::EPixelFormat::UNDEFINED ||
-        pipeline.Topology != NGraphics::EPrimitiveTopology::TRIANGLE_LIST ||
-        pipeline.VertexLayout.Bindings !=
-                std::vector<NGraphics::VertexBindingDescriptor>{
-                        {0, sizeof(NResources::MeshVertex), NGraphics::EVertexInputRate::VERTEX}}) {
+    if (!material.IsValid() || !SupportsMaterial(pipeline)) {
         Invalid("Unsupported material/pipeline layout");
     }
     const std::vector layout(material->GetLayout().begin(), material->GetLayout().end());
-    if (!pipeline.MaterialBindings.empty() && pipeline.MaterialBindings != layout)
+    if (!pipeline.MaterialBindings.empty() && pipeline.MaterialBindings != layout) {
         Invalid("Pipeline bindings differ from the material layout");
+    }
     pipeline.MaterialBindings = layout;
     NGraphics::PipelineKey key{std::move(pipeline)};
+    const auto revision = GetVersion({}, material);
     for (const auto& entry: m_impl->Materials) {
-        if (entry.Lease.GetResource() == material.GetResource() && entry.Lease.GetVersion() == material.GetVersion()) {
-            if (entry.Key != key)
+        if (!entry->Dependencies && entry->Revision == revision) {
+            if (entry->Key != key) {
                 Invalid("Material version already prepared with another pipeline");
+            }
             return;
         }
     }
-    const auto& prepared = m_impl->Pipelines->Prepare(key);
-    NGraphics::NBackend::SubmissionUseSet resourceUses{m_impl->Pipelines, m_impl->Descriptors};
-    std::vector<NVulkan::VulkanResolvedMaterialBinding> bindings;
-    for (const auto& binding: material->GetBindings()) {
-        NVulkan::VulkanResolvedMaterialBinding resolved{};
-        resolved.Material = binding;
-        if (binding.Type == NGraphics::EMaterialBindingType::UniformBuffer ||
-            binding.Type == NGraphics::EMaterialBindingType::StorageBuffer)
-            Invalid("Graph presentation does not prepare material buffers yet");
-        if (binding.Type != NGraphics::EMaterialBindingType::Sampler) {
-            const auto& identity = binding.Type == NGraphics::EMaterialBindingType::CombinedImageSampler
-                                         ? binding.CombinedImageSampler.Image
-                                         : binding.Image.Resource;
-            const auto found = std::find_if(m_impl->Images.rbegin(), m_impl->Images.rend(), [&](const auto& image) {
-                return image->Identity == identity;
-            });
-            if (found == m_impl->Images.rend())
-                Invalid("Material image was not prepared");
-            resolved.Image = {(*found)->View, (*found)->Lease.GetVersion()};
-            resourceUses.push_back(*found);
+    auto entry = std::make_shared<Impl::Material>(Impl::Material{
+            .Revision = revision,
+            .Payload = material.GetUseRecord(),
+            .SourceGpu = material.GetGpuRepresentation(),
+            .Key = std::move(key),
+    });
+    const auto find = [](const auto& entries, const NResources::ResourceIdentity& identity) -> const auto& {
+        const auto found = std::find_if(entries.rbegin(), entries.rend(), [&](const auto& asset) {
+            return asset->Explicit && asset->Revision.Identity == identity;
+        });
+        if (found == entries.rend()) {
+            Invalid("Material dependency was not explicitly prepared");
         }
-        if (binding.Type != NGraphics::EMaterialBindingType::SampledImage) {
-            const auto& identity = binding.Type == NGraphics::EMaterialBindingType::CombinedImageSampler
-                                         ? binding.CombinedImageSampler.Sampler
-                                         : binding.Sampler.Resource;
-            const auto found = std::find_if(m_impl->Samplers.rbegin(),
-                                            m_impl->Samplers.rend(),
-                                            [&](const auto& sampler) { return sampler->Identity == identity; });
-            if (found == m_impl->Samplers.rend())
-                Invalid("Material sampler was not prepared");
-            resolved.Sampler = {(*found)->Handle, (*found)->Lease.GetVersion()};
-            resourceUses.push_back(*found);
-        }
-        bindings.push_back(resolved);
+        return *found;
+    };
+    const auto bindings = Impl::ResolveBindings(
+            *material,
+            [&](std::uint32_t, const auto& identity) -> const auto& { return find(m_impl->Images, identity); },
+            [&](std::uint32_t, const auto& identity) -> const auto& { return find(m_impl->Samplers, identity); },
+            entry->BindingOwners);
+    entry->Pipeline = &m_impl->Pipelines->Prepare(entry->Key);
+    if (!layout.empty()) {
+        entry->Descriptor = m_impl->Descriptors->Acquire({layout, bindings});
     }
-    NVulkan::VulkanDescriptorSetLease descriptors;
-    if (!layout.empty())
-        descriptors = m_impl->Descriptors->Acquire({layout, bindings});
-    m_impl->Materials.push_back({std::move(material), std::move(key), &prepared, descriptors, std::move(resourceUses)});
+    m_impl->Materials.push_back(std::move(entry));
+}
+
+std::shared_ptr<GraphPresentation::Impl::Image>
+GraphPresentation::Impl::PrepareImage(const NResources::ResourceIdentity& identity,
+                                      NResources::ResourceLease<NResources::ImageData> lease,
+                                      bool explicitPreparation) {
+    const auto revision = GetVersion(identity, lease);
+    const auto found =
+            std::ranges::find(Images, revision, [](const auto& entry) -> const auto& { return entry->Revision; });
+    std::shared_ptr<Image> image;
+    if (found != Images.end()) {
+        image = *found;
+    } else {
+        const std::uint32_t width = lease->GetWidth();
+        const std::uint32_t height = lease->GetHeight();
+        if (width == 0 || height == 0 || lease->GetFormat() != NResources::EImagePixelFormat::RGBA8 ||
+            static_cast<std::uint64_t>(width) * height > std::numeric_limits<std::size_t>::max() / 4 ||
+            lease->GetPixels().size() != static_cast<std::size_t>(width) * height * 4) {
+            Invalid("Invalid prepared RGBA8 image");
+        }
+        image = std::make_shared<Image>();
+        image->Device = Device.GetHandle();
+        image->Revision = revision;
+        image->Lease = std::move(lease);
+        image->Allocation = NVulkan::CreateVulkanImage(
+                Memory,
+                {.Extent = {width, height, 1},
+                 .Format = NGraphics::EImageFormat::RGBA8_UNORM,
+                 .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::Sampled,
+                 .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuRead)});
+        NGraphics::ImageViewDescriptor view{};
+        view.Aspects = NGraphics::ImageAspect(NGraphics::EImageAspect::Color);
+        image->View = Device.CreateImageView(image->Allocation.GetImage(), view);
+        Images.reserve(Images.size() + 1);
+        image->Upload = Uploads.UploadImage(image->Allocation, std::as_bytes(std::span{image->Lease->GetPixels()}));
+        Images.push_back(image);
+        std::erase_if(Images, [&](const auto& old) {
+            return old != image && !old->Explicit && old->Revision.Handle == revision.Handle;
+        });
+    }
+    image->LastUse = NextFrame;
+    if (explicitPreparation && !image->Explicit) {
+        UploadSubmissions.Wait(image->Upload, std::numeric_limits<std::uint64_t>::max());
+        Uploads.ReleaseCompleted();
+        image->Explicit = true;
+        // The explicit path chooses the most recently explicitly prepared binding.
+        const auto position = std::ranges::find(Images, image);
+        std::rotate(position, std::next(position), Images.end());
+    }
+    return image;
 }
 
 void GraphPresentation::PrepareImage(NResources::ResourceManager& resources,
                                      NResources::ResourceHandle<NResources::ImageData> handle) {
     m_impl->CheckThread();
-    auto lease = resources.TryAcquire(handle);
-    if (!lease || resources.GetIdentity(handle).GetResourceClass() != "image")
+    auto observed = resources.Observe(handle);
+    if (!observed.Lease || observed.Status.Identity->GetResourceClass() != "image") {
         Invalid("Image is not ready or has the wrong resource class");
-    const auto width = (*lease)->GetWidth();
-    const auto height = (*lease)->GetHeight();
-    if (width == 0 || height == 0 || (*lease)->GetFormat() != NResources::EImagePixelFormat::RGBA8 ||
-        static_cast<std::uint64_t>(width) * height > std::numeric_limits<std::size_t>::max() / 4 ||
-        (*lease)->GetPixels().size() != static_cast<std::size_t>(width) * height * 4)
-        Invalid("Invalid prepared RGBA8 image");
-    for (const auto& image: m_impl->Images) {
-        if (image->Lease.GetResource() == handle && image->Lease.GetVersion() == lease->GetVersion())
-            return;
     }
-    auto image = std::make_shared<Impl::Image>();
-    image->Device = m_impl->Device.GetHandle();
-    image->Identity = resources.GetIdentity(handle);
-    image->Lease = std::move(*lease);
-    image->Allocation = NVulkan::CreateVulkanImage(
-            m_impl->Memory,
-            {.Extent = {width, height, 1},
-             .Format = NGraphics::EImageFormat::RGBA8_UNORM,
-             .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::Sampled,
-             .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuRead)});
-    // This startup upload owns a separate timeline. Frame completion remains Path-owned.
-    NVulkan::VulkanSubmissionManager submissions{m_impl->Device};
-    NVulkan::VulkanUploadManager uploads{m_impl->Device, m_impl->Memory, submissions, m_impl->States};
-    const auto completion = uploads.UploadImage(image->Allocation, std::as_bytes(std::span{image->Lease->GetPixels()}));
-    submissions.Wait(completion, std::numeric_limits<std::uint64_t>::max());
-    uploads.ReleaseCompleted();
-    NGraphics::ImageViewDescriptor view{};
-    view.Aspects = NGraphics::ImageAspect(NGraphics::EImageAspect::Color);
-    image->View = m_impl->Device.CreateImageView(image->Allocation.GetImage(), view);
-    m_impl->Images.push_back(std::move(image));
+    (void)m_impl->PrepareImage(*observed.Status.Identity, std::move(*observed.Lease), true);
+}
+
+std::shared_ptr<GraphPresentation::Impl::Sampler>
+GraphPresentation::Impl::PrepareSampler(const NResources::ResourceIdentity& identity,
+                                        NResources::ResourceLease<NGraphics::SamplerDescriptor> lease,
+                                        bool explicitPreparation) {
+    const auto revision = GetVersion(identity, lease);
+    const auto found =
+            std::ranges::find(Samplers, revision, [](const auto& entry) -> const auto& { return entry->Revision; });
+    std::shared_ptr<Sampler> sampler;
+    if (found != Samplers.end()) {
+        sampler = *found;
+    } else {
+        const NGraphics::SamplerDescriptor& desc = *lease;
+        if (!std::isfinite(desc.MinLod) || !std::isfinite(desc.MaxLod) || desc.MinLod < 0 ||
+            desc.MaxLod < desc.MinLod) {
+            Invalid("Invalid sampler LOD range");
+        }
+        sampler = std::make_shared<Sampler>();
+        sampler->Device = Device.GetHandle();
+        sampler->Revision = revision;
+        sampler->Lease = std::move(lease);
+        sampler->Handle = Device.CreateSampler(desc);
+        Samplers.push_back(sampler);
+        std::erase_if(Samplers, [&](const auto& old) {
+            return old != sampler && !old->Explicit && old->Revision.Handle == revision.Handle;
+        });
+    }
+    sampler->LastUse = NextFrame;
+    if (explicitPreparation && !sampler->Explicit) {
+        sampler->Explicit = true;
+        const auto position = std::ranges::find(Samplers, sampler);
+        std::rotate(position, std::next(position), Samplers.end());
+    }
+    return sampler;
 }
 
 void GraphPresentation::PrepareSampler(NResources::ResourceManager& resources,
                                        NResources::ResourceHandle<NGraphics::SamplerDescriptor> handle) {
     m_impl->CheckThread();
-    auto lease = resources.TryAcquire(handle);
-    if (!lease || resources.GetIdentity(handle).GetResourceClass() != "sampler")
+    auto observed = resources.Observe(handle);
+    if (!observed.Lease || observed.Status.Identity->GetResourceClass() != "sampler") {
         Invalid("Sampler is not ready or has the wrong resource class");
-    const auto& desc = **lease;
-    if (!std::isfinite(desc.MinLod) || !std::isfinite(desc.MaxLod) || desc.MinLod < 0 || desc.MaxLod < desc.MinLod)
-        Invalid("Invalid sampler LOD range");
-    for (const auto& sampler: m_impl->Samplers) {
-        if (sampler->Lease.GetResource() == handle && sampler->Lease.GetVersion() == lease->GetVersion())
-            return;
     }
-    auto sampler = std::make_shared<Impl::Sampler>();
-    sampler->Device = m_impl->Device.GetHandle();
-    sampler->Identity = resources.GetIdentity(handle);
-    sampler->Lease = std::move(*lease);
-    sampler->Handle = m_impl->Device.CreateSampler(desc);
-    m_impl->Samplers.push_back(std::move(sampler));
+    (void)m_impl->PrepareSampler(*observed.Status.Identity, std::move(*observed.Lease), true);
+}
+
+GraphPresentation::Impl::MaterialSelection
+GraphPresentation::Impl::PrepareAutomaticMaterial(const RenderObject& object,
+                                                  const GraphImageDescription& attachment,
+                                                  Preparation& preparation) {
+    using EStatus = EGraphPreparationStatus;
+    auto& resources = preparation.Resources;
+    const NResources::ResourceIdentity& pipelineIdentity = object.Material->GetPipeline();
+    const auto handles = preparation.Pipelines.ResolveShaders(pipelineIdentity);
+    if (!handles) {
+        return {.Status = EStatus::PIPELINE_UNAVAILABLE};
+    }
+
+    DependencyVersions dependencies;
+    std::vector<GraphShaderSnapshot> shaders;
+    for (const auto handle: *handles) {
+        auto observed = resources.Observe(handle);
+        if (!observed.Lease) {
+            return {.Status = EStatus::DEPENDENCY_UNAVAILABLE, .Dependency = std::move(observed.Status)};
+        }
+        dependencies.Shaders.push_back(
+                {(*observed.Lease)->GetStage(), GetVersion(*observed.Status.Identity, *observed.Lease)});
+        shaders.push_back({std::move(*observed.Status.Identity), std::move(*observed.Lease)});
+    }
+    std::ranges::sort(dependencies.Shaders, {}, &ShaderVersion::Stage);
+
+    struct BindingSnapshot {
+        const NGraphics::MaterialBinding* Binding;
+        NResources::ResourceLease<NResources::ImageData> Image = {};
+        NResources::ResourceLease<NGraphics::SamplerDescriptor> Sampler = {};
+    };
+    std::vector<BindingSnapshot> bindingSnapshots;
+    for (const NGraphics::MaterialBinding& binding: object.Material->GetBindings()) {
+        if (binding.Type == NGraphics::EMaterialBindingType::UniformBuffer ||
+            binding.Type == NGraphics::EMaterialBindingType::StorageBuffer) {
+            return {.Status = EStatus::UNSUPPORTED};
+        }
+        BindingSnapshot& snapshot = bindingSnapshots.emplace_back(BindingSnapshot{.Binding = &binding});
+        BindingVersion version{.Binding = binding.Binding, .Image = {}, .Sampler = {}};
+        const auto capture =
+                [&]<typename T>(
+                        NResources::ResourceLease<T>& lease,
+                        std::optional<ResourceVersion<T>>& destination) -> std::optional<NResources::ResourceStatus> {
+            const NResources::ResourceIdentity* identity = BindingIdentity<T>(binding);
+            if (identity == nullptr) {
+                return std::nullopt;
+            }
+            NResources::ResourceHandle<T> handle;
+            try {
+                handle = resources.Request<T>(*identity);
+            } catch (const NCommon::Exception& error) {
+                if (error.code() != NCommon::EError::INVALID_ARGUMENT) {
+                    throw;
+                }
+                return NResources::ResourceStatus{.Reference = NResources::EResourceReferenceStatus::TYPE_MISMATCH,
+                                                  .Identity = *identity,
+                                                  .State = {},
+                                                  .Failure = {}};
+            }
+            auto observed = resources.Observe(handle);
+            if (!observed.Lease) {
+                if (!observed.Status.Identity) {
+                    observed.Status.Identity = *identity;
+                }
+                return std::move(observed.Status);
+            }
+            destination = GetVersion(*identity, *observed.Lease);
+            lease = std::move(*observed.Lease);
+            return std::nullopt;
+        };
+        if (auto missing = capture(snapshot.Image, version.Image)) {
+            return {.Status = EStatus::DEPENDENCY_UNAVAILABLE, .Dependency = std::move(*missing)};
+        }
+        if (auto missing = capture(snapshot.Sampler, version.Sampler)) {
+            return {.Status = EStatus::DEPENDENCY_UNAVAILABLE, .Dependency = std::move(*missing)};
+        }
+        dependencies.Bindings.push_back(std::move(version));
+    }
+    std::ranges::sort(dependencies.Bindings, {}, &BindingVersion::Binding);
+    const auto isCurrent = [&] {
+        return std::ranges::all_of(
+                       dependencies.Shaders,
+                       [&](const ShaderVersion& shader) { return IsCurrent(resources, shader.Revision); }) &&
+               std::ranges::all_of(dependencies.Bindings, [&](const BindingVersion& binding) {
+                   return (!binding.Image || IsCurrent(resources, *binding.Image)) &&
+                          (!binding.Sampler || IsCurrent(resources, *binding.Sampler));
+               });
+    };
+
+    std::optional<NGraphics::GraphicsPipelineDescriptor> pipeline;
+    try {
+        pipeline = preparation.Pipelines.Describe(pipelineIdentity, attachment.Format, attachment.Samples, shaders);
+    } catch (const NCommon::Exception&) {
+        if (!isCurrent()) {
+            return {.Status = EStatus::DEPENDENCY_CHANGED};
+        }
+        throw;
+    }
+    if (!isCurrent()) {
+        return {.Status = EStatus::DEPENDENCY_CHANGED};
+    }
+    if (!pipeline) {
+        return {.Status = EStatus::PIPELINE_UNAVAILABLE};
+    }
+    const auto sameShader = [](const NGraphics::Shader& shader, const GraphShaderSnapshot& snapshot) {
+        return shader.GetArtifactResource() == snapshot.Lease.GetResource() &&
+               shader.GetArtifactIdentity() == snapshot.Identity && shader.GetArtifact().get() == snapshot.Lease.Get();
+    };
+    const bool hasExactShaders =
+            pipeline->Shaders.size() == shaders.size() &&
+            std::ranges::all_of(shaders, [&](const GraphShaderSnapshot& snapshot) {
+                return std::ranges::count_if(pipeline->Shaders, [&](const NGraphics::Shader& shader) {
+                           return sameShader(shader, snapshot);
+                       }) == 1;
+            });
+    if (!hasExactShaders) {
+        return {.Status = EStatus::DEPENDENCY_CHANGED};
+    }
+
+    const std::vector layout(object.Material->GetLayout().begin(), object.Material->GetLayout().end());
+    if (!SupportsMaterial(*pipeline) || pipeline->ColorAttachmentFormats != std::vector{attachment.Format} ||
+        pipeline->DepthState.TestEnabled || pipeline->DepthState.WriteEnabled ||
+        (!pipeline->MaterialBindings.empty() && pipeline->MaterialBindings != layout)) {
+        return {.Status = EStatus::UNSUPPORTED};
+    }
+    pipeline->MaterialBindings = layout;
+    const auto revision = GetVersion(object.MaterialIdentity, object.Material);
+    try {
+        NGraphics::PipelineKey key{std::move(*pipeline)};
+        const auto found = std::ranges::find_if(Materials, [&](const auto& entry) {
+            return entry->Dependencies == dependencies && entry->Revision == revision && entry->Key == key;
+        });
+        if (found != Materials.end()) {
+            (*found)->LastUse = NextFrame;
+            return {.Surface = *found};
+        }
+
+        std::vector<std::pair<std::uint32_t, std::shared_ptr<Image>>> images;
+        std::vector<std::pair<std::uint32_t, std::shared_ptr<Sampler>>> samplers;
+        bool isUploadPending = false;
+        for (BindingSnapshot& binding: bindingSnapshots) {
+            if (binding.Image.IsValid()) {
+                const auto& identity = *BindingIdentity<NResources::ImageData>(*binding.Binding);
+                auto image = PrepareImage(identity, std::move(binding.Image), false);
+                if (!UploadSubmissions.IsCompleted(image->Upload)) {
+                    isUploadPending = true;
+                }
+                images.emplace_back(binding.Binding->Binding, std::move(image));
+            }
+            if (binding.Sampler.IsValid()) {
+                const auto& identity = *BindingIdentity<NGraphics::SamplerDescriptor>(*binding.Binding);
+                samplers.emplace_back(binding.Binding->Binding,
+                                      PrepareSampler(identity, std::move(binding.Sampler), false));
+            }
+        }
+        if (isUploadPending) {
+            return {.Status = EStatus::UPLOAD_PENDING};
+        }
+
+        auto entry = std::make_shared<Material>(Material{
+                .Revision = revision,
+                .Payload = object.Material.GetUseRecord(),
+                .SourceGpu = object.Material.GetGpuRepresentation(),
+                .Key = std::move(key),
+                .Shaders = std::move(shaders),
+                .LastUse = NextFrame,
+        });
+        const auto bindings = ResolveBindings(
+                *object.Material,
+                [&](std::uint32_t binding, const auto&) -> const auto& {
+                    return std::ranges::find(images, binding, &decltype(images)::value_type::first)->second;
+                },
+                [&](std::uint32_t binding, const auto&) -> const auto& {
+                    return std::ranges::find(samplers, binding, &decltype(samplers)::value_type::first)->second;
+                },
+                entry->BindingOwners);
+        const auto reusable =
+                std::ranges::find_if(Materials, [&](const auto& previous) { return previous->Key == entry->Key; });
+        if (reusable != Materials.end()) {
+            entry->PipelineOwner = (*reusable)->PipelineOwner;
+            entry->Pipeline = (*reusable)->Pipeline;
+        } else {
+            entry->PipelineOwner =
+                    std::make_shared<NVulkan::VulkanGraphicsPipeline>(Device, Physical, entry->Key.GetDescriptor());
+            entry->Pipeline = entry->PipelineOwner.get();
+        }
+        if (!layout.empty()) {
+            entry->DescriptorOwner = NInternal::GraphDescriptorAccess::Allocate(*Descriptors, {layout, bindings});
+            entry->Descriptor = *entry->DescriptorOwner;
+        }
+        if (!isCurrent()) {
+            return {.Status = EStatus::DEPENDENCY_CHANGED};
+        }
+        entry->Dependencies = std::move(dependencies);
+        Materials.push_back(entry);
+        std::erase_if(Materials, [&](const auto& old) {
+            return old->Dependencies && old->Revision.Handle == revision.Handle &&
+                   (old->Revision != revision || old->Dependencies != entry->Dependencies);
+        });
+        return {.Surface = std::move(entry)};
+    } catch (const NCommon::Exception& error) {
+        if (error.code() == NCommon::EError::NOT_READY) {
+            return {.Status = EStatus::UPLOAD_PENDING};
+        }
+        if (error.code() == NCommon::EError::INVALID_ARGUMENT || error.code() == NCommon::EError::UNSUPPORTED) {
+            return {.Status = EStatus::UNSUPPORTED};
+        }
+        throw;
+    }
+}
+
+void GraphPresentation::Impl::CollectUnusedAssets() {
+    // Keep warm variants across scene switches and transient WSI interruptions.
+    // Cache removal only drops its own reference; the submission manager owns in-use entries.
+    constexpr std::uint64_t idleFrames = 120;
+    const auto expired = [this](const auto& entry) { return NextFrame - entry->LastUse > idleFrames; };
+    std::erase_if(Materials, [&](const auto& entry) { return entry->Dependencies && expired(entry); });
+    const auto unused = [&](const auto& entry) { return !entry->Explicit && expired(entry); };
+    std::erase_if(Meshes, unused);
+    std::erase_if(Images, unused);
+    std::erase_if(Samplers, unused);
 }
 
 NGraphics::EPixelFormat GraphPresentation::GetColorFormat() const {
@@ -716,6 +1245,24 @@ void GraphPresentation::SetPresentationSize(int width, int height) {
     m_impl->Path.SetFramebufferSize({width, height});
 }
 NGraphics::FrameSubmissionResult GraphPresentation::Render(RenderFrameIdentity frame, const BuildGraph& build) {
+    return Render(frame, build, nullptr);
+}
+
+GraphRenderResult GraphPresentation::Render(const RenderWorld& world,
+                                            NResources::ResourceManager& resources,
+                                            const GraphPipelineProvider& pipelines,
+                                            const BuildGraph& build) {
+    if (!pipelines.ResolveShaders || !pipelines.Describe) {
+        Invalid("Automatic graph preparation requires a pipeline provider");
+    }
+    GraphRenderResult result;
+    Preparation preparation{world, resources, pipelines, result.Diagnostics};
+    result.Submission = Render(world.GetFrame(), build, &preparation);
+    return result;
+}
+
+NGraphics::FrameSubmissionResult
+GraphPresentation::Render(RenderFrameIdentity frame, const BuildGraph& build, Preparation* preparation) {
     m_impl->CheckThread();
     if (!build || frame.ApplicationFrameIndex != m_impl->NextFrame ||
         frame.FrameSlotIndex != frame.ApplicationFrameIndex % m_impl->MaxFrames) {
@@ -725,6 +1272,10 @@ NGraphics::FrameSubmissionResult GraphPresentation::Render(RenderFrameIdentity f
     NGraphics::NBackend::SubmissionUseSet resourceUses;
     try {
         (void)m_impl->Path.PollCompletedFrames();
+        if (preparation) {
+            m_impl->Uploads.ReleaseCompleted();
+            m_impl->CollectUnusedAssets();
+        }
         const auto submitted = m_impl->Path.Render(
                 frame.ApplicationFrameIndex,
                 {},
@@ -736,7 +1287,7 @@ NGraphics::FrameSubmissionResult GraphPresentation::Render(RenderFrameIdentity f
                     VkImage image,
                     VkImageView view,
                     const NVulkan::VulkanSwapchainPlan& plan) {
-                    m_impl->Record(command, image, view, plan, frame, build, resourceUses);
+                    m_impl->Record(command, image, view, plan, frame, build, preparation, resourceUses);
                 },
                 resourceUses);
         switch (submitted.Status) {
