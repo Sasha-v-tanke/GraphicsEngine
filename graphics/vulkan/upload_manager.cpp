@@ -356,8 +356,7 @@ VulkanUploadManager::StagingArena& VulkanUploadManager::AcquireArena(std::uint64
         }
     }
     if (capacity > m_config.MaxStagingBytes - m_statistics.StagingBytes) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
-                              "Vulkan staging budget exhausted; retry after completion");
+        GRAPHICS_ENGINE_THROW(NCommon::EError::NOT_READY, "Vulkan staging budget exhausted; retry after completion");
     }
     m_arenas.reserve(m_arenas.size() + 1);
     auto arena = std::make_unique<StagingArena>();

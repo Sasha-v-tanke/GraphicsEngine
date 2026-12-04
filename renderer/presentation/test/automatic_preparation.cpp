@@ -1,0 +1,1047 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
+#include <vulkan.h>
+
+#include <engine/controller/frame_scheduler.h>
+#include <graphics/vulkan/test/wsi_result_override.h>
+#include <gtest/gtest.h>
+#include <lib/common/error/exception.h>
+#include <renderer/extraction.h>
+#include <renderer/presentation/presentation.h>
+#include <samples/sample_6_textured/scenario.h>
+
+namespace {
+
+using EStatus = NRenderer::EGraphPreparationStatus;
+using ESubmissionStatus = NGraphics::EFrameSubmissionStatus;
+using NResources::EResourceState;
+
+class SubmissionProbe final {
+public:
+    SubmissionProbe() {
+        m_active = this;
+        vkGetSemaphoreCounterValue = ReadCounter;
+        vkQueueSubmit2 = Submit;
+        vkCmdBindVertexBuffers = BindVertex;
+        vkCmdBindDescriptorSets = BindDescriptor;
+        vkFreeDescriptorSets = FreeDescriptors;
+        vkBeginCommandBuffer = BeginCommands;
+        vkCmdExecuteCommands = ExecuteCommands;
+        vkCmdDrawIndexed = DrawIndexed;
+        vkQueuePresentKHR = Present;
+        vkDeviceWaitIdle = Drain;
+        vkCreateImageView = CreateImageView;
+        vkUpdateDescriptorSets = UpdateDescriptors;
+    }
+
+    ~SubmissionProbe() {
+        vkGetSemaphoreCounterValue = m_readCounter;
+        vkQueueSubmit2 = m_submit;
+        vkCmdBindVertexBuffers = m_bindVertex;
+        vkCmdBindDescriptorSets = m_bindDescriptor;
+        vkFreeDescriptorSets = m_freeDescriptors;
+        vkBeginCommandBuffer = m_begin;
+        vkCmdExecuteCommands = m_execute;
+        vkCmdDrawIndexed = m_draw;
+        vkQueuePresentKHR = m_present;
+        vkDeviceWaitIdle = m_waitIdle;
+        vkCreateImageView = m_createView;
+        vkUpdateDescriptorSets = m_updateDescriptors;
+        m_active = nullptr;
+    }
+
+    void WaitIdle() const {
+        ASSERT_NE(Device, VK_NULL_HANDLE);
+        ASSERT_EQ(vkDeviceWaitIdle(Device), VK_SUCCESS);
+    }
+
+    void GateNextFrame() {
+        ASSERT_EQ(m_gate, VK_NULL_HANDLE);
+        m_gatedValue = 0;
+        const VkSemaphoreTypeCreateInfo timeline{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                                 .pNext = nullptr,
+                                                 .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+                                                 .initialValue = 0};
+        const VkSemaphoreCreateInfo info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                                         .pNext = &timeline,
+                                         .flags = 0};
+        ASSERT_NE(Device, VK_NULL_HANDLE);
+        ASSERT_EQ(vkCreateSemaphore(Device, &info, nullptr, &m_gate), VK_SUCCESS);
+    }
+
+    void PresentDrainedFrames() {
+        ASSERT_EQ(m_gate, VK_NULL_HANDLE);
+        for (const DeferredPresent& deferred: m_deferredPresents) {
+            const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                                           .pNext = nullptr,
+                                           .waitSemaphoreCount = 1,
+                                           .pWaitSemaphores = &deferred.Ready,
+                                           .swapchainCount = 1,
+                                           .pSwapchains = &deferred.Swapchain,
+                                           .pImageIndices = &deferred.ImageIndex,
+                                           .pResults = nullptr};
+            const VkResult result = m_present(deferred.Queue, &present);
+            EXPECT_TRUE(result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
+        }
+        m_deferredPresents.clear();
+    }
+
+    [[nodiscard]] bool IsFramePending() const {
+        std::uint64_t value = 0;
+        EXPECT_EQ(m_readCounter(Device, FrameTimeline, &value), VK_SUCCESS);
+        return value < m_gatedValue;
+    }
+
+    VkDevice Device = VK_NULL_HANDLE;
+    VkSemaphore FrameTimeline = VK_NULL_HANDLE;
+    std::uint64_t FrameLimit = std::numeric_limits<std::uint64_t>::max();
+    bool DelayUploads = false;
+    bool LoseDevice = false;
+    std::vector<VkBuffer> VertexBuffers;
+    std::vector<VkDescriptorSet> Sets;
+    std::vector<VkDescriptorSet> FreedSets;
+    std::vector<std::uint32_t> IndexCounts;
+    std::vector<VkSemaphore> UploadTimelines;
+    std::vector<VkImageView> ImageViews;
+    std::vector<std::pair<VkDescriptorSet, VkImageView>> DescriptorImages;
+    std::atomic_size_t SecondaryBegins{0};
+    bool RequireConcurrentSecondaries = false;
+    bool OverlappedSecondaries = false;
+    std::size_t ExecutedSecondaries = 0;
+    std::size_t DrainedPendingFrames = 0;
+    std::size_t DeviceIdleCalls = 0;
+    bool FreedBeforeDrain = false;
+
+private:
+    static VKAPI_ATTR VkResult VKAPI_CALL ReadCounter(VkDevice device, VkSemaphore semaphore, std::uint64_t* value) {
+        m_active->Device = device;
+        const VkResult result = m_active->m_readCounter(device, semaphore, value);
+        if (result == VK_SUCCESS) {
+            if (semaphore == m_active->FrameTimeline) {
+                *value = std::min(*value, m_active->FrameLimit);
+            } else if (m_active->DelayUploads) {
+                *value = 0;
+            }
+        }
+        return result;
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL Submit(VkQueue queue,
+                                                 std::uint32_t count,
+                                                 const VkSubmitInfo2* submits,
+                                                 VkFence fence) {
+        bool shouldGate = false;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const VkSubmitInfo2& submit = submits[index];
+            for (std::uint32_t signal = 0; signal < submit.signalSemaphoreInfoCount; ++signal) {
+                const VkSemaphoreSubmitInfo& signalInfo = submit.pSignalSemaphoreInfos[signal];
+                if (signalInfo.value == 0) {
+                    continue;
+                }
+                if (submit.waitSemaphoreInfoCount == 0) {
+                    m_active->UploadTimelines.push_back(signalInfo.semaphore);
+                } else {
+                    m_active->FrameTimeline = signalInfo.semaphore;
+                    if (m_active->m_gate != VK_NULL_HANDLE && m_active->m_gatedValue == 0) {
+                        shouldGate = true;
+                        m_active->m_gatedValue = signalInfo.value;
+                    }
+                }
+            }
+            if (submit.waitSemaphoreInfoCount == 0) {
+                continue;
+            }
+            if (m_active->LoseDevice) {
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+        if (!shouldGate) {
+            return m_active->m_submit(queue, count, submits, fence);
+        }
+        EXPECT_EQ(count, 1U);
+        VkSubmitInfo2 gated = submits[0];
+        std::vector<VkSemaphoreSubmitInfo> waits(gated.pWaitSemaphoreInfos,
+                                                 gated.pWaitSemaphoreInfos + gated.waitSemaphoreInfoCount);
+        waits.push_back({.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                         .pNext = nullptr,
+                         .semaphore = m_active->m_gate,
+                         .value = 1,
+                         .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                         .deviceIndex = 0});
+        gated.waitSemaphoreInfoCount = static_cast<std::uint32_t>(waits.size());
+        gated.pWaitSemaphoreInfos = waits.data();
+        return m_active->m_submit(queue, 1, &gated, fence);
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL BindVertex(VkCommandBuffer command,
+                                                 std::uint32_t first,
+                                                 std::uint32_t count,
+                                                 const VkBuffer* buffers,
+                                                 const VkDeviceSize* offsets) {
+        {
+            const std::scoped_lock lock{m_active->m_recordingMutex};
+            m_active->VertexBuffers.push_back(buffers[0]);
+        }
+        m_active->m_bindVertex(command, first, count, buffers, offsets);
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL BindDescriptor(VkCommandBuffer command,
+                                                     VkPipelineBindPoint binding,
+                                                     VkPipelineLayout layout,
+                                                     std::uint32_t first,
+                                                     std::uint32_t count,
+                                                     const VkDescriptorSet* sets,
+                                                     std::uint32_t offsetCount,
+                                                     const std::uint32_t* offsets) {
+        {
+            const std::scoped_lock lock{m_active->m_recordingMutex};
+            m_active->Sets.push_back(sets[0]);
+        }
+        m_active->m_bindDescriptor(command, binding, layout, first, count, sets, offsetCount, offsets);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL FreeDescriptors(VkDevice device,
+                                                          VkDescriptorPool pool,
+                                                          std::uint32_t count,
+                                                          const VkDescriptorSet* sets) {
+        if (m_active->m_gate != VK_NULL_HANDLE) {
+            m_active->FreedBeforeDrain = true;
+        }
+        m_active->FreedSets.insert(m_active->FreedSets.end(), sets, sets + count);
+        return m_active->m_freeDescriptors(device, pool, count, sets);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL BeginCommands(VkCommandBuffer command, const VkCommandBufferBeginInfo* info) {
+        const VkResult result = m_active->m_begin(command, info);
+        if (result == VK_SUCCESS && (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0) {
+            EXPECT_TRUE(NCommon::TaskSystem::IsCurrentThreadWorker());
+            ++m_active->SecondaryBegins;
+            if (m_active->RequireConcurrentSecondaries) {
+                m_active->RendezvousSecondary();
+            }
+        }
+        return result;
+    }
+
+    void RendezvousSecondary() {
+        std::unique_lock lock{m_recordingMutex};
+        if (m_secondaryArrivals == 2) {
+            return;
+        }
+        ++m_secondaryArrivals;
+        if (m_secondaryArrivals == 2) {
+            m_secondaryReady.notify_one();
+            return;
+        }
+        // The first worker is already inside native secondary recording. It
+        // cannot continue until a second worker has begun another command buffer.
+        OverlappedSecondaries =
+                m_secondaryReady.wait_for(lock, std::chrono::seconds{5}, [this] { return m_secondaryArrivals == 2; });
+        EXPECT_TRUE(OverlappedSecondaries);
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL ExecuteCommands(VkCommandBuffer command,
+                                                      std::uint32_t count,
+                                                      const VkCommandBuffer* commands) {
+        m_active->ExecutedSecondaries += count;
+        m_active->m_execute(command, count, commands);
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL DrawIndexed(VkCommandBuffer command,
+                                                  std::uint32_t count,
+                                                  std::uint32_t instances,
+                                                  std::uint32_t first,
+                                                  std::int32_t offset,
+                                                  std::uint32_t firstInstance) {
+        {
+            const std::scoped_lock lock{m_active->m_recordingMutex};
+            m_active->IndexCounts.push_back(count);
+        }
+        m_active->m_draw(command, count, instances, first, offset, firstInstance);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL Present(VkQueue queue, const VkPresentInfoKHR* info) {
+        if (m_active->m_gate != VK_NULL_HANDLE) {
+            // A real present can block in the driver before the test can open
+            // the gate. Save the WSI call for after drain or swapchain teardown.
+            EXPECT_EQ(info->waitSemaphoreCount, 1U);
+            EXPECT_EQ(info->swapchainCount, 1U);
+            m_active->m_deferredPresents.push_back(
+                    {queue, info->pWaitSemaphores[0], info->pSwapchains[0], info->pImageIndices[0]});
+            return VK_SUCCESS;
+        }
+        return m_active->m_present(queue, info);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice device,
+                                                          const VkImageViewCreateInfo* info,
+                                                          const VkAllocationCallbacks* callbacks,
+                                                          VkImageView* view) {
+        const VkResult result = m_active->m_createView(device, info, callbacks, view);
+        if (result == VK_SUCCESS) {
+            m_active->ImageViews.push_back(*view);
+        }
+        return result;
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL UpdateDescriptors(VkDevice device,
+                                                        std::uint32_t writeCount,
+                                                        const VkWriteDescriptorSet* writes,
+                                                        std::uint32_t copyCount,
+                                                        const VkCopyDescriptorSet* copies) {
+        for (std::uint32_t index = 0; index < writeCount; ++index) {
+            const VkWriteDescriptorSet& write = writes[index];
+            if (write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                m_active->DescriptorImages.emplace_back(write.dstSet, write.pImageInfo[0].imageView);
+            }
+        }
+        m_active->m_updateDescriptors(device, writeCount, writes, copyCount, copies);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL Drain(VkDevice device) {
+        ++m_active->DeviceIdleCalls;
+        if (m_active->m_gate == VK_NULL_HANDLE) {
+            return m_active->m_waitIdle(device);
+        }
+        EXPECT_TRUE(m_active->IsFramePending());
+        const VkSemaphoreSignalInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                                           .pNext = nullptr,
+                                           .semaphore = m_active->m_gate,
+                                           .value = 1};
+        EXPECT_EQ(vkSignalSemaphore(device, &signal), VK_SUCCESS);
+        const VkResult result = m_active->m_waitIdle(device);
+        EXPECT_EQ(result, VK_SUCCESS);
+        EXPECT_FALSE(m_active->IsFramePending());
+        vkDestroySemaphore(device, m_active->m_gate, nullptr);
+        m_active->m_gate = VK_NULL_HANDLE;
+        ++m_active->DrainedPendingFrames;
+        return result;
+    }
+
+private:
+    struct DeferredPresent {
+        VkQueue Queue;
+        VkSemaphore Ready;
+        VkSwapchainKHR Swapchain;
+        std::uint32_t ImageIndex;
+    };
+
+    inline static SubmissionProbe* m_active = nullptr;
+    PFN_vkGetSemaphoreCounterValue m_readCounter = vkGetSemaphoreCounterValue;
+    PFN_vkQueueSubmit2 m_submit = vkQueueSubmit2;
+    PFN_vkCmdBindVertexBuffers m_bindVertex = vkCmdBindVertexBuffers;
+    PFN_vkCmdBindDescriptorSets m_bindDescriptor = vkCmdBindDescriptorSets;
+    PFN_vkFreeDescriptorSets m_freeDescriptors = vkFreeDescriptorSets;
+    PFN_vkBeginCommandBuffer m_begin = vkBeginCommandBuffer;
+    PFN_vkCmdExecuteCommands m_execute = vkCmdExecuteCommands;
+    PFN_vkCmdDrawIndexed m_draw = vkCmdDrawIndexed;
+    PFN_vkQueuePresentKHR m_present = vkQueuePresentKHR;
+    PFN_vkDeviceWaitIdle m_waitIdle = vkDeviceWaitIdle;
+    PFN_vkCreateImageView m_createView = vkCreateImageView;
+    PFN_vkUpdateDescriptorSets m_updateDescriptors = vkUpdateDescriptorSets;
+    std::mutex m_recordingMutex;
+    std::condition_variable m_secondaryReady;
+    std::size_t m_secondaryArrivals = 0;
+    std::vector<DeferredPresent> m_deferredPresents;
+    VkSemaphore m_gate = VK_NULL_HANDLE;
+    std::uint64_t m_gatedValue = 0;
+};
+
+NEcs::Entity AddObject(NEcs::World& world, const NTextured::Scene& shared) {
+    const NEcs::Entity entity = world.CreateEntity();
+    world.AddComponent<NRenderer::TransformComponent>(entity);
+    world.AddComponent<NRenderer::RenderableComponent>(entity,
+                                                       NRenderer::RenderableComponent{shared.Mesh, shared.Material});
+    return entity;
+}
+
+template<typename T>
+void Unload(NResources::ResourceManager& resources, NResources::ResourceHandle<T> handle) {
+    resources.RequestUnload(handle);
+    resources.CompleteUnload(handle);
+}
+
+class SceneFrames final {
+public:
+    const NRenderer::RenderWorld& Capture(const NEcs::World& world, const NResources::ResourceManager& resources) {
+        m_frame = m_frames.TryAcquireFrame().value();
+        m_frames.ArmFrame(m_frame);
+        m_frames.BeginUpdate(m_frame);
+        m_frames.EndUpdate(m_frame);
+        m_frames.SignalDraw(m_frame);
+        m_frames.BeginFinalize(m_frame);
+        return NRenderer::NInternal::ExtractRenderWorld(world, resources, m_frames.GetFrameStorage(m_frame));
+    }
+
+    void Release() {
+        // Presentation retains the selected resources independently once it accepts a submission.
+        m_frames.AbortFrame(m_frame);
+    }
+
+private:
+    NEngine::NController::FrameScheduler m_frames{NEngine::EngineConfig{.MaxActiveFrames = 3}};
+    NEngine::NController::FrameHandle m_frame;
+};
+
+NRenderer::CompiledGraph BuildColor(const NRenderer::RenderWorld& world,
+                                    const std::shared_ptr<const NRenderer::SwapchainGraphTarget>& target,
+                                    bool addFormatVariant) {
+    NRenderer::RenderGraphBuilder builder{world.GetFrame()};
+    const NRenderer::GraphResourceId output = builder.ImportSwapchain(target, NRenderer::EResourceUsage::UNDEFINED);
+    const auto addPass = [&](NRenderer::GraphResourceId resource) {
+        NRenderer::GraphicsPassDescription pass;
+        pass.HasSideEffects = true;
+        pass.Writes = {{resource, NRenderer::EResourceUsage::COLOR_ATTACHMENT_WRITE}};
+        pass.ColorAttachments = {{.Resource = resource}};
+        for (const NRenderer::RenderObject& object: world.GetObjects()) {
+            pass.DrawCommands.push_back({.ViewId = {},
+                                         .ObjectId = object.Id,
+                                         .WorldTransform = object.WorldTransform,
+                                         .Mesh = object.Mesh.GetResource(),
+                                         .MeshVersion = object.Mesh.GetVersion(),
+                                         .Material = object.Material.GetResource(),
+                                         .MaterialVersion = object.Material.GetVersion()});
+        }
+        (void)builder.AddGraphicsPass(std::move(pass));
+    };
+    if (addFormatVariant) {
+        const NRenderer::GraphImageDescription& swapchain = target->GetDescription();
+        addPass(builder.CreateTransientImage({
+                .Extent = swapchain.Extent,
+                .Format = swapchain.Format == NGraphics::EPixelFormat::RGBA8_UNORM
+                                ? NGraphics::EPixelFormat::BGRA8_UNORM
+                                : NGraphics::EPixelFormat::RGBA8_UNORM,
+                .Samples = swapchain.Samples,
+                .Usage = NGraphics::ImageUsage(NGraphics::EImageUsage::ColorAttachment),
+        }));
+    }
+    addPass(output);
+    return builder.Compile();
+}
+
+class AutomaticScene final {
+public:
+    AutomaticScene()
+        : m_pipeline(Shared.Pipeline(NGraphics::EPixelFormat::RGBA8_UNORM)) {
+        for (const NGraphics::Shader& shader: m_pipeline.Shaders) {
+            m_shaders.push_back(shader.GetArtifactResource());
+        }
+        m_pipeline.Shaders.clear();
+        AddObject(Other, Shared);
+    }
+
+    NRenderer::GraphPipelineProvider GetProvider() {
+        return {
+                .ResolveShaders = [this](const NResources::ResourceIdentity& identity)
+                        -> std::optional<std::vector<NResources::ResourceHandle<NResources::ShaderArtifact>>> {
+                    ++ProviderCalls;
+                    EXPECT_FALSE(NCommon::TaskSystem::IsCurrentThreadWorker());
+                    if (identity.GetKey() == "unavailable") {
+                        return std::nullopt;
+                    }
+                    return m_shaders;
+                },
+                .Describe =
+                        [this](const NResources::ResourceIdentity&,
+                               NGraphics::EPixelFormat format,
+                               NGraphics::ESampleCount samples,
+                               std::span<const NRenderer::GraphShaderSnapshot> snapshots) {
+                            if (ReplaceDuringDescribe) {
+                                ReplaceDuringDescribe = false;
+                                ReplaceShader();
+                            }
+                            NGraphics::GraphicsPipelineDescriptor result = m_pipeline;
+                            result.ColorAttachmentFormats = {format};
+                            result.Samples = samples;
+                            for (const NRenderer::GraphShaderSnapshot& shader: snapshots) {
+                                result.Shaders.emplace_back(Shared.Resources, shader.Lease.GetResource());
+                            }
+                            return result;
+                        },
+        };
+    }
+
+    NGraphics::GraphicsPipelineDescriptor GetExplicitPipeline(NGraphics::EPixelFormat format) {
+        NGraphics::GraphicsPipelineDescriptor result = m_pipeline;
+        result.ColorAttachmentFormats = {format};
+        for (const auto handle: m_shaders) {
+            result.Shaders.emplace_back(Shared.Resources, handle);
+        }
+        return result;
+    }
+
+    void ReplaceShader() {
+        const auto handle = m_shaders.front();
+        const auto old = Shared.Resources.Observe(handle);
+        auto replacement =
+                std::make_shared<NResources::ShaderArtifact>((*old.Lease)->GetStage(), (*old.Lease)->GetWords());
+        OldShader = Shared.Resources.GetCpuResource(handle);
+        Unload(Shared.Resources, handle);
+        Shared.Resources.PublishReady(Shared.Resources.BeginLoading(handle), std::move(replacement));
+    }
+
+    NTextured::Scene Shared;
+    NEcs::World Other;
+    std::size_t ProviderCalls = 0;
+    bool ReplaceDuringDescribe = false;
+    std::weak_ptr<const NResources::ShaderArtifact> OldShader;
+
+private:
+    NGraphics::GraphicsPipelineDescriptor m_pipeline;
+    std::vector<NResources::ResourceHandle<NResources::ShaderArtifact>> m_shaders;
+};
+
+NRenderer::GraphRenderResult Submit(NRenderer::GraphPresentation& presentation,
+                                    const NRenderer::RenderWorld& world,
+                                    AutomaticScene& scene,
+                                    bool variant = false) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    for (;;) {
+        auto result = presentation.Render(world, scene.Shared.Resources, scene.GetProvider(), [&](const auto& target) {
+            return BuildColor(world, target, variant);
+        });
+        if (result.Submission.Failure) {
+            std::rethrow_exception(result.Submission.Failure);
+        }
+        if (result.Submission.Completion.IsValid()) {
+            return result;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error("Timed out waiting for WSI frame admission");
+        }
+        std::this_thread::yield();
+    }
+}
+
+TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFramesAndScenes) {
+    std::size_t validationErrors = 0;
+    try {
+        NWindow::WindowRuntime runtime;
+        NWindow::Window window{NWindow::WindowConfig{NWindow::EWindowType::GLFW}};
+        NRenderer::GraphPresentation presentation{window,
+                                                  {.MaxActiveFrames = 3,
+                                                   .RequireValidation = true,
+                                                   .ValidationErrorHandler = [&](std::string_view message) {
+                                                       ++validationErrors;
+                                                       std::cerr << message << '\n';
+                                                   }}};
+        SubmissionProbe probe;
+        AutomaticScene scene;
+        SceneFrames frames;
+        auto& shared = scene.Shared;
+        auto& resources = shared.Resources;
+        const auto materialVersion = resources.Observe(shared.Material).Lease->GetVersion();
+        const auto imageIdentity = resources.GetIdentity(shared.Image);
+        Unload(resources, shared.Image);
+        resources.Forget(shared.Image);
+        const auto submit = [&](const NEcs::World& world, bool variant = false) {
+            auto result = Submit(presentation, frames.Capture(world, resources), scene, variant);
+            frames.Release();
+            EXPECT_EQ(resources.Observe(shared.Material).Lease->GetVersion(), materialVersion);
+            return result;
+        };
+
+        const auto missing = submit(shared.World);
+        ASSERT_EQ(missing.Diagnostics.size(), 1U);
+        EXPECT_EQ(missing.Diagnostics.front().Status, EStatus::DEPENDENCY_UNAVAILABLE);
+        EXPECT_EQ(missing.Diagnostics.front().Dependency.Identity, imageIdentity);
+        EXPECT_EQ(missing.Diagnostics.front().Policy, NRenderer::EResourceReadinessPolicy::SKIP_OBJECT);
+        EXPECT_TRUE(probe.Sets.empty());
+
+        shared.Image = resources.Request<NResources::ImageData>(imageIdentity);
+        resources.Fail(resources.BeginLoading(shared.Image), {NCommon::EError::IO_ERROR, "delayed image"});
+        const auto failed = submit(shared.World);
+        ASSERT_EQ(failed.Diagnostics.size(), 1U);
+        EXPECT_EQ(failed.Diagnostics.front().Dependency.State, EResourceState::FAILED);
+        ASSERT_TRUE(failed.Diagnostics.front().Dependency.Failure);
+        EXPECT_EQ(failed.Diagnostics.front().Dependency.Failure->Message, "delayed image");
+
+        const auto publishImage = [&](std::uint8_t value) {
+            resources.PublishReady(
+                    resources.BeginLoading(shared.Image),
+                    std::make_shared<NResources::ImageData>(1,
+                                                            1,
+                                                            NResources::EImagePixelFormat::RGBA8,
+                                                            std::vector<std::uint8_t>{value, 0, 0, 255}));
+        };
+        publishImage(255);
+        probe.DelayUploads = true;
+        const auto delayed = submit(shared.World);
+        ASSERT_EQ(delayed.Diagnostics.size(), 1U);
+        EXPECT_EQ(delayed.Diagnostics.front().Status, EStatus::UPLOAD_PENDING);
+        EXPECT_TRUE(probe.Sets.empty());
+        NCommon::TaskSystem tasks{1};
+        std::atomic_bool workerProgress{false};
+        const NCommon::TaskHandle progress = tasks.Submit([&](NCommon::TaskContext&) { workerProgress = true; });
+        tasks.Wait(progress);
+        EXPECT_TRUE(workerProgress);
+        probe.WaitIdle();
+        probe.DelayUploads = false;
+
+        const auto first = submit(shared.World);
+        ASSERT_TRUE(first.Diagnostics.empty());
+        ASSERT_EQ(probe.Sets.size(), 1U);
+        VkDescriptorSet original = probe.Sets.back();
+        VkBuffer mesh = probe.VertexBuffers.back();
+        probe.WaitIdle();
+        probe.FrameLimit = first.Submission.Completion.GetValue() - 1;
+
+        const auto second = submit(scene.Other);
+        ASSERT_TRUE(second.Diagnostics.empty());
+        EXPECT_EQ(probe.Sets.back(), original);
+        EXPECT_EQ(probe.VertexBuffers.back(), mesh);
+
+        std::weak_ptr<const NResources::ImageData> oldImage = resources.GetCpuResource(shared.Image);
+        Unload(resources, shared.Image);
+        publishImage(128);
+        probe.DelayUploads = true;
+        const auto replacementPending = submit(scene.Other);
+        ASSERT_EQ(replacementPending.Diagnostics.size(), 1U);
+        EXPECT_EQ(replacementPending.Diagnostics.front().Status, EStatus::UPLOAD_PENDING);
+        EXPECT_EQ(probe.Sets.size(), 2U);
+        EXPECT_FALSE(presentation.IsCompleted(second.Submission.Completion));
+        EXPECT_FALSE(oldImage.expired());
+        probe.WaitIdle();
+        probe.DelayUploads = false;
+        // Allow the ring to reuse the first slot while retaining the second frame's exact uses.
+        probe.FrameLimit = first.Submission.Completion.GetValue();
+
+        const auto replacement = submit(scene.Other);
+        ASSERT_TRUE(replacement.Diagnostics.empty());
+        EXPECT_NE(probe.Sets.back(), original);
+        EXPECT_EQ(probe.VertexBuffers.back(), mesh);
+        EXPECT_FALSE(oldImage.expired());
+        EXPECT_FALSE(std::ranges::contains(probe.FreedSets, original));
+        probe.WaitIdle();
+        probe.FrameLimit = second.Submission.Completion.GetValue();
+        VkDescriptorSet imageSet = probe.Sets.back();
+
+        NGraphics::SamplerDescriptor changedSampler;
+        changedSampler.MinFilter = NGraphics::ESamplerFilter::Nearest;
+        Unload(resources, shared.Sampler);
+        resources.PublishReady(resources.BeginLoading(shared.Sampler),
+                               std::make_shared<NGraphics::SamplerDescriptor>(changedSampler));
+        const auto withSampler = submit(shared.World);
+        ASSERT_TRUE(withSampler.Diagnostics.empty());
+        EXPECT_NE(probe.Sets.back(), imageSet);
+        EXPECT_TRUE(oldImage.expired());
+        EXPECT_TRUE(std::ranges::contains(probe.FreedSets, original));
+        VkDescriptorSet samplerSet = probe.Sets.back();
+        probe.WaitIdle();
+        probe.FrameLimit = replacementPending.Submission.Completion.GetValue();
+
+        scene.ReplaceDuringDescribe = true;
+        const auto changedShader = submit(shared.World);
+        ASSERT_EQ(changedShader.Diagnostics.size(), 1U);
+        EXPECT_EQ(changedShader.Diagnostics.front().Status, EStatus::DEPENDENCY_CHANGED);
+        EXPECT_EQ(probe.Sets.back(), samplerSet);
+        probe.WaitIdle();
+        probe.FrameLimit = replacement.Submission.Completion.GetValue();
+
+        const std::size_t drawsBefore = probe.Sets.size();
+        const auto variants = submit(shared.World, true);
+        ASSERT_TRUE(variants.Diagnostics.empty());
+        ASSERT_EQ(probe.Sets.size(), drawsBefore + 2);
+        EXPECT_NE(probe.Sets.back(), samplerSet);
+        EXPECT_NE(probe.Sets.back(), probe.Sets[drawsBefore]);
+        EXPECT_FALSE(scene.OldShader.expired());
+        EXPECT_EQ(probe.VertexBuffers.back(), mesh);
+        probe.FrameLimit = std::numeric_limits<std::uint64_t>::max();
+        probe.WaitIdle();
+        EXPECT_TRUE(submit(scene.Other).Diagnostics.empty());
+        EXPECT_TRUE(scene.OldShader.expired());
+    } catch (const NCommon::Exception& error) {
+        if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors == 0) {
+            GTEST_SKIP() << error.GetMessage();
+        }
+        throw;
+    }
+    EXPECT_EQ(validationErrors, 0U);
+}
+
+TEST(GraphPresentation, AutomaticPreparationPreservesIntentAcrossWsiRetryAndHandlesDeviceLoss) {
+    std::size_t validationErrors = 0;
+    try {
+        NWindow::WindowRuntime runtime;
+        NWindow::Window window{NWindow::WindowConfig{NWindow::EWindowType::GLFW}};
+        auto presentation = std::make_unique<NRenderer::GraphPresentation>(
+                window,
+                NGraphics::PresentationConfig{.MaxActiveFrames = 3,
+                                              .RequireValidation = true,
+                                              .ValidationErrorHandler = [&](std::string_view message) {
+                                                  ++validationErrors;
+                                                  std::cerr << message << '\n';
+                                              }});
+        SubmissionProbe probe;
+        NVulkan::NTest::SwapchainResultOverride wsi;
+        AutomaticScene scene;
+        SceneFrames frames;
+        const auto& world = frames.Capture(scene.Shared.World, scene.Shared.Resources);
+        std::size_t buildCalls = 0;
+        const auto attempt = [&](const NRenderer::RenderWorld& snapshot) {
+            return presentation->Render(snapshot, scene.Shared.Resources, scene.GetProvider(), [&](const auto& target) {
+                ++buildCalls;
+                return BuildColor(snapshot, target, false);
+            });
+        };
+        presentation->SetPresentationSize(0, 0);
+        EXPECT_EQ(attempt(world).Submission.Status, ESubmissionStatus::SUSPENDED);
+        EXPECT_EQ(scene.ProviderCalls, 0U);
+        const auto size = window.GetFramebufferSize();
+        presentation->SetPresentationSize(size.Width, size.Height);
+        NVulkan::NTest::SwapchainResultOverride::NextAcquire = VK_NOT_READY;
+        EXPECT_EQ(attempt(world).Submission.Status, ESubmissionStatus::NOT_READY);
+        NVulkan::NTest::SwapchainResultOverride::NextAcquire = VK_ERROR_OUT_OF_DATE_KHR;
+        EXPECT_EQ(attempt(world).Submission.Status, ESubmissionStatus::OUT_OF_DATE);
+        EXPECT_EQ(scene.ProviderCalls, 0U);
+        EXPECT_EQ(buildCalls, 0U);
+        const auto accepted = Submit(*presentation, world, scene);
+        EXPECT_TRUE(accepted.Submission.Completion.IsValid());
+        frames.Release();
+        probe.WaitIdle();
+
+        const auto& next = frames.Capture(scene.Other, scene.Shared.Resources);
+        probe.LoseDevice = true;
+        const auto failed = attempt(next);
+        EXPECT_EQ(failed.Submission.Status, ESubmissionStatus::FAILED);
+        EXPECT_FALSE(failed.Submission.Completion.IsValid());
+        EXPECT_TRUE(failed.Submission.Failure);
+        EXPECT_TRUE(attempt(next).Submission.Failure);
+        EXPECT_EQ(buildCalls, 1U);
+        frames.Release();
+        // The real driver was idle before simulating device loss. Destroy the presentation with
+        // the successful frame still tracked by the presentation path, plus the failed candidate.
+        presentation.reset();
+    } catch (const NCommon::Exception& error) {
+        if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors == 0) {
+            GTEST_SKIP() << error.GetMessage();
+        }
+        throw;
+    }
+    EXPECT_EQ(validationErrors, 0U);
+}
+
+std::shared_ptr<NResources::MeshData> DoubleTriangle(const NResources::MeshData& source) {
+    std::vector<std::uint32_t> indices = source.GetIndices();
+    indices.insert(indices.end(), source.GetIndices().begin(), source.GetIndices().end());
+    return std::make_shared<NResources::MeshData>(source.GetVertices(), std::move(indices), source.GetAttributeMasks());
+}
+
+void CheckAllDraws(const SubmissionProbe& probe,
+                   std::size_t first,
+                   std::size_t count,
+                   std::uint32_t indices,
+                   VkBuffer vertexBuffer,
+                   VkDescriptorSet descriptor) {
+    ASSERT_EQ(probe.IndexCounts.size(), first + count);
+    ASSERT_EQ(probe.VertexBuffers.size(), first + count);
+    ASSERT_EQ(probe.Sets.size(), first + count);
+    for (std::size_t index = first; index < first + count; ++index) {
+        EXPECT_EQ(probe.IndexCounts[index], indices);
+        EXPECT_EQ(probe.VertexBuffers[index], vertexBuffer);
+        EXPECT_EQ(probe.Sets[index], descriptor);
+    }
+}
+
+TEST(GraphPresentation, AutomaticPreparationUsesExtractedMeshAndMaterialAfterReplacement) {
+    unsigned int validationErrors = 0;
+    NWindow::WindowRuntime runtime;
+    NWindow::Window window{NWindow::WindowConfig{NWindow::EWindowType::GLFW}};
+    std::optional<SubmissionProbe> probeOwner;
+    NRenderer::GraphPresentation presentation{
+            window,
+            {.MaxActiveFrames = 3, .RequireValidation = true, .ValidationErrorHandler = [&](std::string_view message) {
+                 ++validationErrors;
+                 std::cerr << message << '\n';
+             }}};
+    SubmissionProbe& probe = probeOwner.emplace();
+    AutomaticScene scene;
+    SceneFrames frames;
+    auto& shared = scene.Shared;
+    auto& resources = shared.Resources;
+    // Make texture readiness independent of the mesh/material versions under test.
+    presentation.PrepareImage(resources, shared.Image);
+    const auto nextImage = resources.Request<NResources::ImageData>({"image", "review-material-replacement"});
+    resources.PublishReady(resources.BeginLoading(nextImage),
+                           std::make_shared<NResources::ImageData>(1,
+                                                                   1,
+                                                                   NResources::EImagePixelFormat::RGBA8,
+                                                                   std::vector<std::uint8_t>{0, 0, 255, 255}));
+    presentation.PrepareImage(resources, nextImage);
+    ASSERT_EQ(probe.ImageViews.size(), 2U);
+    const auto& oldFrame = frames.Capture(shared.World, resources);
+    ASSERT_EQ(oldFrame.GetObjects().size(), 1U);
+    const std::uint64_t meshVersion = oldFrame.GetObjects()[0].Mesh.GetVersion();
+    const std::uint64_t materialVersion = oldFrame.GetObjects()[0].Material.GetVersion();
+    std::weak_ptr<const NResources::MeshData> oldMesh = resources.GetCpuResource(shared.Mesh);
+    std::weak_ptr<const NGraphics::Material> oldMaterial = resources.GetCpuResource(shared.Material);
+    auto replacementMesh = DoubleTriangle(*oldFrame.GetObjects()[0].Mesh);
+    const NGraphics::Material& capturedMaterial = *oldFrame.GetObjects()[0].Material;
+    std::vector<NGraphics::MaterialBinding> replacementBindings(capturedMaterial.GetBindings().begin(),
+                                                                capturedMaterial.GetBindings().end());
+    replacementBindings.at(0).CombinedImageSampler.Image = resources.GetIdentity(nextImage);
+    auto replacementMaterial = std::make_shared<NGraphics::Material>(
+            capturedMaterial.GetPipeline(),
+            std::vector<NGraphics::MaterialBindingLayoutEntry>(capturedMaterial.GetLayout().begin(),
+                                                               capturedMaterial.GetLayout().end()),
+            std::move(replacementBindings));
+    Unload(resources, shared.Mesh);
+    Unload(resources, shared.Material);
+    resources.PublishReady(resources.BeginLoading(shared.Mesh), std::move(replacementMesh));
+    resources.PublishReady(resources.BeginLoading(shared.Material), std::move(replacementMaterial));
+
+    probe.GateNextFrame();
+    const auto oldSubmit = Submit(presentation, oldFrame, scene);
+    ASSERT_TRUE(oldSubmit.Diagnostics.empty());
+    ASSERT_EQ(probe.IndexCounts, (std::vector<std::uint32_t>{3}));
+    VkBuffer oldBuffer = probe.VertexBuffers.at(0);
+    VkDescriptorSet oldSet = probe.Sets.at(0);
+    ASSERT_EQ(probe.DescriptorImages.size(), 1U);
+    EXPECT_EQ(probe.DescriptorImages[0], std::make_pair(oldSet, probe.ImageViews[0]));
+    frames.Release();
+
+    // The old draw is still queued behind a real timeline wait while the
+    // new snapshot evicts its allocations from the preparation cache.
+    EXPECT_TRUE(probe.IsFramePending());
+    const auto& newFrame = frames.Capture(shared.World, resources);
+    ASSERT_EQ(newFrame.GetObjects().size(), 1U);
+    EXPECT_GT(newFrame.GetObjects()[0].Mesh.GetVersion(), meshVersion);
+    EXPECT_GT(newFrame.GetObjects()[0].Material.GetVersion(), materialVersion);
+    const auto newSubmit = Submit(presentation, newFrame, scene);
+    ASSERT_TRUE(newSubmit.Diagnostics.empty());
+    ASSERT_EQ(probe.IndexCounts, (std::vector<std::uint32_t>{3, 6}));
+    EXPECT_NE(probe.VertexBuffers.back(), oldBuffer);
+    EXPECT_NE(probe.Sets.back(), oldSet);
+    VkBuffer newBuffer = probe.VertexBuffers.back();
+    VkDescriptorSet newSet = probe.Sets.back();
+    ASSERT_EQ(probe.DescriptorImages.size(), 2U);
+    EXPECT_EQ(probe.DescriptorImages[1], std::make_pair(newSet, probe.ImageViews[1]));
+    frames.Release();
+    EXPECT_TRUE(probe.IsFramePending());
+    EXPECT_FALSE(presentation.IsCompleted(oldSubmit.Submission.Completion));
+    EXPECT_FALSE(oldMesh.expired());
+    EXPECT_FALSE(oldMaterial.expired());
+    EXPECT_FALSE(std::ranges::contains(probe.FreedSets, oldSet));
+
+    probe.WaitIdle();
+    probe.PresentDrainedFrames();
+    EXPECT_FALSE(probe.FreedBeforeDrain);
+    probe.FrameLimit = oldSubmit.Submission.Completion.GetValue();
+    EXPECT_TRUE(presentation.IsCompleted(oldSubmit.Submission.Completion));
+    EXPECT_FALSE(presentation.IsCompleted(newSubmit.Submission.Completion));
+    EXPECT_TRUE(Submit(presentation, frames.Capture(shared.World, resources), scene).Diagnostics.empty());
+    frames.Release();
+    EXPECT_TRUE(oldMesh.expired());
+    EXPECT_TRUE(oldMaterial.expired());
+    EXPECT_TRUE(std::ranges::contains(probe.FreedSets, oldSet));
+    CheckAllDraws(probe, 2, 1, 6, newBuffer, newSet);
+    EXPECT_EQ(validationErrors, 0U);
+}
+
+TEST(GraphPresentation, AutomaticPreparationRecordsMixedDrawsInSecondariesAcrossGenerations) {
+    std::atomic_uint validationErrors{0};
+    NWindow::WindowRuntime runtime;
+    NWindow::Window window{NWindow::WindowConfig{NWindow::EWindowType::GLFW}};
+    NCommon::TaskSystem workers{3};
+    NRenderer::GraphPresentation presentation{window,
+                                              {.MaxActiveFrames = 3,
+                                               .RequireValidation = true,
+                                               .ValidationErrorHandler =
+                                                       [&](std::string_view message) {
+                                                           ++validationErrors;
+                                                           std::cerr << message << '\n';
+                                                       }},
+                                              {NRenderer::EGraphRecordingMode::PARALLEL, &workers}};
+    SubmissionProbe probe;
+    probe.RequireConcurrentSecondaries = true;
+    AutomaticScene scene;
+    auto& shared = scene.Shared;
+    auto& resources = shared.Resources;
+    presentation.PrepareImage(resources, shared.Image);
+    const auto unavailable = resources.Request<NGraphics::Material>({"material", "review-skip"});
+    resources.PublishReady(
+            resources.BeginLoading(unavailable),
+            std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "unavailable"}));
+    constexpr std::size_t ready = 70;
+    constexpr std::size_t skipped = 10;
+    const auto fill = [&](NEcs::World& world) {
+        for (std::size_t index = 0; index < ready + skipped; ++index) {
+            if (index % 8 != 0) {
+                AddObject(world, shared);
+                continue;
+            }
+            const NEcs::Entity entity = world.CreateEntity();
+            world.AddComponent<NRenderer::TransformComponent>(entity);
+            world.AddComponent<NRenderer::RenderableComponent>(
+                    entity,
+                    NRenderer::RenderableComponent{shared.Mesh, unavailable});
+        }
+    };
+    NEcs::World original;
+    fill(original);
+    SceneFrames frames;
+    const auto& firstFrame = frames.Capture(original, resources);
+    ASSERT_EQ(firstFrame.GetObjects().size(), ready + skipped);
+    const auto first = Submit(presentation, firstFrame, scene);
+    frames.Release();
+    ASSERT_EQ(first.Diagnostics.size(), skipped);
+    EXPECT_GT(probe.SecondaryBegins.load(), 1U);
+    EXPECT_TRUE(probe.OverlappedSecondaries);
+    EXPECT_EQ(probe.ExecutedSecondaries, probe.SecondaryBegins.load());
+    CheckAllDraws(probe, 0, ready, 3, probe.VertexBuffers.at(0), probe.Sets.at(0));
+    VkBuffer firstBuffer = probe.VertexBuffers.at(0);
+    VkDescriptorSet firstSet = probe.Sets.at(0);
+
+    auto newMesh = DoubleTriangle(*resources.GetCpuResource(shared.Mesh));
+    auto newMaterial = std::make_shared<NGraphics::Material>(*resources.GetCpuResource(shared.Material));
+    const auto oldMesh = shared.Mesh;
+    const auto oldMaterial = shared.Material;
+    const auto meshIdentity = resources.GetIdentity(oldMesh);
+    const auto materialIdentity = resources.GetIdentity(oldMaterial);
+    Unload(resources, oldMesh);
+    resources.Forget(oldMesh);
+    Unload(resources, oldMaterial);
+    resources.Forget(oldMaterial);
+    shared.Mesh = resources.Request<NResources::MeshData>(meshIdentity);
+    shared.Material = resources.Request<NGraphics::Material>(materialIdentity);
+    ASSERT_NE(shared.Mesh.GetGeneration(), oldMesh.GetGeneration());
+    ASSERT_NE(shared.Material.GetGeneration(), oldMaterial.GetGeneration());
+    resources.PublishReady(resources.BeginLoading(shared.Mesh), std::move(newMesh));
+    resources.PublishReady(resources.BeginLoading(shared.Material), std::move(newMaterial));
+
+    NEcs::World replacement;
+    const NEcs::Entity recycled = replacement.CreateEntity();
+    replacement.DestroyEntity(recycled);
+    fill(replacement);
+    for (std::size_t frame = 1; frame < 4; ++frame) {
+        const auto& snapshot = frames.Capture(replacement, resources);
+        const auto generation = snapshot.GetFrame().Generation;
+        if (frame == 3) {
+            EXPECT_GT(generation, 1U);
+        }
+        const std::size_t lastSecondaries = probe.ExecutedSecondaries;
+        const auto result = Submit(presentation, snapshot, scene);
+        frames.Release();
+        ASSERT_EQ(result.Diagnostics.size(), skipped);
+        EXPECT_TRUE(std::ranges::all_of(result.Diagnostics, [](const auto& diagnostic) {
+            return diagnostic.Status == EStatus::PIPELINE_UNAVAILABLE &&
+                   diagnostic.Policy == NRenderer::EResourceReadinessPolicy::SKIP_OBJECT;
+        }));
+        EXPECT_GT(probe.ExecutedSecondaries, lastSecondaries + 1);
+        EXPECT_EQ(probe.ExecutedSecondaries, probe.SecondaryBegins.load());
+        ASSERT_GT(probe.Sets.size(), ready);
+        EXPECT_NE(probe.VertexBuffers[ready], firstBuffer);
+        EXPECT_NE(probe.Sets[ready], firstSet);
+        CheckAllDraws(probe, frame * ready, ready, 6, probe.VertexBuffers[ready], probe.Sets[ready]);
+    }
+    EXPECT_EQ(validationErrors.load(), 0U);
+}
+
+TEST(GraphPresentation, AutomaticAndExplicitPreparationShareStagingAndDrainAnUnfinishedSubmit) {
+    unsigned int validationErrors = 0;
+    NWindow::WindowRuntime runtime;
+    NWindow::Window window{NWindow::WindowConfig{NWindow::EWindowType::GLFW}};
+    std::optional<SubmissionProbe> probeOwner;
+    auto presentation = std::make_unique<NRenderer::GraphPresentation>(
+            window,
+            NGraphics::PresentationConfig{.MaxActiveFrames = 3,
+                                          .RequireValidation = true,
+                                          .ValidationErrorHandler = [&](std::string_view message) {
+                                              ++validationErrors;
+                                              std::cerr << message << '\n';
+                                          }});
+    SubmissionProbe& probe = probeOwner.emplace();
+    AutomaticScene scene;
+    SceneFrames frames;
+    auto& shared = scene.Shared;
+    auto& resources = shared.Resources;
+    const auto explicitImage = resources.Request<NResources::ImageData>({"image", "review-explicit"});
+    const auto publishLarge = [&](NResources::ResourceHandle<NResources::ImageData> handle) {
+        // Each upload is 36 MiB, so both cannot stay in flight against the
+        // existing 64 MiB staging budget of the presentation.
+        constexpr std::uint32_t width = 4096;
+        constexpr std::uint32_t height = 2304;
+        resources.PublishReady(resources.BeginLoading(handle),
+                               std::make_shared<NResources::ImageData>(
+                                       width,
+                                       height,
+                                       NResources::EImagePixelFormat::RGBA8,
+                                       std::vector<std::uint8_t>(static_cast<std::size_t>(width) * height * 4, 32)));
+    };
+    Unload(resources, shared.Image);
+    publishLarge(shared.Image);
+    publishLarge(explicitImage);
+    probe.DelayUploads = true;
+    const auto pending = Submit(*presentation, frames.Capture(shared.World, resources), scene);
+    ASSERT_EQ(pending.Diagnostics.size(), 1U);
+    EXPECT_EQ(pending.Diagnostics.front().Status, EStatus::UPLOAD_PENDING);
+    frames.Release();
+    ASSERT_EQ(probe.UploadTimelines.size(), 1U);
+    try {
+        presentation->PrepareImage(resources, explicitImage);
+        ADD_FAILURE() << "Separate upload budgets would let the explicit upload through";
+    } catch (const NCommon::Exception& error) {
+        EXPECT_EQ(error.code(), NCommon::EError::NOT_READY);
+    }
+    EXPECT_EQ(probe.UploadTimelines.size(), 1U);
+    probe.DelayUploads = false;
+    presentation->PrepareImage(resources, shared.Image);
+    presentation->PrepareImage(resources, explicitImage);
+    ASSERT_EQ(probe.UploadTimelines.size(), 2U);
+    EXPECT_EQ(probe.UploadTimelines.front(), probe.UploadTimelines.back());
+
+    presentation->PrepareMesh(std::move(*resources.TryAcquire(shared.Mesh)));
+    presentation->PrepareSampler(resources, shared.Sampler);
+    presentation->PrepareMaterial(std::move(*resources.TryAcquire(shared.Material)),
+                                  scene.GetExplicitPipeline(presentation->GetColorFormat()));
+    const auto& explicitFrame = frames.Capture(shared.World, resources);
+    const auto explicitSubmit = presentation->Render(explicitFrame.GetFrame(), [&](const auto& target) {
+        return BuildColor(explicitFrame, target, false);
+    });
+    ASSERT_TRUE(explicitSubmit.Completion.IsValid());
+    ASSERT_EQ(probe.Sets.size(), 1U);
+    frames.Release();
+
+    std::weak_ptr<const NResources::MeshData> meshUse = resources.GetCpuResource(shared.Mesh);
+    std::weak_ptr<const NGraphics::Material> materialUse = resources.GetCpuResource(shared.Material);
+    std::weak_ptr<const NResources::ImageData> imageUse = resources.GetCpuResource(shared.Image);
+    probe.GateNextFrame();
+    const auto last = Submit(*presentation, frames.Capture(shared.World, resources), scene);
+    ASSERT_TRUE(last.Diagnostics.empty());
+    ASSERT_EQ(probe.Sets.size(), 2U);
+    EXPECT_NE(probe.Sets[0], probe.Sets[1]);
+    VkDescriptorSet automaticSet = probe.Sets.back();
+    frames.Release();
+    Unload(resources, shared.Mesh);
+    Unload(resources, shared.Material);
+    Unload(resources, shared.Image);
+    EXPECT_TRUE(probe.IsFramePending());
+    EXPECT_FALSE(presentation->IsCompleted(last.Submission.Completion));
+    EXPECT_EQ(probe.DeviceIdleCalls, 0U);
+    EXPECT_FALSE(meshUse.expired());
+    EXPECT_FALSE(materialUse.expired());
+    EXPECT_FALSE(imageUse.expired());
+
+    presentation.reset();
+    EXPECT_EQ(probe.DrainedPendingFrames, 1U);
+    EXPECT_FALSE(probe.FreedBeforeDrain);
+    EXPECT_TRUE(std::ranges::contains(probe.FreedSets, automaticSet));
+    EXPECT_TRUE(meshUse.expired());
+    EXPECT_TRUE(materialUse.expired());
+    EXPECT_TRUE(imageUse.expired());
+    EXPECT_EQ(validationErrors, 0U);
+}
+
+} // namespace

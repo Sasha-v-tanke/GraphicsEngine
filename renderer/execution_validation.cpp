@@ -12,6 +12,22 @@ void ValidateColorExecution(
         RenderFrameIdentity frame,
         const std::shared_ptr<const SwapchainGraphTarget>& target,
         const std::function<const NGraphics::GraphicsPipelineDescriptor&(const DrawCommandData&)>& resolve) {
+    if (!resolve) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Graph requires a pipeline resolver");
+    }
+    ValidatePreparedColorExecution(
+            graph,
+            frame,
+            target,
+            [&](const DrawCommandData& draw, const GraphImageDescription&) { return &resolve(draw); });
+}
+
+void ValidatePreparedColorExecution(
+        const CompiledGraph& graph,
+        RenderFrameIdentity frame,
+        const std::shared_ptr<const SwapchainGraphTarget>& target,
+        const std::function<const NGraphics::GraphicsPipelineDescriptor*(const DrawCommandData&,
+                                                                         const GraphImageDescription&)>& resolve) {
     graph.ValidateResources(frame);
     const auto invalid = [](std::string_view message) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "{}", message);
@@ -57,11 +73,11 @@ void ValidateColorExecution(
                 if (!std::isfinite(value))
                     invalid("Nonfinite draw transform");
             }
-            const auto& pipeline = resolve(draw);
-            if (pipeline.ColorAttachmentFormats != std::vector{attachment.Format} ||
-                pipeline.Samples != attachment.Samples || pipeline.DepthState.TestEnabled ||
-                pipeline.DepthState.WriteEnabled ||
-                pipeline.DepthAttachmentFormat != NGraphics::EPixelFormat::UNDEFINED) {
+            const NGraphics::GraphicsPipelineDescriptor* pipeline = resolve(draw, attachment);
+            if (pipeline && (pipeline->ColorAttachmentFormats != std::vector{attachment.Format} ||
+                             pipeline->Samples != attachment.Samples || pipeline->DepthState.TestEnabled ||
+                             pipeline->DepthState.WriteEnabled ||
+                             pipeline->DepthAttachmentFormat != NGraphics::EPixelFormat::UNDEFINED)) {
                 invalid("Prepared draw pipeline is incompatible with the acquired color target");
             }
         }
