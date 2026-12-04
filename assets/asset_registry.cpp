@@ -196,11 +196,12 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
                                   .Importer = meta->Importer,
                                   .SchemaVersion = meta->SchemaVersion,
                                   .Settings = meta->Settings};
-            const auto [id, idInserted] = next->m_records.emplace(record.Id, std::move(record));
+            const auto [recordIterator, idInserted] = next->m_records.emplace(record.Id, std::move(record));
             if (!idInserted)
-                diagnostics.push_back({ERegistryError::DUPLICATE_ID,
-                                       *locator,
-                                       "duplicate AssetId " + meta->Id.ToString() + " at " + id->second.Locator});
+                diagnostics.push_back(
+                        {ERegistryError::DUPLICATE_ID,
+                         *locator,
+                         "duplicate AssetId " + meta->Id.ToString() + " at " + recordIterator->second.Locator});
 #ifdef GRAPHICS_ENGINE_ASSETS_FAULT_INJECTION
             NDetail::RegistryBuildFaultHook();
 #endif
