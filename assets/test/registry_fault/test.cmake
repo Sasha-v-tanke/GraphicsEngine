@@ -1,0 +1,7 @@
+TEST_SUITE(AssetsRegistryFault)
+SOURCES(allocation.cpp)
+PRIVATE_DEPENDS(Assets)
+TEST_LABELS(small cpp assets)
+set_tests_properties(${GRAPHICS_ENGINE_CURRENT_TARGET} PROPERTIES TIMEOUT 30)
+target_sources(${GRAPHICS_ENGINE_CURRENT_TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/assets/asset_registry.cpp)
+target_compile_definitions(${GRAPHICS_ENGINE_CURRENT_TARGET} PRIVATE GRAPHICS_ENGINE_ASSETS_FAULT_INJECTION=1)
