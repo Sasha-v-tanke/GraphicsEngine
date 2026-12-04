@@ -7,12 +7,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -22,6 +24,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <GraphicsEngine/resources/sync_load_failure_guard.h>
 
 namespace NResources {
 
@@ -263,26 +267,38 @@ std::shared_ptr<MeshData> DecodeMesh(std::span<const std::byte> bytes) {
     return std::make_shared<MeshData>(std::move(*mesh));
 }
 
-ResourceHandle<MeshData>
-LoadMesh(ResourceManager& resources, ResourceIdentity identity, const std::filesystem::path& path) {
+ResourceHandle<MeshData> NMeshLoaderInternal::LoadMeshWithFaultHook(ResourceManager& resources,
+                                                                    ResourceIdentity identity,
+                                                                    const std::filesystem::path& path,
+                                                                    SyncLoadFaultHook hook) {
     const ResourceIdentity failureIdentity = identity;
+    NCommon::ErrorInfo fallback{
+            .Code = NCommon::EError::OUT_OF_MEMORY,
+            .Message = "Mesh load failed",
+    };
     const ResourceHandle<MeshData> handle = resources.Request<MeshData>(std::move(identity));
     const auto admitted = resources.TryBeginLoading(handle);
     if (!admitted) {
         return handle;
     }
     const ResourceOperation<MeshData> operation = *admitted;
-    const auto fail = [&](NCommon::EError code, const std::string& reason) {
-        resources.Fail(operation,
-                       NCommon::ErrorInfo{
-                               .Code = code,
-                               .Message = "Mesh resource '" + std::string{failureIdentity.GetKey()} + "' at '" +
-                                          path.string() + "': " + reason,
-                       });
+    SyncLoadFailureGuard guard{resources, operation, std::move(fallback)};
+    const auto fail = [&](NCommon::EError code, std::string_view reason) {
+        try {
+            std::string message =
+                    "Mesh resource '" + std::string{failureIdentity.GetKey()} + "' at '" + path.string() + "': ";
+            message.append(reason);
+            resources.TryFail(operation, NCommon::ErrorInfo{.Code = code, .Message = std::move(message)});
+        } catch (const std::bad_alloc&) {
+            guard.SetFallbackCode(NCommon::EError::OUT_OF_MEMORY);
+        } catch (const std::length_error&) {
+            guard.SetFallbackCode(NCommon::EError::INVALID_ARGUMENT);
+        }
     };
     try {
         std::ifstream file{path, std::ios::binary};
         if (!file) {
+            InjectSyncLoadFault(hook, ESyncLoadStep::MESH_FAILURE);
             fail(NCommon::EError::IO_ERROR, "missing or unreadable OBJ data");
             return handle;
         }
@@ -293,11 +309,23 @@ LoadMesh(ResourceManager& resources, ResourceIdentity identity, const std::files
         }
         resources.PublishReady(operation, std::make_shared<MeshData>(std::move(*mesh)));
     } catch (const std::bad_alloc&) {
-        fail(NCommon::EError::OUT_OF_MEMORY, "mesh allocation failed");
+        // Guard completes the admitted operation using its preallocated fallback.
     } catch (const std::length_error&) {
+        guard.SetFallbackCode(NCommon::EError::INVALID_ARGUMENT);
         fail(NCommon::EError::INVALID_ARGUMENT, "mesh size exceeds container limit");
+    } catch (...) {
+        if (!resources.IsOperationCurrent(operation)) {
+            return handle;
+        }
+        guard.SetFallbackCode(NCommon::EError::UNKNOWN);
+        throw;
     }
     return handle;
+}
+
+ResourceHandle<MeshData>
+LoadMesh(ResourceManager& resources, ResourceIdentity identity, const std::filesystem::path& path) {
+    return NMeshLoaderInternal::LoadMeshWithFaultHook(resources, std::move(identity), path, nullptr);
 }
 
 } // namespace NResources

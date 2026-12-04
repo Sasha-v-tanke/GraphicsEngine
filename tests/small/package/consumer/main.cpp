@@ -11,6 +11,7 @@
 #include <GraphicsEngine/application/service_manager.h>
 #include <GraphicsEngine/application/view_registry.h>
 #include <GraphicsEngine/assets/asset_meta.h>
+#include <GraphicsEngine/assets/asset_registry.h>
 #include <GraphicsEngine/ecs/entity_ref.h>
 #include <GraphicsEngine/ecs/name_component.h>
 #include <GraphicsEngine/ecs/world.h>
@@ -111,8 +112,13 @@ int main() {
         const auto created = NAssets::CreateMeta(root, "first", meta);
         const auto duplicate = NAssets::CreateMeta(root, "second", meta);
         const auto read = NAssets::ReadMeta(root / "first");
+        NAssets::AssetRegistry registry;
+        const auto refreshed = registry.Refresh(root, {{"first", "test"}});
+        const auto snapshot = registry.Snapshot();
+        const bool found = snapshot->Find(meta.Id) != nullptr && snapshot->Find("first") != nullptr &&
+                           snapshot->FindTyped(meta.Id, "test");
         std::filesystem::remove_all(root);
-        if (!created || duplicate || !read || *read != meta)
+        if (!created || duplicate || !read || *read != meta || !refreshed || !found)
             return 1;
     }
     {
