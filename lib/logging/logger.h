@@ -59,9 +59,23 @@ enum class ELoggerState : std::uint8_t {
 
 // Registration IDs belong to the Logger that issued them and are never reused there.
 struct LogSinkId final {
-    std::uint64_t Value = 0;
+    LogSinkId() noexcept = default;
+
+    // A number alone has no issuing Logger and cannot identify a registration.
+    explicit LogSinkId(std::uint64_t value) noexcept
+        : Value(value) {
+    }
 
     bool operator==(const LogSinkId&) const noexcept = default;
+
+    std::uint64_t Value = 0;
+
+private:
+    friend class Logger;
+    struct Owner final {};
+
+    // Keeps only the identity alive, including after the issuing Logger is destroyed.
+    std::shared_ptr<const Owner> m_owner;
 };
 
 struct LogSinkOptions final {
@@ -161,6 +175,7 @@ private:
     std::uint64_t m_completedOperation = 0;
     std::uint64_t m_sequence = 0;
     std::uint64_t m_nextSinkId = 0;
+    const std::shared_ptr<const LogSinkId::Owner> m_sinkOwner = std::make_shared<const LogSinkId::Owner>();
     std::atomic_uint64_t m_sinkFailures = 0;
 };
 

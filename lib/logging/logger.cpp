@@ -174,6 +174,7 @@ LogSinkId Logger::RegisterSink(std::shared_ptr<ILogSink> sink, LogSinkOptions op
             m_sinks == nullptr ? std::make_shared<SinkList>() : std::make_shared<SinkList>(*m_sinks);
     updated->push_back(registration);
     registration->Id = LogSinkId{++m_nextSinkId};
+    registration->Id.m_owner = m_sinkOwner;
     m_sinks = updated;
     return registration->Id;
 }
@@ -184,6 +185,7 @@ void Logger::AddSink(std::shared_ptr<ILogSink> sink) {
     }
 }
 
+// NOLINTNEXTLINE(performance-unnecessary-value-param) -- Preserve the published by-value API.
 bool Logger::UnregisterSink(LogSinkId id) {
     std::uint64_t operation = 0;
     {

@@ -6,6 +6,7 @@
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -315,6 +316,58 @@ TEST(Logger, LongestPrefixOverridesSeverityAndRoutesToSelectedSinks) {
     EXPECT_EQ(general->Snapshot().size(), 1U);
     ASSERT_EQ(scene->Snapshot().size(), 2U);
     EXPECT_EQ(scene->Snapshot().back().Message, "new route");
+}
+
+TEST(Logger, ForeignRegistrationIdsCannotRouteOrUnregister) {
+    Logger first;
+    Logger second;
+    const std::shared_ptr<NLogging::RingLogSink> firstRing = std::make_shared<NLogging::RingLogSink>(4);
+    const std::shared_ptr<NLogging::RingLogSink> secondRing = std::make_shared<NLogging::RingLogSink>(4);
+    const NLogging::LogSinkId firstId = first.RegisterSink(firstRing);
+    const NLogging::LogSinkId secondId = second.RegisterSink(secondRing);
+    ASSERT_EQ(firstId.Value, secondId.Value);
+    EXPECT_NE(firstId, secondId);
+    EXPECT_FALSE(first.UnregisterSink(secondId));
+    EXPECT_FALSE(second.UnregisterSink(firstId));
+    EXPECT_FALSE(first.UnregisterSink(NLogging::LogSinkId{firstId.Value}));
+
+    first.Start();
+    second.Start();
+    first.SetRoutingConfig({.DefaultSinks = {{secondId}}});
+    second.SetRoutingConfig({.Categories = {{.Prefix = "core.", .Sinks = {{firstId}}}}});
+    EXPECT_TRUE(first.Log(ESeverity::INFO, "core.frame", "foreign default route"));
+    EXPECT_TRUE(second.Log(ESeverity::INFO, "core.frame", "foreign category route"));
+    EXPECT_TRUE(firstRing->Snapshot().empty());
+    EXPECT_TRUE(secondRing->Snapshot().empty());
+
+    first.SetRoutingConfig({.DefaultSinks = {{secondId, firstId}}});
+    second.SetRoutingConfig({.DefaultSinks = {{firstId, secondId}}});
+    EXPECT_TRUE(first.Log(ESeverity::INFO, "core.frame", "first local route"));
+    EXPECT_TRUE(second.Log(ESeverity::INFO, "core.frame", "second local route"));
+    const std::vector<LogRecord> firstRecords = firstRing->Snapshot();
+    const std::vector<LogRecord> secondRecords = secondRing->Snapshot();
+    ASSERT_EQ(firstRecords.size(), 1U);
+    ASSERT_EQ(secondRecords.size(), 1U);
+    EXPECT_EQ(firstRecords.front().Message, "first local route");
+    EXPECT_EQ(secondRecords.front().Message, "second local route");
+    EXPECT_TRUE(first.UnregisterSink(firstId));
+    EXPECT_TRUE(second.UnregisterSink(secondId));
+}
+
+TEST(Logger, RegistrationIdDoesNotRetainSinkOrMatchRecreatedLogger) {
+    std::optional<Logger> logger(std::in_place);
+    std::shared_ptr<NLogging::RingLogSink> ring = std::make_shared<NLogging::RingLogSink>(1);
+    const std::weak_ptr<NLogging::RingLogSink> lifetime = ring;
+    const NLogging::LogSinkId retiredId = logger->RegisterSink(std::move(ring));
+    logger.reset();
+    EXPECT_TRUE(lifetime.expired());
+
+    logger.emplace();
+    const NLogging::LogSinkId currentId = logger->RegisterSink(std::make_shared<NLogging::RingLogSink>(1));
+    ASSERT_EQ(retiredId.Value, currentId.Value);
+    EXPECT_NE(retiredId, currentId);
+    EXPECT_FALSE(logger->UnregisterSink(retiredId));
+    EXPECT_TRUE(logger->UnregisterSink(currentId));
 }
 
 class RetiringSink final: public ILogSink {

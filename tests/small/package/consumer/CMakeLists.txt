@@ -49,6 +49,22 @@ add_test(
     COMMAND GraphicsEnginePackageConsumer
 )
 
+add_executable(
+    GraphicsEngineLoggingPackageConsumer
+    logging.cpp
+)
+
+target_link_libraries(
+    GraphicsEngineLoggingPackageConsumer
+    PRIVATE
+    GraphicsEngine::GraphicsEngine
+)
+
+add_test(
+    NAME GraphicsEngineLoggingPackageConsumerRun
+    COMMAND GraphicsEngineLoggingPackageConsumer
+)
+
 # Built explicitly by the package regression; ordinary consumer builds use only the current API.
 add_library(GraphicsEngineLegacyCallback OBJECT EXCLUDE_FROM_ALL legacy_callback.cpp)
 target_link_libraries(GraphicsEngineLegacyCallback PRIVATE GraphicsEngine::GraphicsEngine)
