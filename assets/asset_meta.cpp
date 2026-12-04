@@ -1,4 +1,5 @@
 #include "asset_meta.h"
+#include "asset_names.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,18 +32,6 @@ namespace {
 
 [[nodiscard]] bool IsSettingKey(const std::string& value) {
     return IsSingleLineField(value) && value.find('=') == std::string::npos;
-}
-
-[[nodiscard]] bool HasMetaSuffix(const std::filesystem::path& path) {
-    const auto name = path.filename().string();
-    if (name.size() < 5)
-        return false;
-    auto suffix = name.substr(name.size() - 5);
-    for (char& character: suffix) {
-        if (character >= 'A' && character <= 'Z')
-            character = static_cast<char>(character - 'A' + 'a');
-    }
-    return suffix == ".meta";
 }
 
 class TemporaryFile final {
@@ -116,8 +105,8 @@ private:
     struct stat info{};
     if (path == root || ::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1)
         return std::unexpected("source must be an existing unaliased regular file");
-    if (HasMetaSuffix(path) || path.filename() == ".asset-meta.lock" ||
-        path.filename().string().find(".meta.tmp.") != std::string::npos)
+    const std::string name = path.filename().string();
+    if (!NDetail::IsRegistrySourceName(name) || name.contains(NDetail::TEMPORARY_META_MARKER))
         return std::unexpected("source uses reserved metadata name");
     return path;
 }
@@ -133,8 +122,9 @@ CheckRoot(const std::filesystem::path& root, const std::filesystem::path& target
         const auto status = iterator->symlink_status();
         if (std::filesystem::is_symlink(status))
             return std::unexpected("symlink in asset root: " + iterator->path().string());
-        if (HasMetaSuffix(iterator->path())) {
-            if (!iterator->path().filename().string().ends_with(".meta"))
+        const std::string name = iterator->path().filename().string();
+        if (NDetail::HasMetaSuffix(name)) {
+            if (!name.ends_with(NDetail::META_SUFFIX))
                 return std::unexpected("non-canonical metadata suffix (expected .meta): " + iterator->path().string());
             if (!std::filesystem::is_regular_file(status))
                 return std::unexpected("non-regular metadata: " + iterator->path().string());
@@ -180,7 +170,9 @@ CheckRoot(const std::filesystem::path& root, const std::filesystem::path& target
 } // namespace
 
 std::filesystem::path MetaPathFor(const std::filesystem::path& source) {
-    return source.string() + ".meta";
+    std::string path = source.string();
+    path += NDetail::META_SUFFIX;
+    return path;
 }
 
 std::expected<AssetMeta, std::string> ReadMeta(const std::filesystem::path& source) {
@@ -278,7 +270,7 @@ CreateMeta(const std::filesystem::path& assetRoot, const std::filesystem::path& 
     if (!resolved)
         return std::unexpected(resolved.error());
     const auto target = MetaPathFor(*resolved);
-    RootLock lock(root / ".asset-meta.lock");
+    RootLock lock(root / NDetail::META_LOCK_NAME);
     if (const auto acquired = lock.Acquire(); !acquired)
         return acquired;
     if (std::filesystem::exists(std::filesystem::symlink_status(target)))

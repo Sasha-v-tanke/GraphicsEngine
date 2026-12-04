@@ -2,14 +2,18 @@
 
 #include "GraphicsEngine/assets/asset_meta.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +31,8 @@ enum class ERegistryError {
     DUPLICATE_ID,
     DUPLICATE_LOCATOR,
     LIMIT_EXCEEDED,
+    CASE_COLLISION,
+    ORPHAN_METADATA,
 };
 
 struct RegistryDiagnostic final {
@@ -53,6 +59,43 @@ struct RegistryRecord final {
     [[nodiscard]] friend bool operator==(const RegistryRecord&, const RegistryRecord&) = default;
 };
 
+struct AssetMount final {
+    std::string Name;
+    std::filesystem::path Directory;
+};
+
+enum class EAssetChange {
+    ADDED,
+    REMOVED,
+    MOVED,
+    MODIFIED,
+};
+
+struct AssetChange final {
+    EAssetChange Kind;
+    AssetId Id;
+    std::string Locator;
+    std::string PreviousLocator;
+
+    [[nodiscard]] friend bool operator==(const AssetChange&, const AssetChange&) = default;
+};
+
+struct AssetDiscoveryReport final {
+    std::vector<AssetChange> Changes;
+    std::vector<RegistryDiagnostic> Orphans;
+};
+
+struct AssetDiscoveryLimits final {
+    std::uint64_t MaxFileBytes = 256ULL * 1024 * 1024;
+    std::uint64_t MaxTotalBytes = 1024ULL * 1024 * 1024;
+};
+
+// The resolver supplies the logical type for each validated source and sidecar.
+using AssetTypeResolver = std::function<std::string(std::string_view locator, const AssetMeta& meta)>;
+
+[[nodiscard]] std::expected<std::string, RegistryDiagnostic> MakeAssetLocator(std::string_view mount,
+                                                                              std::string_view relative);
+
 class RegistrySnapshot final {
 public:
     [[nodiscard]] std::uint64_t Version() const noexcept;
@@ -65,9 +108,11 @@ public:
 
 private:
     friend class AssetRegistry;
+
     std::uint64_t m_version = 0;
     std::map<AssetId, RegistryRecord> m_records;
     std::map<std::string, AssetId, std::less<>> m_locators;
+    std::map<AssetId, std::array<std::uint32_t, 8>> m_sourceFingerprints;
 };
 
 class AssetRegistry final {
@@ -77,6 +122,18 @@ public:
     // sources is the complete set of authoring sources, not a filesystem discovery request.
     [[nodiscard]] std::expected<void, std::vector<RegistryDiagnostic>>
     Refresh(const std::filesystem::path& root, const std::vector<RegistrySource>& sources);
+
+    // Scans a complete, quiescent set of local roots. The resolver runs synchronously
+    // in locator order under the writer lock and must not reenter a refresh on this registry.
+    [[nodiscard]] std::expected<AssetDiscoveryReport, std::vector<RegistryDiagnostic>>
+    RefreshDiscovered(std::span<const AssetMount> mounts,
+                      const AssetTypeResolver& resolveType,
+                      const AssetDiscoveryLimits& limits = {});
+
+private:
+    [[nodiscard]] static std::optional<RegistryDiagnostic> InsertRecord(RegistrySnapshot& snapshot,
+                                                                        RegistryRecord record);
+    void PublishSnapshot(std::shared_ptr<const RegistrySnapshot> next);
 
 private:
     std::mutex m_writerMutex;

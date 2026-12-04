@@ -1,8 +1,10 @@
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -117,8 +119,20 @@ int main() {
         const auto snapshot = registry.Snapshot();
         const bool found = snapshot->Find(meta.Id) != nullptr && snapshot->Find("first") != nullptr &&
                            snapshot->FindTyped(meta.Id, "test");
+        const std::array mounts{NAssets::AssetMount{"sdk", root}};
+        const auto locator = NAssets::MakeAssetLocator("sdk", "first");
+        const auto resolveType = [](std::string_view, const NAssets::AssetMeta&) { return "test"; };
+        const auto discovery = registry.RefreshDiscovered(mounts, resolveType);
+        const auto discovered = registry.Snapshot();
+        const std::filesystem::file_time_type writeTime = std::filesystem::last_write_time(root / "first");
+        std::ofstream(root / "first") << "edited";
+        std::filesystem::last_write_time(root / "first", writeTime);
+        const auto edited = registry.RefreshDiscovered(mounts, resolveType, {.MaxFileBytes = 6, .MaxTotalBytes = 6});
         std::filesystem::remove_all(root);
-        if (!created || duplicate || !read || *read != meta || !refreshed || !found)
+        if (!created || duplicate || !read || *read != meta || !refreshed || !found || !locator ||
+            *locator != "sdk:first" || !discovery || discovery->Changes.size() != 1 ||
+            discovery->Changes.front().Kind != NAssets::EAssetChange::MOVED || discovered->Find(*locator) == nullptr ||
+            !edited || edited->Changes.size() != 1 || edited->Changes.front().Kind != NAssets::EAssetChange::MODIFIED)
             return 1;
     }
     {

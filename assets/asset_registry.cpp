@@ -6,6 +6,8 @@
 #include <tuple>
 #include <utility>
 
+#include <assets/asset_names.h>
+
 namespace NAssets {
 #ifdef GRAPHICS_ENGINE_ASSETS_FAULT_INJECTION
 namespace NDetail {
@@ -38,18 +40,6 @@ HasExactSidecarName(SidecarNameCache& cache, const std::filesystem::path& sideca
     return found->second.contains(sidecar.filename().string());
 }
 
-[[nodiscard]] bool HasMetaSuffix(const std::filesystem::path& path) {
-    std::string name = path.filename().string();
-    if (name.size() < 5)
-        return false;
-    name = name.substr(name.size() - 5);
-    for (char& character: name) {
-        if (character >= 'A' && character <= 'Z')
-            character = static_cast<char>(character - 'A' + 'a');
-    }
-    return name == ".meta";
-}
-
 [[nodiscard]] bool IsValidType(std::string_view value) {
     return !value.empty() && value.find_first_of("\r\n") == std::string_view::npos;
 }
@@ -77,7 +67,7 @@ ResolveLocator(const std::filesystem::path& root, const std::filesystem::path& l
     if (!std::filesystem::is_regular_file(path) || std::filesystem::hard_link_count(path) != 1)
         return std::unexpected(
                 RegistryDiagnostic{ERegistryError::INVALID_SOURCE, supplied, "missing or aliased source"});
-    if (path.filename() == ".asset-meta.lock" || HasMetaSuffix(path))
+    if (!NDetail::IsRegistrySourceName(path.filename().string()))
         return std::unexpected(RegistryDiagnostic{ERegistryError::INVALID_SOURCE, supplied, "reserved source name"});
     const auto sidecar = MetaPathFor(path);
     if (std::filesystem::is_symlink(std::filesystem::symlink_status(sidecar)) ||
@@ -130,6 +120,25 @@ AssetRegistry::AssetRegistry()
 std::shared_ptr<const RegistrySnapshot> AssetRegistry::Snapshot() const {
     std::shared_lock snapshotLock(m_snapshotMutex);
     return m_snapshot;
+}
+
+std::optional<RegistryDiagnostic> AssetRegistry::InsertRecord(RegistrySnapshot& snapshot, RegistryRecord record) {
+    const auto [locatorIterator, locatorInserted] = snapshot.m_locators.emplace(record.Locator, record.Id);
+    if (!locatorInserted)
+        return RegistryDiagnostic{ERegistryError::DUPLICATE_LOCATOR, record.Locator, "duplicate source locator"};
+
+    const AssetId id = record.Id;
+    const auto [recordIterator, idInserted] = snapshot.m_records.emplace(id, std::move(record));
+    if (!idInserted)
+        return RegistryDiagnostic{ERegistryError::DUPLICATE_ID,
+                                  locatorIterator->first,
+                                  "duplicate AssetId " + id.ToString() + " at " + recordIterator->second.Locator};
+    return std::nullopt;
+}
+
+void AssetRegistry::PublishSnapshot(std::shared_ptr<const RegistrySnapshot> next) {
+    std::unique_lock snapshotLock(m_snapshotMutex);
+    m_snapshot = std::move(next);
 }
 
 std::expected<void, std::vector<RegistryDiagnostic>>
@@ -185,23 +194,17 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
                 diagnostics.push_back({ERegistryError::INVALID_METADATA, *locator, meta.error()});
                 continue;
             }
-            const auto [loc, locatorInserted] = next->m_locators.emplace(*locator, meta->Id);
-            if (!locatorInserted) {
-                diagnostics.push_back({ERegistryError::DUPLICATE_LOCATOR, *locator, "duplicate source locator"});
-                continue;
-            }
             RegistryRecord record{.Id = meta->Id,
                                   .Locator = *locator,
                                   .Type = source->Type,
                                   .Importer = meta->Importer,
                                   .SchemaVersion = meta->SchemaVersion,
                                   .Settings = meta->Settings};
-            const auto [recordIterator, idInserted] = next->m_records.emplace(record.Id, std::move(record));
-            if (!idInserted)
-                diagnostics.push_back(
-                        {ERegistryError::DUPLICATE_ID,
-                         *locator,
-                         "duplicate AssetId " + meta->Id.ToString() + " at " + recordIterator->second.Locator});
+            if (const auto diagnostic = InsertRecord(*next, std::move(record))) {
+                diagnostics.push_back(*diagnostic);
+                if (diagnostic->Code == ERegistryError::DUPLICATE_LOCATOR)
+                    continue;
+            }
 #ifdef GRAPHICS_ENGINE_ASSETS_FAULT_INJECTION
             NDetail::RegistryBuildFaultHook();
 #endif
@@ -216,10 +219,7 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
         });
         return std::unexpected(std::move(diagnostics));
     }
-    {
-        std::unique_lock snapshotLock(m_snapshotMutex);
-        m_snapshot = std::move(next);
-    }
+    PublishSnapshot(std::move(next));
     return {};
 }
 
