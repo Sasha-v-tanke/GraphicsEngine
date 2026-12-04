@@ -5,11 +5,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <graphics/vulkan/compute_scope.h>
+#include <graphics/vulkan/frame_context.h>
 #include <graphics/vulkan/rendering_scope.h>
+#include <graphics/vulkan/submission_manager.h>
 #include <gtest/gtest.h>
+#include <lib/common/error/exception.h>
 
 namespace {
 
@@ -21,12 +26,8 @@ namespace {
 //               layout(location=0) out vec4 color; void main() { color=b.value; }
 // No runtime compiler or public ComputePipelineDescriptor is involved.
 struct ComputeExecutionFixture {
-    VkInstance Instance = VK_NULL_HANDLE;
     VkDevice Device = VK_NULL_HANDLE;
-    VkDebugUtilsMessengerEXT DebugMessenger = VK_NULL_HANDLE;
-    std::atomic<int> ValidationErrors = 0;
-    VkCommandPool CommandPool = VK_NULL_HANDLE;
-    VkFence Fence = VK_NULL_HANDLE;
+    VkSemaphore Gate = VK_NULL_HANDLE;
     VkBuffer Storage = VK_NULL_HANDLE;
     VkDeviceMemory StorageMemory = VK_NULL_HANDLE;
     VkBuffer Readback = VK_NULL_HANDLE;
@@ -61,14 +62,21 @@ struct ComputeExecutionFixture {
             vkFreeMemory(Device, ReadbackMemory, nullptr);
             vkDestroyBuffer(Device, Storage, nullptr);
             vkFreeMemory(Device, StorageMemory, nullptr);
-            vkDestroyFence(Device, Fence, nullptr);
-            vkDestroyCommandPool(Device, CommandPool, nullptr);
-            vkDestroyDevice(Device, nullptr);
+            vkDestroySemaphore(Device, Gate, nullptr);
+        }
+    }
+};
+
+struct InstanceOwner {
+    std::atomic<int> ValidationErrors = 0;
+    VkInstance Instance = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT Messenger = VK_NULL_HANDLE;
+
+    ~InstanceOwner() {
+        if (Messenger != VK_NULL_HANDLE) {
+            vkDestroyDebugUtilsMessengerEXT(Instance, Messenger, nullptr);
         }
         if (Instance != VK_NULL_HANDLE) {
-            if (DebugMessenger != VK_NULL_HANDLE) {
-                vkDestroyDebugUtilsMessengerEXT(Instance, DebugMessenger, nullptr);
-            }
             vkDestroyInstance(Instance, nullptr);
         }
     }
@@ -110,7 +118,10 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     if (volkInitialize() != VK_SUCCESS) {
         GTEST_SKIP() << "Vulkan loader unavailable";
     }
-    ComputeExecutionFixture fixture;
+    InstanceOwner instance;
+    std::unique_ptr<NVulkan::VulkanDevice> device;
+    auto fixtureOwner = std::make_shared<ComputeExecutionFixture>();
+    auto& fixture = *fixtureOwner;
     const VkApplicationInfo app{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                                 .pApplicationName = "ComputeExecutionTest",
                                 .apiVersion = VK_API_VERSION_1_3};
@@ -134,16 +145,13 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
                 std::strcmp(extension.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
     }
     const char* validationLayer = "VK_LAYER_KHRONOS_validation";
-    const std::array instanceExtensions{VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
-                                        VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME};
-    const std::uint32_t enabledExtensionCount =
-            static_cast<std::uint32_t>(debugUtilsAvailable) + static_cast<std::uint32_t>(portabilityAvailable);
-    std::array<const char*, 2> enabledExtensions{};
+
+    std::vector<const char*> enabledExtensions{VK_KHR_SURFACE_EXTENSION_NAME};
     if (debugUtilsAvailable) {
-        enabledExtensions[0] = instanceExtensions[0];
+        enabledExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
     if (portabilityAvailable) {
-        enabledExtensions[debugUtilsAvailable ? 1 : 0] = instanceExtensions[1];
+        enabledExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     }
     const VkInstanceCreateInfo instanceInfo{
             .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -151,14 +159,14 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
             .pApplicationInfo = &app,
             .enabledLayerCount = validationAvailable ? 1U : 0U,
             .ppEnabledLayerNames = validationAvailable ? &validationLayer : nullptr,
-            .enabledExtensionCount = enabledExtensionCount,
+            .enabledExtensionCount = static_cast<std::uint32_t>(enabledExtensions.size()),
             .ppEnabledExtensionNames = enabledExtensions.data()};
-    const VkResult instanceResult = vkCreateInstance(&instanceInfo, nullptr, &fixture.Instance);
+    const VkResult instanceResult = vkCreateInstance(&instanceInfo, nullptr, &instance.Instance);
     if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER) {
         GTEST_SKIP() << "No Vulkan ICD";
     }
     ASSERT_EQ(instanceResult, VK_SUCCESS);
-    volkLoadInstance(fixture.Instance);
+    volkLoadInstance(instance.Instance);
     if (validationAvailable && debugUtilsAvailable) {
         const VkDebugUtilsMessengerCreateInfoEXT messengerInfo{
                 .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
@@ -167,18 +175,18 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
                                VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
                                VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
                 .pfnUserCallback = CountValidationErrors,
-                .pUserData = &fixture.ValidationErrors};
-        ASSERT_EQ(vkCreateDebugUtilsMessengerEXT(fixture.Instance, &messengerInfo, nullptr, &fixture.DebugMessenger),
+                .pUserData = &instance.ValidationErrors};
+        ASSERT_EQ(vkCreateDebugUtilsMessengerEXT(instance.Instance, &messengerInfo, nullptr, &instance.Messenger),
                   VK_SUCCESS);
     }
 
     std::uint32_t deviceCount = 0;
-    ASSERT_EQ(vkEnumeratePhysicalDevices(fixture.Instance, &deviceCount, nullptr), VK_SUCCESS);
+    ASSERT_EQ(vkEnumeratePhysicalDevices(instance.Instance, &deviceCount, nullptr), VK_SUCCESS);
     if (deviceCount == 0) {
         GTEST_SKIP() << "No Vulkan physical or software device";
     }
     std::vector<VkPhysicalDevice> devices(deviceCount);
-    ASSERT_EQ(vkEnumeratePhysicalDevices(fixture.Instance, &deviceCount, devices.data()), VK_SUCCESS);
+    ASSERT_EQ(vkEnumeratePhysicalDevices(instance.Instance, &deviceCount, devices.data()), VK_SUCCESS);
     VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
     std::uint32_t queueFamily = UINT32_MAX;
     for (const VkPhysicalDevice candidate: devices) {
@@ -201,10 +209,13 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     if (physicalDevice == VK_NULL_HANDLE) {
         GTEST_SKIP() << "No graphics+compute queue";
     }
-    VkPhysicalDeviceVulkan13Features available13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features available12{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features available13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                                                 .pNext = &available12};
     VkPhysicalDeviceFeatures2 available{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &available13};
     vkGetPhysicalDeviceFeatures2(physicalDevice, &available);
-    if (available13.synchronization2 != VK_TRUE || available13.dynamicRendering != VK_TRUE) {
+    if (available13.synchronization2 != VK_TRUE || available13.dynamicRendering != VK_TRUE ||
+        available12.timelineSemaphore != VK_TRUE) {
         GTEST_SKIP() << "Sync2 or dynamic rendering unavailable";
     }
     std::uint32_t deviceExtensionCount = 0;
@@ -216,33 +227,24 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
                                                    &deviceExtensionCount,
                                                    deviceExtensions.data()),
               VK_SUCCESS);
-    bool portabilitySubsetAvailable = false;
-    for (const auto& extension: deviceExtensions) {
-        portabilitySubsetAvailable |= std::strcmp(extension.extensionName, "VK_KHR_portability_subset") == 0;
-    }
-    const char* portabilitySubset = "VK_KHR_portability_subset";
-    const float priority = 1.0F;
-    const VkDeviceQueueCreateInfo queueInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                                            .queueFamilyIndex = queueFamily,
-                                            .queueCount = 1,
-                                            .pQueuePriorities = &priority};
-    VkPhysicalDeviceVulkan13Features enabled13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                                               .synchronization2 = VK_TRUE,
-                                               .dynamicRendering = VK_TRUE};
-    const VkDeviceCreateInfo deviceInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                                        .pNext = &enabled13,
-                                        .queueCreateInfoCount = 1,
-                                        .pQueueCreateInfos = &queueInfo,
-                                        .enabledExtensionCount = portabilitySubsetAvailable ? 1U : 0U,
-                                        .ppEnabledExtensionNames =
-                                                portabilitySubsetAvailable ? &portabilitySubset : nullptr};
-    ASSERT_EQ(vkCreateDevice(physicalDevice, &deviceInfo, nullptr, &fixture.Device), VK_SUCCESS);
-    volkLoadDevice(fixture.Device);
-    VkQueue queue = VK_NULL_HANDLE;
-    vkGetDeviceQueue(fixture.Device, queueFamily, 0, &queue);
-    ASSERT_NE(queue, VK_NULL_HANDLE);
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+    NVulkan::VulkanPhysicalDeviceSelection selected{.Handle = physicalDevice,
+                                                    .GraphicsQueueFamilyIndex = queueFamily,
+                                                    .PresentQueueFamilyIndex = queueFamily};
+    auto& caps = selected.Capabilities;
+    caps.Features = {.TimelineSemaphore = true, .Synchronization2 = true, .DynamicRendering = true};
+    caps.QueueFamilies = {{.Index = queueFamily, .QueueCount = 1, .Graphics = true, .Compute = true}};
+    caps.MaxComputeWorkGroupCount = {properties.limits.maxComputeWorkGroupCount[0],
+                                     properties.limits.maxComputeWorkGroupCount[1],
+                                     properties.limits.maxComputeWorkGroupCount[2]};
+    for (const auto& extension: deviceExtensions) {
+        caps.Extensions.emplace_back(extension.extensionName);
+    }
+    device = std::make_unique<NVulkan::VulkanDevice>(selected);
+    fixture.Device = device->GetHandle();
+    NVulkan::VulkanSubmissionManager submissions{*device};
+    NVulkan::VulkanFrameContextRing frames{*device, 1};
 
     const VkBufferCreateInfo storageInfo{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                          .size = 16,
@@ -424,78 +426,137 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
                                         &fixture.GraphicsPipeline),
               VK_SUCCESS);
 
-    const VkCommandPoolCreateInfo commandPoolInfo{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                                                  .queueFamilyIndex = queueFamily};
-    ASSERT_EQ(vkCreateCommandPool(fixture.Device, &commandPoolInfo, nullptr, &fixture.CommandPool), VK_SUCCESS);
-    const VkCommandBufferAllocateInfo commandAllocation{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                                                        .commandPool = fixture.CommandPool,
-                                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                                                        .commandBufferCount = 1};
-    VkCommandBuffer commands = VK_NULL_HANDLE;
-    ASSERT_EQ(vkAllocateCommandBuffers(fixture.Device, &commandAllocation, &commands), VK_SUCCESS);
-    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    ASSERT_EQ(vkBeginCommandBuffer(commands, &begin), VK_SUCCESS);
-    NVulkan::VulkanResourceStateTracker states;
-    const NGraphics::GraphicsShaderComputeCapabilities limits{
-            .Compute = true,
-            .MaxComputeWorkGroupCountX = properties.limits.maxComputeWorkGroupCount[0],
-            .MaxComputeWorkGroupCountY = properties.limits.maxComputeWorkGroupCount[1],
-            .MaxComputeWorkGroupCountZ = properties.limits.maxComputeWorkGroupCount[2]};
-    {
-        NVulkan::VulkanComputeScope compute{commands, limits, states};
-        const std::array setLayouts{fixture.SetLayout};
-        const std::array storageBindings{
-                NVulkan::VulkanComputeBufferBinding{.Binding = 0,
-                                                    .Buffer = fixture.Storage,
-                                                    .Offset = 0,
-                                                    .Size = 16,
-                                                    .Access = NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE}};
-        compute.BindPipeline(fixture.ComputePipeline, fixture.PipelineLayout, setLayouts);
-        compute.BindDescriptorSet(0, {.Set = set, .Layout = fixture.SetLayout, .Buffers = storageBindings});
-        compute.UseBuffer(fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
-        compute.Dispatch(1, 1, 1);
-        compute.End();
+    const NVulkan::VulkanFrameContextAcquire frame{.FrameIndex = 0, .FrameSlotIndex = 0};
+    auto* context = frames.TryAcquire(frame, [&](std::uint64_t value) { return submissions.IsCompleted({value}); });
+    ASSERT_NE(context, nullptr);
+    NVulkan::VulkanResourceStateTracker published;
+    EXPECT_THROW((void)frames.SubmitComputeRecording(
+                         frame,
+                         submissions,
+                         published,
+                         [&](auto& recording) {
+                             (void)recording.States().TransitionBuffer(
+                                     {fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE});
+                             throw std::logic_error("intentional recording abort");
+                         }),
+                 std::logic_error);
+    EXPECT_FALSE(published.GetBufferState(fixture.Storage, 0, 16).has_value());
+    ASSERT_NE(frames.TryAcquire(frame, {}), nullptr);
+    const VkSemaphoreTypeCreateInfo timeline{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                             .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    const VkSemaphoreCreateInfo gateInfo{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &timeline};
+    ASSERT_EQ(vkCreateSemaphore(fixture.Device, &gateInfo, nullptr, &fixture.Gate), VK_SUCCESS);
+    const std::vector<VkSemaphoreSubmitInfo> waits{{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                                                    .semaphore = fixture.Gate,
+                                                    .value = 1,
+                                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
+    const NVulkan::VulkanComputeDomain domain{fixture.Device,
+                                              device->GetGraphicsCapabilities().DeviceEpoch,
+                                              queueFamily};
+    const auto generation = std::make_shared<const std::atomic_uint64_t>(1);
+    auto pipelineOwner =
+            std::shared_ptr<VkPipeline>(new VkPipeline(std::exchange(fixture.ComputePipeline, VK_NULL_HANDLE)),
+                                        [layoutOwner = fixtureOwner](VkPipeline* pipeline) {
+                                            vkDestroyPipeline(layoutOwner->Device, *pipeline, nullptr);
+                                            delete pipeline;
+                                        });
+    std::weak_ptr<VkPipeline> pipelineLifetime = pipelineOwner;
+    const auto completion = frames.SubmitComputeRecording(
+            frame,
+            submissions,
+            published,
+            [&](auto& recording) {
+                const VkCommandBuffer commands = recording.Commands();
+
+                {
+                    NVulkan::VulkanComputeScope compute{recording};
+                    const std::array slots{NVulkan::VulkanComputeBindingSlot{0}};
+                    const std::array setLayouts{NVulkan::VulkanComputeSetLayout{fixture.SetLayout, slots}};
+                    const NVulkan::VulkanComputeLease resources{domain, generation, 1, fixtureOwner};
+                    const std::array storageBindings{NVulkan::VulkanComputeBufferBinding{
+                            .Binding = 0,
+                            .Buffer = fixture.Storage,
+                            .Offset = 0,
+                            .Size = 16,
+                            .Access = NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE,
+                            .Lease = resources}};
+                    compute.BindPipeline({*pipelineOwner,
+                                          fixture.PipelineLayout,
+                                          setLayouts,
+                                          {domain, generation, 1, pipelineOwner}});
+                    compute.BindDescriptorSet(
+                            0,
+                            {.Set = set, .Layout = fixture.SetLayout, .Buffers = storageBindings, .Lease = resources});
+                    compute.UseBuffer(fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
+                    compute.Dispatch(1, 1, 1);
+                    compute.End();
+                }
+                pipelineOwner.reset();
+                EXPECT_FALSE(pipelineLifetime.expired());
+                EXPECT_FALSE(published.GetBufferState(fixture.Storage, 0, 16).has_value());
+                auto& states = recording.States();
+                const auto storageBarrier = states.TransitionBuffer(
+                        {fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ});
+                if (!storageBarrier.has_value()) {
+                    throw std::logic_error("Missing compute-to-graphics barrier");
+                }
+                NVulkan::RecordVulkanResourceBarrier(commands, *storageBarrier);
+                const VkImageSubresourceRange colorRange{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                                         .levelCount = 1,
+                                                         .layerCount = 1};
+                const auto toColor = states.TransitionImage(
+                        {fixture.Color, NVulkan::EVulkanResourceUsage::ColorAttachmentWrite, colorRange});
+                if (!toColor.has_value()) {
+                    throw std::logic_error("Missing color barrier");
+                }
+                NVulkan::RecordVulkanResourceBarrier(commands, *toColor);
+                const std::array attachments{NVulkan::VulkanColorAttachment{.View = fixture.ColorView}};
+                {
+                    const NVulkan::VulkanRenderingScope rendering{recording, {.extent = {1, 1}}, attachments};
+                    EXPECT_THROW((NVulkan::VulkanComputeScope{recording}), NCommon::Exception);
+                    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fixture.GraphicsPipeline);
+                    vkCmdBindDescriptorSets(commands,
+                                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            fixture.PipelineLayout,
+                                            0,
+                                            1,
+                                            &set,
+                                            0,
+                                            nullptr);
+                    vkCmdDraw(commands, 3, 1, 0, 0);
+                }
+                const auto toCopy = states.TransitionImage(
+                        {fixture.Color, NVulkan::EVulkanResourceUsage::TransferRead, colorRange});
+                if (!toCopy.has_value()) {
+                    throw std::logic_error("Missing copy barrier");
+                }
+                NVulkan::RecordVulkanResourceBarrier(commands, *toCopy);
+                const VkBufferImageCopy copy{
+                        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+                        .imageExtent = {1, 1, 1}};
+                vkCmdCopyImageToBuffer(commands,
+                                       fixture.Color,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       fixture.Readback,
+                                       1,
+                                       &copy);
+            },
+            waits);
+    EXPECT_TRUE(published.GetBufferState(fixture.Storage, 0, 16).has_value());
+    submissions.ReleaseCompleted();
+    EXPECT_FALSE(pipelineLifetime.expired());
+    EXPECT_EQ(frames.TryAcquire({1, 0}, [&](std::uint64_t value) { return submissions.IsCompleted({value}); }),
+              nullptr);
+    const VkSemaphoreSignalInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                                       .semaphore = fixture.Gate,
+                                       .value = 1};
+    if (vkSignalSemaphore(fixture.Device, &signal) != VK_SUCCESS) {
+        std::terminate(); // The submitted test wait can no longer be drained safely.
     }
-    const auto storageBarrier =
-            states.TransitionBuffer({fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ});
-    ASSERT_TRUE(storageBarrier.has_value());
-    NVulkan::RecordVulkanResourceBarrier(commands, *storageBarrier);
-    const VkImageSubresourceRange colorRange{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
-    const auto toColor =
-            states.TransitionImage({fixture.Color, NVulkan::EVulkanResourceUsage::ColorAttachmentWrite, colorRange});
-    ASSERT_TRUE(toColor.has_value());
-    NVulkan::RecordVulkanResourceBarrier(commands, *toColor);
-    const std::array attachments{NVulkan::VulkanColorAttachment{.View = fixture.ColorView}};
-    {
-        const NVulkan::VulkanRenderingScope rendering{commands, {.extent = {1, 1}}, attachments};
-        vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fixture.GraphicsPipeline);
-        vkCmdBindDescriptorSets(commands,
-                                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                fixture.PipelineLayout,
-                                0,
-                                1,
-                                &set,
-                                0,
-                                nullptr);
-        vkCmdDraw(commands, 3, 1, 0, 0);
-    }
-    const auto toCopy =
-            states.TransitionImage({fixture.Color, NVulkan::EVulkanResourceUsage::TransferRead, colorRange});
-    ASSERT_TRUE(toCopy.has_value());
-    NVulkan::RecordVulkanResourceBarrier(commands, *toCopy);
-    const VkBufferImageCopy copy{.imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
-                                 .imageExtent = {1, 1, 1}};
-    vkCmdCopyImageToBuffer(commands, fixture.Color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fixture.Readback, 1, &copy);
-    ASSERT_EQ(vkEndCommandBuffer(commands), VK_SUCCESS);
-    const VkFenceCreateInfo fenceInfo{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    ASSERT_EQ(vkCreateFence(fixture.Device, &fenceInfo, nullptr, &fixture.Fence), VK_SUCCESS);
-    const VkCommandBufferSubmitInfo bufferSubmit{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-                                                 .commandBuffer = commands};
-    const VkSubmitInfo2 submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-                               .commandBufferInfoCount = 1,
-                               .pCommandBufferInfos = &bufferSubmit};
-    ASSERT_EQ(vkQueueSubmit2(queue, 1, &submit, fixture.Fence), VK_SUCCESS);
-    ASSERT_EQ(vkWaitForFences(fixture.Device, 1, &fixture.Fence, VK_TRUE, UINT64_MAX), VK_SUCCESS);
+    submissions.Wait(completion, UINT64_MAX);
+    EXPECT_FALSE(pipelineLifetime.expired());
+    submissions.ReleaseCompleted();
+    EXPECT_TRUE(pipelineLifetime.expired());
     void* mapped = nullptr;
     ASSERT_EQ(vkMapMemory(fixture.Device, fixture.ReadbackMemory, 0, 4, 0, &mapped), VK_SUCCESS);
     const auto* pixel = static_cast<const std::uint8_t*>(mapped);
@@ -504,7 +565,7 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     EXPECT_NEAR(pixel[2], 191, 1);
     EXPECT_EQ(pixel[3], 255);
     vkUnmapMemory(fixture.Device, fixture.ReadbackMemory);
-    EXPECT_EQ(fixture.ValidationErrors, 0) << "Vulkan validation reported errors";
+    EXPECT_EQ(instance.ValidationErrors, 0) << "Vulkan validation reported errors";
 }
 
 } // namespace

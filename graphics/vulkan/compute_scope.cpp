@@ -8,20 +8,110 @@
 
 namespace NVulkan {
 
-VulkanComputeScope::VulkanComputeScope(VkCommandBuffer commands,
-                                       const NGraphics::GraphicsShaderComputeCapabilities& capabilities,
-                                       VulkanResourceStateTracker& states)
-    : m_commands(commands)
-    , m_capabilities(capabilities)
-    , m_states(states)
-    , m_transaction(states.BeginTransaction()) {
-    if (commands == VK_NULL_HANDLE || !capabilities.Compute || capabilities.MaxComputeWorkGroupCountX == 0 ||
-        capabilities.MaxComputeWorkGroupCountY == 0 || capabilities.MaxComputeWorkGroupCountZ == 0) {
+VulkanComputeRecording::VulkanComputeRecording(VkCommandBuffer commands,
+                                               VulkanComputeDomain domain,
+                                               const NGraphics::GraphicsShaderComputeCapabilities& capabilities,
+                                               VulkanResourceStateTracker& states)
+    : m_published(states)
+    , m_commands(commands)
+    , m_domain(domain)
+    , m_capabilities(capabilities) {
+    if (commands == VK_NULL_HANDLE || domain.Device == VK_NULL_HANDLE || domain.Epoch == 0 ||
+        domain.QueueFamily == VK_QUEUE_FAMILY_IGNORED) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid command recording domain");
+    }
+    if (states.m_recording.test_and_set()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Resource states already have a recording writer");
+    }
+    try {
+        m_local.m_images = states.m_images;
+        m_local.m_buffers = states.m_buffers;
+    } catch (...) {
+        states.m_recording.clear();
+        throw;
+    }
+}
+
+VulkanComputeRecording::~VulkanComputeRecording() {
+    m_owners.clear();
+    m_published.m_recording.clear();
+}
+
+void VulkanComputeRecording::EnsureIdle() const {
+    EnsureOwner();
+    if (m_active || m_failed || m_publishedOnce) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Command recording is not available");
+    }
+}
+
+void VulkanComputeRecording::EnsureOwner() const {
+    if (m_ownerLane != std::this_thread::get_id()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Compute recording belongs to another invocation lane");
+    }
+}
+
+VulkanResourceStateTracker& VulkanComputeRecording::States() {
+    EnsureIdle();
+    return m_local;
+}
+
+const std::vector<std::shared_ptr<const void>>& VulkanComputeRecording::ResourceUses() const {
+    EnsureIdle();
+    return m_owners;
+}
+
+void VulkanComputeRecording::PublishAccepted() noexcept {
+    if (m_active || m_failed || m_publishedOnce) {
+        std::terminate();
+    }
+    m_published.m_images.swap(m_local.m_images);
+    m_published.m_buffers.swap(m_local.m_buffers);
+    m_publishedOnce = true;
+    m_owners.clear();
+}
+
+void VulkanComputeRecording::EnterScope() {
+    EnsureIdle();
+    m_active = true;
+}
+
+void VulkanComputeRecording::ExitScope(bool failed) noexcept {
+    m_failed |= failed;
+    m_active = false;
+}
+
+void VulkanComputeRecording::ValidateLease(const VulkanComputeLease& lease) const {
+    if (lease.Domain != m_domain || !lease.Owner || !lease.LiveGeneration || lease.Generation == 0 ||
+        lease.LiveGeneration->load() != lease.Generation) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Foreign or stale compute representation");
+    }
+}
+
+void VulkanComputeRecording::Retain(const VulkanComputeLease& lease) {
+    m_owners.push_back(lease.Owner);
+}
+
+VulkanComputeScope::VulkanComputeScope(VulkanComputeRecording& recording)
+    : m_commands(recording.m_commands)
+    , m_recording(recording)
+    , m_capabilities(recording.m_capabilities)
+    , m_states(recording.States())
+    , m_transaction(m_states.BeginTransaction()) {
+    if (!m_capabilities.Compute || m_capabilities.MaxComputeWorkGroupCountX == 0 ||
+        m_capabilities.MaxComputeWorkGroupCountY == 0 || m_capabilities.MaxComputeWorkGroupCountZ == 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Compute recording is unavailable");
+    }
+    recording.EnterScope();
+}
+
+VulkanComputeScope::~VulkanComputeScope() {
+    if (m_open) {
+        m_recording.ExitScope(true);
     }
 }
 
 void VulkanComputeScope::EnsureOpen() const {
+    m_recording.EnsureOwner();
     if (!m_open || m_failed) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Compute scope is closed or failed");
     }
@@ -44,20 +134,24 @@ bool VulkanComputeScope::SupportsAccess(EVulkanResourceUsage allowed, EVulkanRes
     return allowed == requested || allowed == EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE;
 }
 
-void VulkanComputeScope::BindPipeline(VkPipeline pipeline,
-                                      VkPipelineLayout layout,
-                                      std::span<const VkDescriptorSetLayout> requiredSetLayouts) {
+void VulkanComputeScope::BindPipeline(const VulkanResolvedComputePipeline& pipeline) {
     EnsureOpen();
-    if (pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ||
-        std::ranges::any_of(requiredSetLayouts, [](VkDescriptorSetLayout set) { return set == VK_NULL_HANDLE; })) {
+    m_recording.ValidateLease(pipeline.Lease);
+    if (pipeline.Pipeline == VK_NULL_HANDLE || pipeline.Layout == VK_NULL_HANDLE ||
+        std::ranges::any_of(pipeline.RequiredSets, [](const auto& set) { return set.Layout == VK_NULL_HANDLE; })) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid compute pipeline binding");
     }
     try {
-        std::vector<VkDescriptorSetLayout> layouts(requiredSetLayouts.begin(), requiredSetLayouts.end());
-        std::vector<BoundSet> boundSets(layouts.size());
-        vkCmdBindPipeline(m_commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        m_layout = layout;
-        m_requiredSetLayouts.swap(layouts);
+        std::vector<BoundSet> boundSets;
+        boundSets.reserve(pipeline.RequiredSets.size());
+        for (const auto& set: pipeline.RequiredSets) {
+            std::vector<VulkanComputeBindingSlot> slots{set.StorageSlots.begin(), set.StorageSlots.end()};
+            boundSets.push_back({.RequiredLayout = set.Layout, .RequiredSlots = std::move(slots)});
+        }
+        m_recording.Retain(pipeline.Lease);
+        vkCmdBindPipeline(m_commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Pipeline);
+        m_layout = pipeline.Layout;
+        m_pipelineLease = pipeline.Lease;
         m_boundSets.swap(boundSets);
         m_bufferUses.clear();
         m_imageUses.clear();
@@ -69,11 +163,27 @@ void VulkanComputeScope::BindPipeline(VkPipeline pipeline,
 
 void VulkanComputeScope::BindDescriptorSet(std::uint32_t setIndex, const VulkanComputeDescriptorSetBinding& binding) {
     EnsureOpen();
-    if (m_layout == VK_NULL_HANDLE || setIndex >= m_requiredSetLayouts.size() || binding.Set == VK_NULL_HANDLE ||
-        binding.Layout != m_requiredSetLayouts[setIndex]) {
+    if (m_layout == VK_NULL_HANDLE || setIndex >= m_boundSets.size() || binding.Set == VK_NULL_HANDLE ||
+        binding.Layout != m_boundSets[setIndex].RequiredLayout) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid compute descriptor set or layout");
     }
+    const auto& requiredSlots = m_boundSets[setIndex].RequiredSlots;
+    if (binding.Buffers.size() + binding.Images.size() != requiredSlots.size()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
+                              "Compute descriptor set has missing or extra storage slots");
+    }
+    for (const auto& slot: requiredSlots) {
+        const auto count =
+                slot.Image ? std::ranges::count(binding.Images, slot.Binding, &VulkanComputeImageBinding::Binding)
+                           : std::ranges::count(binding.Buffers, slot.Binding, &VulkanComputeBufferBinding::Binding);
+        if (count != 1) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
+                                  "Compute descriptor set has an incompatible storage slot");
+        }
+    }
+    m_recording.ValidateLease(binding.Lease);
     for (const auto& buffer: binding.Buffers) {
+        m_recording.ValidateLease(buffer.Lease);
         CheckStorageUsage(buffer.Access);
         if (buffer.Buffer == VK_NULL_HANDLE || buffer.Size == 0 ||
             (buffer.Size != VK_WHOLE_SIZE && buffer.Offset > std::numeric_limits<VkDeviceSize>::max() - buffer.Size)) {
@@ -81,6 +191,7 @@ void VulkanComputeScope::BindDescriptorSet(std::uint32_t setIndex, const VulkanC
         }
     }
     for (const auto& image: binding.Images) {
+        m_recording.ValidateLease(image.Lease);
         CheckStorageUsage(image.Access);
         if (image.Image == VK_NULL_HANDLE || image.Range.aspectMask == 0 || image.Range.levelCount == 0 ||
             image.Range.layerCount == 0 || image.Range.levelCount == VK_REMAINING_MIP_LEVELS ||
@@ -91,9 +202,16 @@ void VulkanComputeScope::BindDescriptorSet(std::uint32_t setIndex, const VulkanC
     try {
         BoundSet snapshot;
         snapshot.IsBound = true;
-        snapshot.Set = binding.Set;
+        snapshot.Lease = binding.Lease;
         snapshot.Buffers.assign(binding.Buffers.begin(), binding.Buffers.end());
         snapshot.Images.assign(binding.Images.begin(), binding.Images.end());
+        m_recording.Retain(binding.Lease);
+        for (const auto& buffer: binding.Buffers) {
+            m_recording.Retain(buffer.Lease);
+        }
+        for (const auto& image: binding.Images) {
+            m_recording.Retain(image.Lease);
+        }
         vkCmdBindDescriptorSets(m_commands,
                                 VK_PIPELINE_BIND_POINT_COMPUTE,
                                 m_layout,
@@ -102,7 +220,11 @@ void VulkanComputeScope::BindDescriptorSet(std::uint32_t setIndex, const VulkanC
                                 &binding.Set,
                                 0,
                                 nullptr);
-        m_boundSets[setIndex] = std::move(snapshot);
+        auto& current = m_boundSets[setIndex];
+        current.IsBound = snapshot.IsBound;
+        current.Lease = std::move(snapshot.Lease);
+        current.Buffers.swap(snapshot.Buffers);
+        current.Images.swap(snapshot.Images);
         m_bufferUses.clear();
         m_imageUses.clear();
     } catch (...) {
@@ -193,6 +315,18 @@ void VulkanComputeScope::UseImage(VkImage image, VkImageSubresourceRange range, 
         it->Usage = usage;
         return;
     }
+    if (std::ranges::any_of(m_imageUses, [&](const auto& use) {
+            const auto& other = use.SubresourceRange;
+            const auto overlaps =
+                    [](std::uint32_t left, std::uint32_t leftCount, std::uint32_t right, std::uint32_t rightCount) {
+                        return left < std::uint64_t{right} + rightCount && right < std::uint64_t{left} + leftCount;
+                    };
+            return use.Image == image && (other.aspectMask & range.aspectMask) != 0 &&
+                   overlaps(other.baseMipLevel, other.levelCount, range.baseMipLevel, range.levelCount) &&
+                   overlaps(other.baseArrayLayer, other.layerCount, range.baseArrayLayer, range.layerCount);
+        })) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Overlapping compute image declarations");
+    }
     try {
         m_imageUses.push_back({image, usage, range});
     } catch (...) {
@@ -214,6 +348,34 @@ void VulkanComputeScope::ApplyResourceTransitions() {
     }
 }
 
+void VulkanComputeScope::ValidateDispatchBindings() const {
+    m_recording.ValidateLease(m_pipelineLease);
+    for (const auto& bound: m_boundSets) {
+        if (!bound.IsBound) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Required compute descriptor set is not bound");
+        }
+        m_recording.ValidateLease(bound.Lease);
+        for (const auto& resource: bound.Buffers) {
+            m_recording.ValidateLease(resource.Lease);
+            if (!std::ranges::any_of(m_bufferUses, [&](const auto& use) {
+                    return use.Buffer == resource.Buffer && use.Offset == resource.Offset &&
+                           use.Size == resource.Size && SupportsAccess(resource.Access, use.Usage);
+                })) {
+                GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Bound compute buffer was not declared");
+            }
+        }
+        for (const auto& resource: bound.Images) {
+            m_recording.ValidateLease(resource.Lease);
+            if (!std::ranges::any_of(m_imageUses, [&](const auto& use) {
+                    return use.Image == resource.Image && SameRange(use.SubresourceRange, resource.Range) &&
+                           SupportsAccess(resource.Access, use.Usage);
+                })) {
+                GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Bound compute image was not declared");
+            }
+        }
+    }
+}
+
 void VulkanComputeScope::Dispatch(std::uint32_t groupsX, std::uint32_t groupsY, std::uint32_t groupsZ) {
     EnsureOpen();
     if (m_layout == VK_NULL_HANDLE || groupsX == 0 || groupsY == 0 || groupsZ == 0 ||
@@ -221,9 +383,7 @@ void VulkanComputeScope::Dispatch(std::uint32_t groupsX, std::uint32_t groupsY, 
         groupsZ > m_capabilities.MaxComputeWorkGroupCountZ) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid compute dispatch groups");
     }
-    if (std::ranges::any_of(m_boundSets, [](const BoundSet& set) { return !set.IsBound; })) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Required compute descriptor set is not bound");
-    }
+    ValidateDispatchBindings();
     try {
         ApplyResourceTransitions();
         vkCmdDispatch(m_commands, groupsX, groupsY, groupsZ);
@@ -237,6 +397,7 @@ void VulkanComputeScope::End() {
     EnsureOpen();
     m_transaction.Commit();
     m_open = false;
+    m_recording.ExitScope(false);
 }
 
 } // namespace NVulkan

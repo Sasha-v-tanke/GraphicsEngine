@@ -7,6 +7,8 @@
 
 namespace NVulkan {
 
+class VulkanComputeRecording;
+
 // Backend-resolved attachments are borrowed for recording; their GPU lifetime belongs to the submission owner.
 // Format/sample compatibility is described by GraphicsPipelineDescriptor, never by render-pass objects.
 struct VulkanColorAttachment {
@@ -27,6 +29,10 @@ enum class ERenderingContents {
 // use matching VkCommandBufferInheritanceRenderingInfo; they remain owned by the frame/worker contexts.
 class VulkanRenderingScope final: public NCommon::NonTransferable {
 public:
+    VulkanRenderingScope(VulkanComputeRecording& recording,
+                         VkRect2D area,
+                         std::span<const VulkanColorAttachment> colors,
+                         ERenderingContents contents = ERenderingContents::INLINE);
     VulkanRenderingScope(VkCommandBuffer commands,
                          VkRect2D area,
                          std::span<const VulkanColorAttachment> colors,
@@ -35,5 +41,6 @@ public:
 
 private:
     VkCommandBuffer m_commands = VK_NULL_HANDLE;
+    VulkanComputeRecording* m_recording = nullptr;
 };
 } // namespace NVulkan

@@ -40,6 +40,9 @@ public:
     ~VulkanSubmissionManager();
 
     [[nodiscard]] VulkanQueueCompletion SubmitGraphics(const VulkanQueueSubmitInfo& submitInfo);
+    [[nodiscard]] const VulkanDevice& GetDevice() const noexcept {
+        return m_device;
+    }
 
     [[nodiscard]] bool IsCompleted(VulkanQueueCompletion completion) const;
 

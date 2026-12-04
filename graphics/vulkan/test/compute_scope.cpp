@@ -44,21 +44,44 @@ NGraphics::GraphicsShaderComputeCapabilities Limits() {
             .MaxComputeWorkGroupCountZ = 2};
 }
 
-void BindStorage(NVulkan::VulkanComputeScope& scope) {
-    const std::array layouts{SetLayout()};
+NVulkan::VulkanComputeDomain Domain() {
+    return {.Device = reinterpret_cast<VkDevice>(std::uintptr_t{8}), .Epoch = 1, .QueueFamily = 0};
+}
+NVulkan::VulkanComputeLease Lease() {
+    return {.Domain = Domain(),
+            .LiveGeneration = std::make_shared<std::atomic_uint64_t>(1),
+            .Generation = 1,
+            .Owner = std::make_shared<int>(0)};
+}
+NVulkan::VulkanResolvedComputePipeline ResolvedPipeline(std::span<const NVulkan::VulkanComputeSetLayout> layouts = {}) {
+    return {.Pipeline = Pipeline(), .Layout = Layout(), .RequiredSets = layouts, .Lease = Lease()};
+}
+
+void BindStorage(NVulkan::VulkanComputeScope& scope, bool includeImage = false) {
+    const std::array slots{NVulkan::VulkanComputeBindingSlot{0}, NVulkan::VulkanComputeBindingSlot{1, true}};
+    const std::array layouts{
+            NVulkan::VulkanComputeSetLayout{SetLayout(), std::span{slots}.first(includeImage ? 2 : 1)}};
     const std::array buffers{
             NVulkan::VulkanComputeBufferBinding{.Binding = 0,
                                                 .Buffer = Buffer(),
                                                 .Offset = 0,
                                                 .Size = 64,
-                                                .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE}};
+                                                .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE,
+                                                .Lease = Lease()}};
     const std::array images{
             NVulkan::VulkanComputeImageBinding{.Binding = 1,
                                                .Image = Image(),
                                                .Range = ColorRange(),
-                                               .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE}};
-    scope.BindPipeline(Pipeline(), Layout(), layouts);
-    scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout(), .Buffers = buffers, .Images = images});
+                                               .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE,
+                                               .Lease = Lease()}};
+    scope.BindPipeline(ResolvedPipeline(layouts));
+    scope.BindDescriptorSet(0,
+                            {.Set = Set(),
+                             .Layout = SetLayout(),
+                             .Buffers = buffers,
+                             .Images = includeImage ? std::span<const NVulkan::VulkanComputeImageBinding>{images}
+                                                    : std::span<const NVulkan::VulkanComputeImageBinding>{},
+                             .Lease = Lease()});
 }
 
 class ComputeScopeTest: public testing::Test {
@@ -126,22 +149,31 @@ protected:
 TEST_F(ComputeScopeTest, RequiresComputeSupportAndValidGroupLimits) {
     NVulkan::VulkanResourceStateTracker states;
     auto limits = Limits();
-    EXPECT_THROW((NVulkan::VulkanComputeScope{VK_NULL_HANDLE, limits, states}), NCommon::Exception);
+    EXPECT_THROW((NVulkan::VulkanComputeRecording{VK_NULL_HANDLE, Domain(), limits, states}), NCommon::Exception);
     limits.Compute = false;
-    EXPECT_THROW((NVulkan::VulkanComputeScope{Commands(), limits, states}), NCommon::Exception);
+    {
+        NVulkan::VulkanComputeRecording recording{Commands(), Domain(), limits, states};
+        EXPECT_THROW((NVulkan::VulkanComputeScope{recording}), NCommon::Exception);
+    }
     limits = Limits();
     limits.MaxComputeWorkGroupCountX = 0;
-    EXPECT_THROW((NVulkan::VulkanComputeScope{Commands(), limits, states}), NCommon::Exception);
+    {
+        NVulkan::VulkanComputeRecording recording{Commands(), Domain(), limits, states};
+        EXPECT_THROW((NVulkan::VulkanComputeScope{recording}), NCommon::Exception);
+    }
     EXPECT_EQ(Dispatches, 0);
 }
 
 TEST_F(ComputeScopeTest, RejectsInvalidDispatchAndClosedScope) {
     NVulkan::VulkanResourceStateTracker states;
-    NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
+    NVulkan::VulkanComputeRecording recording{Commands(), Domain(), Limits(), states};
+    NVulkan::VulkanComputeScope scope{recording};
     EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
     EXPECT_THROW(scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout()}), NCommon::Exception);
-    EXPECT_THROW(scope.BindPipeline(VK_NULL_HANDLE, Layout()), NCommon::Exception);
-    scope.BindPipeline(Pipeline(), Layout());
+    auto invalidPipeline = ResolvedPipeline();
+    invalidPipeline.Pipeline = VK_NULL_HANDLE;
+    EXPECT_THROW(scope.BindPipeline(invalidPipeline), NCommon::Exception);
+    scope.BindPipeline(ResolvedPipeline());
     EXPECT_THROW(scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout()}), NCommon::Exception);
     for (const std::array invalid: {std::array{0U, 1U, 1U},
                                     std::array{1U, 0U, 1U},
@@ -164,41 +196,43 @@ TEST_F(ComputeScopeTest, RejectsInvalidDispatchAndClosedScope) {
 TEST_F(ComputeScopeTest, StorageHazardsTransitionToGraphicsAndRollbackOnFailure) {
     NVulkan::VulkanResourceStateTracker states;
     states.ImportBuffer(Buffer(), 0, 64, NVulkan::MakeVulkanBufferState(EVulkanResourceUsage::TransferWrite));
+    NVulkan::VulkanComputeRecording recording{Commands(), Domain(), Limits(), states};
     {
-        NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
-        BindStorage(scope);
+        NVulkan::VulkanComputeScope scope{recording};
+        BindStorage(scope, true);
         scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
         scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
         scope.Dispatch(1, 1, 1);
         scope.End();
+        EXPECT_FALSE(states.GetImageState(Image(), ColorRange()).has_value());
     }
     EXPECT_EQ(LastImageBarrier.newLayout, VK_IMAGE_LAYOUT_GENERAL);
     EXPECT_EQ(LastImageBarrier.dstAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     EXPECT_EQ(LastBufferBarrier.dstAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     const auto imageBarrier =
-            states.TransitionImage({Image(), EVulkanResourceUsage::GraphicsSampledRead, ColorRange()});
+            recording.States().TransitionImage({Image(), EVulkanResourceUsage::GraphicsSampledRead, ColorRange()});
     ASSERT_TRUE(imageBarrier.has_value());
     EXPECT_EQ(imageBarrier->srcStageMask, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
     EXPECT_EQ(imageBarrier->srcAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     EXPECT_EQ(imageBarrier->newLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    const auto bufferBarrier = states.TransitionBuffer({Buffer(), 0, 64, EVulkanResourceUsage::VertexRead});
+    const auto bufferBarrier = recording.States().TransitionBuffer({Buffer(), 0, 64, EVulkanResourceUsage::VertexRead});
     ASSERT_TRUE(bufferBarrier.has_value());
     EXPECT_EQ(bufferBarrier->srcAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     EXPECT_EQ(bufferBarrier->dstAccessMask, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
     {
-        NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
-        BindStorage(scope);
+        NVulkan::VulkanComputeScope scope{recording};
+        BindStorage(scope, true);
         scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE);
         EXPECT_THROW(scope.UseBuffer(Buffer(), 0, 0, EVulkanResourceUsage::COMPUTE_STORAGE_READ), NCommon::Exception);
     }
-    const auto state = states.GetImageState(Image(), ColorRange());
-    ASSERT_TRUE(state.has_value());
-    EXPECT_EQ(state->Layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EXPECT_THROW((void)recording.ResourceUses(), NCommon::Exception);
+    EXPECT_FALSE(states.GetImageState(Image(), ColorRange()).has_value());
 }
 
 TEST_F(ComputeScopeTest, RejectsNonStorageUsageAndOverflowingRanges) {
     NVulkan::VulkanResourceStateTracker states;
-    NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
+    NVulkan::VulkanComputeRecording recording{Commands(), Domain(), Limits(), states};
+    NVulkan::VulkanComputeScope scope{recording};
     EXPECT_THROW(scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::VertexRead), NCommon::Exception);
     EXPECT_THROW(scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::ShaderSampledRead), NCommon::Exception);
     EXPECT_THROW(scope.UseBuffer(Buffer(),
@@ -211,9 +245,11 @@ TEST_F(ComputeScopeTest, RejectsNonStorageUsageAndOverflowingRanges) {
 
 TEST_F(ComputeScopeTest, RequiresMatchingDescriptorSetsAndResources) {
     NVulkan::VulkanResourceStateTracker states;
-    NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
-    const std::array layouts{SetLayout()};
-    scope.BindPipeline(Pipeline(), Layout(), layouts);
+    NVulkan::VulkanComputeRecording recording{Commands(), Domain(), Limits(), states};
+    NVulkan::VulkanComputeScope scope{recording};
+    const std::array slots{NVulkan::VulkanComputeBindingSlot{0}};
+    const std::array layouts{NVulkan::VulkanComputeSetLayout{SetLayout(), slots}};
+    scope.BindPipeline(ResolvedPipeline(layouts));
     EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
     EXPECT_THROW(scope.BindDescriptorSet(0, {.Set = Set(), .Layout = VK_NULL_HANDLE}), NCommon::Exception);
     EXPECT_THROW(scope.BindDescriptorSet(1, {.Set = Set(), .Layout = SetLayout()}), NCommon::Exception);
@@ -221,19 +257,26 @@ TEST_F(ComputeScopeTest, RequiresMatchingDescriptorSetsAndResources) {
                                                                  .Buffer = Buffer(),
                                                                  .Offset = 0,
                                                                  .Size = 64,
-                                                                 .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ}};
-    scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout(), .Buffers = buffers});
+                                                                 .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ,
+                                                                 .Lease = Lease()}};
+    EXPECT_THROW(scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout(), .Lease = Lease()}),
+                 NCommon::Exception);
+    scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout(), .Buffers = buffers, .Lease = Lease()});
+    EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
     EXPECT_THROW(scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE), NCommon::Exception);
     EXPECT_THROW(scope.UseBuffer(Buffer(), 32, 32, EVulkanResourceUsage::COMPUTE_STORAGE_READ), NCommon::Exception);
     EXPECT_THROW(scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::COMPUTE_STORAGE_READ), NCommon::Exception);
     scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_READ);
     scope.Dispatch(1, 1, 1);
+    scope.BindPipeline(ResolvedPipeline(layouts));
+    EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
     scope.End();
 }
 
 TEST_F(ComputeScopeTest, ReappliesDeclaredAccessAtEveryDispatch) {
     NVulkan::VulkanResourceStateTracker states;
-    NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
+    NVulkan::VulkanComputeRecording recording{Commands(), Domain(), Limits(), states};
+    NVulkan::VulkanComputeScope scope{recording};
     BindStorage(scope);
     scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
     scope.Dispatch(1, 1, 1);
@@ -262,7 +305,8 @@ TEST_F(ComputeScopeTest, FatalTransitionFailureCannotCommit) {
     NVulkan::VulkanResourceStateTracker states;
     states.ImportBuffer(Buffer(), 0, 32, NVulkan::MakeVulkanBufferState(EVulkanResourceUsage::TransferRead));
     {
-        NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
+        NVulkan::VulkanComputeRecording recording{Commands(), Domain(), Limits(), states};
+        NVulkan::VulkanComputeScope scope{recording};
         BindStorage(scope);
         scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
         EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
@@ -275,16 +319,49 @@ TEST_F(ComputeScopeTest, FatalTransitionFailureCannotCommit) {
     EXPECT_EQ(state->AccessMask, VK_ACCESS_2_TRANSFER_READ_BIT);
 }
 
+TEST_F(ComputeScopeTest, RejectsForeignDeviceQueueAndStaleGenerationBeforeRecording) {
+    NVulkan::VulkanResourceStateTracker states;
+    NVulkan::VulkanComputeRecording recording{Commands(), Domain(), Limits(), states};
+    EXPECT_THROW((NVulkan::VulkanComputeRecording{Commands(), Domain(), Limits(), states}), NCommon::Exception);
+    NVulkan::VulkanComputeScope scope{recording};
+    EXPECT_THROW((NVulkan::VulkanComputeScope{recording}), NCommon::Exception);
+    std::thread foreignLane{[&scope] { EXPECT_THROW(scope.BindPipeline(ResolvedPipeline()), NCommon::Exception); }};
+    foreignLane.join();
+    auto pipeline = ResolvedPipeline();
+    pipeline.Lease.Domain.Device = reinterpret_cast<VkDevice>(std::uintptr_t{9});
+    EXPECT_THROW(scope.BindPipeline(pipeline), NCommon::Exception);
+    pipeline.Lease.Domain = Domain();
+    ++pipeline.Lease.Domain.QueueFamily;
+    EXPECT_THROW(scope.BindPipeline(pipeline), NCommon::Exception);
+    pipeline.Lease.Domain = Domain();
+    ++pipeline.Lease.Domain.Epoch;
+    EXPECT_THROW(scope.BindPipeline(pipeline), NCommon::Exception);
+    pipeline.Lease.Domain = Domain();
+    const auto generation = std::make_shared<std::atomic_uint64_t>(1);
+    pipeline.Lease.LiveGeneration = generation;
+    scope.BindPipeline(pipeline);
+    generation->store(2);
+    EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
+    pipeline.Lease.Generation = 2;
+    scope.BindPipeline(pipeline);
+    scope.Dispatch(1, 1, 1);
+    scope.End();
+    EXPECT_EQ(Binds, 2);
+    EXPECT_EQ(Dispatches, 1);
+}
+
 TEST_F(ComputeScopeTest, SeparateTrackersSupportOneOrEightWorkers) {
     for (const int workerCount: {1, 8}) {
         Dispatches = 0;
         std::vector<std::thread> workers;
         workers.reserve(workerCount);
         for (int i = 0; i < workerCount; ++i) {
-            workers.emplace_back([] {
+            workers.emplace_back([i] {
                 NVulkan::VulkanResourceStateTracker states;
-                NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
-                scope.BindPipeline(Pipeline(), Layout());
+                const auto commands = reinterpret_cast<VkCommandBuffer>(static_cast<std::uintptr_t>(i + 1));
+                NVulkan::VulkanComputeRecording recording{commands, Domain(), Limits(), states};
+                NVulkan::VulkanComputeScope scope{recording};
+                scope.BindPipeline(ResolvedPipeline());
                 scope.Dispatch(1, 1, 1);
                 scope.End();
             });

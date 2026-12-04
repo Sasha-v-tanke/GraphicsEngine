@@ -1,3 +1,4 @@
+#include "compute_scope.h"
 #include "frame_context.h"
 
 #include <exception>
@@ -205,7 +206,7 @@ void VulkanFrameContext::Acquire(std::uint64_t frameIndex) {
 
 void VulkanFrameContext::MarkSubmitted(std::uint64_t completionValue) {
     const std::lock_guard lock{m_mutex};
-    if (m_state != EVulkanFrameContextState::ACQUIRED || m_activeWorkers != 0) {
+    if (m_state != EVulkanFrameContextState::ACQUIRED || m_activeWorkers != 0 || m_computeActive) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
                               "Vulkan frame context {} cannot be submitted from state {}",
                               m_frameSlotIndex,
@@ -250,7 +251,8 @@ void VulkanFrameContext::WithWorkerContext(std::uint64_t frameIndex,
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
                                   "Vulkan worker context requires the configured scheduler's current invocation");
         }
-        if (m_state != EVulkanFrameContextState::ACQUIRED || m_frameIndex != frameIndex || m_workers[index]->Active) {
+        if (m_state != EVulkanFrameContextState::ACQUIRED || m_frameIndex != frameIndex || m_workers[index]->Active ||
+            m_computeActive) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
                                   "Vulkan worker context is already borrowed or its frame is not acquired");
         }
@@ -291,7 +293,8 @@ VulkanFrameContextRing::VulkanFrameContextRing(const VulkanDevice& device,
 VulkanFrameContextRing::VulkanFrameContextRing(const VulkanDevice& device,
                                                std::size_t maxActiveFrames,
                                                const NCommon::TaskSystem* tasks)
-    : m_device(device.GetHandle()) {
+    : m_device(device.GetHandle())
+    , m_deviceOwner(device) {
     if (m_device == VK_NULL_HANDLE) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan frame context ring requires a device");
     }
@@ -302,6 +305,7 @@ VulkanFrameContextRing::VulkanFrameContextRing(const VulkanDevice& device,
     }
 
     VulkanLockedQueue graphicsQueue = device.LockGraphicsQueue();
+    m_graphicsQueueFamily = graphicsQueue.GetFamilyIndex();
     m_contexts.reserve(maxActiveFrames);
 
     for (std::size_t frameSlotIndex = 0; frameSlotIndex < maxActiveFrames; ++frameSlotIndex) {
@@ -363,7 +367,8 @@ void VulkanFrameContextRing::MarkSubmitted(VulkanFrameContextAcquire acquire, st
 void VulkanFrameContextRing::ReleaseAcquired(VulkanFrameContextAcquire acquire) {
     VulkanFrameContext& context = Get(acquire);
     const std::lock_guard lock{context.m_mutex};
-    if (context.m_state != EVulkanFrameContextState::ACQUIRED || context.m_activeWorkers != 0) {
+    if (context.m_state != EVulkanFrameContextState::ACQUIRED || context.m_activeWorkers != 0 ||
+        context.m_computeActive) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
                               "Vulkan frame context {} cannot be released from state {}",
                               acquire.FrameSlotIndex,
@@ -372,6 +377,69 @@ void VulkanFrameContextRing::ReleaseAcquired(VulkanFrameContextAcquire acquire) 
 
     context.m_completionValue.reset();
     context.m_state = EVulkanFrameContextState::FREE;
+}
+
+VulkanQueueCompletion
+VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire,
+                                               VulkanSubmissionManager& submissions,
+                                               VulkanResourceStateTracker& states,
+                                               const std::function<void(VulkanComputeRecording&)>& record,
+                                               const std::vector<VkSemaphoreSubmitInfo>& waits) {
+    if (&submissions.GetDevice() != &m_deviceOwner || !record) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Compute submission requires a matching owner");
+    }
+    VulkanFrameContext& context = Get(acquire);
+    {
+        const std::lock_guard lock{context.m_mutex};
+        if (context.m_state != EVulkanFrameContextState::ACQUIRED || context.m_activeWorkers != 0 ||
+            context.m_computeActive) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Frame is not available for compute recording");
+        }
+        context.m_computeActive = true;
+    }
+    try {
+        if (context.m_computePrimary == VK_NULL_HANDLE) {
+            const VkCommandBufferAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                                         .commandPool = context.m_commandPool,
+                                                         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                                         .commandBufferCount = 1};
+            if (vkAllocateCommandBuffers(m_device, &allocation, &context.m_computePrimary) != VK_SUCCESS) {
+                GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot allocate frame compute command buffer");
+            }
+        }
+        const VkCommandBuffer commands = context.m_computePrimary;
+        const auto& capabilities = m_deviceOwner.GetGraphicsCapabilities();
+        VulkanComputeRecording invocation{commands,
+                                          {m_device, capabilities.DeviceEpoch, m_graphicsQueueFamily},
+                                          capabilities.ShaderCompute,
+                                          states};
+        const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        if (vkBeginCommandBuffer(commands, &begin) != VK_SUCCESS) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot begin frame compute command buffer");
+        }
+        record(invocation);
+        const auto& uses = invocation.ResourceUses(); // Rejects failed or unfinished scopes before native submit.
+        if (vkEndCommandBuffer(commands) != VK_SUCCESS) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot end frame compute command buffer");
+        }
+        const std::lock_guard lock{context.m_mutex};
+        const auto completion = submissions.SubmitGraphics({
+                .WaitSemaphores = waits,
+                .CommandBuffers = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = commands}},
+                .ResourceUses = uses,
+        });
+        invocation.PublishAccepted();
+        context.m_computeActive = false;
+        context.m_completionValue = completion.Value;
+        context.m_state = EVulkanFrameContextState::IN_FLIGHT;
+        return completion;
+    } catch (...) {
+        const std::lock_guard lock{context.m_mutex};
+        context.m_computeActive = false;
+        context.m_state = EVulkanFrameContextState::FREE;
+        throw;
+    }
 }
 
 void VulkanFrameContextRing::WithWorkerContext(VulkanFrameContextAcquire acquire,

@@ -7,7 +7,6 @@ PRIVATE_DEPENDS(
 
 SOURCES(
     upload_layout.cpp
-    compute_scope.cpp
     rendering_scope.cpp
     device.cpp
     frame_context.cpp
@@ -34,7 +33,7 @@ TEST_LABELS(
     vulkan
 )
 
-# Runs in PR CI as well as heavy local sweeps: records real compute and verifies graphics readback.
+# Runs in PR CI: deterministic encoder tests plus real compute-to-graphics readback when Vulkan is available.
 TEST_MODULE(VulkanComputeExecution)
 
 PRIVATE_DEPENDS(
@@ -43,6 +42,7 @@ PRIVATE_DEPENDS(
 
 SOURCES(
     compute_execution.cpp
+    compute_scope.cpp
 )
 
 TEST_LABELS(

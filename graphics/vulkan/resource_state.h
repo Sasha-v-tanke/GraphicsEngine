@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -10,6 +11,8 @@
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
 namespace NVulkan {
+
+class VulkanComputeRecording;
 
 enum class EVulkanResourceUsage {
     Undefined,
@@ -123,6 +126,8 @@ private:
     [[nodiscard]] static ImageKey MakeImageKey(VkImage image, VkImageSubresourceRange subresourceRange);
     [[nodiscard]] static std::vector<ImageKey> MakeImageKeys(VkImage image, VkImageSubresourceRange subresourceRange);
 
+    friend class VulkanComputeRecording;
+    std::atomic_flag m_recording = {};
     std::unordered_map<ImageKey, VulkanImageState, ImageKeyHash> m_images;
     std::vector<BufferRangeState> m_buffers;
 };
