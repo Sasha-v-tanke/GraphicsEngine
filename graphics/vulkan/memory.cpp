@@ -122,10 +122,9 @@ VulkanMemoryAllocator::VulkanMemoryAllocator(VkInstance instance,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan memory allocator requires a device");
     }
 
-    const VmaVulkanFunctions functions{
-            .vkGetInstanceProcAddr = vkGetInstanceProcAddr,
-            .vkGetDeviceProcAddr = vkGetDeviceProcAddr,
-    };
+    VmaVulkanFunctions functions{};
+    functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+    functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
     const VmaAllocatorCreateInfo createInfo{
             .flags = 0,
             .physicalDevice = physicalDevice,
@@ -450,6 +449,7 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
             .pool = VK_NULL_HANDLE,
             .pUserData = nullptr,
             .priority = 0.0F,
+            .minAlignment = 0,
     };
 
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -525,6 +525,7 @@ VulkanImageAllocation CreateVulkanImage(VulkanMemoryAllocator& allocator,
             .pool = VK_NULL_HANDLE,
             .pUserData = nullptr,
             .priority = 0.0F,
+            .minAlignment = 0,
     };
 
     VkImage image = VK_NULL_HANDLE;

@@ -396,17 +396,15 @@ private:
         const std::vector<const char*> extensionNames = MakeNamePointers(m_plan.Extensions);
         const std::vector<VkDeviceQueueCreateInfo> queueCreateInfos = MakeQueueCreateInfos(m_plan.QueueFamilies);
 
-        VkPhysicalDeviceVulkan13Features features13{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                .pNext = nullptr,
-                .synchronization2 = m_plan.Features.Synchronization2 ? VK_TRUE : VK_FALSE,
-                .dynamicRendering = m_plan.Features.DynamicRendering ? VK_TRUE : VK_FALSE,
-        };
-        VkPhysicalDeviceVulkan12Features features12{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-                .pNext = &features13,
-                .timelineSemaphore = m_plan.Features.TimelineSemaphore ? VK_TRUE : VK_FALSE,
-        };
+        VkPhysicalDeviceVulkan13Features features13{};
+        features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        features13.pNext = nullptr;
+        features13.synchronization2 = m_plan.Features.Synchronization2 ? VK_TRUE : VK_FALSE;
+        features13.dynamicRendering = m_plan.Features.DynamicRendering ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceVulkan12Features features12{};
+        features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        features12.pNext = &features13;
+        features12.timelineSemaphore = m_plan.Features.TimelineSemaphore ? VK_TRUE : VK_FALSE;
 
         const VkDeviceCreateInfo createInfo{
                 .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
