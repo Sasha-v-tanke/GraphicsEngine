@@ -104,8 +104,8 @@ private:
     friend class AssetRegistry;
 
     struct SourceStamp final {
-        std::uintmax_t Size;
-        std::filesystem::file_time_type Modified;
+        std::uintmax_t Size = 0;
+        std::filesystem::file_time_type Modified{};
 
         [[nodiscard]] friend bool operator==(const SourceStamp&, const SourceStamp&) = default;
     };
