@@ -3,6 +3,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -566,6 +567,26 @@ Result<Run> Storage::CreateStage(const RunDraft& draft) {
 }
 
 Result<void> Storage::Complete(const std::string& run_id, const std::vector<ArtifactInput>& inputs) {
+    return CompleteImport(run_id, inputs, {});
+}
+
+Result<void> Storage::CompleteImport(const std::string& run_id,
+                                     const std::vector<ArtifactInput>& inputs,
+                                     const MeasurementsInput& measurements) {
+    for (const auto& descriptor: measurements.descriptors)
+        if (descriptor.id.empty() || descriptor.group_path.empty() || descriptor.unit.empty() ||
+            (descriptor.optimization != "minimize" && descriptor.optimization != "maximize" &&
+             descriptor.optimization != "neutral"))
+            return std::unexpected(MakeError(ErrorCode::invalid_argument, "invalid metric descriptor"));
+    for (const auto& item: measurements.cases)
+        if (item.key.empty() || (item.outcome != "measured" && item.outcome != "skipped" && item.outcome != "error"))
+            return std::unexpected(MakeError(ErrorCode::invalid_argument, "invalid run case"));
+    for (const auto& item: measurements.samples)
+        if (item.repetition < 0 || !std::isfinite(item.value))
+            return std::unexpected(MakeError(ErrorCode::invalid_argument, "invalid metric sample"));
+    for (const auto& item: measurements.aggregates)
+        if (item.name.empty() || !std::isfinite(item.value))
+            return std::unexpected(MakeError(ErrorCode::invalid_argument, "invalid metric aggregate"));
     // Prepare bounded private copies without holding the writer lock; no published files change in this phase.
     auto current = Read(run_id);
     if (!current)
@@ -647,6 +668,80 @@ Result<void> Storage::Complete(const std::string& run_id, const std::vector<Arti
         if (auto result = Sql(impl_->database, sqlite3_step(insert.get()), "insert artifact"); !result) {
             rollback();
             return std::unexpected(result.error());
+        }
+    }
+    // Samples, aggregates, descriptors and terminal status share one SQLite transaction.
+    Statement case_insert(impl_->database, "INSERT INTO run_cases(run_id,case_key,outcome) VALUES(?,?,?)");
+    Statement descriptor_insert(impl_->database,
+                                "INSERT OR IGNORE INTO metric_descriptors(metric_id,group_path,unit,optimization,"
+                                "allowed_aggregates) VALUES(?,?,?,?,?)");
+    Statement descriptor_read(impl_->database,
+                              "SELECT group_path,unit,optimization,allowed_aggregates FROM metric_descriptors "
+                              "WHERE metric_id=?");
+    Statement sample_insert(impl_->database,
+                            "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) VALUES(?,?,?,?,?)");
+    Statement aggregate_insert(impl_->database,
+                               "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+                               "VALUES(?,?,?,?,?)");
+    for (const auto* statement: {&case_insert, &descriptor_insert, &descriptor_read, &sample_insert, &aggregate_insert})
+        if (auto result = statement->ready(); !result) {
+            rollback();
+            return std::unexpected(result.error());
+        }
+    auto bind_texts = [&](sqlite3_stmt* statement, const std::vector<std::string_view>& values) -> Result<void> {
+        sqlite3_reset(statement);
+        sqlite3_clear_bindings(statement);
+        for (std::size_t index = 0; index < values.size(); ++index)
+            if (auto result = Bind(impl_->database, statement, static_cast<int>(index + 1U), values[index]); !result)
+                return result;
+        return {};
+    };
+    for (const auto& item: measurements.cases) {
+        if (auto result = bind_texts(case_insert.get(), {run_id, item.key, item.outcome});
+            !result || !(result = Sql(impl_->database, sqlite3_step(case_insert.get()), "insert run case"))) {
+            rollback();
+            return std::unexpected(result.error());
+        }
+    }
+    for (const auto& item: measurements.descriptors) {
+        if (auto result = bind_texts(descriptor_insert.get(),
+                                     {item.id, item.group_path, item.unit, item.optimization, item.allowed_aggregates});
+            !result || !(result = Sql(impl_->database, sqlite3_step(descriptor_insert.get()), "insert descriptor"))) {
+            rollback();
+            return std::unexpected(result.error());
+        }
+        if (auto result = bind_texts(descriptor_read.get(), {item.id}); !result) {
+            rollback();
+            return std::unexpected(result.error());
+        }
+        if (sqlite3_step(descriptor_read.get()) != SQLITE_ROW ||
+            std::string_view(reinterpret_cast<const char*>(sqlite3_column_text(descriptor_read.get(), 0))) !=
+                    item.group_path ||
+            std::string_view(reinterpret_cast<const char*>(sqlite3_column_text(descriptor_read.get(), 1))) !=
+                    item.unit ||
+            std::string_view(reinterpret_cast<const char*>(sqlite3_column_text(descriptor_read.get(), 2))) !=
+                    item.optimization ||
+            std::string_view(reinterpret_cast<const char*>(sqlite3_column_text(descriptor_read.get(), 3))) !=
+                    item.allowed_aggregates) {
+            rollback();
+            return std::unexpected(MakeError(ErrorCode::conflict, "metric descriptor identity changed"));
+        }
+    }
+    for (const auto& item: measurements.samples) {
+        if (auto result = bind_texts(sample_insert.get(), {run_id, item.case_key, item.metric_id});
+            !result || sqlite3_bind_int(sample_insert.get(), 4, item.repetition) != SQLITE_OK ||
+            sqlite3_bind_double(sample_insert.get(), 5, item.value) != SQLITE_OK ||
+            !(result = Sql(impl_->database, sqlite3_step(sample_insert.get()), "insert metric sample"))) {
+            rollback();
+            return std::unexpected(result ? MakeError(ErrorCode::database, "bind metric sample") : result.error());
+        }
+    }
+    for (const auto& item: measurements.aggregates) {
+        if (auto result = bind_texts(aggregate_insert.get(), {run_id, item.case_key, item.metric_id, item.name});
+            !result || sqlite3_bind_double(aggregate_insert.get(), 5, item.value) != SQLITE_OK ||
+            !(result = Sql(impl_->database, sqlite3_step(aggregate_insert.get()), "insert metric aggregate"))) {
+            rollback();
+            return std::unexpected(result ? MakeError(ErrorCode::database, "bind metric aggregate") : result.error());
         }
     }
     Statement update(impl_->database,
