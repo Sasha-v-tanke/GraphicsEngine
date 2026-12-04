@@ -19,7 +19,8 @@ namespace {
 constexpr BufferUsageFlags KNOWN_BUFFER_USAGE_MASK =
         BufferUsage(EBufferUsage::TransferSource) | BufferUsage(EBufferUsage::TransferDestination) |
         BufferUsage(EBufferUsage::Vertex) | BufferUsage(EBufferUsage::Index) | BufferUsage(EBufferUsage::Uniform) |
-        BufferUsage(EBufferUsage::Storage);
+        BufferUsage(EBufferUsage::Storage) | BufferUsage(EBufferUsage::StorageRead) |
+        BufferUsage(EBufferUsage::StorageWrite);
 
 constexpr BufferAccessFlags KNOWN_BUFFER_ACCESS_MASK =
         BufferAccess(EBufferAccess::CpuRead) | BufferAccess(EBufferAccess::CpuWrite) |
@@ -28,7 +29,8 @@ constexpr BufferAccessFlags KNOWN_BUFFER_ACCESS_MASK =
 constexpr ImageUsageFlags KNOWN_IMAGE_USAGE_MASK =
         ImageUsage(EImageUsage::TransferSource) | ImageUsage(EImageUsage::TransferDestination) |
         ImageUsage(EImageUsage::Sampled) | ImageUsage(EImageUsage::ColorAttachment) |
-        ImageUsage(EImageUsage::DepthStencilAttachment);
+        ImageUsage(EImageUsage::DepthStencilAttachment) | ImageUsage(EImageUsage::StorageRead) |
+        ImageUsage(EImageUsage::StorageWrite);
 
 constexpr ImageAccessFlags KNOWN_IMAGE_ACCESS_MASK =
         ImageAccess(EImageAccess::GpuRead) | ImageAccess(EImageAccess::GpuWrite);
@@ -187,6 +189,13 @@ BufferHandle Graphics::CreateBuffer(const BufferDescriptor& descriptor) {
 
     if ((descriptor.Access & ~KNOWN_BUFFER_ACCESS_MASK) != 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Buffer access contains unknown flags");
+    }
+
+    if (((descriptor.Usage & BufferUsage(EBufferUsage::StorageRead)) != 0 &&
+         (descriptor.Access & BufferAccess(EBufferAccess::GpuRead)) == 0) ||
+        ((descriptor.Usage & BufferUsage(EBufferUsage::StorageWrite)) != 0 &&
+         (descriptor.Access & BufferAccess(EBufferAccess::GpuWrite)) == 0)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Storage buffer usage requires matching GPU access");
     }
 
     if (m_nextBufferGeneration == std::numeric_limits<std::uint64_t>::max()) {
@@ -348,6 +357,13 @@ ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
     if (!IsDepthFormat(descriptor.Format) &&
         (descriptor.Usage & ImageUsage(EImageUsage::DepthStencilAttachment)) != 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Color image cannot use depth attachment usage");
+    }
+
+    if (((descriptor.Usage & ImageUsage(EImageUsage::StorageRead)) != 0 &&
+         (descriptor.Access & ImageAccess(EImageAccess::GpuRead)) == 0) ||
+        ((descriptor.Usage & ImageUsage(EImageUsage::StorageWrite)) != 0 &&
+         (descriptor.Access & ImageAccess(EImageAccess::GpuWrite)) == 0)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Storage image usage requires matching GPU access");
     }
 
     if (m_nextImageGeneration == std::numeric_limits<std::uint64_t>::max()) {

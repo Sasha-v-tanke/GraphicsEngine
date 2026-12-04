@@ -25,6 +25,10 @@ enum class EVulkanResourceUsage {
     VertexRead,
     IndexRead,
     UniformRead,
+    ComputeStorageRead,
+    ComputeStorageWrite,
+    ComputeStorageReadWrite,
+    GraphicsStorageRead,
 };
 
 struct VulkanImageState {

@@ -18,6 +18,8 @@ enum class EImageUsage : std::uint32_t {
     Sampled = 1U << 2U,
     ColorAttachment = 1U << 3U,
     DepthStencilAttachment = 1U << 4U,
+    StorageRead = 1U << 5U,
+    StorageWrite = 1U << 6U,
 };
 
 enum class EImageAccess : std::uint32_t {

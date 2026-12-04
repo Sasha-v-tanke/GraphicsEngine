@@ -289,6 +289,24 @@ VulkanImageState MakeVulkanImageState(EVulkanResourceUsage usage, std::uint32_t 
                                        : 0),
                 .Layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 .QueueFamilyIndex = queueFamilyIndex};
+    case EVulkanResourceUsage::GraphicsStorageRead:
+        return {
+                .StageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                .AccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                .Layout = VK_IMAGE_LAYOUT_GENERAL,
+                .QueueFamilyIndex = queueFamilyIndex,
+        };
+    case EVulkanResourceUsage::ComputeStorageRead:
+    case EVulkanResourceUsage::ComputeStorageWrite:
+    case EVulkanResourceUsage::ComputeStorageReadWrite:
+        return {
+                .StageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .AccessMask =
+                        (usage == EVulkanResourceUsage::ComputeStorageWrite ? 0 : VK_ACCESS_2_SHADER_STORAGE_READ_BIT) |
+                        (usage == EVulkanResourceUsage::ComputeStorageRead ? 0 : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+                .Layout = VK_IMAGE_LAYOUT_GENERAL,
+                .QueueFamilyIndex = queueFamilyIndex,
+        };
     case EVulkanResourceUsage::VertexRead:
     case EVulkanResourceUsage::IndexRead:
     case EVulkanResourceUsage::UniformRead:
@@ -352,6 +370,22 @@ VulkanBufferState MakeVulkanBufferState(EVulkanResourceUsage usage, std::uint32_
         return {VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT, queueFamilyIndex};
     case EVulkanResourceUsage::UniformRead:
         return {VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_UNIFORM_READ_BIT, queueFamilyIndex};
+    case EVulkanResourceUsage::GraphicsStorageRead:
+        return {
+                .StageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                .AccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                .QueueFamilyIndex = queueFamilyIndex,
+        };
+    case EVulkanResourceUsage::ComputeStorageRead:
+    case EVulkanResourceUsage::ComputeStorageWrite:
+    case EVulkanResourceUsage::ComputeStorageReadWrite:
+        return {
+                .StageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .AccessMask =
+                        (usage == EVulkanResourceUsage::ComputeStorageWrite ? 0 : VK_ACCESS_2_SHADER_STORAGE_READ_BIT) |
+                        (usage == EVulkanResourceUsage::ComputeStorageRead ? 0 : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+                .QueueFamilyIndex = queueFamilyIndex,
+        };
     case EVulkanResourceUsage::GraphicsSampledRead:
     case EVulkanResourceUsage::ShaderSampledRead:
         return {

@@ -7,6 +7,8 @@ PRIVATE_DEPENDS(
 
 SOURCES(
     upload_layout.cpp
+    compute_scope.cpp
+    compute_execution.cpp
     rendering_scope.cpp
     device.cpp
     frame_context.cpp

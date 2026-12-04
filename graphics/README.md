@@ -8,6 +8,14 @@
 
 `GraphicsCapabilities` — неизменяемый снимок успешно созданного устройства с устойчивым `DeviceEpoch`. Он разделяет topology очередей, форматы/образцы, compute и shader limits, indirect draw, bindings, память, presentation и profiling. Публичные поля не содержат Vulkan-типы и сообщают только возможности, включённые в logical device и созданные очереди, а не полный набор physical device. `BASE`, `ADVANCED` и `HIGH_END` — наборы минимальных конкретных требований, а не сохранённый в снимке «tier»: `SatisfiesRequirements` всегда дополнительно проверяет запрошенные флаги и пределы. Optional возможности, отсутствующие в MoltenVK или ином backend, публикуются как `false`/нулевой предел; вызывающий код обязан выбрать fallback до создания native resources.
 
+## Storage и compute-запись
+
+`StorageRead` и `StorageWrite` в `Buffer`/`Image` отдельно выражают GPU-доступ; соответствующий `GpuRead` или `GpuWrite` обязателен при создании. Существующий флаг `Buffer::Storage` сохраняет прежнее значение для совместимости. Vulkan переводит storage-использование в `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT` или `VK_IMAGE_USAGE_STORAGE_BIT`; состояние чтения/записи compute отображается в Synchronization2, для storage-изображений используется `GENERAL`. Снимок возможностей теперь содержит `MaxComputeWorkGroupCountX/Y/Z` для проверки размеров `Dispatch`, отдельно от пределов размера одной workgroup.
+
+`VulkanComputeScope` остаётся внутренним средством записи в уже начатый буфер команд. Он принимает существующие backend-owned `VkPipeline` и descriptor set, отклоняет неподдерживаемый compute, пустые/превышающие лимит группы и вызовы после `End`. На ошибке отслеживатель состояний откатывается, а частично записанный буфер команд должен быть отброшен владельцем. Scope не создаёт pipeline, ресурсы, очередь или completion и не публикует Vulkan-типы в `Graphics`. Публичный `ComputePipelineDescriptor` и compute pass RenderGraph относятся к последующим задачам.
+
+CPU-тесты проверяют валидацию и барьеры при 1/8 рабочих потоках. Отдельный Vulkan-тест создаёт реальный compute pipeline из фиксированного SPIR-V, записывает цвет в storage buffer, читает его в graphics fragment shader, копирует полученный пиксель обратно и проверяет RGBA. При доступности validation layer тест отклоняет ошибки Vulkan. Отсутствие Vulkan-устройства означает SKIP, а не успешное GPU-исполнение.
+
 ## Графические конвейеры
 
 При создании конвейера `GraphicsPipelineDescriptor` копируется. Опубликованное состояние конвейера неизменно в течение всей жизни его `GraphicsPipelineHandle`: изменение исходного дескриптора вызывающим кодом не изменяет созданный конвейер.

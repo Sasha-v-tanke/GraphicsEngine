@@ -29,6 +29,9 @@ struct GraphicsShaderComputeCapabilities {
     std::uint32_t MaxComputeWorkGroupSizeX = 0;
     std::uint32_t MaxComputeWorkGroupSizeY = 0;
     std::uint32_t MaxComputeWorkGroupSizeZ = 0;
+    std::uint32_t MaxComputeWorkGroupCountX = 0;
+    std::uint32_t MaxComputeWorkGroupCountY = 0;
+    std::uint32_t MaxComputeWorkGroupCountZ = 0;
 };
 struct GraphicsDrawIndirectCapabilities {
     bool DrawIndirect = false;

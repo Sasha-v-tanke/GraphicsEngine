@@ -14,6 +14,8 @@ API(
 )
 
 SOURCES(
+    compute_scope.h
+    compute_scope.cpp
     rendering_scope.h
     rendering_scope.cpp
     pipeline_manager.h
