@@ -132,6 +132,25 @@ std::shared_ptr<const RegistrySnapshot> AssetRegistry::Snapshot() const {
     return m_snapshot;
 }
 
+std::optional<RegistryDiagnostic> AssetRegistry::InsertRecord(RegistrySnapshot& snapshot, RegistryRecord record) {
+    const auto [locatorIterator, locatorInserted] = snapshot.m_locators.emplace(record.Locator, record.Id);
+    if (!locatorInserted)
+        return RegistryDiagnostic{ERegistryError::DUPLICATE_LOCATOR, record.Locator, "duplicate source locator"};
+
+    const AssetId id = record.Id;
+    const auto [recordIterator, idInserted] = snapshot.m_records.emplace(id, std::move(record));
+    if (!idInserted)
+        return RegistryDiagnostic{ERegistryError::DUPLICATE_ID,
+                                  locatorIterator->first,
+                                  "duplicate AssetId " + id.ToString() + " at " + recordIterator->second.Locator};
+    return std::nullopt;
+}
+
+void AssetRegistry::PublishSnapshot(std::shared_ptr<const RegistrySnapshot> next) {
+    std::unique_lock snapshotLock(m_snapshotMutex);
+    m_snapshot = std::move(next);
+}
+
 std::expected<void, std::vector<RegistryDiagnostic>>
 AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vector<RegistrySource>& sources) {
     std::lock_guard writerLock(m_writerMutex);
@@ -185,23 +204,17 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
                 diagnostics.push_back({ERegistryError::INVALID_METADATA, *locator, meta.error()});
                 continue;
             }
-            const auto [loc, locatorInserted] = next->m_locators.emplace(*locator, meta->Id);
-            if (!locatorInserted) {
-                diagnostics.push_back({ERegistryError::DUPLICATE_LOCATOR, *locator, "duplicate source locator"});
-                continue;
-            }
             RegistryRecord record{.Id = meta->Id,
                                   .Locator = *locator,
                                   .Type = source->Type,
                                   .Importer = meta->Importer,
                                   .SchemaVersion = meta->SchemaVersion,
                                   .Settings = meta->Settings};
-            const auto [recordIterator, idInserted] = next->m_records.emplace(record.Id, std::move(record));
-            if (!idInserted)
-                diagnostics.push_back(
-                        {ERegistryError::DUPLICATE_ID,
-                         *locator,
-                         "duplicate AssetId " + meta->Id.ToString() + " at " + recordIterator->second.Locator});
+            if (const auto diagnostic = InsertRecord(*next, std::move(record))) {
+                diagnostics.push_back(*diagnostic);
+                if (diagnostic->Code == ERegistryError::DUPLICATE_LOCATOR)
+                    continue;
+            }
 #ifdef GRAPHICS_ENGINE_ASSETS_FAULT_INJECTION
             NDetail::RegistryBuildFaultHook();
 #endif
@@ -216,10 +229,7 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
         });
         return std::unexpected(std::move(diagnostics));
     }
-    {
-        std::unique_lock snapshotLock(m_snapshotMutex);
-        m_snapshot = std::move(next);
-    }
+    PublishSnapshot(std::move(next));
     return {};
 }
 
