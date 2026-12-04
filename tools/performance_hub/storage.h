@@ -110,6 +110,8 @@ public:
 
     Result<Run> CreateStage(const RunDraft& draft);
     Result<void> Complete(const std::string& run_id, const std::vector<ArtifactInput>& artifacts);
+    // Completes a staged run; artifacts, measurement rows and completed status become readable together.
+    // Reuses a metric ID only if its existing descriptor matches.
     Result<void> CompleteImport(const std::string& runId,
                                 const std::vector<ArtifactInput>& artifacts,
                                 const MeasurementsInput& measurements);

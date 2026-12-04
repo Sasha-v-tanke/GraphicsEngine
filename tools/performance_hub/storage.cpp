@@ -614,7 +614,8 @@ Result<void> Storage::CompleteImport(const std::string& runId,
         artifacts.push_back(std::move(artifact));
     }
     auto rollback = [&] {
-        // Remove only this attempt's publication while writers and recovery are still excluded.
+        // Call only after a successful rename: this directory belongs to this attempt.
+        // Remove it before releasing the SQLite writer lock so recovery cannot race the cleanup.
         std::filesystem::remove_all(impl_->root / "runs" / runId, filesystem_error);
         sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr);
     };
@@ -639,6 +640,9 @@ Result<void> Storage::CompleteImport(const std::string& runId,
         sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr);
         return std::unexpected(MakeError(ErrorCode::conflict, "published directory already exists; recovery required"));
     }
+    // Move the entire directory before committing the rows that reference it. If the process
+    // stops between rename and commit, recovery takes the same writer lock and removes the
+    // directory because the run is not completed. It keeps directories for completed runs.
     std::filesystem::rename(staging, published, filesystem_error);
     if (filesystem_error) {
         std::filesystem::remove_all(staging, filesystem_error);
