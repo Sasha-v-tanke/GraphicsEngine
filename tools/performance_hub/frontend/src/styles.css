@@ -29,9 +29,13 @@ main > header { border-bottom: 1px solid #d5ddeb; margin-bottom: 1.5rem; }
 .control { display: grid; gap: .35rem; max-width: 28rem; }
 .control span { font-weight: 700; }
 input, select { border: 1px solid #71809a; border-radius: .3rem; padding: .55rem; }
+.benchmark-selection { align-items: center; display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1rem; }
+.job-monitor { margin-top: 2rem; }
+.job-monitor td, .job-monitor th { overflow-wrap: anywhere; }
+.tree label { align-items: baseline; display: flex; gap: .5rem; overflow-wrap: anywhere; }
 .tree li { margin: .4rem 0; }
 .tree ul { padding-left: 1.3rem; }
-.tree button, .state button, .pagination button { background: #245bb8; border: 0; border-radius: .3rem; color: white; padding: .45rem .75rem; }
+.benchmark-selection button, .tree button, .state button, .pagination button { background: #245bb8; border: 0; border-radius: .3rem; color: white; padding: .45rem .75rem; }
 button:disabled { cursor: not-allowed; opacity: .55; }
 .pagination { align-items: center; display: flex; gap: .75rem; margin-top: 1rem; }
 .skip-link { background: #ffcc66; color: #142039; left: .5rem; padding: .5rem; position: fixed; top: -4rem; z-index: 2; }

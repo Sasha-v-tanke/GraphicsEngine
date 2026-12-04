@@ -2,7 +2,9 @@ import { StrictMode, useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createApi, type PerformanceHubApi } from './api/client'
 import { useHealth } from './useHealth'
-import { DateRangePicker, Pagination, SearchField } from './components/controls'
+import { DateRangePicker, Pagination } from './components/controls'
+import { BenchmarkLauncher } from './components/BenchmarkLauncher'
+import { JobMonitor } from './components/JobMonitor'
 import { EmptyState, ErrorState, LoadingState, Notice } from './components/states'
 import { normalizeRoute, routes } from './routes'
 import './styles.css'
@@ -79,7 +81,11 @@ function App({ api }: { api?: PerformanceHubApi }) {
 }
 
 function Benchmarks({ query, onQueryChange }: { query: string; onQueryChange(query: string): void }) {
-  return <section><SearchField value={query} onChange={onQueryChange} label="Search benchmark catalog" /><EmptyState title="Catalog is not connected" detail="The backend catalog will be available in a later stage." /></section>
+  return <>
+    <BenchmarkLauncher query={query} onQueryChange={onQueryChange}
+      catalog={{ state: 'unavailable', detail: 'Connect a benchmark catalog to select registered cases.' }} />
+    <JobMonitor view={{ state: 'unavailable', detail: 'Job monitoring requires a configured benchmark runner.' }} />
+  </>
 }
 
 function RunPresets() { return <section><Notice>Preset editing is not available until the versioned Run Presets API is integrated.</Notice><EmptyState title="No presets yet" detail="Create presets after the backend contract is available." /></section> }
