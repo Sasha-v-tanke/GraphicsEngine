@@ -274,14 +274,18 @@ TEST(Logger, LongestPrefixOverridesSeverityAndRoutesToSelectedSinks) {
     logger.AddSink(general);
     const NLogging::LogSinkId sceneId =
             logger.RegisterSink(scene, {.MinimumSeverity = ESeverity::DEBUG, .UseByDefault = false});
-    logger.SetConfig({.MinimumSeverity = ESeverity::WARNING,
-                      .DisabledCategories = {"game.scene.secret"},
-                      .Categories = {
-                              {.Prefix = "game.", .Enabled = false},
-                              {.Prefix = "game.scene.", .MinimumSeverity = ESeverity::TRACE, .Sinks = {{sceneId}}},
-                              {.Prefix = "game.scene.", .Enabled = false},
-                              {.Prefix = "mute.", .Sinks = std::vector<NLogging::LogSinkId>{}},
-                      }});
+    logger.SetRoutingConfig(
+            {.Filter = {.MinimumSeverity = ESeverity::WARNING, .DisabledCategories = {"game.scene.secret"}},
+             .Categories = {
+                     {.Prefix = "game.", .Enabled = false},
+                     {.Prefix = "game.scene.", .MinimumSeverity = ESeverity::TRACE, .Sinks = {{sceneId}}},
+                     {.Prefix = "game.scene.", .Enabled = false},
+                     {.Prefix = "mute.", .Sinks = std::vector<NLogging::LogSinkId>{}},
+             }});
+    const auto [minimumSeverity, isEnabled, disabledCategories] = logger.GetConfig();
+    EXPECT_EQ(minimumSeverity, ESeverity::WARNING);
+    EXPECT_TRUE(isEnabled);
+    EXPECT_EQ(disabledCategories, (std::vector<std::string>{"game.scene.secret"}));
     logger.Start();
 
     EXPECT_FALSE(logger.Log(ESeverity::INFO, "other", "below default"));
@@ -303,8 +307,11 @@ TEST(Logger, LongestPrefixOverridesSeverityAndRoutesToSelectedSinks) {
     EXPECT_NE(sceneId, replacement);
     EXPECT_TRUE(logger.Log(ESeverity::ERROR, "game.scene.load", "stale route"));
     EXPECT_EQ(scene->Snapshot().size(), 1U);
-    logger.SetConfig({.DisabledCategories = {}, .DefaultSinks = {{replacement}}});
-    EXPECT_TRUE(logger.Log(ESeverity::TRACE, "other", "new route"));
+    logger.SetRoutingConfig({.DefaultSinks = {{replacement}}});
+    logger.SetConfig({.MinimumSeverity = ESeverity::INFO, .DisabledCategories = {}});
+    EXPECT_EQ(logger.GetRoutingConfig().DefaultSinks, (std::vector<NLogging::LogSinkId>{replacement}));
+    EXPECT_FALSE(logger.Log(ESeverity::TRACE, "other", "filtered by compatibility API"));
+    EXPECT_TRUE(logger.Log(ESeverity::INFO, "other", "new route"));
     EXPECT_EQ(general->Snapshot().size(), 1U);
     ASSERT_EQ(scene->Snapshot().size(), 2U);
     EXPECT_EQ(scene->Snapshot().back().Message, "new route");
@@ -419,7 +426,7 @@ TEST(Logger, ConcurrentRegistrationRoutingAndFlushKeepDeliveryOrdered) {
         for (int index = 0; index < iterations; ++index) {
             const std::shared_ptr<CollectingSink> sink = std::make_shared<CollectingSink>();
             const NLogging::LogSinkId id = logger.RegisterSink(sink);
-            logger.SetConfig({.DisabledCategories = {}, .Categories = {{.Prefix = "filtered.", .Enabled = false}}});
+            logger.SetRoutingConfig({.Categories = {{.Prefix = "filtered.", .Enabled = false}}});
             EXPECT_TRUE(logger.UnregisterSink(id));
             logger.Flush();
             std::scoped_lock lock(sink->Mutex);

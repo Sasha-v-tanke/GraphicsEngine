@@ -2,7 +2,7 @@
 
 1. Зарегистрируйте сервис в composition root, до первого вызова `Application::Run()`. Храните `Logger` внутри сервиса и свяжите его `Start()` и `Stop()` с его lifecycle.
 2. Зарегистрируйте sinks. Чтобы подготовить sink для выбранных категорий, задайте `UseByDefault = false`.
-3. Передайте правила одним вызовом `SetConfig()`. Для смены маршрута между запусками измените конфигурацию после возврата `Run()`. Сервис сохраняет тот же экземпляр Logger.
+3. Передайте правила одним вызовом `SetRoutingConfig()`. Для смены маршрута между запусками измените конфигурацию после возврата `Run()`. Сервис сохраняет тот же экземпляр Logger.
 
 ```cpp
 #include <memory>
@@ -28,20 +28,20 @@ void RunWithLogging(NApplication::Application& application) {
     const NLogging::LogSinkId ringId = service.Log.RegisterSink(ring, {.UseByDefault = false});
     service.Log.AddSink(std::make_shared<NLogging::ConsoleLogSink>());
 
-    NLogging::LoggerConfig config{};
-    config.MinimumSeverity = NLogging::ESeverity::WARNING;
+    NLogging::LoggerRoutingConfig config{};
+    config.Filter.MinimumSeverity = NLogging::ESeverity::WARNING;
     config.Categories.push_back({
         .Prefix = "game.scene.",
         .MinimumSeverity = NLogging::ESeverity::DEBUG,
         .Sinks = {{ringId}},
     });
-    service.Log.SetConfig(config);
+    service.Log.SetRoutingConfig(config);
     application.Run();
 
     // The application can inspect the final ring snapshot after Run returns.
     const auto records = ring->Snapshot();
-    config.MinimumSeverity = NLogging::ESeverity::INFO;
-    service.Log.SetConfig(config);
+    config.Filter.MinimumSeverity = NLogging::ESeverity::INFO;
+    service.Log.SetRoutingConfig(config);
 }
 ```
 

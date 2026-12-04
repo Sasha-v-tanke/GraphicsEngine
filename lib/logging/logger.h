@@ -58,7 +58,10 @@ enum class ELoggerState : std::uint8_t {
 };
 
 // Registration IDs belong to the Logger that issued them and are never reused there.
-enum class LogSinkId : std::uint64_t {
+struct LogSinkId final {
+    std::uint64_t Value = 0;
+
+    bool operator==(const LogSinkId&) const noexcept = default;
 };
 
 struct LogSinkOptions final {
@@ -78,6 +81,10 @@ struct LoggerConfig final {
     ESeverity MinimumSeverity = ESeverity::TRACE;
     bool Enabled = true;
     std::vector<std::string> DisabledCategories;
+};
+
+struct LoggerRoutingConfig final {
+    LoggerConfig Filter{};
     // Longest case-sensitive prefix wins. Equal prefixes use the first rule.
     std::vector<LogCategoryRule> Categories{};
     std::optional<std::vector<LogSinkId>> DefaultSinks{};
@@ -100,9 +107,12 @@ public:
     // Flushes preceding publications and retirements in admission order.
     void Flush() noexcept;
 
-    // A publication sees one complete configuration and the registrations at admission.
+    // Updates the legacy filters while preserving routing rules.
     void SetConfig(LoggerConfig config);
     [[nodiscard]] LoggerConfig GetConfig() const;
+    // A publication sees one complete configuration and the registrations at admission.
+    void SetRoutingConfig(LoggerRoutingConfig config);
+    [[nodiscard]] LoggerRoutingConfig GetRoutingConfig() const;
     [[nodiscard]] ELoggerState GetState() const noexcept;
     [[nodiscard]] std::uint64_t GetSinkFailureCount() const noexcept;
 
@@ -127,7 +137,7 @@ private:
     struct SinkRegistration;
     using SinkList = std::vector<std::shared_ptr<SinkRegistration>>;
 
-    [[nodiscard]] static const LogCategoryRule* FindRule(const LoggerConfig& config,
+    [[nodiscard]] static const LogCategoryRule* FindRule(const LoggerRoutingConfig& config,
                                                          std::string_view category) noexcept;
     [[nodiscard]] bool
     IsEnabledLocked(ESeverity severity, std::string_view category, const LogCategoryRule* rule) const noexcept;
@@ -141,7 +151,7 @@ private:
 private:
     mutable std::mutex m_mutex;
     std::condition_variable m_turn;
-    std::shared_ptr<const LoggerConfig> m_config;
+    std::shared_ptr<const LoggerRoutingConfig> m_config;
     ELoggerState m_state = ELoggerState::CREATED;
     std::shared_ptr<const SinkList> m_sinks;
     std::shared_ptr<SinkRegistration> m_retired;

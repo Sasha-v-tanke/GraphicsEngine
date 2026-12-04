@@ -40,7 +40,7 @@ struct Logger::SinkRegistration final {
 };
 
 Logger::Logger(LoggerConfig config)
-    : m_config(std::make_shared<LoggerConfig>(std::move(config))) {
+    : m_config(std::make_shared<LoggerRoutingConfig>(LoggerRoutingConfig{.Filter = std::move(config)})) {
 }
 
 Logger::~Logger() noexcept {
@@ -128,18 +128,26 @@ void Logger::FlushSinks(const std::shared_ptr<const SinkList>& sinks, std::uint6
 }
 
 void Logger::SetConfig(LoggerConfig config) {
-    std::shared_ptr<const LoggerConfig> updated = std::make_shared<LoggerConfig>(std::move(config));
+    std::scoped_lock lock(m_mutex);
+    std::shared_ptr<LoggerRoutingConfig> updated = std::make_shared<LoggerRoutingConfig>(*m_config);
+    updated->Filter = std::move(config);
+    m_config = std::move(updated);
+}
+
+LoggerConfig Logger::GetConfig() const {
+    std::scoped_lock lock(m_mutex);
+    return m_config->Filter;
+}
+
+void Logger::SetRoutingConfig(LoggerRoutingConfig config) {
+    std::shared_ptr<const LoggerRoutingConfig> updated = std::make_shared<LoggerRoutingConfig>(std::move(config));
     std::scoped_lock lock(m_mutex);
     m_config.swap(updated);
 }
 
-LoggerConfig Logger::GetConfig() const {
-    std::shared_ptr<const LoggerConfig> config;
-    {
-        std::scoped_lock lock(m_mutex);
-        config = m_config;
-    }
-    return *config;
+LoggerRoutingConfig Logger::GetRoutingConfig() const {
+    std::scoped_lock lock(m_mutex);
+    return *m_config;
 }
 
 ELoggerState Logger::GetState() const noexcept {
@@ -266,7 +274,7 @@ void Logger::CompleteOperation(std::uint64_t operation, bool isShutdown) noexcep
     }
 }
 
-const LogCategoryRule* Logger::FindRule(const LoggerConfig& config, std::string_view category) noexcept {
+const LogCategoryRule* Logger::FindRule(const LoggerRoutingConfig& config, std::string_view category) noexcept {
     const LogCategoryRule* selected = nullptr;
     for (const LogCategoryRule& rule: config.Categories) {
         if (category.starts_with(rule.Prefix) &&
@@ -280,11 +288,12 @@ const LogCategoryRule* Logger::FindRule(const LoggerConfig& config, std::string_
 bool Logger::IsEnabledLocked(ESeverity severity,
                              std::string_view category,
                              const LogCategoryRule* rule) const noexcept {
+    const LoggerConfig& filter = m_config->Filter;
     const ESeverity minimum =
-            rule == nullptr ? m_config->MinimumSeverity : rule->MinimumSeverity.value_or(m_config->MinimumSeverity);
-    return m_state == ELoggerState::RUNNING && m_config->Enabled && (rule == nullptr || rule->Enabled) &&
+            rule == nullptr ? filter.MinimumSeverity : rule->MinimumSeverity.value_or(filter.MinimumSeverity);
+    return m_state == ELoggerState::RUNNING && filter.Enabled && (rule == nullptr || rule->Enabled) &&
            severity >= minimum &&
-           std::ranges::find(m_config->DisabledCategories, category) == m_config->DisabledCategories.end();
+           std::ranges::find(filter.DisabledCategories, category) == filter.DisabledCategories.end();
 }
 
 bool Logger::Publish(LogRecord record) noexcept {
@@ -292,7 +301,7 @@ bool Logger::Publish(LogRecord record) noexcept {
         return false;
     }
     std::shared_ptr<const SinkList> sinks;
-    std::shared_ptr<const LoggerConfig> config;
+    std::shared_ptr<const LoggerRoutingConfig> config;
     const LogCategoryRule* rule = nullptr;
     std::uint64_t operation = 0;
     {

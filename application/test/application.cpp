@@ -747,7 +747,10 @@ TEST_F(ApplicationTest, LoggingConfigurationSurvivesRunCancellationAndRestart) {
     const std::shared_ptr<NLogging::RingLogSink> second = std::make_shared<NLogging::RingLogSink>(8);
     const NLogging::LogSinkId firstId = logger.RegisterSink(first);
     const NLogging::LogSinkId secondId = logger.RegisterSink(second, {.UseByDefault = false});
-    logger.SetConfig({.MinimumSeverity = ESeverity::WARNING, .DisabledCategories = {}, .DefaultSinks = {{firstId}}});
+    logger.SetRoutingConfig({
+            .Filter = {.MinimumSeverity = ESeverity::WARNING, .DisabledCategories = {}},
+            .DefaultSinks = {{firstId}},
+    });
     NTest::ExpectError(NCommon::EError::IO_ERROR, [&] {
         logger.AddSink(std::make_shared<NLogging::FileLogSink>(std::filesystem::temp_directory_path()));
     });
@@ -784,7 +787,7 @@ TEST_F(ApplicationTest, LoggingConfigurationSurvivesRunCancellationAndRestart) {
     EXPECT_EQ(logger.GetState(), NLogging::ELoggerState::SHUTDOWN);
     EXPECT_FALSE(logger.Log(ESeverity::FATAL, "app", "between runs"));
 
-    logger.SetConfig({.DisabledCategories = {}, .DefaultSinks = {{secondId}}});
+    logger.SetRoutingConfig({.DefaultSinks = {{secondId}}});
     m_state.ShouldClose = false;
     m_state.EventAction = {};
     application.Update = [&] {
