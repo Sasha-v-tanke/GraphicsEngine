@@ -25,6 +25,9 @@ VkPipelineLayout Layout() {
 VkDescriptorSet Set() {
     return reinterpret_cast<VkDescriptorSet>(std::uintptr_t{4});
 }
+VkDescriptorSetLayout SetLayout() {
+    return reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t{7});
+}
 VkBuffer Buffer() {
     return reinterpret_cast<VkBuffer>(std::uintptr_t{5});
 }
@@ -39,6 +42,23 @@ NGraphics::GraphicsShaderComputeCapabilities Limits() {
             .MaxComputeWorkGroupCountX = 8,
             .MaxComputeWorkGroupCountY = 4,
             .MaxComputeWorkGroupCountZ = 2};
+}
+
+void BindStorage(NVulkan::VulkanComputeScope& scope) {
+    const std::array layouts{SetLayout()};
+    const std::array buffers{
+            NVulkan::VulkanComputeBufferBinding{.Binding = 0,
+                                                .Buffer = Buffer(),
+                                                .Offset = 0,
+                                                .Size = 64,
+                                                .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE}};
+    const std::array images{
+            NVulkan::VulkanComputeImageBinding{.Binding = 1,
+                                               .Image = Image(),
+                                               .Range = ColorRange(),
+                                               .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE}};
+    scope.BindPipeline(Pipeline(), Layout(), layouts);
+    scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout(), .Buffers = buffers, .Images = images});
 }
 
 class ComputeScopeTest: public testing::Test {
@@ -119,10 +139,10 @@ TEST_F(ComputeScopeTest, RejectsInvalidDispatchAndClosedScope) {
     NVulkan::VulkanResourceStateTracker states;
     NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
     EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
-    EXPECT_THROW(scope.BindDescriptorSet(0, Set()), NCommon::Exception);
+    EXPECT_THROW(scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout()}), NCommon::Exception);
     EXPECT_THROW(scope.BindPipeline(VK_NULL_HANDLE, Layout()), NCommon::Exception);
     scope.BindPipeline(Pipeline(), Layout());
-    scope.BindDescriptorSet(0, Set());
+    EXPECT_THROW(scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout()}), NCommon::Exception);
     for (const std::array invalid: {std::array{0U, 1U, 1U},
                                     std::array{1U, 0U, 1U},
                                     std::array{1U, 1U, 0U},
@@ -138,7 +158,7 @@ TEST_F(ComputeScopeTest, RejectsInvalidDispatchAndClosedScope) {
     EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
     EXPECT_THROW(scope.End(), NCommon::Exception);
     EXPECT_EQ(Dispatches, 1);
-    EXPECT_EQ(Binds, 2);
+    EXPECT_EQ(Binds, 1);
 }
 
 TEST_F(ComputeScopeTest, StorageHazardsTransitionToGraphicsAndRollbackOnFailure) {
@@ -146,9 +166,9 @@ TEST_F(ComputeScopeTest, StorageHazardsTransitionToGraphicsAndRollbackOnFailure)
     states.ImportBuffer(Buffer(), 0, 64, NVulkan::MakeVulkanBufferState(EVulkanResourceUsage::TransferWrite));
     {
         NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
-        scope.BindPipeline(Pipeline(), Layout());
-        scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::ComputeStorageWrite);
-        scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::ComputeStorageWrite);
+        BindStorage(scope);
+        scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
+        scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
         scope.Dispatch(1, 1, 1);
         scope.End();
     }
@@ -167,8 +187,9 @@ TEST_F(ComputeScopeTest, StorageHazardsTransitionToGraphicsAndRollbackOnFailure)
     EXPECT_EQ(bufferBarrier->dstAccessMask, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
     {
         NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
-        scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::ComputeStorageReadWrite);
-        EXPECT_THROW(scope.UseBuffer(Buffer(), 0, 0, EVulkanResourceUsage::ComputeStorageRead), NCommon::Exception);
+        BindStorage(scope);
+        scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE);
+        EXPECT_THROW(scope.UseBuffer(Buffer(), 0, 0, EVulkanResourceUsage::COMPUTE_STORAGE_READ), NCommon::Exception);
     }
     const auto state = states.GetImageState(Image(), ColorRange());
     ASSERT_TRUE(state.has_value());
@@ -183,9 +204,75 @@ TEST_F(ComputeScopeTest, RejectsNonStorageUsageAndOverflowingRanges) {
     EXPECT_THROW(scope.UseBuffer(Buffer(),
                                  10,
                                  std::numeric_limits<VkDeviceSize>::max() - 1,
-                                 EVulkanResourceUsage::ComputeStorageRead),
+                                 EVulkanResourceUsage::COMPUTE_STORAGE_READ),
                  NCommon::Exception);
     EXPECT_EQ(Barriers, 0);
+}
+
+TEST_F(ComputeScopeTest, RequiresMatchingDescriptorSetsAndResources) {
+    NVulkan::VulkanResourceStateTracker states;
+    NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
+    const std::array layouts{SetLayout()};
+    scope.BindPipeline(Pipeline(), Layout(), layouts);
+    EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
+    EXPECT_THROW(scope.BindDescriptorSet(0, {.Set = Set(), .Layout = VK_NULL_HANDLE}), NCommon::Exception);
+    EXPECT_THROW(scope.BindDescriptorSet(1, {.Set = Set(), .Layout = SetLayout()}), NCommon::Exception);
+    const std::array buffers{NVulkan::VulkanComputeBufferBinding{.Binding = 0,
+                                                                 .Buffer = Buffer(),
+                                                                 .Offset = 0,
+                                                                 .Size = 64,
+                                                                 .Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ}};
+    scope.BindDescriptorSet(0, {.Set = Set(), .Layout = SetLayout(), .Buffers = buffers});
+    EXPECT_THROW(scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE), NCommon::Exception);
+    EXPECT_THROW(scope.UseBuffer(Buffer(), 32, 32, EVulkanResourceUsage::COMPUTE_STORAGE_READ), NCommon::Exception);
+    EXPECT_THROW(scope.UseImage(Image(), ColorRange(), EVulkanResourceUsage::COMPUTE_STORAGE_READ), NCommon::Exception);
+    scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_READ);
+    scope.Dispatch(1, 1, 1);
+    scope.End();
+}
+
+TEST_F(ComputeScopeTest, ReappliesDeclaredAccessAtEveryDispatch) {
+    NVulkan::VulkanResourceStateTracker states;
+    NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
+    BindStorage(scope);
+    scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
+    scope.Dispatch(1, 1, 1);
+    EXPECT_EQ(Barriers, 0);
+    scope.Dispatch(1, 1, 1);
+    EXPECT_EQ(Barriers, 1);
+    EXPECT_EQ(LastBufferBarrier.srcAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    EXPECT_EQ(LastBufferBarrier.dstAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_READ);
+    scope.Dispatch(1, 1, 1);
+    EXPECT_EQ(Barriers, 2);
+    EXPECT_EQ(LastBufferBarrier.srcAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    EXPECT_EQ(LastBufferBarrier.dstAccessMask, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    scope.Dispatch(1, 1, 1);
+    EXPECT_EQ(Barriers, 3);
+    EXPECT_NE(LastBufferBarrier.srcAccessMask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U);
+    scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
+    scope.Dispatch(1, 1, 1);
+    EXPECT_EQ(Barriers, 4);
+    EXPECT_EQ(LastBufferBarrier.srcAccessMask, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    EXPECT_EQ(LastBufferBarrier.dstAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    scope.End();
+}
+
+TEST_F(ComputeScopeTest, FatalTransitionFailureCannotCommit) {
+    NVulkan::VulkanResourceStateTracker states;
+    states.ImportBuffer(Buffer(), 0, 32, NVulkan::MakeVulkanBufferState(EVulkanResourceUsage::TransferRead));
+    {
+        NVulkan::VulkanComputeScope scope{Commands(), Limits(), states};
+        BindStorage(scope);
+        scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
+        EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
+        EXPECT_THROW(scope.End(), NCommon::Exception);
+        EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
+    }
+    EXPECT_EQ(Dispatches, 0);
+    const auto state = states.GetBufferState(Buffer(), 0, 32);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->AccessMask, VK_ACCESS_2_TRANSFER_READ_BIT);
 }
 
 TEST_F(ComputeScopeTest, SeparateTrackersSupportOneOrEightWorkers) {

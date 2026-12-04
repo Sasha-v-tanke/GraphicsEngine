@@ -25,10 +25,10 @@ enum class EVulkanResourceUsage {
     VertexRead,
     IndexRead,
     UniformRead,
-    ComputeStorageRead,
-    ComputeStorageWrite,
-    ComputeStorageReadWrite,
-    GraphicsStorageRead,
+    COMPUTE_STORAGE_READ,
+    COMPUTE_STORAGE_WRITE,
+    COMPUTE_STORAGE_READ_WRITE,
+    GRAPHICS_STORAGE_READ,
 };
 
 struct VulkanImageState {
@@ -36,6 +36,8 @@ struct VulkanImageState {
     VkAccessFlags2 AccessMask = 0;
     VkImageLayout Layout = VK_IMAGE_LAYOUT_UNDEFINED;
     std::uint32_t QueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    VkPipelineStageFlags2 LastWriteStageMask = VK_PIPELINE_STAGE_2_NONE;
+    VkAccessFlags2 LastWriteAccessMask = 0;
 };
 
 struct VulkanImageTransition {
@@ -52,6 +54,8 @@ struct VulkanBufferState {
     VkPipelineStageFlags2 StageMask = VK_PIPELINE_STAGE_2_NONE;
     VkAccessFlags2 AccessMask = 0;
     std::uint32_t QueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    VkPipelineStageFlags2 LastWriteStageMask = VK_PIPELINE_STAGE_2_NONE;
+    VkAccessFlags2 LastWriteAccessMask = 0;
 };
 
 struct VulkanBufferTransition {

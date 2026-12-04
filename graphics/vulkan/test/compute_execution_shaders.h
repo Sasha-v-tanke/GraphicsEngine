@@ -6,7 +6,7 @@
 namespace NTest {
 
 // Precompiled from compute.comp with glslangValidator; GLSL fixture is documented in compute_execution.cpp.
-inline constexpr std::array<std::uint32_t, 160> ComputeWords{
+inline constexpr std::array<std::uint32_t, 160> COMPUTE_WORDS{
         0x07230203U, 0x00010000U, 0x0008000bU, 0x00000018U, 0x00000000U, 0x00020011U, 0x00000001U, 0x0006000bU,
         0x00000001U, 0x4c534c47U, 0x6474732eU, 0x3035342eU, 0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U,
         0x0005000fU, 0x00000005U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x00060010U, 0x00000004U, 0x00000011U,
@@ -30,7 +30,7 @@ inline constexpr std::array<std::uint32_t, 160> ComputeWords{
 };
 
 // Precompiled from screen.vert with glslangValidator; GLSL fixture is documented in compute_execution.cpp.
-inline constexpr std::array<std::uint32_t, 273> VertexWords{
+inline constexpr std::array<std::uint32_t, 273> VERTEX_WORDS{
         0x07230203U, 0x00010000U, 0x0008000bU, 0x00000028U, 0x00000000U, 0x00020011U, 0x00000001U, 0x0006000bU,
         0x00000001U, 0x4c534c47U, 0x6474732eU, 0x3035342eU, 0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U,
         0x0007000fU, 0x00000000U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x00000018U, 0x0000001cU, 0x00030003U,
@@ -69,7 +69,7 @@ inline constexpr std::array<std::uint32_t, 273> VertexWords{
 };
 
 // Precompiled from color.frag with glslangValidator; GLSL fixture is documented in compute_execution.cpp.
-inline constexpr std::array<std::uint32_t, 141> FragmentWords{
+inline constexpr std::array<std::uint32_t, 141> FRAGMENT_WORDS{
         0x07230203U, 0x00010000U, 0x0008000bU, 0x00000012U, 0x00000000U, 0x00020011U, 0x00000001U, 0x0006000bU,
         0x00000001U, 0x4c534c47U, 0x6474732eU, 0x3035342eU, 0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U,
         0x0006000fU, 0x00000004U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x00000009U, 0x00030010U, 0x00000004U,

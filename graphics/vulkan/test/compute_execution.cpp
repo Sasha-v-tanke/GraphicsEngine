@@ -341,9 +341,10 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
                                                 .pSetLayouts = &fixture.SetLayout};
     ASSERT_EQ(vkCreatePipelineLayout(fixture.Device, &layoutInfo, nullptr, &fixture.PipelineLayout), VK_SUCCESS);
 
-    fixture.ComputeShader = MakeShaderModule(fixture.Device, NTest::ComputeWords.data(), NTest::ComputeWords.size());
-    fixture.VertexShader = MakeShaderModule(fixture.Device, NTest::VertexWords.data(), NTest::VertexWords.size());
-    fixture.FragmentShader = MakeShaderModule(fixture.Device, NTest::FragmentWords.data(), NTest::FragmentWords.size());
+    fixture.ComputeShader = MakeShaderModule(fixture.Device, NTest::COMPUTE_WORDS.data(), NTest::COMPUTE_WORDS.size());
+    fixture.VertexShader = MakeShaderModule(fixture.Device, NTest::VERTEX_WORDS.data(), NTest::VERTEX_WORDS.size());
+    fixture.FragmentShader =
+            MakeShaderModule(fixture.Device, NTest::FRAGMENT_WORDS.data(), NTest::FRAGMENT_WORDS.size());
     ASSERT_NE(fixture.ComputeShader, VK_NULL_HANDLE);
     ASSERT_NE(fixture.VertexShader, VK_NULL_HANDLE);
     ASSERT_NE(fixture.FragmentShader, VK_NULL_HANDLE);
@@ -442,14 +443,21 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
             .MaxComputeWorkGroupCountZ = properties.limits.maxComputeWorkGroupCount[2]};
     {
         NVulkan::VulkanComputeScope compute{commands, limits, states};
-        compute.BindPipeline(fixture.ComputePipeline, fixture.PipelineLayout);
-        compute.BindDescriptorSet(0, set);
-        compute.UseBuffer(fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::ComputeStorageWrite);
+        const std::array setLayouts{fixture.SetLayout};
+        const std::array storageBindings{
+                NVulkan::VulkanComputeBufferBinding{.Binding = 0,
+                                                    .Buffer = fixture.Storage,
+                                                    .Offset = 0,
+                                                    .Size = 16,
+                                                    .Access = NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE}};
+        compute.BindPipeline(fixture.ComputePipeline, fixture.PipelineLayout, setLayouts);
+        compute.BindDescriptorSet(0, {.Set = set, .Layout = fixture.SetLayout, .Buffers = storageBindings});
+        compute.UseBuffer(fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
         compute.Dispatch(1, 1, 1);
         compute.End();
     }
     const auto storageBarrier =
-            states.TransitionBuffer({fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::GraphicsStorageRead});
+            states.TransitionBuffer({fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ});
     ASSERT_TRUE(storageBarrier.has_value());
     NVulkan::RecordVulkanResourceBarrier(commands, *storageBarrier);
     const VkImageSubresourceRange colorRange{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
