@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <expected>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -406,6 +407,35 @@ public:
         EGraphPreparationStatus Status = EGraphPreparationStatus::UNSUPPORTED;
         NResources::ResourceStatus Dependency = {};
     };
+
+    struct BindingSnapshot {
+        const NGraphics::MaterialBinding* Binding;
+        NResources::ResourceLease<NResources::ImageData> Image = {};
+        NResources::ResourceLease<NGraphics::SamplerDescriptor> Sampler = {};
+    };
+
+    struct MaterialSnapshot {
+        DependencyVersions Versions;
+        std::vector<GraphShaderSnapshot> Shaders;
+        std::vector<BindingSnapshot> Bindings;
+    };
+
+    static std::expected<MaterialSnapshot, MaterialSelection>
+    CaptureDependencies(const NResources::ResourceIdentity& pipelineIdentity,
+                        const NGraphics::Material& material,
+                        Preparation& preparation);
+    static bool DependenciesAreCurrent(const NResources::ResourceManager& resources,
+                                       const DependencyVersions& versions);
+    static std::expected<NGraphics::GraphicsPipelineDescriptor, MaterialSelection>
+    DescribePipeline(const NGraphics::Material& material,
+                     const GraphImageDescription& attachment,
+                     const Preparation& preparation,
+                     const MaterialSnapshot& snapshot);
+    std::shared_ptr<Material> PrepareMaterialBundle(const RenderObject& object,
+                                                    const ResourceVersion<NGraphics::Material>& revision,
+                                                    NGraphics::PipelineKey key,
+                                                    MaterialSnapshot& snapshot);
+    void PublishMaterial(const std::shared_ptr<Material>& entry, DependencyVersions versions);
 
     MaterialSelection PrepareAutomaticMaterial(const RenderObject& object,
                                                const GraphImageDescription& attachment,
@@ -1014,204 +1044,258 @@ void GraphPresentation::PrepareSampler(NResources::ResourceManager& resources,
     (void)m_impl->PrepareSampler(*observed.Status.Identity, std::move(*observed.Lease), true);
 }
 
+namespace {
+
+template<typename T>
+std::optional<NResources::ResourceStatus> CaptureBinding(NResources::ResourceManager& resources,
+                                                         const NGraphics::MaterialBinding& binding,
+                                                         NResources::ResourceLease<T>& lease,
+                                                         std::optional<ResourceVersion<T>>& destination) {
+    const NResources::ResourceIdentity* identity = BindingIdentity<T>(binding);
+    if (identity == nullptr) {
+        return std::nullopt;
+    }
+    NResources::ResourceHandle<T> handle;
+    try {
+        handle = resources.Request<T>(*identity);
+    } catch (const NCommon::Exception& error) {
+        if (error.code() != NCommon::EError::INVALID_ARGUMENT) {
+            throw;
+        }
+        return NResources::ResourceStatus{.Reference = NResources::EResourceReferenceStatus::TYPE_MISMATCH,
+                                          .Identity = *identity,
+                                          .State = {},
+                                          .Failure = {}};
+    }
+    auto observed = resources.Observe(handle);
+    if (!observed.Lease) {
+        if (!observed.Status.Identity) {
+            observed.Status.Identity = *identity;
+        }
+        return std::move(observed.Status);
+    }
+    destination = GetVersion(*identity, *observed.Lease);
+    lease = std::move(*observed.Lease);
+    return std::nullopt;
+}
+
+} // namespace
+
+std::expected<GraphPresentation::Impl::MaterialSnapshot, GraphPresentation::Impl::MaterialSelection>
+GraphPresentation::Impl::CaptureDependencies(const NResources::ResourceIdentity& pipelineIdentity,
+                                             const NGraphics::Material& material,
+                                             Preparation& preparation) {
+    using EStatus = EGraphPreparationStatus;
+    auto& resources = preparation.Resources;
+    // Capture each dependency as a typed revision plus the exact lease used to build the bundle.
+    const auto handles = preparation.Pipelines.ResolveShaders(pipelineIdentity);
+    if (!handles) {
+        return std::unexpected(MaterialSelection{.Status = EStatus::PIPELINE_UNAVAILABLE});
+    }
+
+    MaterialSnapshot snapshot;
+    for (const auto handle: *handles) {
+        auto observed = resources.Observe(handle);
+        if (!observed.Lease) {
+            return std::unexpected(MaterialSelection{.Status = EStatus::DEPENDENCY_UNAVAILABLE,
+                                                     .Dependency = std::move(observed.Status)});
+        }
+        snapshot.Versions.Shaders.push_back(
+                {(*observed.Lease)->GetStage(), GetVersion(*observed.Status.Identity, *observed.Lease)});
+        snapshot.Shaders.push_back({std::move(*observed.Status.Identity), std::move(*observed.Lease)});
+    }
+    std::ranges::sort(snapshot.Versions.Shaders, {}, &ShaderVersion::Stage);
+
+    for (const NGraphics::MaterialBinding& binding: material.GetBindings()) {
+        if (binding.Type == NGraphics::EMaterialBindingType::UniformBuffer ||
+            binding.Type == NGraphics::EMaterialBindingType::StorageBuffer) {
+            return std::unexpected(MaterialSelection{.Status = EStatus::UNSUPPORTED});
+        }
+        BindingSnapshot& captured = snapshot.Bindings.emplace_back(BindingSnapshot{.Binding = &binding});
+        BindingVersion version{.Binding = binding.Binding, .Image = {}, .Sampler = {}};
+        if (auto missing = CaptureBinding(resources, binding, captured.Image, version.Image)) {
+            return std::unexpected(
+                    MaterialSelection{.Status = EStatus::DEPENDENCY_UNAVAILABLE, .Dependency = std::move(*missing)});
+        }
+        if (auto missing = CaptureBinding(resources, binding, captured.Sampler, version.Sampler)) {
+            return std::unexpected(
+                    MaterialSelection{.Status = EStatus::DEPENDENCY_UNAVAILABLE, .Dependency = std::move(*missing)});
+        }
+        snapshot.Versions.Bindings.push_back(std::move(version));
+    }
+    std::ranges::sort(snapshot.Versions.Bindings, {}, &BindingVersion::Binding);
+    return snapshot;
+}
+
+bool GraphPresentation::Impl::DependenciesAreCurrent(const NResources::ResourceManager& resources,
+                                                     const DependencyVersions& versions) {
+    return std::ranges::all_of(versions.Shaders,
+                               [&](const ShaderVersion& shader) { return IsCurrent(resources, shader.Revision); }) &&
+           std::ranges::all_of(versions.Bindings, [&](const BindingVersion& binding) {
+               return (!binding.Image || IsCurrent(resources, *binding.Image)) &&
+                      (!binding.Sampler || IsCurrent(resources, *binding.Sampler));
+           });
+}
+
+std::expected<NGraphics::GraphicsPipelineDescriptor, GraphPresentation::Impl::MaterialSelection>
+GraphPresentation::Impl::DescribePipeline(const NGraphics::Material& material,
+                                          const GraphImageDescription& attachment,
+                                          const Preparation& preparation,
+                                          const MaterialSnapshot& snapshot) {
+    using EStatus = EGraphPreparationStatus;
+    const NResources::ResourceManager& resources = preparation.Resources;
+    // The provider may observe a replacement while constructing Shader objects.
+    // Both the exact artifact pointers and the versions must match our capture.
+    std::optional<NGraphics::GraphicsPipelineDescriptor> pipeline;
+    try {
+        pipeline = preparation.Pipelines.Describe(material.GetPipeline(),
+                                                  attachment.Format,
+                                                  attachment.Samples,
+                                                  snapshot.Shaders);
+    } catch (const NCommon::Exception&) {
+        if (!DependenciesAreCurrent(resources, snapshot.Versions)) {
+            return std::unexpected(MaterialSelection{.Status = EStatus::DEPENDENCY_CHANGED});
+        }
+        throw;
+    }
+    if (!DependenciesAreCurrent(resources, snapshot.Versions)) {
+        return std::unexpected(MaterialSelection{.Status = EStatus::DEPENDENCY_CHANGED});
+    }
+    if (!pipeline) {
+        return std::unexpected(MaterialSelection{.Status = EStatus::PIPELINE_UNAVAILABLE});
+    }
+    const auto sameShader = [](const NGraphics::Shader& shader, const GraphShaderSnapshot& shaderSnapshot) {
+        return shader.GetArtifactResource() == shaderSnapshot.Lease.GetResource() &&
+               shader.GetArtifactIdentity() == shaderSnapshot.Identity &&
+               shader.GetArtifact().get() == shaderSnapshot.Lease.Get();
+    };
+    const bool hasExactShaders =
+            pipeline->Shaders.size() == snapshot.Shaders.size() &&
+            std::ranges::all_of(snapshot.Shaders, [&](const GraphShaderSnapshot& shaderSnapshot) {
+                return std::ranges::count_if(pipeline->Shaders, [&](const NGraphics::Shader& shader) {
+                           return sameShader(shader, shaderSnapshot);
+                       }) == 1;
+            });
+    if (!hasExactShaders) {
+        return std::unexpected(MaterialSelection{.Status = EStatus::DEPENDENCY_CHANGED});
+    }
+
+    const std::vector layout(material.GetLayout().begin(), material.GetLayout().end());
+    if (!SupportsMaterial(*pipeline) || pipeline->ColorAttachmentFormats != std::vector{attachment.Format} ||
+        pipeline->DepthState.TestEnabled || pipeline->DepthState.WriteEnabled ||
+        (!pipeline->MaterialBindings.empty() && pipeline->MaterialBindings != layout)) {
+        return std::unexpected(MaterialSelection{.Status = EStatus::UNSUPPORTED});
+    }
+    pipeline->MaterialBindings = layout;
+    return std::move(*pipeline);
+}
+
+std::shared_ptr<GraphPresentation::Impl::Material>
+GraphPresentation::Impl::PrepareMaterialBundle(const RenderObject& object,
+                                               const ResourceVersion<NGraphics::Material>& revision,
+                                               NGraphics::PipelineKey key,
+                                               MaterialSnapshot& snapshot) {
+    // Individual uploads can outlive this attempt. Only an entirely ready bundle
+    // gets a descriptor set or becomes visible to a draw.
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<Image>>> images;
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<Sampler>>> samplers;
+    bool isUploadPending = false;
+    for (BindingSnapshot& binding: snapshot.Bindings) {
+        if (binding.Image.IsValid()) {
+            const auto& identity = *BindingIdentity<NResources::ImageData>(*binding.Binding);
+            auto image = PrepareImage(identity, std::move(binding.Image), false);
+            if (!UploadSubmissions.IsCompleted(image->Upload)) {
+                isUploadPending = true;
+            }
+            images.emplace_back(binding.Binding->Binding, std::move(image));
+        }
+        if (binding.Sampler.IsValid()) {
+            const auto& identity = *BindingIdentity<NGraphics::SamplerDescriptor>(*binding.Binding);
+            samplers.emplace_back(binding.Binding->Binding,
+                                  PrepareSampler(identity, std::move(binding.Sampler), false));
+        }
+    }
+    if (isUploadPending) {
+        return {};
+    }
+
+    auto entry = std::make_shared<Material>(Material{
+            .Revision = revision,
+            .Payload = object.Material.GetUseRecord(),
+            .SourceGpu = object.Material.GetGpuRepresentation(),
+            .Key = std::move(key),
+            .Shaders = std::move(snapshot.Shaders),
+            .LastUse = NextFrame,
+    });
+    const auto bindings = ResolveBindings(
+            *object.Material,
+            [&](std::uint32_t binding, const auto&) -> const auto& {
+                return std::ranges::find(images, binding, &decltype(images)::value_type::first)->second;
+            },
+            [&](std::uint32_t binding, const auto&) -> const auto& {
+                return std::ranges::find(samplers, binding, &decltype(samplers)::value_type::first)->second;
+            },
+            entry->BindingOwners);
+    const auto reusable =
+            std::ranges::find_if(Materials, [&](const auto& previous) { return previous->Key == entry->Key; });
+    if (reusable != Materials.end()) {
+        entry->PipelineOwner = (*reusable)->PipelineOwner;
+        entry->Pipeline = (*reusable)->Pipeline;
+    } else {
+        entry->PipelineOwner =
+                std::make_shared<NVulkan::VulkanGraphicsPipeline>(Device, Physical, entry->Key.GetDescriptor());
+        entry->Pipeline = entry->PipelineOwner.get();
+    }
+    const auto layout = object.Material->GetLayout();
+    if (!layout.empty()) {
+        entry->DescriptorOwner = NInternal::GraphDescriptorAccess::Allocate(*Descriptors, {layout, bindings});
+        entry->Descriptor = *entry->DescriptorOwner;
+    }
+    return entry;
+}
+
+void GraphPresentation::Impl::PublishMaterial(const std::shared_ptr<Material>& entry, DependencyVersions versions) {
+    // The cache drops superseded ownership. Accepted submissions keep their own
+    // exact bundle alive until the graphics timeline retires their use records.
+    entry->Dependencies = std::move(versions);
+    Materials.push_back(entry);
+    std::erase_if(Materials, [&](const auto& old) {
+        return old->Dependencies && old->Revision.Handle == entry->Revision.Handle &&
+               (old->Revision != entry->Revision || old->Dependencies != entry->Dependencies);
+    });
+}
+
 GraphPresentation::Impl::MaterialSelection
 GraphPresentation::Impl::PrepareAutomaticMaterial(const RenderObject& object,
                                                   const GraphImageDescription& attachment,
                                                   Preparation& preparation) {
     using EStatus = EGraphPreparationStatus;
-    auto& resources = preparation.Resources;
-    const NResources::ResourceIdentity& pipelineIdentity = object.Material->GetPipeline();
-    const auto handles = preparation.Pipelines.ResolveShaders(pipelineIdentity);
-    if (!handles) {
-        return {.Status = EStatus::PIPELINE_UNAVAILABLE};
+    auto snapshot = CaptureDependencies(object.Material->GetPipeline(), *object.Material, preparation);
+    if (!snapshot) {
+        return std::move(snapshot.error());
     }
-
-    DependencyVersions dependencies;
-    std::vector<GraphShaderSnapshot> shaders;
-    for (const auto handle: *handles) {
-        auto observed = resources.Observe(handle);
-        if (!observed.Lease) {
-            return {.Status = EStatus::DEPENDENCY_UNAVAILABLE, .Dependency = std::move(observed.Status)};
-        }
-        dependencies.Shaders.push_back(
-                {(*observed.Lease)->GetStage(), GetVersion(*observed.Status.Identity, *observed.Lease)});
-        shaders.push_back({std::move(*observed.Status.Identity), std::move(*observed.Lease)});
-    }
-    std::ranges::sort(dependencies.Shaders, {}, &ShaderVersion::Stage);
-
-    struct BindingSnapshot {
-        const NGraphics::MaterialBinding* Binding;
-        NResources::ResourceLease<NResources::ImageData> Image = {};
-        NResources::ResourceLease<NGraphics::SamplerDescriptor> Sampler = {};
-    };
-    std::vector<BindingSnapshot> bindingSnapshots;
-    for (const NGraphics::MaterialBinding& binding: object.Material->GetBindings()) {
-        if (binding.Type == NGraphics::EMaterialBindingType::UniformBuffer ||
-            binding.Type == NGraphics::EMaterialBindingType::StorageBuffer) {
-            return {.Status = EStatus::UNSUPPORTED};
-        }
-        BindingSnapshot& snapshot = bindingSnapshots.emplace_back(BindingSnapshot{.Binding = &binding});
-        BindingVersion version{.Binding = binding.Binding, .Image = {}, .Sampler = {}};
-        const auto capture =
-                [&]<typename T>(
-                        NResources::ResourceLease<T>& lease,
-                        std::optional<ResourceVersion<T>>& destination) -> std::optional<NResources::ResourceStatus> {
-            const NResources::ResourceIdentity* identity = BindingIdentity<T>(binding);
-            if (identity == nullptr) {
-                return std::nullopt;
-            }
-            NResources::ResourceHandle<T> handle;
-            try {
-                handle = resources.Request<T>(*identity);
-            } catch (const NCommon::Exception& error) {
-                if (error.code() != NCommon::EError::INVALID_ARGUMENT) {
-                    throw;
-                }
-                return NResources::ResourceStatus{.Reference = NResources::EResourceReferenceStatus::TYPE_MISMATCH,
-                                                  .Identity = *identity,
-                                                  .State = {},
-                                                  .Failure = {}};
-            }
-            auto observed = resources.Observe(handle);
-            if (!observed.Lease) {
-                if (!observed.Status.Identity) {
-                    observed.Status.Identity = *identity;
-                }
-                return std::move(observed.Status);
-            }
-            destination = GetVersion(*identity, *observed.Lease);
-            lease = std::move(*observed.Lease);
-            return std::nullopt;
-        };
-        if (auto missing = capture(snapshot.Image, version.Image)) {
-            return {.Status = EStatus::DEPENDENCY_UNAVAILABLE, .Dependency = std::move(*missing)};
-        }
-        if (auto missing = capture(snapshot.Sampler, version.Sampler)) {
-            return {.Status = EStatus::DEPENDENCY_UNAVAILABLE, .Dependency = std::move(*missing)};
-        }
-        dependencies.Bindings.push_back(std::move(version));
-    }
-    std::ranges::sort(dependencies.Bindings, {}, &BindingVersion::Binding);
-    const auto isCurrent = [&] {
-        return std::ranges::all_of(
-                       dependencies.Shaders,
-                       [&](const ShaderVersion& shader) { return IsCurrent(resources, shader.Revision); }) &&
-               std::ranges::all_of(dependencies.Bindings, [&](const BindingVersion& binding) {
-                   return (!binding.Image || IsCurrent(resources, *binding.Image)) &&
-                          (!binding.Sampler || IsCurrent(resources, *binding.Sampler));
-               });
-    };
-
-    std::optional<NGraphics::GraphicsPipelineDescriptor> pipeline;
-    try {
-        pipeline = preparation.Pipelines.Describe(pipelineIdentity, attachment.Format, attachment.Samples, shaders);
-    } catch (const NCommon::Exception&) {
-        if (!isCurrent()) {
-            return {.Status = EStatus::DEPENDENCY_CHANGED};
-        }
-        throw;
-    }
-    if (!isCurrent()) {
-        return {.Status = EStatus::DEPENDENCY_CHANGED};
-    }
+    auto pipeline = DescribePipeline(*object.Material, attachment, preparation, *snapshot);
     if (!pipeline) {
-        return {.Status = EStatus::PIPELINE_UNAVAILABLE};
+        return std::move(pipeline.error());
     }
-    const auto sameShader = [](const NGraphics::Shader& shader, const GraphShaderSnapshot& snapshot) {
-        return shader.GetArtifactResource() == snapshot.Lease.GetResource() &&
-               shader.GetArtifactIdentity() == snapshot.Identity && shader.GetArtifact().get() == snapshot.Lease.Get();
-    };
-    const bool hasExactShaders =
-            pipeline->Shaders.size() == shaders.size() &&
-            std::ranges::all_of(shaders, [&](const GraphShaderSnapshot& snapshot) {
-                return std::ranges::count_if(pipeline->Shaders, [&](const NGraphics::Shader& shader) {
-                           return sameShader(shader, snapshot);
-                       }) == 1;
-            });
-    if (!hasExactShaders) {
-        return {.Status = EStatus::DEPENDENCY_CHANGED};
-    }
-
-    const std::vector layout(object.Material->GetLayout().begin(), object.Material->GetLayout().end());
-    if (!SupportsMaterial(*pipeline) || pipeline->ColorAttachmentFormats != std::vector{attachment.Format} ||
-        pipeline->DepthState.TestEnabled || pipeline->DepthState.WriteEnabled ||
-        (!pipeline->MaterialBindings.empty() && pipeline->MaterialBindings != layout)) {
-        return {.Status = EStatus::UNSUPPORTED};
-    }
-    pipeline->MaterialBindings = layout;
     const auto revision = GetVersion(object.MaterialIdentity, object.Material);
     try {
         NGraphics::PipelineKey key{std::move(*pipeline)};
         const auto found = std::ranges::find_if(Materials, [&](const auto& entry) {
-            return entry->Dependencies == dependencies && entry->Revision == revision && entry->Key == key;
+            return entry->Dependencies == snapshot->Versions && entry->Revision == revision && entry->Key == key;
         });
         if (found != Materials.end()) {
             (*found)->LastUse = NextFrame;
             return {.Surface = *found};
         }
-
-        std::vector<std::pair<std::uint32_t, std::shared_ptr<Image>>> images;
-        std::vector<std::pair<std::uint32_t, std::shared_ptr<Sampler>>> samplers;
-        bool isUploadPending = false;
-        for (BindingSnapshot& binding: bindingSnapshots) {
-            if (binding.Image.IsValid()) {
-                const auto& identity = *BindingIdentity<NResources::ImageData>(*binding.Binding);
-                auto image = PrepareImage(identity, std::move(binding.Image), false);
-                if (!UploadSubmissions.IsCompleted(image->Upload)) {
-                    isUploadPending = true;
-                }
-                images.emplace_back(binding.Binding->Binding, std::move(image));
-            }
-            if (binding.Sampler.IsValid()) {
-                const auto& identity = *BindingIdentity<NGraphics::SamplerDescriptor>(*binding.Binding);
-                samplers.emplace_back(binding.Binding->Binding,
-                                      PrepareSampler(identity, std::move(binding.Sampler), false));
-            }
-        }
-        if (isUploadPending) {
+        auto entry = PrepareMaterialBundle(object, revision, std::move(key), *snapshot);
+        if (!entry) {
             return {.Status = EStatus::UPLOAD_PENDING};
         }
-
-        auto entry = std::make_shared<Material>(Material{
-                .Revision = revision,
-                .Payload = object.Material.GetUseRecord(),
-                .SourceGpu = object.Material.GetGpuRepresentation(),
-                .Key = std::move(key),
-                .Shaders = std::move(shaders),
-                .LastUse = NextFrame,
-        });
-        const auto bindings = ResolveBindings(
-                *object.Material,
-                [&](std::uint32_t binding, const auto&) -> const auto& {
-                    return std::ranges::find(images, binding, &decltype(images)::value_type::first)->second;
-                },
-                [&](std::uint32_t binding, const auto&) -> const auto& {
-                    return std::ranges::find(samplers, binding, &decltype(samplers)::value_type::first)->second;
-                },
-                entry->BindingOwners);
-        const auto reusable =
-                std::ranges::find_if(Materials, [&](const auto& previous) { return previous->Key == entry->Key; });
-        if (reusable != Materials.end()) {
-            entry->PipelineOwner = (*reusable)->PipelineOwner;
-            entry->Pipeline = (*reusable)->Pipeline;
-        } else {
-            entry->PipelineOwner =
-                    std::make_shared<NVulkan::VulkanGraphicsPipeline>(Device, Physical, entry->Key.GetDescriptor());
-            entry->Pipeline = entry->PipelineOwner.get();
-        }
-        if (!layout.empty()) {
-            entry->DescriptorOwner = NInternal::GraphDescriptorAccess::Allocate(*Descriptors, {layout, bindings});
-            entry->Descriptor = *entry->DescriptorOwner;
-        }
-        if (!isCurrent()) {
+        if (!DependenciesAreCurrent(preparation.Resources, snapshot->Versions)) {
             return {.Status = EStatus::DEPENDENCY_CHANGED};
         }
-        entry->Dependencies = std::move(dependencies);
-        Materials.push_back(entry);
-        std::erase_if(Materials, [&](const auto& old) {
-            return old->Dependencies && old->Revision.Handle == revision.Handle &&
-                   (old->Revision != revision || old->Dependencies != entry->Dependencies);
-        });
+        PublishMaterial(entry, std::move(snapshot->Versions));
         return {.Surface = std::move(entry)};
     } catch (const NCommon::Exception& error) {
         if (error.code() == NCommon::EError::NOT_READY) {
