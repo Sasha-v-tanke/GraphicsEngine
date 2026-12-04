@@ -429,10 +429,11 @@ VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire
     }
     try {
         if (context.m_computePrimary == VK_NULL_HANDLE) {
-            const VkCommandBufferAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                                                         .commandPool = context.m_commandPool,
-                                                         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                                                         .commandBufferCount = 1};
+            VkCommandBufferAllocateInfo allocation{};
+            allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            allocation.commandPool = context.m_commandPool;
+            allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocation.commandBufferCount = 1;
             if (vkAllocateCommandBuffers(m_device, &allocation, &context.m_computePrimary) != VK_SUCCESS) {
                 GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot allocate frame compute command buffer");
             }
@@ -440,8 +441,9 @@ VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire
         const VkCommandBuffer commands = context.m_computePrimary;
         const auto& capabilities = m_deviceOwner.GetGraphicsCapabilities();
         const VulkanComputeDomain domain{m_device, capabilities.DeviceEpoch, m_graphicsQueueFamily};
-        const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (vkBeginCommandBuffer(commands, &begin) != VK_SUCCESS) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot begin frame compute command buffer");
         }
@@ -456,13 +458,12 @@ VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire
                             task,
                             [&](VulkanWorkerContext& worker) {
                                 secondary = worker.AcquireSecondaryCommandBuffer();
-                                const VkCommandBufferInheritanceInfo inheritance{
-                                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
-                                const VkCommandBufferBeginInfo beginSecondary{
-                                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                                        .pInheritanceInfo = &inheritance,
-                                };
+                                VkCommandBufferInheritanceInfo inheritance{};
+                                inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+                                VkCommandBufferBeginInfo beginSecondary{};
+                                beginSecondary.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                                beginSecondary.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                                beginSecondary.pInheritanceInfo = &inheritance;
                                 if (vkBeginCommandBuffer(secondary, &beginSecondary) != VK_SUCCESS) {
                                     GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
                                                           "Cannot begin worker compute recording");
@@ -503,7 +504,9 @@ VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire
         const std::lock_guard lock{context.m_mutex};
         const auto completion = submissions.SubmitGraphics({
                 .WaitSemaphores = waits,
-                .CommandBuffers = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = commands}},
+                .CommandBuffers = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, commands, 0}},
+                .SignalSemaphores = {},
+                .Fence = VK_NULL_HANDLE,
                 .ResourceUses = invocation->m_owners,
         });
         invocation->PublishAccepted();

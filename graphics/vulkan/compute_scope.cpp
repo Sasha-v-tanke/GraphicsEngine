@@ -223,7 +223,12 @@ void VulkanComputeScope::BindPipeline(const VulkanResolvedComputePipeline& pipel
         boundSets.reserve(pipeline.m_requiredSets.size());
         for (const auto& set: pipeline.m_requiredSets) {
             std::vector<VulkanComputeBindingSlot> slots{set.StorageSlots.begin(), set.StorageSlots.end()};
-            boundSets.push_back({.RequiredLayout = set.Layout, .RequiredSlots = std::move(slots)});
+            boundSets.push_back({.RequiredLayout = set.Layout,
+                                 .RequiredSlots = std::move(slots),
+                                 .IsBound = false,
+                                 .Lease = {},
+                                 .Buffers = {},
+                                 .Images = {}});
         }
         m_recording.Retain(pipeline.m_lease);
         vkCmdBindPipeline(m_commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.m_pipeline);

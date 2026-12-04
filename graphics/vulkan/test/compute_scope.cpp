@@ -47,7 +47,7 @@ VkImage Image() {
     return reinterpret_cast<VkImage>(std::uintptr_t{6});
 }
 VkImageSubresourceRange ColorRange() {
-    return {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1};
+    return {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 }
 NGraphics::GraphicsShaderComputeCapabilities Limits() {
     return {.Compute = true,
