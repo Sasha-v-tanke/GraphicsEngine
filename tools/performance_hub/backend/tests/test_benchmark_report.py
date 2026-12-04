@@ -90,6 +90,32 @@ def test_cv_percentage_is_not_converted_to_nanoseconds() -> None:
         "1",
         "neutral",
     )
+    assert descriptor.aggregates == ("cv",)
+    assert next(
+        item for item in result.descriptors if item.metric_id.endswith("/real_time.cv")
+    ).aggregates == ("cv",)
+
+
+def test_counter_cv_has_ratio_unit_and_neutral_direction() -> None:
+    result = parse_report(
+        report(
+            [
+                row(
+                    run_type="aggregate",
+                    aggregate_name="cv",
+                    aggregate_unit="percentage",
+                    counters={"custom": 0.3},
+                    bytes_per_second=0.1,
+                )
+            ]
+        )
+    )
+    descriptors = {item.metric_id.rsplit("/", 1)[-1]: item for item in result.descriptors}
+    assert (descriptors["custom.cv"].unit, descriptors["custom.cv"].direction) == ("1", "neutral")
+    assert (
+        descriptors["bytes_per_second.cv"].unit,
+        descriptors["bytes_per_second.cv"].direction,
+    ) == ("1", "neutral")
 
 
 def test_explicit_repetition_index_and_duplicate_rejected() -> None:

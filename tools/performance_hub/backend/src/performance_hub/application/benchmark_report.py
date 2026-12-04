@@ -221,7 +221,7 @@ def parse_report(raw: bytes) -> ParsedReport:
             if not isinstance(field, str) or not field:
                 raise ReportError("invalid_schema", "Invalid counter name")
             is_time = field in ("cpu_time", "real_time")
-            is_cv = is_time and aggregate_unit == "percentage"
+            is_cv = aggregate_name == "cv"
             metric_id = "google-benchmark.v1/" + case_key + "/" + field + (".cv" if is_cv else "")
             value = (
                 _time(raw_value, unit, field)
@@ -232,7 +232,7 @@ def parse_report(raw: bytes) -> ParsedReport:
                 "minimize"
                 if is_time and not is_cv
                 else "maximize"
-                if field in COUNTER_FIELDS
+                if field in COUNTER_FIELDS and not is_cv
                 else "neutral"
             )
             canonical_unit = (
@@ -252,7 +252,7 @@ def parse_report(raw: bytes) -> ParsedReport:
                 canonical_unit,
                 direction,
                 source,
-                ("mean", "median", "stddev", "cv"),
+                ("cv",) if is_cv else ("mean", "median", "stddev"),
             )
             old = descriptors.get(metric_id)
             if old is not None and (old.unit, old.direction, old.source) != (
