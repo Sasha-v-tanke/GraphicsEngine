@@ -3,6 +3,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -166,6 +167,22 @@ TEST_F(RegistryFixture, RejectsNoncanonicalSidecarFilename) {
     ASSERT_EQ(result.error().size(), 1);
     EXPECT_EQ(result.error().front().Code, ERegistryError::INVALID_METADATA);
     EXPECT_EQ(registry.Snapshot(), old);
+}
+
+TEST_F(RegistryFixture, DirectoryScanBoundPreservesPublishedSnapshot) {
+    Add("first.obj", FIRST_ID);
+    AssetRegistry registry;
+    ASSERT_TRUE(registry.Refresh(m_root, {{"first.obj", "mesh"}}));
+    const auto old = registry.Snapshot();
+    for (std::size_t index = 0; index < NAssets::MAX_REGISTRY_SCAN_ENTRIES; ++index)
+        std::ofstream(m_root / ("unrelated-" + std::to_string(index))) << "source";
+    const auto result = registry.Refresh(m_root, {{"first.obj", "mesh"}});
+    ASSERT_FALSE(result);
+    ASSERT_EQ(result.error().size(), 1);
+    EXPECT_EQ(result.error().front().Code, ERegistryError::LIMIT_EXCEEDED);
+    EXPECT_EQ(registry.Snapshot(), old);
+    EXPECT_EQ(registry.Snapshot()->Version(), 1);
+    EXPECT_NE(registry.Snapshot()->Find("first.obj"), nullptr);
 }
 
 TEST_F(RegistryFixture, ReadersObserveWholeVersionsDuringRefresh) {

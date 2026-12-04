@@ -17,6 +17,7 @@
 namespace NAssets {
 
 inline constexpr std::size_t MAX_REGISTRY_SOURCES = 4096;
+inline constexpr std::size_t MAX_REGISTRY_SCAN_ENTRIES = 16384;
 
 enum class ERegistryError {
     INVALID_ROOT,

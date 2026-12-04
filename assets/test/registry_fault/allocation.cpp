@@ -7,13 +7,17 @@
 
 #include <gtest/gtest.h>
 
+namespace {
+
+thread_local bool failAfterFirstRecord = false;
+
+} // namespace
+
 namespace NAssets::NDetail {
 
-thread_local bool FailAfterFirstRecord = false;
-
 void RegistryBuildFaultHook() {
-    if (FailAfterFirstRecord) {
-        FailAfterFirstRecord = false;
+    if (failAfterFirstRecord) {
+        failAfterFirstRecord = false;
         throw std::bad_alloc{};
     }
 }
@@ -45,7 +49,7 @@ TEST(AssetsRegistryFault, MidBuildExceptionPreservesPublishedSnapshot) {
     AssetRegistry registry;
     ASSERT_TRUE(registry.Refresh(root, {{"first.obj", "mesh"}}));
     const auto old = registry.Snapshot();
-    NAssets::NDetail::FailAfterFirstRecord = true;
+    failAfterFirstRecord = true;
     bool threw = false;
     try {
         const auto result = registry.Refresh(root, {{"first.obj", "mesh"}, {"second.obj", "mesh"}});
@@ -53,7 +57,7 @@ TEST(AssetsRegistryFault, MidBuildExceptionPreservesPublishedSnapshot) {
     } catch (const std::bad_alloc&) {
         threw = true;
     }
-    NAssets::NDetail::FailAfterFirstRecord = false;
+    failAfterFirstRecord = false;
     EXPECT_TRUE(threw);
 
     const auto current = registry.Snapshot();

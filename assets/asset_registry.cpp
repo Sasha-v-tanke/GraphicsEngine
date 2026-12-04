@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -12,6 +13,30 @@ void RegistryBuildFaultHook();
 }
 #endif
 namespace {
+
+struct SidecarNameCache final {
+    std::size_t EntryCount = 0;
+    std::map<std::filesystem::path, std::set<std::string, std::less<>>> Names;
+};
+
+[[nodiscard]] std::expected<bool, RegistryDiagnostic>
+HasExactSidecarName(SidecarNameCache& cache, const std::filesystem::path& sidecar, const std::string& supplied) {
+    const auto parent = sidecar.parent_path();
+    auto found = cache.Names.find(parent);
+    if (found == cache.Names.end()) {
+        std::set<std::string, std::less<>> names;
+        for (const auto& entry: std::filesystem::directory_iterator(parent)) {
+            if (cache.EntryCount == MAX_REGISTRY_SCAN_ENTRIES)
+                return std::unexpected(RegistryDiagnostic{ERegistryError::LIMIT_EXCEEDED,
+                                                          supplied,
+                                                          "sidecar directory scan limit exceeded"});
+            ++cache.EntryCount;
+            names.insert(entry.path().filename().string());
+        }
+        found = cache.Names.emplace(parent, std::move(names)).first;
+    }
+    return found->second.contains(sidecar.filename().string());
+}
 
 [[nodiscard]] bool HasMetaSuffix(const std::filesystem::path& path) {
     std::string name = path.filename().string();
@@ -29,8 +54,8 @@ namespace {
     return !value.empty() && value.find_first_of("\r\n") == std::string_view::npos;
 }
 
-[[nodiscard]] std::expected<std::string, RegistryDiagnostic> ResolveLocator(const std::filesystem::path& root,
-                                                                            const std::filesystem::path& locator) {
+[[nodiscard]] std::expected<std::string, RegistryDiagnostic>
+ResolveLocator(const std::filesystem::path& root, const std::filesystem::path& locator, SidecarNameCache& cache) {
     const std::string supplied = locator.generic_string();
     if (locator.empty() || locator.is_absolute() || supplied.empty() || supplied.find('\0') != std::string::npos)
         return std::unexpected(
@@ -59,14 +84,10 @@ namespace {
         !std::filesystem::is_regular_file(sidecar) || std::filesystem::hard_link_count(sidecar) != 1)
         return std::unexpected(
                 RegistryDiagnostic{ERegistryError::INVALID_METADATA, supplied, "missing or aliased metadata"});
-    bool exactSidecarName = false;
-    for (const auto& entry: std::filesystem::directory_iterator(sidecar.parent_path())) {
-        if (entry.path().filename() == sidecar.filename()) {
-            exactSidecarName = true;
-            break;
-        }
-    }
+    const auto exactSidecarName = HasExactSidecarName(cache, sidecar, supplied);
     if (!exactSidecarName)
+        return std::unexpected(exactSidecarName.error());
+    if (!*exactSidecarName)
         return std::unexpected(
                 RegistryDiagnostic{ERegistryError::INVALID_METADATA, supplied, "noncanonical metadata filename"});
     return normalized.generic_string();
@@ -138,6 +159,7 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
     }
     next->m_version = previous->Version() + 1;
     std::vector<const RegistrySource*> ordered;
+    SidecarNameCache sidecarNames;
     ordered.reserve(sources.size());
     for (const auto& source: sources)
         ordered.push_back(&source);
@@ -151,8 +173,10 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
                 diagnostics.push_back({ERegistryError::INVALID_TYPE, supplied, "empty or multiline type"});
                 continue;
             }
-            const auto locator = ResolveLocator(root, source->Locator);
+            const auto locator = ResolveLocator(root, source->Locator, sidecarNames);
             if (!locator) {
+                if (locator.error().Code == ERegistryError::LIMIT_EXCEEDED)
+                    return std::unexpected(std::vector{locator.error()});
                 diagnostics.push_back(locator.error());
                 continue;
             }
