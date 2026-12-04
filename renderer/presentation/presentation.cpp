@@ -378,8 +378,8 @@ public:
                     FindImage&& findImage,
                     FindSampler&& findSampler,
                     NGraphics::NBackend::SubmissionUseSet& owners) {
-        std::vector<NVulkan::VulkanResolvedMaterialBinding> bindings;
-        bindings.reserve(material.GetBindings().size());
+        std::vector<NVulkan::VulkanResolvedMaterialBinding> resolvedMaterialBindings;
+        resolvedMaterialBindings.reserve(material.GetBindings().size());
         for (const NGraphics::MaterialBinding& binding: material.GetBindings()) {
             NVulkan::VulkanResolvedMaterialBinding resolved{};
             resolved.Material = binding;
@@ -397,9 +397,9 @@ public:
                 resolved.Sampler = {sampler->Handle, sampler->Revision.Version};
                 owners.push_back(sampler);
             }
-            bindings.push_back(std::move(resolved));
+            resolvedMaterialBindings.push_back(std::move(resolved));
         }
-        return bindings;
+        return resolvedMaterialBindings;
     }
 
     struct MaterialSelection {
@@ -927,14 +927,14 @@ void GraphPresentation::PrepareMaterial(NResources::ResourceLease<NGraphics::Mat
         }
         return *found;
     };
-    const auto bindings = Impl::ResolveBindings(
+    const auto explicitBindingWrites = Impl::ResolveBindings(
             *material,
             [&](std::uint32_t, const auto& identity) -> const auto& { return find(m_impl->Images, identity); },
             [&](std::uint32_t, const auto& identity) -> const auto& { return find(m_impl->Samplers, identity); },
             entry->BindingOwners);
     entry->Pipeline = &m_impl->Pipelines->Prepare(entry->Key);
     if (!layout.empty()) {
-        entry->Descriptor = m_impl->Descriptors->Acquire({layout, bindings});
+        entry->Descriptor = m_impl->Descriptors->Acquire({layout, explicitBindingWrites});
     }
     m_impl->Materials.push_back(std::move(entry));
 }
@@ -1227,7 +1227,7 @@ GraphPresentation::Impl::PrepareMaterialBundle(const RenderObject& object,
             .Shaders = std::move(snapshot.Shaders),
             .LastUse = NextFrame,
     });
-    const auto bindings = ResolveBindings(
+    const auto automaticBindingWrites = ResolveBindings(
             *object.Material,
             [&](std::uint32_t binding, const auto&) -> const auto& {
                 return std::ranges::find(images, binding, &decltype(images)::value_type::first)->second;
@@ -1248,7 +1248,8 @@ GraphPresentation::Impl::PrepareMaterialBundle(const RenderObject& object,
     }
     const auto layout = object.Material->GetLayout();
     if (!layout.empty()) {
-        entry->DescriptorOwner = NInternal::GraphDescriptorAccess::Allocate(*Descriptors, {layout, bindings});
+        entry->DescriptorOwner =
+                NInternal::GraphDescriptorAccess::Allocate(*Descriptors, {layout, automaticBindingWrites});
         entry->Descriptor = *entry->DescriptorOwner;
     }
     return entry;
