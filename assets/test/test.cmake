@@ -2,3 +2,5 @@ TEST_MODULE(Assets)
 SOURCES(asset_meta.cpp asset_registry.cpp root_identity.cpp)
 TEST_LABELS(small cpp assets)
 set_tests_properties(${GRAPHICS_ENGINE_CURRENT_TARGET} PROPERTIES TIMEOUT 30)
+
+RECURSE(registry_fault)

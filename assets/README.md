@@ -20,6 +20,10 @@ Traversal admits at most 4096 entries (including the lock file), 32 levels (root
 
 ## Offline AssetRegistry
 
+`Find`, `FindTyped` and `Records()` return non-owning views; retain the `shared_ptr` from `Snapshot()` as long as any returned result is used.
+
+Refresh rejects embedded-NUL locators before filesystem access and requires the actual sidecar directory entry to use the exact lowercase `.meta` suffix, including on case-insensitive filesystems.
+
 `AssetRegistry::Refresh(root, sources)` receives the complete set of source locators from an authoring/build caller. It does not discover files; mount roots and filesystem discovery belong to FEATURE-0140. Locators are root-relative, normalized paths. Each source and its canonical sidecar must exist as unaliased regular files. The caller supplies a nonempty logical type; importer identity, schema version and import settings come from the validated sidecar. The registry does not map importer names to logical types because no such mapping is defined by this stage.
 
 Refresh builds both AssetId and locator indexes in a private snapshot. Any invalid source, metadata, duplicate ID or locator, or bound violation produces ordered structured diagnostics and leaves the published snapshot unchanged. A successful refresh replaces the complete set: omitted IDs become stale and are absent from the new version, while readers retaining an old snapshot can still inspect it. Writers are serialized in one registry instance; readers acquire an immutable, complete snapshot without a writer lock. No runtime resource handles, GPU objects, discovery, dependency graph or manifest are owned here. Unmanaged file edits between refreshes are visible only after a later refresh; callers must request refresh after an external edit or rename.

@@ -6,6 +6,11 @@
 #include <utility>
 
 namespace NAssets {
+#ifdef GRAPHICS_ENGINE_ASSETS_FAULT_INJECTION
+namespace NDetail {
+void RegistryBuildFaultHook();
+}
+#endif
 namespace {
 
 [[nodiscard]] bool HasMetaSuffix(const std::filesystem::path& path) {
@@ -27,7 +32,7 @@ namespace {
 [[nodiscard]] std::expected<std::string, RegistryDiagnostic> ResolveLocator(const std::filesystem::path& root,
                                                                             const std::filesystem::path& locator) {
     const std::string supplied = locator.generic_string();
-    if (locator.empty() || locator.is_absolute() || supplied.empty())
+    if (locator.empty() || locator.is_absolute() || supplied.empty() || supplied.find('\0') != std::string::npos)
         return std::unexpected(
                 RegistryDiagnostic{ERegistryError::INVALID_SOURCE, supplied, "expected relative locator"});
     for (const auto& component: locator) {
@@ -54,6 +59,16 @@ namespace {
         !std::filesystem::is_regular_file(sidecar) || std::filesystem::hard_link_count(sidecar) != 1)
         return std::unexpected(
                 RegistryDiagnostic{ERegistryError::INVALID_METADATA, supplied, "missing or aliased metadata"});
+    bool exactSidecarName = false;
+    for (const auto& entry: std::filesystem::directory_iterator(sidecar.parent_path())) {
+        if (entry.path().filename() == sidecar.filename()) {
+            exactSidecarName = true;
+            break;
+        }
+    }
+    if (!exactSidecarName)
+        return std::unexpected(
+                RegistryDiagnostic{ERegistryError::INVALID_METADATA, supplied, "noncanonical metadata filename"});
     return normalized.generic_string();
 }
 
@@ -92,15 +107,15 @@ AssetRegistry::AssetRegistry()
 }
 
 std::shared_ptr<const RegistrySnapshot> AssetRegistry::Snapshot() const {
-    std::shared_lock lock(m_snapshotMutex);
+    std::shared_lock snapshotLock(m_snapshotMutex);
     return m_snapshot;
 }
 
 std::expected<void, std::vector<RegistryDiagnostic>>
 AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vector<RegistrySource>& sources) {
-    std::lock_guard lock(m_writerMutex);
+    std::lock_guard writerLock(m_writerMutex);
     std::vector<RegistryDiagnostic> diagnostics;
-    if (sources.size() > MaxRegistrySources) {
+    if (sources.size() > MAX_REGISTRY_SOURCES) {
         diagnostics.push_back({ERegistryError::LIMIT_EXCEEDED, "", "too many sources"});
         return std::unexpected(std::move(diagnostics));
     }
@@ -162,6 +177,9 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
                 diagnostics.push_back({ERegistryError::DUPLICATE_ID,
                                        *locator,
                                        "duplicate AssetId " + meta->Id.ToString() + " at " + id->second.Locator});
+#ifdef GRAPHICS_ENGINE_ASSETS_FAULT_INJECTION
+            NDetail::RegistryBuildFaultHook();
+#endif
         } catch (const std::filesystem::filesystem_error& error) {
             diagnostics.push_back({ERegistryError::INVALID_SOURCE, supplied, error.code().message()});
         }
@@ -174,7 +192,7 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
         return std::unexpected(std::move(diagnostics));
     }
     {
-        std::unique_lock lock(m_snapshotMutex);
+        std::unique_lock snapshotLock(m_snapshotMutex);
         m_snapshot = std::move(next);
     }
     return {};

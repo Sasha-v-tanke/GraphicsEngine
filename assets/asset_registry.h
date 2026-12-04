@@ -2,6 +2,7 @@
 
 #include "GraphicsEngine/assets/asset_meta.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -15,7 +16,7 @@
 
 namespace NAssets {
 
-inline constexpr std::size_t MaxRegistrySources = 4096;
+inline constexpr std::size_t MAX_REGISTRY_SOURCES = 4096;
 
 enum class ERegistryError {
     INVALID_ROOT,
@@ -54,6 +55,7 @@ struct RegistryRecord final {
 class RegistrySnapshot final {
 public:
     [[nodiscard]] std::uint64_t Version() const noexcept;
+    // Returned pointers are borrowed: retain the owning snapshot while using them.
     [[nodiscard]] const RegistryRecord* Find(AssetId id) const noexcept;
     [[nodiscard]] const RegistryRecord* Find(std::string_view locator) const noexcept;
     [[nodiscard]] std::expected<const RegistryRecord*, RegistryDiagnostic> FindTyped(AssetId id,

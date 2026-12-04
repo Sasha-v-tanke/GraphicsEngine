@@ -40,18 +40,18 @@ protected:
     std::filesystem::path m_root;
 };
 
-constexpr auto FirstId = "0123456789abcdef0123456789abcdef";
-constexpr auto SecondId = "fedcba9876543210fedcba9876543210";
+constexpr auto FIRST_ID = "0123456789abcdef0123456789abcdef";
+constexpr auto SECOND_ID = "fedcba9876543210fedcba9876543210";
 
 TEST_F(RegistryFixture, RefreshIndexesAndReloadsImmutableRecords) {
-    Add("first.obj", FirstId);
-    Add("sub/second.obj", SecondId);
+    Add("first.obj", FIRST_ID);
+    Add("sub/second.obj", SECOND_ID);
     AssetRegistry registry;
     ASSERT_TRUE(registry.Refresh(m_root, {{"sub/second.obj", "mesh"}, {"first.obj", "mesh"}}));
     const auto old = registry.Snapshot();
     ASSERT_EQ(old->Version(), 1);
     ASSERT_EQ(old->Records().size(), 2);
-    const auto first = *AssetId::Parse(FirstId);
+    const auto first = *AssetId::Parse(FIRST_ID);
     ASSERT_NE(old->Find(first), nullptr);
     EXPECT_EQ(old->Find(first)->Settings.at("scale"), "1");
     EXPECT_EQ(old->Find("first.obj")->Id, first);
@@ -64,7 +64,7 @@ TEST_F(RegistryFixture, RefreshIndexesAndReloadsImmutableRecords) {
 }
 
 TEST_F(RegistryFixture, RenameAndStaleRemovalKeepOldSnapshotStable) {
-    Add("first.obj", FirstId);
+    Add("first.obj", FIRST_ID);
     AssetRegistry registry;
     ASSERT_TRUE(registry.Refresh(m_root, {{"first.obj", "mesh"}}));
     const auto old = registry.Snapshot();
@@ -72,16 +72,16 @@ TEST_F(RegistryFixture, RenameAndStaleRemovalKeepOldSnapshotStable) {
     std::filesystem::rename(NAssets::MetaPathFor(m_root / "first.obj"),
                             NAssets::MetaPathFor(m_root / "sub/renamed.obj"));
     ASSERT_TRUE(registry.Refresh(m_root, {{"sub/renamed.obj", "mesh"}}));
-    EXPECT_EQ(old->Find("first.obj")->Id, *AssetId::Parse(FirstId));
+    EXPECT_EQ(old->Find("first.obj")->Id, *AssetId::Parse(FIRST_ID));
     EXPECT_EQ(registry.Snapshot()->Find("first.obj"), nullptr);
     EXPECT_NE(registry.Snapshot()->Find("sub/renamed.obj"), nullptr);
     ASSERT_TRUE(registry.Refresh(m_root, {}));
-    EXPECT_EQ(registry.Snapshot()->Find(*AssetId::Parse(FirstId)), nullptr);
+    EXPECT_EQ(registry.Snapshot()->Find(*AssetId::Parse(FIRST_ID)), nullptr);
 }
 
 TEST_F(RegistryFixture, RejectsDuplicateIdAndLocatorWithoutPublishing) {
-    Add("first.obj", FirstId);
-    Add("sub/second.obj", SecondId);
+    Add("first.obj", FIRST_ID);
+    Add("sub/second.obj", SECOND_ID);
     AssetRegistry registry;
     ASSERT_TRUE(registry.Refresh(m_root, {{"first.obj", "mesh"}}));
     const auto old = registry.Snapshot();
@@ -99,7 +99,7 @@ TEST_F(RegistryFixture, RejectsDuplicateIdAndLocatorWithoutPublishing) {
 }
 
 TEST_F(RegistryFixture, InvalidMetadataAndSourcePreserveSnapshotAndSortDiagnostics) {
-    Add("first.obj", FirstId);
+    Add("first.obj", FIRST_ID);
     AssetRegistry registry;
     ASSERT_TRUE(registry.Refresh(m_root, {{"first.obj", "mesh"}}));
     const auto old = registry.Snapshot();
@@ -114,8 +114,8 @@ TEST_F(RegistryFixture, InvalidMetadataAndSourcePreserveSnapshotAndSortDiagnosti
 }
 
 TEST_F(RegistryFixture, DiagnosticsDoNotDependOnInputOrder) {
-    Add("first.obj", FirstId);
-    Add("sub/second.obj", SecondId);
+    Add("first.obj", FIRST_ID);
+    Add("sub/second.obj", SECOND_ID);
     std::filesystem::remove(NAssets::MetaPathFor(m_root / "sub/second.obj"));
     std::filesystem::copy_file(NAssets::MetaPathFor(m_root / "first.obj"),
                                NAssets::MetaPathFor(m_root / "sub/second.obj"));
@@ -128,23 +128,49 @@ TEST_F(RegistryFixture, DiagnosticsDoNotDependOnInputOrder) {
 }
 
 TEST_F(RegistryFixture, RejectsTypeAndBoundWithoutPublishing) {
-    Add("first.obj", FirstId);
+    Add("first.obj", FIRST_ID);
     AssetRegistry registry;
     ASSERT_TRUE(registry.Refresh(m_root, {{"first.obj", "mesh"}}));
     const auto old = registry.Snapshot();
     const auto badType = registry.Refresh(m_root, {{"first.obj", ""}});
     ASSERT_FALSE(badType);
     EXPECT_EQ(badType.error().front().Code, ERegistryError::INVALID_TYPE);
-    std::vector<RegistrySource> tooMany(NAssets::MaxRegistrySources + 1, {"first.obj", "mesh"});
+    std::vector<RegistrySource> tooMany(NAssets::MAX_REGISTRY_SOURCES + 1, {"first.obj", "mesh"});
     const auto limit = registry.Refresh(m_root, tooMany);
     ASSERT_FALSE(limit);
     EXPECT_EQ(limit.error().front().Code, ERegistryError::LIMIT_EXCEEDED);
     EXPECT_EQ(registry.Snapshot(), old);
 }
 
+TEST_F(RegistryFixture, RejectsEmbeddedNullBeforeFilesystemAccess) {
+    Add("first.obj", FIRST_ID);
+    AssetRegistry registry;
+    ASSERT_TRUE(registry.Refresh(m_root, {{"first.obj", "mesh"}}));
+    const auto old = registry.Snapshot();
+    const std::string badLocator("first.obj\0suffix", 16);
+    const auto result = registry.Refresh(m_root, {{badLocator, "mesh"}});
+    ASSERT_FALSE(result);
+    ASSERT_EQ(result.error().size(), 1);
+    EXPECT_EQ(result.error().front().Code, ERegistryError::INVALID_SOURCE);
+    EXPECT_EQ(registry.Snapshot(), old);
+}
+
+TEST_F(RegistryFixture, RejectsNoncanonicalSidecarFilename) {
+    Add("first.obj", FIRST_ID);
+    AssetRegistry registry;
+    ASSERT_TRUE(registry.Refresh(m_root, {{"first.obj", "mesh"}}));
+    const auto old = registry.Snapshot();
+    std::filesystem::rename(NAssets::MetaPathFor(m_root / "first.obj"), m_root / "first.obj.META");
+    const auto result = registry.Refresh(m_root, {{"first.obj", "mesh"}});
+    ASSERT_FALSE(result);
+    ASSERT_EQ(result.error().size(), 1);
+    EXPECT_EQ(result.error().front().Code, ERegistryError::INVALID_METADATA);
+    EXPECT_EQ(registry.Snapshot(), old);
+}
+
 TEST_F(RegistryFixture, ReadersObserveWholeVersionsDuringRefresh) {
-    Add("first.obj", FirstId);
-    Add("sub/second.obj", SecondId);
+    Add("first.obj", FIRST_ID);
+    Add("sub/second.obj", SECOND_ID);
     AssetRegistry registry;
     ASSERT_TRUE(registry.Refresh(m_root, {{"first.obj", "mesh"}}));
     std::atomic<bool> stop = false;
