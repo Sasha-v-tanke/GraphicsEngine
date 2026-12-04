@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -10,6 +11,8 @@
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
 namespace NVulkan {
+
+class VulkanComputeRecording;
 
 enum class EVulkanResourceUsage {
     Undefined,
@@ -25,6 +28,10 @@ enum class EVulkanResourceUsage {
     VertexRead,
     IndexRead,
     UniformRead,
+    COMPUTE_STORAGE_READ,
+    COMPUTE_STORAGE_WRITE,
+    COMPUTE_STORAGE_READ_WRITE,
+    GRAPHICS_STORAGE_READ,
 };
 
 struct VulkanImageState {
@@ -32,6 +39,8 @@ struct VulkanImageState {
     VkAccessFlags2 AccessMask = 0;
     VkImageLayout Layout = VK_IMAGE_LAYOUT_UNDEFINED;
     std::uint32_t QueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    VkPipelineStageFlags2 LastWriteStageMask = VK_PIPELINE_STAGE_2_NONE;
+    VkAccessFlags2 LastWriteAccessMask = 0;
 };
 
 struct VulkanImageTransition {
@@ -48,6 +57,8 @@ struct VulkanBufferState {
     VkPipelineStageFlags2 StageMask = VK_PIPELINE_STAGE_2_NONE;
     VkAccessFlags2 AccessMask = 0;
     std::uint32_t QueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    VkPipelineStageFlags2 LastWriteStageMask = VK_PIPELINE_STAGE_2_NONE;
+    VkAccessFlags2 LastWriteAccessMask = 0;
 };
 
 struct VulkanBufferTransition {
@@ -71,6 +82,7 @@ public:
 
     [[nodiscard]] Transaction BeginTransaction();
 
+    // Replace from an authoritative snapshot; preserve explicit LastWrite* provenance on read-only imports.
     void ImportImage(VkImage image, VkImageSubresourceRange subresourceRange, VulkanImageState state);
 
     void ForgetImage(VkImage image) noexcept;
@@ -80,6 +92,7 @@ public:
 
     [[nodiscard]] std::optional<VkImageMemoryBarrier2> TransitionImage(const VulkanImageTransition& transition);
 
+    // Same snapshot replacement contract as ImportImage.
     void ImportBuffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VulkanBufferState state);
 
     void ForgetBuffer(VkBuffer buffer) noexcept;
@@ -115,6 +128,9 @@ private:
     [[nodiscard]] static ImageKey MakeImageKey(VkImage image, VkImageSubresourceRange subresourceRange);
     [[nodiscard]] static std::vector<ImageKey> MakeImageKeys(VkImage image, VkImageSubresourceRange subresourceRange);
 
+private:
+    friend class VulkanComputeRecording;
+    std::atomic_flag m_recording = {};
     std::unordered_map<ImageKey, VulkanImageState, ImageKeyHash> m_images;
     std::vector<BufferRangeState> m_buffers;
 };

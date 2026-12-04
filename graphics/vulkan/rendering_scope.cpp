@@ -1,3 +1,4 @@
+#include "compute_scope.h"
 #include "rendering_scope.h"
 
 #include <cstdint>
@@ -8,6 +9,15 @@
 #include <lib/common/error/exception.h>
 
 namespace NVulkan {
+
+VulkanRenderingScope::VulkanRenderingScope(VulkanComputeRecording& recording,
+                                           VkRect2D area,
+                                           std::span<const VulkanColorAttachment> colors,
+                                           ERenderingContents contents)
+    : VulkanRenderingScope(recording.CommandsForRendering(), area, colors, contents) {
+    recording.EnterScope();
+    m_recording = &recording;
+}
 
 VulkanRenderingScope::VulkanRenderingScope(VkCommandBuffer commands,
                                            VkRect2D area,
@@ -60,5 +70,8 @@ VulkanRenderingScope::VulkanRenderingScope(VkCommandBuffer commands,
 
 VulkanRenderingScope::~VulkanRenderingScope() {
     vkCmdEndRendering(m_commands);
+    if (m_recording != nullptr) {
+        m_recording->ExitScope(false);
+    }
 }
 } // namespace NVulkan

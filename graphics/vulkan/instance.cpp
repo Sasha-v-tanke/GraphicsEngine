@@ -232,6 +232,8 @@ VulkanInstancePlan MakeVulkanInstancePlan(const VulkanInstanceConfig& config,
 
     VulkanInstancePlan plan{
             .ApiVersion = config.RequiredApiVersion,
+            .Extensions = {},
+            .Layers = {},
     };
 
     for (const std::string& extension: config.RequiredExtensions) {

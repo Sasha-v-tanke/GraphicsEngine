@@ -508,6 +508,28 @@ TEST_F(GraphicsTest, RejectsInvalidBufferDescriptor) {
     });
 }
 
+TEST_F(GraphicsTest, ValidatesStorageBufferReadWriteAccess) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    const auto usage = NGraphics::EBufferUsage::StorageRead | NGraphics::EBufferUsage::StorageWrite;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        (void)graphics.CreateBuffer({.SizeBytes = 64,
+                                     .Usage = usage,
+                                     .Access = NGraphics::BufferAccess(NGraphics::EBufferAccess::GpuRead)});
+    });
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        (void)graphics.CreateBuffer({.SizeBytes = 64,
+                                     .Usage = usage,
+                                     .Access = NGraphics::BufferAccess(NGraphics::EBufferAccess::GpuWrite)});
+    });
+    const auto buffer = graphics.CreateBuffer({
+            .SizeBytes = 64,
+            .Usage = usage,
+            .Access = NGraphics::EBufferAccess::GpuRead | NGraphics::EBufferAccess::GpuWrite,
+    });
+    EXPECT_TRUE(buffer.IsValid());
+    ASSERT_EQ(m_state.CreatedBuffers.size(), 1U);
+}
+
 TEST_F(GraphicsTest, DestroysBufferAfterCompletionPoint) {
     NGraphics::Graphics graphics = CreateGraphics();
 
@@ -762,6 +784,28 @@ TEST_F(GraphicsTest, RejectsInvalidImageDescriptors) {
                 .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite),
         });
     });
+}
+
+TEST_F(GraphicsTest, ValidatesStorageImageReadWriteAccess) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    const auto usage = NGraphics::EImageUsage::StorageRead | NGraphics::EImageUsage::StorageWrite;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        (void)graphics.CreateImage({.Extent = {.Width = 4, .Height = 4, .Depth = 1},
+                                    .Usage = usage,
+                                    .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuRead)});
+    });
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        (void)graphics.CreateImage({.Extent = {.Width = 4, .Height = 4, .Depth = 1},
+                                    .Usage = usage,
+                                    .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite)});
+    });
+    const auto image = graphics.CreateImage({
+            .Extent = {.Width = 4, .Height = 4, .Depth = 1},
+            .Usage = usage,
+            .Access = NGraphics::EImageAccess::GpuRead | NGraphics::EImageAccess::GpuWrite,
+    });
+    EXPECT_TRUE(image.IsValid());
+    ASSERT_EQ(m_state.CreatedImages.size(), 1U);
 }
 
 TEST_F(GraphicsTest, RejectsInvalidImageViewBindings) {

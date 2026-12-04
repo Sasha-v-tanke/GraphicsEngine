@@ -217,17 +217,14 @@ std::vector<std::string> EnumerateDeviceExtensions(VkPhysicalDevice device) {
 }
 
 VulkanPhysicalDeviceFeatures ReadDeviceFeatures(VkPhysicalDevice device) {
-    VkPhysicalDeviceVulkan13Features features13{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-    };
-    VkPhysicalDeviceVulkan12Features features12{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            .pNext = &features13,
-    };
-    VkPhysicalDeviceFeatures2 features2{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-            .pNext = &features12,
-    };
+    VkPhysicalDeviceVulkan13Features features13{};
+    features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceVulkan12Features features12{};
+    features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    features12.pNext = &features13;
+    VkPhysicalDeviceFeatures2 features2{};
+    features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features2.pNext = &features12;
 
     vkGetPhysicalDeviceFeatures2(device, &features2);
 
@@ -298,13 +295,11 @@ void ReadSwapchainSupport(VkPhysicalDevice device,
 }
 
 VulkanPhysicalDeviceCapabilities ReadDeviceCapabilities(VkPhysicalDevice device, VkSurfaceKHR surface) {
-    VkPhysicalDeviceIDProperties idProperties{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
-    };
-    VkPhysicalDeviceProperties2 properties2{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            .pNext = &idProperties,
-    };
+    VkPhysicalDeviceIDProperties idProperties{};
+    idProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties2{};
+    properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties2.pNext = &idProperties;
     vkGetPhysicalDeviceProperties2(device, &properties2);
 
     VkPhysicalDeviceMemoryProperties memoryProperties{};
@@ -333,6 +328,9 @@ VulkanPhysicalDeviceCapabilities ReadDeviceCapabilities(VkPhysicalDevice device,
             .MaxComputeWorkGroupSize = {properties.limits.maxComputeWorkGroupSize[0],
                                         properties.limits.maxComputeWorkGroupSize[1],
                                         properties.limits.maxComputeWorkGroupSize[2]},
+            .MaxComputeWorkGroupCount = {properties.limits.maxComputeWorkGroupCount[0],
+                                         properties.limits.maxComputeWorkGroupCount[1],
+                                         properties.limits.maxComputeWorkGroupCount[2]},
             .MaxDrawIndirectCount = properties.limits.maxDrawIndirectCount,
             .MaxBoundDescriptorSets = properties.limits.maxBoundDescriptorSets,
             .MaxPerStageStorageBuffers = properties.limits.maxPerStageDescriptorStorageBuffers,

@@ -13,6 +13,8 @@ namespace NVulkan {
 
 namespace {
 
+bool HasWriteAccess(VkAccessFlags2 accessMask) noexcept;
+
 VkImageMemoryBarrier2 MakeImageBarrier(VkImage image,
                                        VulkanImageState source,
                                        VulkanImageState destination,
@@ -20,8 +22,14 @@ VkImageMemoryBarrier2 MakeImageBarrier(VkImage image,
     return {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
             .pNext = nullptr,
-            .srcStageMask = source.StageMask,
-            .srcAccessMask = source.AccessMask,
+            .srcStageMask =
+                    source.StageMask | ((!HasWriteAccess(source.AccessMask) && !HasWriteAccess(destination.AccessMask))
+                                                ? source.LastWriteStageMask
+                                                : 0),
+            .srcAccessMask =
+                    source.AccessMask | ((!HasWriteAccess(source.AccessMask) && !HasWriteAccess(destination.AccessMask))
+                                                 ? source.LastWriteAccessMask
+                                                 : 0),
             .dstStageMask = destination.StageMask,
             .dstAccessMask = destination.AccessMask,
             .oldLayout = source.Layout,
@@ -41,8 +49,14 @@ VkBufferMemoryBarrier2 MakeBufferBarrier(VkBuffer buffer,
     return {
             .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
             .pNext = nullptr,
-            .srcStageMask = source.StageMask,
-            .srcAccessMask = source.AccessMask,
+            .srcStageMask =
+                    source.StageMask | ((!HasWriteAccess(source.AccessMask) && !HasWriteAccess(destination.AccessMask))
+                                                ? source.LastWriteStageMask
+                                                : 0),
+            .srcAccessMask =
+                    source.AccessMask | ((!HasWriteAccess(source.AccessMask) && !HasWriteAccess(destination.AccessMask))
+                                                 ? source.LastWriteAccessMask
+                                                 : 0),
             .dstStageMask = destination.StageMask,
             .dstAccessMask = destination.AccessMask,
             .srcQueueFamilyIndex = source.QueueFamilyIndex,
@@ -62,14 +76,31 @@ bool HasWriteAccess(VkAccessFlags2 accessMask) noexcept {
     return (accessMask & WRITE_ACCESS_MASK) != 0;
 }
 
+template<class TState>
+TState AdvanceWriteProvenance(TState source, TState destination) noexcept {
+    if (HasWriteAccess(destination.AccessMask)) {
+        destination.LastWriteStageMask = destination.StageMask;
+        destination.LastWriteAccessMask = destination.AccessMask;
+    } else {
+        destination.LastWriteStageMask = source.LastWriteStageMask;
+        destination.LastWriteAccessMask = source.LastWriteAccessMask;
+        if (HasWriteAccess(source.AccessMask)) {
+            destination.LastWriteStageMask |= source.StageMask;
+            destination.LastWriteAccessMask |= source.AccessMask;
+        }
+    }
+    return destination;
+}
+
 bool RequiresBarrier(VulkanImageState source, VulkanImageState destination) noexcept {
     return HasWriteAccess(source.AccessMask) || HasWriteAccess(destination.AccessMask) ||
-           source.Layout != destination.Layout || source.QueueFamilyIndex != destination.QueueFamilyIndex;
+           source.LastWriteAccessMask != 0 || source.Layout != destination.Layout ||
+           source.QueueFamilyIndex != destination.QueueFamilyIndex;
 }
 
 bool RequiresBarrier(VulkanBufferState source, VulkanBufferState destination) noexcept {
     return HasWriteAccess(source.AccessMask) || HasWriteAccess(destination.AccessMask) ||
-           source.QueueFamilyIndex != destination.QueueFamilyIndex;
+           source.LastWriteAccessMask != 0 || source.QueueFamilyIndex != destination.QueueFamilyIndex;
 }
 
 VulkanBufferState MergeReadStates(VulkanBufferState source, VulkanBufferState destination) noexcept {
@@ -77,6 +108,8 @@ VulkanBufferState MergeReadStates(VulkanBufferState source, VulkanBufferState de
             .StageMask = source.StageMask | destination.StageMask,
             .AccessMask = source.AccessMask | destination.AccessMask,
             .QueueFamilyIndex = destination.QueueFamilyIndex,
+            .LastWriteStageMask = source.LastWriteStageMask,
+            .LastWriteAccessMask = source.LastWriteAccessMask,
     };
 }
 
@@ -86,6 +119,8 @@ VulkanImageState MergeReadStates(VulkanImageState source, VulkanImageState desti
             .AccessMask = source.AccessMask | destination.AccessMask,
             .Layout = destination.Layout,
             .QueueFamilyIndex = destination.QueueFamilyIndex,
+            .LastWriteStageMask = source.LastWriteStageMask,
+            .LastWriteAccessMask = source.LastWriteAccessMask,
     };
 }
 
@@ -136,7 +171,8 @@ bool RangesOverlap(VkDeviceSize leftOffset,
 
 bool StateEquals(VulkanBufferState left, VulkanBufferState right) noexcept {
     return left.StageMask == right.StageMask && left.AccessMask == right.AccessMask &&
-           left.QueueFamilyIndex == right.QueueFamilyIndex;
+           left.QueueFamilyIndex == right.QueueFamilyIndex && left.LastWriteStageMask == right.LastWriteStageMask &&
+           left.LastWriteAccessMask == right.LastWriteAccessMask;
 }
 
 bool HasBufferRangeOverlap(const std::vector<VulkanResourceStateTracker::BufferRangeState>& ranges,
@@ -289,6 +325,26 @@ VulkanImageState MakeVulkanImageState(EVulkanResourceUsage usage, std::uint32_t 
                                        : 0),
                 .Layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 .QueueFamilyIndex = queueFamilyIndex};
+    case EVulkanResourceUsage::GRAPHICS_STORAGE_READ:
+        return {
+                .StageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                .AccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                .Layout = VK_IMAGE_LAYOUT_GENERAL,
+                .QueueFamilyIndex = queueFamilyIndex,
+        };
+    case EVulkanResourceUsage::COMPUTE_STORAGE_READ:
+    case EVulkanResourceUsage::COMPUTE_STORAGE_WRITE:
+    case EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE:
+        return {
+                .StageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .AccessMask =
+                        (usage == EVulkanResourceUsage::COMPUTE_STORAGE_WRITE ? 0
+                                                                              : VK_ACCESS_2_SHADER_STORAGE_READ_BIT) |
+                        (usage == EVulkanResourceUsage::COMPUTE_STORAGE_READ ? 0
+                                                                             : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+                .Layout = VK_IMAGE_LAYOUT_GENERAL,
+                .QueueFamilyIndex = queueFamilyIndex,
+        };
     case EVulkanResourceUsage::VertexRead:
     case EVulkanResourceUsage::IndexRead:
     case EVulkanResourceUsage::UniformRead:
@@ -352,6 +408,24 @@ VulkanBufferState MakeVulkanBufferState(EVulkanResourceUsage usage, std::uint32_
         return {VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT, queueFamilyIndex};
     case EVulkanResourceUsage::UniformRead:
         return {VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_UNIFORM_READ_BIT, queueFamilyIndex};
+    case EVulkanResourceUsage::GRAPHICS_STORAGE_READ:
+        return {
+                .StageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                .AccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                .QueueFamilyIndex = queueFamilyIndex,
+        };
+    case EVulkanResourceUsage::COMPUTE_STORAGE_READ:
+    case EVulkanResourceUsage::COMPUTE_STORAGE_WRITE:
+    case EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE:
+        return {
+                .StageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .AccessMask =
+                        (usage == EVulkanResourceUsage::COMPUTE_STORAGE_WRITE ? 0
+                                                                              : VK_ACCESS_2_SHADER_STORAGE_READ_BIT) |
+                        (usage == EVulkanResourceUsage::COMPUTE_STORAGE_READ ? 0
+                                                                             : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+                .QueueFamilyIndex = queueFamilyIndex,
+        };
     case EVulkanResourceUsage::GraphicsSampledRead:
     case EVulkanResourceUsage::ShaderSampledRead:
         return {
@@ -407,6 +481,7 @@ void VulkanResourceStateTracker::ImportImage(VkImage image,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan image state import requires an image");
     }
 
+    state = AdvanceWriteProvenance(state, state);
     for (const ImageKey key: MakeImageKeys(image, subresourceRange)) {
         m_images[key] = state;
     }
@@ -476,7 +551,9 @@ VulkanResourceStateTracker::GetImageState(VkImage image, VkImageSubresourceRange
         }
 
         if (state->StageMask != it->second.StageMask || state->AccessMask != it->second.AccessMask ||
-            state->Layout != it->second.Layout || state->QueueFamilyIndex != it->second.QueueFamilyIndex) {
+            state->Layout != it->second.Layout || state->QueueFamilyIndex != it->second.QueueFamilyIndex ||
+            state->LastWriteStageMask != it->second.LastWriteStageMask ||
+            state->LastWriteAccessMask != it->second.LastWriteAccessMask) {
             return std::nullopt;
         }
     }
@@ -508,7 +585,9 @@ VulkanResourceStateTracker::TransitionImage(const VulkanImageTransition& transit
         }
 
         if (source->StageMask != it->second.StageMask || source->AccessMask != it->second.AccessMask ||
-            source->Layout != it->second.Layout || source->QueueFamilyIndex != it->second.QueueFamilyIndex) {
+            source->Layout != it->second.Layout || source->QueueFamilyIndex != it->second.QueueFamilyIndex ||
+            source->LastWriteStageMask != it->second.LastWriteStageMask ||
+            source->LastWriteAccessMask != it->second.LastWriteAccessMask) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
                                   "Vulkan image transition range has mixed tracked states");
         }
@@ -521,6 +600,7 @@ VulkanResourceStateTracker::TransitionImage(const VulkanImageTransition& transit
 
     if (!source.has_value()) {
         ValidateInitialQueueFamily(destination);
+        destination = AdvanceWriteProvenance(VulkanImageState{}, destination);
         for (const ImageKey key: keys) {
             m_images.emplace(key, destination);
         }
@@ -539,8 +619,9 @@ VulkanResourceStateTracker::TransitionImage(const VulkanImageTransition& transit
         return std::nullopt;
     }
 
+    const VulkanImageState trackedDestination = AdvanceWriteProvenance(*source, destination);
     for (const ImageKey key: keys) {
-        m_images[key] = destination;
+        m_images[key] = trackedDestination;
     }
 
     return MakeImageBarrier(transition.Image, *source, destination, transition.SubresourceRange);
@@ -554,7 +635,7 @@ void VulkanResourceStateTracker::ImportBuffer(VkBuffer buffer,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan buffer state import requires a buffer");
     }
 
-    ReplaceBufferRange(m_buffers, buffer, offset, size, state);
+    ReplaceBufferRange(m_buffers, buffer, offset, size, AdvanceWriteProvenance(state, state));
 }
 
 void VulkanResourceStateTracker::ForgetBuffer(VkBuffer buffer) noexcept {
@@ -589,6 +670,7 @@ VulkanResourceStateTracker::TransitionBuffer(const VulkanBufferTransition& trans
         }
 
         ValidateInitialQueueFamily(destination);
+        destination = AdvanceWriteProvenance(VulkanBufferState{}, destination);
         m_buffers.push_back({
                 .Buffer = transition.Buffer,
                 .Offset = transition.Offset,
@@ -609,7 +691,11 @@ VulkanResourceStateTracker::TransitionBuffer(const VulkanBufferTransition& trans
         return std::nullopt;
     }
 
-    ReplaceBufferRange(m_buffers, transition.Buffer, transition.Offset, transition.Size, destination);
+    ReplaceBufferRange(m_buffers,
+                       transition.Buffer,
+                       transition.Offset,
+                       transition.Size,
+                       AdvanceWriteProvenance(*source, destination));
     return MakeBufferBarrier(transition.Buffer, transition.Offset, transition.Size, *source, destination);
 }
 
@@ -639,6 +725,7 @@ VulkanResourceStateTracker::TransitionBufferRanges(const VulkanBufferTransition&
                 !HasBufferRangeOverlap(m_buffers, transition.Buffer, transition.Offset, transition.Size)) {
                 VulkanBufferState destination = MakeVulkanBufferState(transition.Usage, transition.QueueFamilyIndex);
                 ValidateInitialQueueFamily(destination);
+                destination = AdvanceWriteProvenance(VulkanBufferState{}, destination);
                 m_buffers.push_back({
                         .Buffer = transition.Buffer,
                         .Offset = transition.Offset,
@@ -676,7 +763,11 @@ VulkanResourceStateTracker::TransitionBufferRanges(const VulkanBufferTransition&
         } else {
             destination = MergeReadStates(source.State, destination);
         }
-        ReplaceBufferRange(replacement, transition.Buffer, source.Offset, source.Size, destination);
+        ReplaceBufferRange(replacement,
+                           transition.Buffer,
+                           source.Offset,
+                           source.Size,
+                           AdvanceWriteProvenance(source.State, destination));
     }
 
     m_buffers.swap(replacement);

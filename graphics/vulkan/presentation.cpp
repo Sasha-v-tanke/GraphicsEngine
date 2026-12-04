@@ -17,6 +17,7 @@ namespace {
 NVulkan::VulkanInstanceConfig MakeInstanceConfig(const PresentationConfig& config) {
     return {
             .RequiredExtensions = NVulkan::NGlfw::GetRequiredInstanceExtensions(),
+            .OptionalExtensions = {},
             .ValidationMode = config.RequireValidation ? NVulkan::EValidationMode::Required
                                                        : NVulkan::EValidationMode::EnabledIfAvailable,
             .EnableDebugUtils = true,

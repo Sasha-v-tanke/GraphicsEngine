@@ -12,7 +12,6 @@ SOURCES(
     frame_context.cpp
     instance.cpp
     physical_device.cpp
-    resource_state.cpp
     submission_manager.cpp
     swapchain.cpp
 )
@@ -29,6 +28,25 @@ endif ()
 
 TEST_LABELS(
     heavy
+    cpp
+    vulkan
+)
+
+# Runs in PR CI: deterministic encoder tests plus real compute-to-graphics readback when Vulkan is available.
+TEST_MODULE(VulkanComputeExecution)
+
+PRIVATE_DEPENDS(
+    VulkanBackend
+)
+
+SOURCES(
+    compute_execution.cpp
+    compute_scope.cpp
+    resource_state.cpp
+)
+
+TEST_LABELS(
+    medium
     cpp
     vulkan
 )

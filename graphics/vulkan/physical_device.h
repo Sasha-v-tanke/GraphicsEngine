@@ -53,6 +53,7 @@ struct VulkanPhysicalDeviceCapabilities {
     std::uint32_t MaxDepthStencilAttachmentSamples = 1;
     std::uint32_t MaxComputeWorkGroupInvocations = 0;
     std::array<std::uint32_t, 3> MaxComputeWorkGroupSize{};
+    std::array<std::uint32_t, 3> MaxComputeWorkGroupCount{};
     std::uint32_t MaxDrawIndirectCount = 0;
     std::uint32_t MaxBoundDescriptorSets = 0;
     std::uint32_t MaxPerStageStorageBuffers = 0;
