@@ -353,8 +353,8 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
         const auto first = submit(shared.World);
         ASSERT_TRUE(first.Diagnostics.empty());
         ASSERT_EQ(probe.Sets.size(), 1U);
-        const VkDescriptorSet original = probe.Sets.back();
-        const VkBuffer mesh = probe.VertexBuffers.back();
+        VkDescriptorSet const original = probe.Sets.back();
+        VkBuffer const mesh = probe.VertexBuffers.back();
         probe.WaitIdle();
         probe.FrameLimit = first.Submission.Completion.GetValue() - 1;
 
@@ -386,7 +386,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
         EXPECT_FALSE(std::ranges::contains(probe.FreedSets, original));
         probe.WaitIdle();
         probe.FrameLimit = second.Submission.Completion.GetValue();
-        const VkDescriptorSet imageSet = probe.Sets.back();
+        VkDescriptorSet const imageSet = probe.Sets.back();
 
         NGraphics::SamplerDescriptor changedSampler;
         changedSampler.MinFilter = NGraphics::ESamplerFilter::Nearest;
@@ -398,7 +398,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
         EXPECT_NE(probe.Sets.back(), imageSet);
         EXPECT_TRUE(oldImage.expired());
         EXPECT_TRUE(std::ranges::contains(probe.FreedSets, original));
-        const VkDescriptorSet samplerSet = probe.Sets.back();
+        VkDescriptorSet const samplerSet = probe.Sets.back();
         probe.WaitIdle();
         probe.FrameLimit = replacementPending.Submission.Completion.GetValue();
 

@@ -258,7 +258,7 @@ VulkanDescriptorManager::AllocateTransient(const VulkanDescriptorRequest& reques
             [this](VulkanDescriptorSetLease* set) {
                 if (set->IsValid()) {
                     const std::scoped_lock lock{m_mutex};
-                    const VkDescriptorSet handle = set->GetSet();
+                    VkDescriptorSet const handle = set->GetSet();
                     (void)vkFreeDescriptorSets(m_device, m_pool, 1, &handle);
                     vkDestroyDescriptorSetLayout(m_device, set->GetLayout(), nullptr);
                 }
@@ -266,7 +266,7 @@ VulkanDescriptorManager::AllocateTransient(const VulkanDescriptorRequest& reques
             });
     const std::scoped_lock lock{m_mutex};
     ValidateRequest(request);
-    const VkDescriptorSetLayout layout = GetOrCreateLayout(request.Layout);
+    VkDescriptorSetLayout const layout = GetOrCreateLayout(request.Layout);
     try {
         *lease = VulkanDescriptorSetLease{layout, AllocateSet(layout, request.Layout)};
         WriteSet(lease->GetSet(), request.Bindings);

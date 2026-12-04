@@ -449,10 +449,10 @@ public:
         return created;
     }
 
-    void RecordDraws(VkCommandBuffer command,
-                     VkExtent2D renderExtent,
-                     std::span<const DrawCommandData> draws,
-                     const ResolvedDraws& resolved) const {
+    static void RecordDraws(VkCommandBuffer command,
+                            VkExtent2D renderExtent,
+                            std::span<const DrawCommandData> draws,
+                            const ResolvedDraws& resolved) {
         const VkViewport viewport{0,
                                   0,
                                   static_cast<float>(renderExtent.width),

@@ -62,7 +62,7 @@ enum class EGraphPreparationStatus {
 
 struct GraphPreparationDiagnostic {
     RenderObjectId Object;
-    EGraphPreparationStatus Status;
+    EGraphPreparationStatus Status = EGraphPreparationStatus::UNSUPPORTED;
     NResources::ResourceStatus Dependency = {};
     EResourceReadinessPolicy Policy = EResourceReadinessPolicy::SKIP_OBJECT;
 };
