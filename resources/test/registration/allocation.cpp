@@ -105,7 +105,7 @@ void InjectLoaderFault(NResources::ESyncLoadStep step) {
             PersistentAllocationFailure = true;
             AllocationBudget = 0;
         }
-        throw error;
+        throw std::length_error{error};
     }
     if (DenyDiagnosticAllocations) {
         PersistentAllocationFailure = true;
