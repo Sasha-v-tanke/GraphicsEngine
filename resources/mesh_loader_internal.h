@@ -1,8 +1,12 @@
 #pragma once
 
+#include "sync_load_fault_hook.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+
+#include <GraphicsEngine/resources/mesh_loader.h>
 
 namespace NResources::NMeshLoaderInternal {
 
@@ -10,5 +14,10 @@ namespace NResources::NMeshLoaderInternal {
     constexpr std::size_t MAX_COUNT = std::numeric_limits<std::uint32_t>::max();
     return count <= MAX_COUNT && additional <= MAX_COUNT - count;
 }
+
+[[nodiscard]] ResourceHandle<MeshData> LoadMeshWithFaultHook(ResourceManager& resources,
+                                                             ResourceIdentity identity,
+                                                             const std::filesystem::path& path,
+                                                             SyncLoadFaultHook hook);
 
 } // namespace NResources::NMeshLoaderInternal

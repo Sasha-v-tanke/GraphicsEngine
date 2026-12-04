@@ -1,5 +1,6 @@
 #include "image_loader.h"
 #include "image_loader_internal.h"
+#include "sync_load_failure_guard.h"
 
 #include <algorithm>
 #include <fstream>
@@ -43,19 +44,28 @@ MakeImageErrorMessage(const ResourceIdentity& identity, const std::filesystem::p
 
 void FailImageLoad(ResourceManager& resources,
                    ResourceOperation<ImageData> operation,
+                   SyncLoadFailureGuard<ImageData>& guard,
                    const ResourceIdentity& identity,
                    const std::filesystem::path& path,
-                   const std::string& reason) {
-    resources.Fail(operation,
-                   NCommon::ErrorInfo{
-                           .Code = NCommon::EError::IO_ERROR,
-                           .Message = MakeImageErrorMessage(identity, path, reason),
-                   });
+                   const std::string& reason,
+                   NCommon::EError code = NCommon::EError::IO_ERROR) {
+    try {
+        resources.TryFail(operation,
+                          NCommon::ErrorInfo{
+                                  .Code = code,
+                                  .Message = MakeImageErrorMessage(identity, path, reason),
+                          });
+    } catch (const std::bad_alloc&) {
+        // The pre-admission fallback completes a still-current operation without allocating.
+        guard.SetFallbackCode(NCommon::EError::OUT_OF_MEMORY);
+    } catch (const std::length_error&) {
+        guard.SetFallbackCode(NCommon::EError::INVALID_ARGUMENT);
+    }
 }
 
 } // namespace
 
-std::shared_ptr<ImageData> DecodeImage(std::span<const std::byte> bytes) {
+std::shared_ptr<ImageData> DecodeImageWithFaultHook(std::span<const std::byte> bytes, SyncLoadFaultHook hook) {
     if (bytes.empty() || !NImageLoaderInternal::CanPassImageByteSizeToStb(bytes.size())) {
         throw std::invalid_argument("empty image or stb_image size limit exceeded");
     }
@@ -78,57 +88,108 @@ std::shared_ptr<ImageData> DecodeImage(std::span<const std::byte> bytes) {
     }
 
     const auto pixelCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    InjectSyncLoadFault(hook, ESyncLoadStep::IMAGE_PIXELS);
     std::vector<std::uint8_t> pixelBytes(pixelCount * RGBA_CHANNELS);
     std::copy_n(pixels.get(), pixelBytes.size(), pixelBytes.begin());
 
+    InjectSyncLoadFault(hook, ESyncLoadStep::IMAGE_PAYLOAD);
     return std::make_shared<ImageData>(static_cast<std::uint32_t>(width),
                                        static_cast<std::uint32_t>(height),
                                        EImagePixelFormat::RGBA8,
                                        std::move(pixelBytes));
 }
 
-ResourceHandle<ImageData>
-LoadImage(ResourceManager& resources, ResourceIdentity identity, const std::filesystem::path& path) {
+std::shared_ptr<ImageData> DecodeImage(std::span<const std::byte> bytes) {
+    return DecodeImageWithFaultHook(bytes, nullptr);
+}
+
+namespace NImageLoaderInternal {
+
+ResourceHandle<ImageData> LoadImageWithFaultHook(ResourceManager& resources,
+                                                 ResourceIdentity identity,
+                                                 const std::filesystem::path& path,
+                                                 SyncLoadFaultHook hook) {
     const ResourceIdentity failureIdentity = identity;
+    NCommon::ErrorInfo fallback{
+            .Code = NCommon::EError::OUT_OF_MEMORY,
+            .Message = "Image load failed",
+    };
     const ResourceHandle<ImageData> handle = resources.Request<ImageData>(std::move(identity));
     const auto admitted = resources.TryBeginLoading(handle);
     if (!admitted) {
         return handle;
     }
     const ResourceOperation<ImageData> operation = *admitted;
-
-    std::error_code fileSizeError;
-    const std::uintmax_t fileSize = std::filesystem::file_size(path, fileSizeError);
-
-    if (fileSizeError) {
-        FailImageLoad(resources, operation, failureIdentity, path, "missing or unreadable image data");
-        return handle;
-    }
-
-    if (fileSize > static_cast<std::uintmax_t>(std::numeric_limits<int>::max())) {
-        FailImageLoad(resources, operation, failureIdentity, path, "image data exceeds stb_image size limit");
-        return handle;
-    }
-
-    const std::vector<stbi_uc> bytes = ReadImageBytes(path);
-
-    if (bytes.empty()) {
-        FailImageLoad(resources, operation, failureIdentity, path, "missing or unreadable image data");
-        return handle;
-    }
-
-    if (!NImageLoaderInternal::CanPassImageByteSizeToStb(bytes.size())) {
-        FailImageLoad(resources, operation, failureIdentity, path, "image data exceeds stb_image size limit");
-        return handle;
-    }
+    SyncLoadFailureGuard guard{resources, operation, std::move(fallback)};
 
     try {
-        resources.PublishReady(operation, DecodeImage(std::as_bytes(std::span{bytes})));
+        std::error_code fileSizeError;
+        const std::uintmax_t fileSize = std::filesystem::file_size(path, fileSizeError);
+
+        if (fileSizeError) {
+            InjectSyncLoadFault(hook, ESyncLoadStep::IMAGE_FAILURE);
+            FailImageLoad(resources, operation, guard, failureIdentity, path, "missing or unreadable image data");
+            return handle;
+        }
+
+        if (fileSize > static_cast<std::uintmax_t>(std::numeric_limits<int>::max())) {
+            FailImageLoad(resources,
+                          operation,
+                          guard,
+                          failureIdentity,
+                          path,
+                          "image data exceeds stb_image size limit");
+            return handle;
+        }
+
+        InjectSyncLoadFault(hook, ESyncLoadStep::IMAGE_READ);
+        const std::vector<stbi_uc> bytes = ReadImageBytes(path);
+
+        if (bytes.empty()) {
+            FailImageLoad(resources, operation, guard, failureIdentity, path, "missing or unreadable image data");
+            return handle;
+        }
+
+        if (!NImageLoaderInternal::CanPassImageByteSizeToStb(bytes.size())) {
+            FailImageLoad(resources,
+                          operation,
+                          guard,
+                          failureIdentity,
+                          path,
+                          "image data exceeds stb_image size limit");
+            return handle;
+        }
+
+        resources.PublishReady(operation, DecodeImageWithFaultHook(std::as_bytes(std::span{bytes}), hook));
     } catch (const std::invalid_argument& error) {
-        FailImageLoad(resources, operation, failureIdentity, path, error.what());
+        FailImageLoad(resources, operation, guard, failureIdentity, path, error.what());
+    } catch (const std::bad_alloc&) {
+        // Guard completes the admitted operation using its preallocated fallback.
+    } catch (const std::length_error&) {
+        guard.SetFallbackCode(NCommon::EError::INVALID_ARGUMENT);
+        FailImageLoad(resources,
+                      operation,
+                      guard,
+                      failureIdentity,
+                      path,
+                      "image size exceeds container limit",
+                      NCommon::EError::INVALID_ARGUMENT);
+    } catch (...) {
+        if (!resources.IsOperationCurrent(operation)) {
+            return handle;
+        }
+        guard.SetFallbackCode(NCommon::EError::UNKNOWN);
+        throw;
     }
 
     return handle;
+}
+
+} // namespace NImageLoaderInternal
+
+ResourceHandle<ImageData>
+LoadImage(ResourceManager& resources, ResourceIdentity identity, const std::filesystem::path& path) {
+    return NImageLoaderInternal::LoadImageWithFaultHook(resources, std::move(identity), path, nullptr);
 }
 
 } // namespace NResources

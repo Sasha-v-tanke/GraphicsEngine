@@ -1,4 +1,6 @@
 #include "shader_artifact_loader.h"
+#include "shader_artifact_loader_internal.h"
+#include "sync_load_failure_guard.h"
 
 #include <cstddef>
 #include <cstring>
@@ -45,14 +47,22 @@ MakeShaderErrorMessage(const ResourceIdentity& identity, const std::filesystem::
 
 void FailShaderLoad(ResourceManager& resources,
                     ResourceOperation<ShaderArtifact> operation,
+                    SyncLoadFailureGuard<ShaderArtifact>& guard,
                     const ResourceIdentity& identity,
                     const std::filesystem::path& path,
-                    const std::string& reason) {
-    resources.Fail(operation,
-                   NCommon::ErrorInfo{
-                           .Code = NCommon::EError::IO_ERROR,
-                           .Message = MakeShaderErrorMessage(identity, path, reason),
-                   });
+                    const std::string& reason,
+                    NCommon::EError code = NCommon::EError::IO_ERROR) {
+    try {
+        resources.TryFail(operation,
+                          NCommon::ErrorInfo{
+                                  .Code = code,
+                                  .Message = MakeShaderErrorMessage(identity, path, reason),
+                          });
+    } catch (const std::bad_alloc&) {
+        guard.SetFallbackCode(NCommon::EError::OUT_OF_MEMORY);
+    } catch (const std::length_error&) {
+        guard.SetFallbackCode(NCommon::EError::INVALID_ARGUMENT);
+    }
 }
 
 } // namespace
@@ -80,32 +90,72 @@ std::shared_ptr<ShaderArtifact> DecodeShaderArtifact(std::span<const std::byte> 
     return std::make_shared<ShaderArtifact>(stage, std::move(words));
 }
 
-ResourceHandle<ShaderArtifact> LoadShaderArtifact(ResourceManager& resources,
-                                                  ResourceIdentity identity,
-                                                  const std::filesystem::path& path,
-                                                  EShaderStage stage) {
+namespace NShaderArtifactLoaderInternal {
+
+ResourceHandle<ShaderArtifact> LoadShaderWithFaultHook(ResourceManager& resources,
+                                                       ResourceIdentity identity,
+                                                       const std::filesystem::path& path,
+                                                       EShaderStage stage,
+                                                       SyncLoadFaultHook hook) {
     const ResourceIdentity failureIdentity = identity;
+    NCommon::ErrorInfo fallback{
+            .Code = NCommon::EError::OUT_OF_MEMORY,
+            .Message = "Shader load failed",
+    };
     const ResourceHandle<ShaderArtifact> handle = resources.Request<ShaderArtifact>(std::move(identity));
     const auto admitted = resources.TryBeginLoading(handle);
     if (!admitted) {
         return handle;
     }
     const ResourceOperation<ShaderArtifact> operation = *admitted;
-    const std::vector<std::uint32_t> words = ReadShaderWords(path);
+    SyncLoadFailureGuard guard{resources, operation, std::move(fallback)};
 
-    if (words.empty()) {
-        FailShaderLoad(resources, operation, failureIdentity, path, "missing or unreadable SPIR-V binary");
-        return handle;
+    try {
+        InjectSyncLoadFault(hook, ESyncLoadStep::SHADER_READ);
+        const std::vector<std::uint32_t> words = ReadShaderWords(path);
+
+        if (words.empty()) {
+            InjectSyncLoadFault(hook, ESyncLoadStep::SHADER_FAILURE);
+            FailShaderLoad(resources, operation, guard, failureIdentity, path, "missing or unreadable SPIR-V binary");
+            return handle;
+        }
+
+        if (!IsValidSpirVArtifact(words)) {
+            FailShaderLoad(resources, operation, guard, failureIdentity, path, "invalid SPIR-V artifact");
+            return handle;
+        }
+
+        InjectSyncLoadFault(hook, ESyncLoadStep::SHADER_PAYLOAD);
+        resources.PublishReady(operation, std::make_shared<ShaderArtifact>(stage, words));
+    } catch (const std::bad_alloc&) {
+        // Guard completes the admitted operation using its preallocated fallback.
+    } catch (const std::length_error&) {
+        guard.SetFallbackCode(NCommon::EError::INVALID_ARGUMENT);
+        FailShaderLoad(resources,
+                       operation,
+                       guard,
+                       failureIdentity,
+                       path,
+                       "shader size exceeds container limit",
+                       NCommon::EError::INVALID_ARGUMENT);
+    } catch (...) {
+        if (!resources.IsOperationCurrent(operation)) {
+            return handle;
+        }
+        guard.SetFallbackCode(NCommon::EError::UNKNOWN);
+        throw;
     }
-
-    if (!IsValidSpirVArtifact(words)) {
-        FailShaderLoad(resources, operation, failureIdentity, path, "invalid SPIR-V artifact");
-        return handle;
-    }
-
-    resources.PublishReady(operation, std::make_shared<ShaderArtifact>(stage, words));
 
     return handle;
+}
+
+} // namespace NShaderArtifactLoaderInternal
+
+ResourceHandle<ShaderArtifact> LoadShaderArtifact(ResourceManager& resources,
+                                                  ResourceIdentity identity,
+                                                  const std::filesystem::path& path,
+                                                  EShaderStage stage) {
+    return NShaderArtifactLoaderInternal::LoadShaderWithFaultHook(resources, std::move(identity), path, stage, nullptr);
 }
 
 } // namespace NResources

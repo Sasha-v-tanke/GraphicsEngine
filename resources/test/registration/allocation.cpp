@@ -1,19 +1,32 @@
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <new>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
+#include <resources/image_loader.h>
+#include <resources/image_loader_internal.h>
+#include <resources/mesh_loader.h>
+#include <resources/mesh_loader_internal.h>
 #include <resources/resource_manager.h>
+#include <resources/shader_artifact_loader.h>
+#include <resources/shader_artifact_loader_internal.h>
 #include <tests/common/test_error.h>
 
 namespace {
 
 thread_local std::ptrdiff_t AllocationBudget = -1;
+thread_local bool PersistentAllocationFailure = false;
 
 } // namespace
 
@@ -21,7 +34,9 @@ thread_local std::ptrdiff_t AllocationBudget = -1;
 // NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
 void* operator new(std::size_t size) {
     if (AllocationBudget == 0) {
-        AllocationBudget = -1;
+        if (!PersistentAllocationFailure) {
+            AllocationBudget = -1;
+        }
         throw std::bad_alloc{};
     }
     if (AllocationBudget > 0) {
@@ -72,6 +87,88 @@ using NResources::EResourceState;
 using NResources::ResourceHandle;
 using NResources::ResourceIdentity;
 using NResources::ResourceManager;
+
+thread_local std::optional<NResources::ESyncLoadStep> FaultStep;
+thread_local bool InjectLengthError = false;
+thread_local bool InjectUnexpectedError = false;
+thread_local bool DenyDiagnosticAllocations = false;
+thread_local ResourceManager* StaleResources = nullptr;
+thread_local ResourceHandle<NResources::ImageData> StaleImage;
+
+void InjectLoaderFault(NResources::ESyncLoadStep step) {
+    if (FaultStep != step) {
+        return;
+    }
+    if (DenyDiagnosticAllocations) {
+        PersistentAllocationFailure = true;
+        AllocationBudget = 0;
+        return;
+    }
+    if (InjectLengthError) {
+        throw std::length_error{"injected size overflow"};
+    }
+    if (InjectUnexpectedError) {
+        throw std::runtime_error{"injected unexpected failure"};
+    }
+    throw std::bad_alloc{};
+}
+
+void ReplaceImageDuringRead(NResources::ESyncLoadStep step) {
+    if (step != NResources::ESyncLoadStep::IMAGE_READ) {
+        return;
+    }
+    StaleResources->RequestUnload(StaleImage);
+    StaleResources->CompleteUnload(StaleImage);
+    const auto replacement = StaleResources->BeginLoading(StaleImage);
+    StaleResources->PublishReady(replacement,
+                                 std::make_shared<NResources::ImageData>(1,
+                                                                         1,
+                                                                         NResources::EImagePixelFormat::RGBA8,
+                                                                         std::vector<std::uint8_t>{0, 0, 255, 255}));
+    throw std::bad_alloc{};
+}
+
+class SyncLoaderFault: public testing::Test {
+protected:
+    void SetUp() override {
+        for (std::size_t index = 0;; ++index) {
+            Directory =
+                    std::filesystem::temp_directory_path() / ("graphics-engine-sync-fault-" + std::to_string(index));
+            if (std::filesystem::create_directory(Directory)) {
+                break;
+            }
+        }
+    }
+
+    void TearDown() override {
+        AllocationBudget = -1;
+        PersistentAllocationFailure = false;
+        FaultStep.reset();
+        InjectLengthError = false;
+        InjectUnexpectedError = false;
+        DenyDiagnosticAllocations = false;
+        StaleResources = nullptr;
+        StaleImage = {};
+        std::filesystem::remove_all(Directory);
+    }
+
+    void WriteImage() const {
+        std::ofstream file{Directory / "image.ppm", std::ios::binary};
+        file << "P6\n1\n1\n255\n";
+        const char pixel[3] = {char(255), 0, 0};
+        file.write(pixel, 3);
+        ASSERT_TRUE(file.good());
+    }
+
+    void WriteShader() const {
+        std::ofstream file{Directory / "shader.spv", std::ios::binary};
+        const std::uint32_t words[5] = {0x07230203, 0x00010000, 0, 1, 0};
+        file.write(reinterpret_cast<const char*>(words), sizeof(words));
+        ASSERT_TRUE(file.good());
+    }
+
+    std::filesystem::path Directory;
+};
 
 void ExerciseLifecycle(ResourceManager& resources, ResourceHandle<int> handle, const ResourceIdentity& identity) {
     EXPECT_EQ(resources.GetIdentity(handle), identity);
@@ -287,6 +384,178 @@ TEST(ResourceRegistrationFault, ReservationAllocationFailureLeavesNoChargeOrClas
     }
     EXPECT_TRUE(succeeded);
     EXPECT_GT(failures, 0U);
+}
+
+TEST_F(SyncLoaderFault, ImageReadPixelBufferAndPayloadExceptionsCompleteAndRetry) {
+    WriteImage();
+    const auto path = Directory / "image.ppm";
+    for (const auto step: {NResources::ESyncLoadStep::IMAGE_READ,
+                           NResources::ESyncLoadStep::IMAGE_PIXELS,
+                           NResources::ESyncLoadStep::IMAGE_PAYLOAD}) {
+        ResourceManager resources;
+        const ResourceIdentity identity{"image", "fault"};
+        FaultStep = step;
+        const auto handle =
+                NResources::NImageLoaderInternal::LoadImageWithFaultHook(resources, identity, path, InjectLoaderFault);
+        FaultStep.reset();
+        ASSERT_EQ(resources.GetState(handle), EResourceState::FAILED);
+        ASSERT_TRUE(resources.GetFailure(handle));
+        EXPECT_EQ(resources.GetFailure(handle)->Code, NCommon::make_error_code(NCommon::EError::OUT_OF_MEMORY));
+        EXPECT_EQ(NResources::LoadImage(resources, identity, path), handle);
+        EXPECT_EQ(resources.GetState(handle), EResourceState::READY);
+    }
+}
+
+TEST_F(SyncLoaderFault, ShaderReadAndPayloadExceptionsCompleteAndRetry) {
+    WriteShader();
+    const auto path = Directory / "shader.spv";
+    for (const auto step: {NResources::ESyncLoadStep::SHADER_READ, NResources::ESyncLoadStep::SHADER_PAYLOAD}) {
+        ResourceManager resources;
+        const ResourceIdentity identity{"shader", "fault"};
+        FaultStep = step;
+        const auto handle =
+                NResources::NShaderArtifactLoaderInternal::LoadShaderWithFaultHook(resources,
+                                                                                   identity,
+                                                                                   path,
+                                                                                   NResources::EShaderStage::VERTEX,
+                                                                                   InjectLoaderFault);
+        FaultStep.reset();
+        ASSERT_EQ(resources.GetState(handle), EResourceState::FAILED);
+        ASSERT_TRUE(resources.GetFailure(handle));
+        EXPECT_EQ(resources.GetFailure(handle)->Code, NCommon::make_error_code(NCommon::EError::OUT_OF_MEMORY));
+        EXPECT_EQ(NResources::LoadShaderArtifact(resources, identity, path, NResources::EShaderStage::VERTEX), handle);
+        EXPECT_EQ(resources.GetState(handle), EResourceState::READY);
+    }
+}
+
+TEST_F(SyncLoaderFault, LengthErrorsAreClassifiedAndDoNotStrandOperations) {
+    WriteImage();
+    WriteShader();
+    InjectLengthError = true;
+    FaultStep = NResources::ESyncLoadStep::IMAGE_PIXELS;
+    ResourceManager images;
+    const auto image = NResources::NImageLoaderInternal::LoadImageWithFaultHook(images,
+                                                                                {"image", "length"},
+                                                                                Directory / "image.ppm",
+                                                                                InjectLoaderFault);
+    FaultStep = NResources::ESyncLoadStep::SHADER_READ;
+    ResourceManager shaders;
+    const auto shader =
+            NResources::NShaderArtifactLoaderInternal::LoadShaderWithFaultHook(shaders,
+                                                                               {"shader", "length"},
+                                                                               Directory / "shader.spv",
+                                                                               NResources::EShaderStage::VERTEX,
+                                                                               InjectLoaderFault);
+    FaultStep.reset();
+    InjectLengthError = false;
+    ASSERT_EQ(images.GetState(image), EResourceState::FAILED);
+    ASSERT_EQ(shaders.GetState(shader), EResourceState::FAILED);
+    ASSERT_TRUE(images.GetFailure(image));
+    ASSERT_TRUE(shaders.GetFailure(shader));
+    EXPECT_EQ(images.GetFailure(image)->Code, NCommon::make_error_code(NCommon::EError::INVALID_ARGUMENT));
+    EXPECT_EQ(shaders.GetFailure(shader)->Code, NCommon::make_error_code(NCommon::EError::INVALID_ARGUMENT));
+}
+
+TEST_F(SyncLoaderFault, UnexpectedExceptionsFinishCurrentOperationBeforeRethrow) {
+    WriteShader();
+    ResourceManager resources;
+    const ResourceIdentity identity{"shader", "unexpected"};
+    FaultStep = NResources::ESyncLoadStep::SHADER_READ;
+    InjectUnexpectedError = true;
+    EXPECT_THROW(static_cast<void>(NResources::NShaderArtifactLoaderInternal::LoadShaderWithFaultHook(
+                         resources,
+                         identity,
+                         Directory / "shader.spv",
+                         NResources::EShaderStage::VERTEX,
+                         InjectLoaderFault)),
+                 std::runtime_error);
+    FaultStep.reset();
+    InjectUnexpectedError = false;
+    const auto handle = resources.Request<NResources::ShaderArtifact>(identity);
+    ASSERT_EQ(resources.GetState(handle), EResourceState::FAILED);
+    ASSERT_TRUE(resources.GetFailure(handle));
+    EXPECT_EQ(resources.GetFailure(handle)->Code, NCommon::make_error_code(NCommon::EError::UNKNOWN));
+    EXPECT_EQ(NResources::LoadShaderArtifact(resources,
+                                             identity,
+                                             Directory / "shader.spv",
+                                             NResources::EShaderStage::VERTEX),
+              handle);
+    EXPECT_EQ(resources.GetState(handle), EResourceState::READY);
+}
+
+TEST_F(SyncLoaderFault, DiagnosticAllocationFailureUsesPreparedFallback) {
+    for (const auto step: {NResources::ESyncLoadStep::IMAGE_FAILURE,
+                           NResources::ESyncLoadStep::SHADER_FAILURE,
+                           NResources::ESyncLoadStep::MESH_FAILURE}) {
+        ResourceManager resources;
+        FaultStep = step;
+        DenyDiagnosticAllocations = true;
+        if (step == NResources::ESyncLoadStep::IMAGE_FAILURE) {
+            const auto handle = NResources::NImageLoaderInternal::LoadImageWithFaultHook(resources,
+                                                                                         {"image", "missing"},
+                                                                                         Directory / "missing.ppm",
+                                                                                         InjectLoaderFault);
+            AllocationBudget = -1;
+            PersistentAllocationFailure = false;
+            EXPECT_EQ(resources.GetState(handle), EResourceState::FAILED);
+            ASSERT_TRUE(resources.GetFailure(handle));
+            EXPECT_EQ(resources.GetFailure(handle)->Code, NCommon::make_error_code(NCommon::EError::OUT_OF_MEMORY));
+        } else if (step == NResources::ESyncLoadStep::SHADER_FAILURE) {
+            const auto handle =
+                    NResources::NShaderArtifactLoaderInternal::LoadShaderWithFaultHook(resources,
+                                                                                       {"shader", "missing"},
+                                                                                       Directory / "missing.spv",
+                                                                                       NResources::EShaderStage::VERTEX,
+                                                                                       InjectLoaderFault);
+            AllocationBudget = -1;
+            PersistentAllocationFailure = false;
+            EXPECT_EQ(resources.GetState(handle), EResourceState::FAILED);
+            ASSERT_TRUE(resources.GetFailure(handle));
+            EXPECT_EQ(resources.GetFailure(handle)->Code, NCommon::make_error_code(NCommon::EError::OUT_OF_MEMORY));
+        } else {
+            const auto handle = NResources::NMeshLoaderInternal::LoadMeshWithFaultHook(resources,
+                                                                                       {"mesh", "missing"},
+                                                                                       Directory / "missing.obj",
+                                                                                       InjectLoaderFault);
+            AllocationBudget = -1;
+            PersistentAllocationFailure = false;
+            EXPECT_EQ(resources.GetState(handle), EResourceState::FAILED);
+            ASSERT_TRUE(resources.GetFailure(handle));
+            EXPECT_EQ(resources.GetFailure(handle)->Code, NCommon::make_error_code(NCommon::EError::OUT_OF_MEMORY));
+        }
+        FaultStep.reset();
+        DenyDiagnosticAllocations = false;
+    }
+}
+
+TEST_F(SyncLoaderFault, StaleImageFailureCannotOverwriteNewGenerationOrLease) {
+    WriteImage();
+    const auto path = Directory / "image.ppm";
+    ResourceManager resources;
+    const ResourceIdentity identity{"image", "stale"};
+    const auto original = NResources::LoadImage(resources, identity, path);
+    auto oldLease = resources.TryAcquire(original);
+    ASSERT_TRUE(oldLease);
+    ASSERT_EQ((*oldLease)->GetPixels()[0], 255U);
+    const auto oldVersion = oldLease->GetVersion();
+    resources.RequestUnload(original);
+    resources.CompleteUnload(original);
+
+    StaleResources = &resources;
+    StaleImage = original;
+    const auto returned =
+            NResources::NImageLoaderInternal::LoadImageWithFaultHook(resources, identity, path, ReplaceImageDuringRead);
+    StaleResources = nullptr;
+    StaleImage = {};
+
+    EXPECT_EQ(returned, original);
+    ASSERT_EQ(resources.GetState(original), EResourceState::READY);
+    EXPECT_FALSE(resources.GetFailure(original));
+    auto newLease = resources.TryAcquire(original);
+    ASSERT_TRUE(newLease);
+    EXPECT_EQ(newLease->GetVersion(), oldVersion + 1);
+    EXPECT_EQ((*newLease)->GetPixels()[2], 255U);
+    EXPECT_EQ((*oldLease)->GetPixels()[0], 255U);
 }
 
 } // namespace
