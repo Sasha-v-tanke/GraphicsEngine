@@ -177,13 +177,18 @@ TEST_F(ComputeScopeTest, RejectsInvalidDispatchAndClosedScope) {
     auto recording = NVulkan::VulkanComputeRecordingTestAccess::Make(Commands(), Domain(), Limits(), states);
     NVulkan::VulkanComputeScope scope{recording};
     EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
-    EXPECT_THROW(scope.BindDescriptorSet(0, std::make_shared<TestRepresentationOwner>()->IssueSet(Set(), SetLayout())),
-                 NCommon::Exception);
-    const auto invalidPipeline = std::make_shared<TestRepresentationOwner>()->IssuePipeline(VK_NULL_HANDLE, Layout());
+    EXPECT_THROW(
+            scope.BindDescriptorSet(0,
+                                    std::make_shared<TestRepresentationOwner>()->IssueSet(Set(), SetLayout(), {}, {})),
+            NCommon::Exception);
+    const auto invalidPipeline =
+            std::make_shared<TestRepresentationOwner>()->IssuePipeline(VK_NULL_HANDLE, Layout(), {});
     EXPECT_THROW(scope.BindPipeline(invalidPipeline), NCommon::Exception);
     scope.BindPipeline(ResolvedPipeline());
-    EXPECT_THROW(scope.BindDescriptorSet(0, std::make_shared<TestRepresentationOwner>()->IssueSet(Set(), SetLayout())),
-                 NCommon::Exception);
+    EXPECT_THROW(
+            scope.BindDescriptorSet(0,
+                                    std::make_shared<TestRepresentationOwner>()->IssueSet(Set(), SetLayout(), {}, {})),
+            NCommon::Exception);
     for (const std::array invalid: {std::array{0U, 1U, 1U},
                                     std::array{1U, 0U, 1U},
                                     std::array{1U, 1U, 0U},
@@ -260,13 +265,13 @@ TEST_F(ComputeScopeTest, RequiresMatchingDescriptorSetsAndResources) {
     const std::array layouts{NVulkan::VulkanComputeSetLayout{SetLayout(), {{0}}}};
     scope.BindPipeline(ResolvedPipeline(layouts));
     EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
-    EXPECT_THROW(scope.BindDescriptorSet(0, owner->IssueSet(Set(), VK_NULL_HANDLE)), NCommon::Exception);
-    EXPECT_THROW(scope.BindDescriptorSet(1, owner->IssueSet(Set(), SetLayout())), NCommon::Exception);
+    EXPECT_THROW(scope.BindDescriptorSet(0, owner->IssueSet(Set(), VK_NULL_HANDLE, {}, {})), NCommon::Exception);
+    EXPECT_THROW(scope.BindDescriptorSet(1, owner->IssueSet(Set(), SetLayout(), {}, {})), NCommon::Exception);
     const std::array badBuffers{owner->IssueBuffer(0, Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE)};
-    EXPECT_THROW(scope.BindDescriptorSet(0, owner->IssueSet(Set(), SetLayout(), badBuffers)), NCommon::Exception);
-    EXPECT_THROW(scope.BindDescriptorSet(0, owner->IssueSet(Set(), SetLayout())), NCommon::Exception);
+    EXPECT_THROW(scope.BindDescriptorSet(0, owner->IssueSet(Set(), SetLayout(), badBuffers, {})), NCommon::Exception);
+    EXPECT_THROW(scope.BindDescriptorSet(0, owner->IssueSet(Set(), SetLayout(), {}, {})), NCommon::Exception);
     const std::array buffers{owner->IssueBuffer(0, Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_READ)};
-    scope.BindDescriptorSet(0, owner->IssueSet(Set(), SetLayout(), buffers));
+    scope.BindDescriptorSet(0, owner->IssueSet(Set(), SetLayout(), buffers, {}));
     EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
     EXPECT_THROW(scope.UseBuffer(Buffer(), 0, 64, EVulkanResourceUsage::COMPUTE_STORAGE_WRITE), NCommon::Exception);
     EXPECT_THROW(scope.UseBuffer(Buffer(), 32, 32, EVulkanResourceUsage::COMPUTE_STORAGE_READ), NCommon::Exception);
@@ -355,26 +360,26 @@ TEST_F(ComputeScopeTest, RejectsForeignDeviceQueueAndStaleGenerationBeforeRecord
     foreignLane.join();
     auto domain = Domain();
     domain.Device = reinterpret_cast<VkDevice>(std::uintptr_t{9});
-    EXPECT_THROW(
-            scope.BindPipeline(std::make_shared<TestRepresentationOwner>(domain)->IssuePipeline(Pipeline(), Layout())),
-            NCommon::Exception);
+    EXPECT_THROW(scope.BindPipeline(
+                         std::make_shared<TestRepresentationOwner>(domain)->IssuePipeline(Pipeline(), Layout(), {})),
+                 NCommon::Exception);
     domain = Domain();
     ++domain.QueueFamily;
-    EXPECT_THROW(
-            scope.BindPipeline(std::make_shared<TestRepresentationOwner>(domain)->IssuePipeline(Pipeline(), Layout())),
-            NCommon::Exception);
+    EXPECT_THROW(scope.BindPipeline(
+                         std::make_shared<TestRepresentationOwner>(domain)->IssuePipeline(Pipeline(), Layout(), {})),
+                 NCommon::Exception);
     domain = Domain();
     ++domain.Epoch;
-    EXPECT_THROW(
-            scope.BindPipeline(std::make_shared<TestRepresentationOwner>(domain)->IssuePipeline(Pipeline(), Layout())),
-            NCommon::Exception);
+    EXPECT_THROW(scope.BindPipeline(
+                         std::make_shared<TestRepresentationOwner>(domain)->IssuePipeline(Pipeline(), Layout(), {})),
+                 NCommon::Exception);
     auto owner = std::make_shared<TestRepresentationOwner>();
-    const auto pipeline = owner->IssuePipeline(Pipeline(), Layout());
+    const auto pipeline = owner->IssuePipeline(Pipeline(), Layout(), {});
     scope.BindPipeline(pipeline);
     owner->Invalidate();
     EXPECT_THROW(scope.Dispatch(1, 1, 1), NCommon::Exception);
     EXPECT_THROW(scope.BindPipeline(pipeline), NCommon::Exception);
-    scope.BindPipeline(owner->IssuePipeline(Pipeline(), Layout()));
+    scope.BindPipeline(owner->IssuePipeline(Pipeline(), Layout(), {}));
     scope.Dispatch(1, 1, 1);
     scope.End();
     EXPECT_EQ(Binds, 2);

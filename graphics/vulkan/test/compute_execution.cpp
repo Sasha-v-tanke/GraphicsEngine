@@ -94,7 +94,7 @@ public:
                                              m_buffer.offset,
                                              m_buffer.range,
                                              NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE)};
-        return IssueSet(m_set, m_fixture->SetLayout, buffers);
+        return IssueSet(m_set, m_fixture->SetLayout, buffers, {});
     }
 
 private:

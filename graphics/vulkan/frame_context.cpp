@@ -425,6 +425,7 @@ VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire
             context.m_computeActive) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Frame is not available for compute recording");
         }
+        // Reserve exclusive frame recording before borrowing the primary or one worker secondary.
         context.m_computeActive = true;
     }
     try {
@@ -485,6 +486,8 @@ VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire
                     failure = std::current_exception();
                 }
             });
+            // Join the worker before reading its command buffer, staged resource states, or exception.
+            // On failure the primary never references the incomplete secondary.
             m_computeTasks->Wait(job);
             if (failure) {
                 std::rethrow_exception(failure);
@@ -502,6 +505,8 @@ VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot end frame compute command buffer");
         }
         const std::lock_guard lock{context.m_mutex};
+        // Admission uses this ring's timeline; native acceptance must precede publishing states.
+        // SubmitGraphics retains every referenced owner until that timeline reaches completion.
         const auto completion = submissions.SubmitGraphics({
                 .WaitSemaphores = waits,
                 .CommandBuffers = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, commands, 0}},
@@ -515,6 +520,7 @@ VulkanFrameContextRing::SubmitComputeRecording(VulkanFrameContextAcquire acquire
         context.m_state = EVulkanFrameContextState::IN_FLIGHT;
         return completion;
     } catch (...) {
+        // No accepted submission means no published state; reacquire resets both frame pools.
         const std::lock_guard lock{context.m_mutex};
         context.m_computeActive = false;
         context.m_state = EVulkanFrameContextState::FREE;

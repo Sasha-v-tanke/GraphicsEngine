@@ -146,9 +146,9 @@ protected:
     explicit VulkanComputeRepresentationOwner(VulkanComputeDomain domain);
 
     void Invalidate() noexcept;
-    [[nodiscard]] VulkanResolvedComputePipeline IssuePipeline(VkPipeline pipeline,
-                                                              VkPipelineLayout layout,
-                                                              std::span<const VulkanComputeSetLayout> sets = {}) const;
+    // Binding layouts and descriptor contents are explicit: pass an empty span where none are used.
+    [[nodiscard]] VulkanResolvedComputePipeline
+    IssuePipeline(VkPipeline pipeline, VkPipelineLayout layout, std::span<const VulkanComputeSetLayout> sets) const;
     [[nodiscard]] VulkanComputeBufferBinding IssueBuffer(std::uint32_t slot,
                                                          VkBuffer buffer,
                                                          VkDeviceSize offset,
@@ -156,11 +156,10 @@ protected:
                                                          EVulkanResourceUsage access) const;
     [[nodiscard]] VulkanComputeImageBinding
     IssueImage(std::uint32_t slot, VkImage image, VkImageSubresourceRange range, EVulkanResourceUsage access) const;
-    [[nodiscard]] VulkanComputeDescriptorSetBinding
-    IssueSet(VkDescriptorSet set,
-             VkDescriptorSetLayout layout,
-             std::span<const VulkanComputeBufferBinding> buffers = {},
-             std::span<const VulkanComputeImageBinding> images = {}) const;
+    [[nodiscard]] VulkanComputeDescriptorSetBinding IssueSet(VkDescriptorSet set,
+                                                             VkDescriptorSetLayout layout,
+                                                             std::span<const VulkanComputeBufferBinding> buffers,
+                                                             std::span<const VulkanComputeImageBinding> images) const;
 
 private:
     [[nodiscard]] VulkanComputeLease IssueLease() const;
