@@ -99,13 +99,18 @@ void InjectLoaderFault(NResources::ESyncLoadStep step) {
     if (FaultStep != step) {
         return;
     }
+    if (InjectLengthError) {
+        const std::length_error error{"injected size overflow"};
+        if (DenyDiagnosticAllocations) {
+            PersistentAllocationFailure = true;
+            AllocationBudget = 0;
+        }
+        throw error;
+    }
     if (DenyDiagnosticAllocations) {
         PersistentAllocationFailure = true;
         AllocationBudget = 0;
         return;
-    }
-    if (InjectLengthError) {
-        throw std::length_error{"injected size overflow"};
     }
     if (InjectUnexpectedError) {
         throw std::runtime_error{"injected unexpected failure"};
@@ -483,13 +488,16 @@ TEST_F(SyncLoaderFault, UnexpectedExceptionsFinishCurrentOperationBeforeRethrow)
     EXPECT_EQ(resources.GetState(handle), EResourceState::READY);
 }
 
-TEST_F(SyncLoaderFault, DiagnosticAllocationFailureUsesPreparedFallback) {
+class SyncLoaderDiagnosticFault: public SyncLoaderFault, public testing::WithParamInterface<bool> {};
+
+TEST_P(SyncLoaderDiagnosticFault, DiagnosticAllocationFailureUsesPreparedFallback) {
     for (const auto step: {NResources::ESyncLoadStep::IMAGE_FAILURE,
                            NResources::ESyncLoadStep::SHADER_FAILURE,
                            NResources::ESyncLoadStep::MESH_FAILURE}) {
         ResourceManager resources;
         FaultStep = step;
         DenyDiagnosticAllocations = true;
+        InjectLengthError = GetParam();
         if (step == NResources::ESyncLoadStep::IMAGE_FAILURE) {
             const auto handle = NResources::NImageLoaderInternal::LoadImageWithFaultHook(resources,
                                                                                          {"image", "missing"},
@@ -525,8 +533,11 @@ TEST_F(SyncLoaderFault, DiagnosticAllocationFailureUsesPreparedFallback) {
         }
         FaultStep.reset();
         DenyDiagnosticAllocations = false;
+        InjectLengthError = false;
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(DirectFailureAndExceptionHandling, SyncLoaderDiagnosticFault, testing::Bool());
 
 TEST_F(SyncLoaderFault, StaleImageFailureCannotOverwriteNewGenerationOrLease) {
     WriteImage();

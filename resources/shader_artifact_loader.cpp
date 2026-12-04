@@ -3,12 +3,19 @@
 #include "sync_load_failure_guard.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace NResources {
 
@@ -19,8 +26,10 @@ constexpr std::size_t SPIR_V_HEADER_WORDS = 5;
 constexpr std::uint32_t SPIR_V_VERSION_RESERVED_MASK = 0xFF00'00FF;
 
 [[nodiscard]] std::string
-MakeShaderErrorMessage(const ResourceIdentity& identity, const std::filesystem::path& path, const std::string& reason) {
-    return "Shader artifact '" + std::string{identity.GetKey()} + "' at '" + path.string() + "': " + reason;
+MakeShaderErrorMessage(const ResourceIdentity& identity, const std::filesystem::path& path, std::string_view reason) {
+    std::string message = "Shader artifact '" + std::string{identity.GetKey()} + "' at '" + path.string() + "': ";
+    message.append(reason);
+    return message;
 }
 
 [[nodiscard]] std::vector<std::uint32_t> ReadShaderWords(const std::filesystem::path& path) {
@@ -50,7 +59,7 @@ void FailShaderLoad(ResourceManager& resources,
                     SyncLoadFailureGuard<ShaderArtifact>& guard,
                     const ResourceIdentity& identity,
                     const std::filesystem::path& path,
-                    const std::string& reason,
+                    std::string_view reason,
                     NCommon::EError code = NCommon::EError::IO_ERROR) {
     try {
         resources.TryFail(operation,

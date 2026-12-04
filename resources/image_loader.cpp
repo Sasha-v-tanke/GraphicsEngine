@@ -3,13 +3,21 @@
 #include "sync_load_failure_guard.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
+#include <span>
 #include <stb_image.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace NResources {
@@ -25,8 +33,10 @@ struct StbImageDeleter final {
 };
 
 [[nodiscard]] std::string
-MakeImageErrorMessage(const ResourceIdentity& identity, const std::filesystem::path& path, const std::string& reason) {
-    return "Image resource '" + std::string{identity.GetKey()} + "' at '" + path.string() + "': " + reason;
+MakeImageErrorMessage(const ResourceIdentity& identity, const std::filesystem::path& path, std::string_view reason) {
+    std::string message = "Image resource '" + std::string{identity.GetKey()} + "' at '" + path.string() + "': ";
+    message.append(reason);
+    return message;
 }
 
 [[nodiscard]] std::vector<stbi_uc> ReadImageBytes(const std::filesystem::path& path) {
@@ -47,7 +57,7 @@ void FailImageLoad(ResourceManager& resources,
                    SyncLoadFailureGuard<ImageData>& guard,
                    const ResourceIdentity& identity,
                    const std::filesystem::path& path,
-                   const std::string& reason,
+                   std::string_view reason,
                    NCommon::EError code = NCommon::EError::IO_ERROR) {
     try {
         resources.TryFail(operation,
@@ -62,8 +72,6 @@ void FailImageLoad(ResourceManager& resources,
         guard.SetFallbackCode(NCommon::EError::INVALID_ARGUMENT);
     }
 }
-
-} // namespace
 
 std::shared_ptr<ImageData> DecodeImageWithFaultHook(std::span<const std::byte> bytes, SyncLoadFaultHook hook) {
     if (bytes.empty() || !NImageLoaderInternal::CanPassImageByteSizeToStb(bytes.size())) {
@@ -98,6 +106,8 @@ std::shared_ptr<ImageData> DecodeImageWithFaultHook(std::span<const std::byte> b
                                        EImagePixelFormat::RGBA8,
                                        std::move(pixelBytes));
 }
+
+} // namespace
 
 std::shared_ptr<ImageData> DecodeImage(std::span<const std::byte> bytes) {
     return DecodeImageWithFaultHook(bytes, nullptr);

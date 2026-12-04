@@ -8,12 +8,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -280,14 +282,12 @@ ResourceHandle<MeshData> NMeshLoaderInternal::LoadMeshWithFaultHook(ResourceMana
     }
     const ResourceOperation<MeshData> operation = *admitted;
     SyncLoadFailureGuard guard{resources, operation, std::move(fallback)};
-    const auto fail = [&](NCommon::EError code, const std::string& reason) {
+    const auto fail = [&](NCommon::EError code, std::string_view reason) {
         try {
-            resources.TryFail(operation,
-                              NCommon::ErrorInfo{
-                                      .Code = code,
-                                      .Message = "Mesh resource '" + std::string{failureIdentity.GetKey()} + "' at '" +
-                                                 path.string() + "': " + reason,
-                              });
+            std::string message =
+                    "Mesh resource '" + std::string{failureIdentity.GetKey()} + "' at '" + path.string() + "': ";
+            message.append(reason);
+            resources.TryFail(operation, NCommon::ErrorInfo{.Code = code, .Message = std::move(message)});
         } catch (const std::bad_alloc&) {
             guard.SetFallbackCode(NCommon::EError::OUT_OF_MEMORY);
         } catch (const std::length_error&) {

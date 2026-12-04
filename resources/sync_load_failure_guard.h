@@ -6,11 +6,13 @@
 #include <type_traits>
 #include <utility>
 
+#include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
+
 namespace NResources {
 
 // The fallback is prepared before admission so an allocation failure cannot strand LOADING.
 template<typename T>
-class SyncLoadFailureGuard final {
+class SyncLoadFailureGuard final: private NCommon::NonTransferable {
 public:
     static_assert(std::is_nothrow_move_assignable_v<NCommon::ErrorInfo>);
 
@@ -21,9 +23,6 @@ public:
         , m_operation(operation)
         , m_fallback(std::move(fallback)) {
     }
-
-    SyncLoadFailureGuard(const SyncLoadFailureGuard&) = delete;
-    SyncLoadFailureGuard& operator=(const SyncLoadFailureGuard&) = delete;
 
     ~SyncLoadFailureGuard() noexcept {
         try {
