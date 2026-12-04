@@ -2,6 +2,7 @@
 
 #include "GraphicsEngine/assets/asset_meta.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -84,6 +85,11 @@ struct AssetDiscoveryReport final {
     std::vector<RegistryDiagnostic> Orphans;
 };
 
+struct AssetDiscoveryLimits final {
+    std::uint64_t MaxFileBytes = 256ULL * 1024 * 1024;
+    std::uint64_t MaxTotalBytes = 1024ULL * 1024 * 1024;
+};
+
 // The resolver supplies the logical type for each validated source and sidecar.
 using AssetTypeResolver = std::function<std::string(std::string_view locator, const AssetMeta& meta)>;
 
@@ -103,17 +109,10 @@ public:
 private:
     friend class AssetRegistry;
 
-    struct SourceStamp final {
-        std::uintmax_t Size = 0;
-        std::filesystem::file_time_type Modified{};
-
-        [[nodiscard]] friend bool operator==(const SourceStamp&, const SourceStamp&) = default;
-    };
-
     std::uint64_t m_version = 0;
     std::map<AssetId, RegistryRecord> m_records;
     std::map<std::string, AssetId, std::less<>> m_locators;
-    std::map<AssetId, SourceStamp> m_sourceStamps;
+    std::map<AssetId, std::array<std::uint32_t, 8>> m_sourceFingerprints;
 };
 
 class AssetRegistry final {
@@ -127,7 +126,9 @@ public:
     // Scans a complete, quiescent set of local roots. The resolver runs synchronously
     // in locator order under the writer lock and must not reenter a refresh on this registry.
     [[nodiscard]] std::expected<AssetDiscoveryReport, std::vector<RegistryDiagnostic>>
-    RefreshDiscovered(std::span<const AssetMount> mounts, const AssetTypeResolver& resolveType);
+    RefreshDiscovered(std::span<const AssetMount> mounts,
+                      const AssetTypeResolver& resolveType,
+                      const AssetDiscoveryLimits& limits = {});
 
 private:
     [[nodiscard]] static std::optional<RegistryDiagnostic> InsertRecord(RegistrySnapshot& snapshot,

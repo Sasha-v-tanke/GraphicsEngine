@@ -1,16 +1,18 @@
+#include "asset_names.h"
 #include "asset_registry.h"
+#include "source_fingerprint.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <system_error>
 #include <tuple>
 #include <utility>
 
 namespace NAssets {
 namespace {
 
-constexpr std::string_view META_SUFFIX = ".meta";
 constexpr std::size_t MAX_MOUNTS = 64;
 constexpr std::size_t MAX_RELATIVE_BYTES = 4096;
 constexpr std::size_t MAX_MOUNT_NAME_BYTES = 64;
@@ -37,8 +39,7 @@ struct MountedRoot final {
 struct DiscoveredSource final {
     std::string Locator;
     AssetMeta Metadata;
-    std::uintmax_t Size;
-    std::filesystem::file_time_type Modified;
+    NDetail::SourceFingerprint Fingerprint{};
 };
 
 struct ScanResult final {
@@ -48,6 +49,7 @@ struct ScanResult final {
     std::map<AssetId, std::string> Identities;
     std::size_t Entries = 0;
     std::uintmax_t MetaBytes = 0;
+    std::uint64_t SourceBytes = 0;
 };
 
 using FilesByPath = std::map<std::string, std::filesystem::path, std::less<>>;
@@ -244,8 +246,7 @@ bool ScanDirectory(const MountedRoot& root,
             scan.Errors.push_back({ERegistryError::LIMIT_EXCEEDED, locator, "discovery depth limit exceeded"});
             return false;
         }
-        std::u32string folded = FoldCase(*codePoints);
-        const auto [existing, inserted] = names.emplace(folded, locator);
+        const auto [existing, inserted] = names.emplace(FoldCase(*codePoints), locator);
         if (!inserted) {
             scan.Errors.push_back({ERegistryError::CASE_COLLISION, locator, "path conflicts with " + existing->second});
             continue;
@@ -253,15 +254,14 @@ bool ScanDirectory(const MountedRoot& root,
 
         try {
             const std::filesystem::file_status status = std::filesystem::symlink_status(path);
-            const bool isSidecar = folded.ends_with(U".meta");
-            const bool isInternal = folded == U".asset-meta.lock" || folded.contains(U".meta.tmp.");
+            const bool isSidecar = NDetail::HasMetaSuffix(name);
             if (std::filesystem::is_symlink(status)) {
                 scan.Errors.push_back({isSidecar ? ERegistryError::INVALID_METADATA : ERegistryError::INVALID_SOURCE,
                                        locator,
                                        "symlinks are forbidden in asset mounts"});
                 continue;
             }
-            if (std::filesystem::is_directory(status) && !isSidecar && !isInternal) {
+            if (std::filesystem::is_directory(status) && !isSidecar) {
                 if (!ScanDirectory(root, path, relative, depth + 1, files, scan)) {
                     return false;
                 }
@@ -273,13 +273,11 @@ bool ScanDirectory(const MountedRoot& root,
                                        "expected unaliased regular file or ordinary directory"});
                 continue;
             }
-            if (isSidecar && !name.ends_with(META_SUFFIX)) {
+            if (isSidecar && !name.ends_with(NDetail::META_SUFFIX)) {
                 scan.Errors.push_back({ERegistryError::INVALID_METADATA, locator, "expected lowercase .meta suffix"});
                 continue;
             }
-            if (!isInternal) {
-                files.emplace(relative, path);
-            }
+            files.emplace(relative, path);
         } catch (const std::filesystem::filesystem_error& error) {
             scan.Errors.push_back({ERegistryError::INVALID_SOURCE, locator, error.code().message()});
         }
@@ -287,20 +285,25 @@ bool ScanDirectory(const MountedRoot& root,
     return true;
 }
 
-bool ReadDiscoveredSources(const MountedRoot& root, const FilesByPath& files, ScanResult& scan) {
+bool ReadDiscoveredSources(const MountedRoot& root,
+                           const FilesByPath& files,
+                           const AssetDiscoveryLimits& limits,
+                           ScanResult& scan) {
     for (const auto& [relative, path]: files) {
-        if (!relative.ends_with(META_SUFFIX)) {
+        if (!relative.ends_with(NDetail::META_SUFFIX)) {
             continue;
         }
         const std::string locator = JoinLocator(root.Name, relative);
-        const std::string_view stem = std::string_view(relative).substr(0, relative.size() - META_SUFFIX.size());
+        const std::string_view stem =
+                std::string_view(relative).substr(0, relative.size() - NDetail::META_SUFFIX.size());
         const auto sourceLocator = MakeAssetLocator(root.Name, stem);
         if (!sourceLocator) {
             scan.Errors.push_back({ERegistryError::INVALID_METADATA, locator, "invalid sidecar base name"});
             continue;
         }
         const auto source = files.find(stem);
-        const bool hasSource = source != files.end() && !stem.ends_with(META_SUFFIX);
+        const bool hasSource =
+                source != files.end() && NDetail::IsRegistrySourceName(source->second.filename().string());
         if (!hasSource) {
             scan.Orphans.push_back({ERegistryError::ORPHAN_METADATA, locator, "sidecar has no matching source"});
         }
@@ -334,9 +337,31 @@ bool ReadDiscoveredSources(const MountedRoot& root, const FilesByPath& files, Sc
                 scan.Errors.push_back({ERegistryError::LIMIT_EXCEEDED, "", "too many discovered sources"});
                 return false;
             }
-            const std::uintmax_t sourceSize = std::filesystem::file_size(source->second);
-            const std::filesystem::file_time_type modified = std::filesystem::last_write_time(source->second);
-            scan.Sources.push_back({*sourceLocator, std::move(*metadata), sourceSize, modified});
+            std::error_code sizeError;
+            const std::uintmax_t sourceSize = std::filesystem::file_size(source->second, sizeError);
+            if (sizeError) {
+                scan.Errors.push_back({ERegistryError::INVALID_SOURCE, *sourceLocator, sizeError.message()});
+                continue;
+            }
+            if (sourceSize > std::min(limits.MaxFileBytes, NDetail::MAX_FINGERPRINT_BYTES)) {
+                scan.Errors.push_back({ERegistryError::LIMIT_EXCEEDED,
+                                       *sourceLocator,
+                                       "source fingerprint file byte limit exceeded"});
+                return false;
+            }
+            if (sourceSize > limits.MaxTotalBytes - scan.SourceBytes) {
+                scan.Errors.push_back({ERegistryError::LIMIT_EXCEEDED,
+                                       *sourceLocator,
+                                       "discovery fingerprint total byte limit exceeded"});
+                return false;
+            }
+            scan.SourceBytes += static_cast<std::uint64_t>(sourceSize);
+            const auto fingerprint = NDetail::FingerprintSource(source->second, static_cast<std::uint64_t>(sourceSize));
+            if (!fingerprint) {
+                scan.Errors.push_back({ERegistryError::INVALID_SOURCE, *sourceLocator, fingerprint.error()});
+                continue;
+            }
+            scan.Sources.push_back({*sourceLocator, std::move(*metadata), *fingerprint});
         } catch (const std::filesystem::filesystem_error& error) {
             scan.Errors.push_back({ERegistryError::INVALID_METADATA, locator, error.code().message()});
         }
@@ -375,7 +400,9 @@ std::expected<std::string, RegistryDiagnostic> MakeAssetLocator(std::string_view
 }
 
 std::expected<AssetDiscoveryReport, std::vector<RegistryDiagnostic>>
-AssetRegistry::RefreshDiscovered(std::span<const AssetMount> mounts, const AssetTypeResolver& resolveType) {
+AssetRegistry::RefreshDiscovered(std::span<const AssetMount> mounts,
+                                 const AssetTypeResolver& resolveType,
+                                 const AssetDiscoveryLimits& limits) {
     std::lock_guard writerLock(m_writerMutex);
     if (mounts.size() > MAX_MOUNTS) {
         return std::unexpected(std::vector{RegistryDiagnostic{ERegistryError::LIMIT_EXCEEDED, "", "too many mounts"}});
@@ -389,7 +416,8 @@ AssetRegistry::RefreshDiscovered(std::span<const AssetMount> mounts, const Asset
     if (scan.Errors.empty()) {
         for (const MountedRoot& root: roots) {
             FilesByPath files;
-            if (!ScanDirectory(root, root.Directory, "", 1, files, scan) || !ReadDiscoveredSources(root, files, scan)) {
+            if (!ScanDirectory(root, root.Directory, "", 1, files, scan) ||
+                !ReadDiscoveredSources(root, files, limits, scan)) {
                 break;
             }
         }
@@ -416,15 +444,15 @@ AssetRegistry::RefreshDiscovered(std::span<const AssetMount> mounts, const Asset
                               .Importer = std::move(source.Metadata.Importer),
                               .SchemaVersion = source.Metadata.SchemaVersion,
                               .Settings = std::move(source.Metadata.Settings)};
-        const RegistrySnapshot::SourceStamp stamp{source.Size, source.Modified};
-        next->m_sourceStamps.emplace(record.Id, stamp);
+        next->m_sourceFingerprints.emplace(record.Id, source.Fingerprint);
         const RegistryRecord* old = previous->Find(record.Id);
-        const auto oldStamp = previous->m_sourceStamps.find(record.Id);
+        const auto oldFingerprint = previous->m_sourceFingerprints.find(record.Id);
         if (old == nullptr) {
             report.Changes.push_back({EAssetChange::ADDED, record.Id, record.Locator, {}});
         } else if (old->Locator != record.Locator) {
             report.Changes.push_back({EAssetChange::MOVED, record.Id, record.Locator, old->Locator});
-        } else if (*old != record || oldStamp == previous->m_sourceStamps.end() || oldStamp->second != stamp) {
+        } else if (*old != record || oldFingerprint == previous->m_sourceFingerprints.end() ||
+                   oldFingerprint->second != source.Fingerprint) {
             report.Changes.push_back({EAssetChange::MODIFIED, record.Id, record.Locator, {}});
         }
         if (auto diagnostic = InsertRecord(*next, std::move(record))) {

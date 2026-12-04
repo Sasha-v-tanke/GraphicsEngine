@@ -1,3 +1,4 @@
+#include "asset_names.h"
 #include "asset_registry.h"
 
 #include <algorithm>
@@ -38,18 +39,6 @@ HasExactSidecarName(SidecarNameCache& cache, const std::filesystem::path& sideca
     return found->second.contains(sidecar.filename().string());
 }
 
-[[nodiscard]] bool HasMetaSuffix(const std::filesystem::path& path) {
-    std::string name = path.filename().string();
-    if (name.size() < 5)
-        return false;
-    name = name.substr(name.size() - 5);
-    for (char& character: name) {
-        if (character >= 'A' && character <= 'Z')
-            character = static_cast<char>(character - 'A' + 'a');
-    }
-    return name == ".meta";
-}
-
 [[nodiscard]] bool IsValidType(std::string_view value) {
     return !value.empty() && value.find_first_of("\r\n") == std::string_view::npos;
 }
@@ -77,7 +66,7 @@ ResolveLocator(const std::filesystem::path& root, const std::filesystem::path& l
     if (!std::filesystem::is_regular_file(path) || std::filesystem::hard_link_count(path) != 1)
         return std::unexpected(
                 RegistryDiagnostic{ERegistryError::INVALID_SOURCE, supplied, "missing or aliased source"});
-    if (path.filename() == ".asset-meta.lock" || HasMetaSuffix(path))
+    if (!NDetail::IsRegistrySourceName(path.filename().string()))
         return std::unexpected(RegistryDiagnostic{ERegistryError::INVALID_SOURCE, supplied, "reserved source name"});
     const auto sidecar = MetaPathFor(path);
     if (std::filesystem::is_symlink(std::filesystem::symlink_status(sidecar)) ||
