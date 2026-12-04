@@ -91,8 +91,9 @@ AssetRegistry::AssetRegistry()
     : m_snapshot(std::make_shared<const RegistrySnapshot>()) {
 }
 
-std::shared_ptr<const RegistrySnapshot> AssetRegistry::Snapshot() const noexcept {
-    return m_snapshot.load(std::memory_order_acquire);
+std::shared_ptr<const RegistrySnapshot> AssetRegistry::Snapshot() const {
+    std::shared_lock lock(m_snapshotMutex);
+    return m_snapshot;
 }
 
 std::expected<void, std::vector<RegistryDiagnostic>>
@@ -172,7 +173,10 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
         });
         return std::unexpected(std::move(diagnostics));
     }
-    m_snapshot.store(std::move(next), std::memory_order_release);
+    {
+        std::unique_lock lock(m_snapshotMutex);
+        m_snapshot = std::move(next);
+    }
     return {};
 }
 

@@ -2,13 +2,13 @@
 
 #include "GraphicsEngine/assets/asset_meta.h"
 
-#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -70,14 +70,15 @@ private:
 class AssetRegistry final {
 public:
     AssetRegistry();
-    [[nodiscard]] std::shared_ptr<const RegistrySnapshot> Snapshot() const noexcept;
+    [[nodiscard]] std::shared_ptr<const RegistrySnapshot> Snapshot() const;
     // sources is the complete set of authoring sources, not a filesystem discovery request.
     [[nodiscard]] std::expected<void, std::vector<RegistryDiagnostic>>
     Refresh(const std::filesystem::path& root, const std::vector<RegistrySource>& sources);
 
 private:
     std::mutex m_writerMutex;
-    std::atomic<std::shared_ptr<const RegistrySnapshot>> m_snapshot;
+    mutable std::shared_mutex m_snapshotMutex;
+    std::shared_ptr<const RegistrySnapshot> m_snapshot;
 };
 
 } // namespace NAssets
