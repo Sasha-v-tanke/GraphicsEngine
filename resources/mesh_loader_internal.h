@@ -1,12 +1,11 @@
 #pragma once
 
-#include "sync_load_fault_hook.h"
-
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 
 #include <GraphicsEngine/resources/mesh_loader.h>
+#include <GraphicsEngine/resources/sync_load_fault_hook.h>
 
 namespace NResources::NMeshLoaderInternal {
 

@@ -1,12 +1,11 @@
 #pragma once
 
-#include "resource_manager.h"
-
 #include <exception>
 #include <type_traits>
 #include <utility>
 
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
+#include <GraphicsEngine/resources/resource_manager.h>
 
 namespace NResources {
 

@@ -1,6 +1,5 @@
 #include "image_loader.h"
 #include "image_loader_internal.h"
-#include "sync_load_failure_guard.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -19,6 +18,8 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#include <GraphicsEngine/resources/sync_load_failure_guard.h>
 
 namespace NResources {
 

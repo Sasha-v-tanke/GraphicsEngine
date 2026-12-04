@@ -1,6 +1,4 @@
 #include "shader_artifact_loader.h"
-#include "shader_artifact_loader_internal.h"
-#include "sync_load_failure_guard.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +14,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <GraphicsEngine/resources/shader_artifact_loader_internal.h>
+#include <GraphicsEngine/resources/sync_load_failure_guard.h>
 
 namespace NResources {
 

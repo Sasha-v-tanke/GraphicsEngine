@@ -1,11 +1,10 @@
 #pragma once
 
-#include "sync_load_fault_hook.h"
-
 #include <cstddef>
 #include <limits>
 
 #include <GraphicsEngine/resources/image_loader.h>
+#include <GraphicsEngine/resources/sync_load_fault_hook.h>
 
 namespace NResources::NImageLoaderInternal {
 

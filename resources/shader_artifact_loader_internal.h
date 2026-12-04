@@ -1,8 +1,7 @@
 #pragma once
 
-#include "sync_load_fault_hook.h"
-
 #include <GraphicsEngine/resources/shader_artifact_loader.h>
+#include <GraphicsEngine/resources/sync_load_fault_hook.h>
 
 namespace NResources::NShaderArtifactLoaderInternal {
 

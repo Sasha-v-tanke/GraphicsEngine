@@ -1,6 +1,5 @@
 #include "mesh_loader.h"
 #include "mesh_loader_internal.h"
-#include "sync_load_failure_guard.h"
 
 #include <array>
 #include <charconv>
@@ -25,6 +24,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <GraphicsEngine/resources/sync_load_failure_guard.h>
 
 namespace NResources {
 
