@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -116,6 +117,8 @@ public:
     std::vector<VkImageView> ImageViews;
     std::vector<std::pair<VkDescriptorSet, VkImageView>> DescriptorImages;
     std::atomic_size_t SecondaryBegins{0};
+    bool RequireConcurrentSecondaries = false;
+    bool OverlappedSecondaries = false;
     std::size_t ExecutedSecondaries = 0;
     std::size_t DrainedPendingFrames = 0;
     std::size_t DeviceIdleCalls = 0;
@@ -221,11 +224,32 @@ private:
     }
 
     static VKAPI_ATTR VkResult VKAPI_CALL BeginCommands(VkCommandBuffer command, const VkCommandBufferBeginInfo* info) {
-        if ((info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0) {
+        const VkResult result = m_active->m_begin(command, info);
+        if (result == VK_SUCCESS && (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0) {
             EXPECT_TRUE(NCommon::TaskSystem::IsCurrentThreadWorker());
             ++m_active->SecondaryBegins;
+            if (m_active->RequireConcurrentSecondaries) {
+                m_active->RendezvousSecondary();
+            }
         }
-        return m_active->m_begin(command, info);
+        return result;
+    }
+
+    void RendezvousSecondary() {
+        std::unique_lock lock{m_recordingMutex};
+        if (m_secondaryArrivals == 2) {
+            return;
+        }
+        ++m_secondaryArrivals;
+        if (m_secondaryArrivals == 2) {
+            m_secondaryReady.notify_one();
+            return;
+        }
+        // The first worker is already inside native secondary recording. It
+        // cannot continue until a second worker has begun another command buffer.
+        OverlappedSecondaries =
+                m_secondaryReady.wait_for(lock, std::chrono::seconds{5}, [this] { return m_secondaryArrivals == 2; });
+        EXPECT_TRUE(OverlappedSecondaries);
     }
 
     static VKAPI_ATTR void VKAPI_CALL ExecuteCommands(VkCommandBuffer command,
@@ -328,6 +352,8 @@ private:
     PFN_vkCreateImageView m_createView = vkCreateImageView;
     PFN_vkUpdateDescriptorSets m_updateDescriptors = vkUpdateDescriptorSets;
     std::mutex m_recordingMutex;
+    std::condition_variable m_secondaryReady;
+    std::size_t m_secondaryArrivals = 0;
     std::vector<DeferredPresent> m_deferredPresents;
     VkSemaphore m_gate = VK_NULL_HANDLE;
     std::uint64_t m_gatedValue = 0;
@@ -839,6 +865,7 @@ TEST(GraphPresentation, AutomaticPreparationRecordsMixedDrawsInSecondariesAcross
                                                        }},
                                               {NRenderer::EGraphRecordingMode::PARALLEL, &workers}};
     SubmissionProbe probe;
+    probe.RequireConcurrentSecondaries = true;
     AutomaticScene scene;
     auto& shared = scene.Shared;
     auto& resources = shared.Resources;
@@ -871,6 +898,7 @@ TEST(GraphPresentation, AutomaticPreparationRecordsMixedDrawsInSecondariesAcross
     frames.Release();
     ASSERT_EQ(first.Diagnostics.size(), skipped);
     EXPECT_GT(probe.SecondaryBegins.load(), 1U);
+    EXPECT_TRUE(probe.OverlappedSecondaries);
     EXPECT_EQ(probe.ExecutedSecondaries, probe.SecondaryBegins.load());
     CheckAllDraws(probe, 0, ready, 3, probe.VertexBuffers.at(0), probe.Sets.at(0));
     VkBuffer firstBuffer = probe.VertexBuffers.at(0);
