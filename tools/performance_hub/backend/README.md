@@ -79,14 +79,24 @@ metric descriptors, samples, aggregates, and the artifact together on completion
 Failed imports never publish a partially completed Run.
 
 The parser accepts Google Benchmark JSON schema v1 and explicit time units
-`ns`, `us`, `ms`, `s`. Time samples and time aggregates are normalized to `ns`;
-the raw JSON preserves their original units. The `cv` percentage-display
-aggregate is stored separately as a unitless ratio, never as nanoseconds.
+`ns`, `us`, `ms`, `s`. Time samples and time aggregates are normalized to `ns`.
+The `cv` percentage-display aggregate is stored separately as a unitless ratio,
+including for counters. The known throughput rates use `bytes/s` and `items/s`.
 Each iteration is a separate sample; `mean`/`median`/`stddev`/`cv` are aggregate
 rows, not extra samples. Known time metrics are minimized, throughput metrics
 maximized, and unknown numeric counters are neutral. Unknown JSON fields remain
 available in the raw artifact. Malformed JSON, unsupported units/schema,
 non-finite values, and inconsistent repetitions produce typed errors.
+
+For application code, `read_import_snapshot(root, run_id, case_key=...)` returns
+the descriptor catalog and normalized samples/aggregates for a completed
+Google Benchmark import, optionally filtered by case. Descriptors expose
+source and dimension; each observation exposes its original unit, even if
+different repetitions of the same metric use different units. The native v1
+catalog remains unchanged: import-specific metadata is versioned inside the
+immutable Run snapshot (`source='import'`, `origin='google-benchmark-json'`),
+not added to preset or runner configuration. The raw report remains available
+as a separate artifact.
 
 ## API boundary
 

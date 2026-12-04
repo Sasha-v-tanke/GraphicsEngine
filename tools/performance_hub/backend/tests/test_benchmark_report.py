@@ -126,6 +126,31 @@ def test_explicit_repetition_index_and_duplicate_rejected() -> None:
 
 
 @pytest.mark.parametrize(
+    "field", ["cpu_time", "real_time", "time_unit", "items_per_second", "custom"]
+)
+def test_nested_counters_cannot_replace_row_fields(field: str) -> None:
+    with pytest.raises(ReportError, match="Counter collides") as error:
+        parse_report(report([row(counters={field: 2}, items_per_second=10, custom=1)]))
+    assert error.value.code == "invalid_schema"
+
+
+def test_known_throughput_descriptors_disambiguate_units() -> None:
+    result = parse_report(report([row(counters={"items_per_second": 3}, bytes_per_second=12)]))
+    metrics = {item.metric_id.rsplit("/", 1)[-1]: item for item in result.descriptors}
+    assert (metrics["items_per_second"].unit, metrics["items_per_second"].dimension) == (
+        "items/s",
+        "item_rate",
+    )
+    assert (metrics["bytes_per_second"].unit, metrics["bytes_per_second"].dimension) == (
+        "bytes/s",
+        "data_rate",
+    )
+    assert (
+        metrics["items_per_second"].direction == metrics["bytes_per_second"].direction == "maximize"
+    )
+
+
+@pytest.mark.parametrize(
     "raw, code",
     [
         (b'{"benchmarks": [', "invalid_json"),

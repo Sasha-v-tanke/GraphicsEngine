@@ -68,34 +68,34 @@ bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
         return false;
     for (std::size_t i = 0; i < count; ++i) {
         ph::CaseInput item;
-        if (!Read(item.key) || !Read(item.outcome))
+        if (!Read(item.Key) || !Read(item.Outcome))
             return false;
-        measurements.cases.push_back(std::move(item));
+        measurements.Cases.push_back(std::move(item));
     }
     if (!Count(count))
         return false;
     for (std::size_t i = 0; i < count; ++i) {
         ph::MetricDescriptorInput item;
-        if (!Read(item.id) || !Read(item.group_path) || !Read(item.unit) || !Read(item.optimization) ||
-            !Read(item.allowed_aggregates))
+        if (!Read(item.Id) || !Read(item.GroupPath) || !Read(item.Unit) || !Read(item.Optimization) ||
+            !Read(item.AllowedAggregates))
             return false;
-        measurements.descriptors.push_back(std::move(item));
+        measurements.Descriptors.push_back(std::move(item));
     }
     if (!Count(count))
         return false;
     for (std::size_t i = 0; i < count; ++i) {
         ph::MetricSampleInput item;
-        if (!Read(item.case_key) || !Read(item.metric_id) || !Integer(item.repetition) || !Number(item.value))
+        if (!Read(item.CaseKey) || !Read(item.MetricId) || !Integer(item.Repetition) || !Number(item.Value))
             return false;
-        measurements.samples.push_back(std::move(item));
+        measurements.Samples.push_back(std::move(item));
     }
     if (!Count(count))
         return false;
     for (std::size_t i = 0; i < count; ++i) {
         ph::MetricAggregateInput item;
-        if (!Read(item.case_key) || !Read(item.metric_id) || !Read(item.name) || !Number(item.value))
+        if (!Read(item.CaseKey) || !Read(item.MetricId) || !Read(item.Name) || !Number(item.Value))
             return false;
-        measurements.aggregates.push_back(std::move(item));
+        measurements.Aggregates.push_back(std::move(item));
     }
     return std::cin.peek() == std::char_traits<char>::eof();
 }

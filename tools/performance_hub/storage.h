@@ -66,33 +66,33 @@ struct Artifact {
     std::filesystem::path relative_path;
 };
 struct CaseInput {
-    std::string key;
-    std::string outcome;
+    std::string Key;
+    std::string Outcome;
 };
 struct MetricDescriptorInput {
-    std::string id;
-    std::string group_path;
-    std::string unit;
-    std::string optimization;
-    std::string allowed_aggregates;
+    std::string Id;
+    std::string GroupPath;
+    std::string Unit;
+    std::string Optimization;
+    std::string AllowedAggregates;
 };
 struct MetricSampleInput {
-    std::string case_key;
-    std::string metric_id;
-    int repetition;
-    double value;
+    std::string CaseKey;
+    std::string MetricId;
+    int Repetition;
+    double Value;
 };
 struct MetricAggregateInput {
-    std::string case_key;
-    std::string metric_id;
-    std::string name;
-    double value;
+    std::string CaseKey;
+    std::string MetricId;
+    std::string Name;
+    double Value;
 };
 struct MeasurementsInput {
-    std::vector<CaseInput> cases;
-    std::vector<MetricDescriptorInput> descriptors;
-    std::vector<MetricSampleInput> samples;
-    std::vector<MetricAggregateInput> aggregates;
+    std::vector<CaseInput> Cases;
+    std::vector<MetricDescriptorInput> Descriptors;
+    std::vector<MetricSampleInput> Samples;
+    std::vector<MetricAggregateInput> Aggregates;
 };
 struct RunPage {
     std::vector<Run> runs;

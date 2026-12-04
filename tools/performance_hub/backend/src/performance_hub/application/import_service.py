@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from performance_hub.application.benchmark_report import ParsedReport, ReportError, parse_file
+from performance_hub.application.benchmark_report import (
+    MetricDescriptor,
+    MetricValue,
+    ParsedReport,
+    ReportError,
+    parse_file,
+)
 
 
 class ImportServiceError(RuntimeError):
@@ -28,11 +34,114 @@ class ImportOutcome:
     already_imported: bool
 
 
+@dataclass(frozen=True)
+class ImportSnapshot:
+    descriptors: tuple[MetricDescriptor, ...]
+    samples: tuple[MetricValue, ...]
+    aggregates: tuple[MetricValue, ...]
+
+
+def read_import_snapshot(
+    root: Path, run_id: str, *, case_key: str | None = None
+) -> ImportSnapshot | None:
+    """Read normalized values with their original units from one completed import."""
+    database = root.resolve() / "performance-hub.sqlite3"
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            run = db.execute(
+                "SELECT run_config_json FROM runs "
+                "WHERE run_id=? AND source='import' AND status='completed'",
+                (run_id,),
+            ).fetchone()
+            if run is None:
+                return None
+            config = json.loads(run[0])
+            if config.get("origin") != "google-benchmark-json":
+                return None
+            metadata = config["metric_snapshot"]
+            if metadata["version"] != 1:
+                raise ValueError("unsupported import snapshot version")
+            units = {
+                (key, metric, index): unit
+                for key, metric, index, unit in metadata["original_units"]
+            }
+            parameters = (run_id, case_key, case_key)
+            samples = tuple(
+                MetricValue(
+                    key, metric, value, units[key, metric, repetition], repetition=repetition
+                )
+                for key, metric, repetition, value in db.execute(
+                    "SELECT case_key,metric_id,repetition,value FROM metric_samples "
+                    "WHERE run_id=? AND (? IS NULL OR case_key=?) "
+                    "ORDER BY case_key,metric_id,repetition",
+                    parameters,
+                )
+            )
+            aggregates = tuple(
+                MetricValue(key, metric, value, units[key, metric, name], aggregate_name=name)
+                for key, metric, name, value in db.execute(
+                    "SELECT case_key,metric_id,aggregate_name,value FROM metric_aggregates "
+                    "WHERE run_id=? AND (? IS NULL OR case_key=?) "
+                    "ORDER BY case_key,metric_id,aggregate_name",
+                    parameters,
+                )
+            )
+            used = {value.metric_id for value in (*samples, *aggregates)}
+            descriptors = tuple(
+                MetricDescriptor(
+                    metric,
+                    path,
+                    unit,
+                    direction,
+                    *metadata["descriptors"][metric],
+                    tuple(allowed.split(",")),
+                )
+                for metric, path, unit, direction, allowed in db.execute(
+                    "SELECT metric_id,group_path,unit,optimization,allowed_aggregates "
+                    "FROM metric_descriptors WHERE metric_id IN ("
+                    "SELECT metric_id FROM metric_samples "
+                    "WHERE run_id=? AND (? IS NULL OR case_key=?) "
+                    "UNION SELECT metric_id FROM metric_aggregates "
+                    "WHERE run_id=? AND (? IS NULL OR case_key=?)) "
+                    "ORDER BY metric_id",
+                    parameters * 2,
+                )
+            )
+            if {descriptor.metric_id for descriptor in descriptors} != used:
+                raise ValueError("incomplete metric catalog")
+            return ImportSnapshot(descriptors, samples, aggregates)
+    except (sqlite3.Error, KeyError, TypeError, ValueError, AttributeError) as error:
+        raise ImportServiceError("storage_unavailable", str(error)) from error
+
+
 def _wire(report: ParsedReport, digest: str) -> bytes:
     context = report.context
     values = [
         json.dumps(
-            {"version": 1, "origin": "google-benchmark-json", "context": context},
+            {
+                "version": 1,
+                "origin": "google-benchmark-json",
+                "context": context,
+                "metric_snapshot": {
+                    "version": 1,
+                    "descriptors": {
+                        descriptor.metric_id: (descriptor.source, descriptor.dimension)
+                        for descriptor in report.descriptors
+                    },
+                    "original_units": [
+                        (
+                            value.case_key,
+                            value.metric_id,
+                            value.repetition
+                            if value.repetition is not None
+                            else value.aggregate_name,
+                            value.original_unit,
+                        )
+                        for value in (*report.samples, *report.aggregates)
+                    ],
+                },
+            },
             separators=(",", ":"),
         ),
         digest,

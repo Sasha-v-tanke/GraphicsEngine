@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 MAX_REPORT_BYTES = 64 * 1024 * 1024
 TIME_TO_NS = {
@@ -31,7 +32,10 @@ CONTEXT_FIELDS = (
     "os_release",
     "architecture",
 )
-COUNTER_FIELDS = ("bytes_per_second", "items_per_second")
+COUNTER_UNITS = {
+    "bytes_per_second": ("bytes/s", "data_rate"),
+    "items_per_second": ("items/s", "item_rate"),
+}
 
 
 class ReportError(ValueError):
@@ -49,6 +53,7 @@ class MetricDescriptor:
     unit: str
     direction: Literal["minimize", "maximize", "neutral"]
     source: str
+    dimension: str
     aggregates: tuple[str, ...]
 
 
@@ -182,9 +187,6 @@ def parse_report(raw: bytes) -> ParsedReport:
         counters = row.get("counters", {})
         if not isinstance(counters, dict):
             raise ReportError("invalid_schema", "counters must be an object")
-        metrics = {"cpu_time": row["cpu_time"], "real_time": row["real_time"]}
-        metrics.update({key: row[key] for key in COUNTER_FIELDS if key in row})
-        metrics.update(counters)
         reserved = {
             "name",
             "run_name",
@@ -208,21 +210,31 @@ def parse_report(raw: bytes) -> ParsedReport:
             "aggregate_unit",
             "complexity",
         }
-        metrics.update(
-            {
-                key: value
-                for key, value in row.items()
-                if key not in reserved
-                and isinstance(value, (int, float))
-                and not isinstance(value, bool)
-            }
-        )
+        flat_counters = {
+            key: value
+            for key, value in row.items()
+            if key not in reserved and (key in COUNTER_UNITS or type(value) in (int, float))
+        }
+        if counters.keys() & (reserved | flat_counters.keys()):
+            raise ReportError("invalid_schema", "Counter collides with a report field")
+        metrics = {
+            "cpu_time": row["cpu_time"],
+            "real_time": row["real_time"],
+            **flat_counters,
+            **counters,
+        }
         for field, raw_value in metrics.items():
             if not isinstance(field, str) or not field:
                 raise ReportError("invalid_schema", "Invalid counter name")
             is_time = field in ("cpu_time", "real_time")
             is_cv = aggregate_name == "cv"
-            metric_id = "google-benchmark.v1/" + case_key + "/" + field + (".cv" if is_cv else "")
+            field_id = quote(field, safe="")
+            # A literal counter called x.cv must not share identity with the CV of x.
+            if field_id.endswith(".cv"):
+                field_id = field_id[:-3] + "%2Ecv"
+            metric_id = (
+                "google-benchmark.v1/" + case_key + "/" + field_id + (".cv" if is_cv else "")
+            )
             value = (
                 _time(raw_value, unit, field)
                 if is_time and not is_cv
@@ -232,17 +244,21 @@ def parse_report(raw: bytes) -> ParsedReport:
                 "minimize"
                 if is_time and not is_cv
                 else "maximize"
-                if field in COUNTER_FIELDS and not is_cv
+                if field in COUNTER_UNITS and not is_cv
                 else "neutral"
             )
-            canonical_unit = (
-                "1" if is_cv else "ns" if is_time else "1/s" if field in COUNTER_FIELDS else "count"
+            canonical_unit, dimension = (
+                ("1", "ratio")
+                if is_cv
+                else ("ns", "time")
+                if is_time
+                else COUNTER_UNITS.get(field, ("1", "unspecified"))
             )
             source = "time" if is_time else "counter"
             benchmark = name.split("/", 1)[0]
             subsystem = benchmark.removeprefix("BM_").split("_", 1)[0]
             group_path = json.dumps(
-                [subsystem, benchmark, name, time_source, field + (".cv" if is_cv else "")],
+                [subsystem, benchmark, name, time_source, field_id + (".cv" if is_cv else "")],
                 separators=(",", ":"),
                 ensure_ascii=False,
             )
@@ -252,14 +268,11 @@ def parse_report(raw: bytes) -> ParsedReport:
                 canonical_unit,
                 direction,
                 source,
+                dimension,
                 ("cv",) if is_cv else ("mean", "median", "stddev"),
             )
             old = descriptors.get(metric_id)
-            if old is not None and (old.unit, old.direction, old.source) != (
-                descriptor.unit,
-                descriptor.direction,
-                descriptor.source,
-            ):
+            if old is not None and old != descriptor:
                 raise ReportError("invalid_schema", "Conflicting metric descriptor")
             descriptors[metric_id] = descriptor
             if run_type == "aggregate":

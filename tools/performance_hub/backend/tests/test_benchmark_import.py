@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 
 from performance_hub.application.benchmark_report import ReportError
-from performance_hub.application.import_service import ImportServiceError, import_report
+from performance_hub.application.import_service import (
+    ImportServiceError,
+    import_report,
+    read_import_snapshot,
+)
 
 
 @pytest.fixture
@@ -118,3 +122,57 @@ def test_descriptor_conflict_rolls_back_completion(tmp_path: Path, native_import
         assert db.execute("SELECT count(*) FROM runs WHERE status='completed'").fetchone() == (1,)
         assert db.execute("SELECT count(*) FROM run_cases").fetchone() == (1,)
     assert (root / "runs" / first.run_id / "reports" / "google-benchmark.json").is_file()
+
+
+def test_metric_snapshot_reopens_with_exact_units_and_case_filter(
+    tmp_path: Path, native_import: Path
+) -> None:
+    source = tmp_path / "source.json"
+    root = tmp_path / "storage"
+    document = json.loads(report(source))
+    rows = document["benchmarks"]
+    rows[1]["time_unit"] = "ms"
+    rows[3]["time_unit"] = "ns"
+    rows.append({**rows[0], "name": "BM_Ecs/200", "bytes_per_second": 42})
+    source.write_text(json.dumps(document))
+    result = import_report(source, root, native_import)
+    first = read_import_snapshot(root, result.run_id, case_key='["BM_Ecs/100","cpu"]')
+    assert first is not None
+    cpu = next(item for item in first.descriptors if item.metric_id.endswith("/cpu_time"))
+    mystery = next(
+        item for item in first.descriptors if item.metric_id.endswith("/unknown_counter")
+    )
+    assert (cpu.source, cpu.dimension, cpu.unit, cpu.direction) == (
+        "time",
+        "time",
+        "ns",
+        "minimize",
+    )
+    assert (mystery.source, mystery.dimension, mystery.direction) == (
+        "counter",
+        "unspecified",
+        "neutral",
+    )
+    assert [
+        (item.value, item.original_unit)
+        for item in first.samples
+        if item.metric_id == cpu.metric_id
+    ] == [(1000, "us"), (2000000, "ms"), (3000, "us")]
+    assert [
+        (item.aggregate_name, item.value, item.original_unit)
+        for item in first.aggregates
+        if item.metric_id == cpu.metric_id
+    ] == [("mean", 2, "ns"), ("median", 2000, "us")]
+    second = read_import_snapshot(root, result.run_id, case_key='["BM_Ecs/200","cpu"]')
+    assert second is not None and len(second.samples) == 4
+    throughput = next(
+        item for item in second.descriptors if item.metric_id.endswith("/bytes_per_second")
+    )
+    assert (throughput.dimension, throughput.unit, throughput.direction) == (
+        "data_rate",
+        "bytes/s",
+        "maximize",
+    )
+    assert import_report(source, root, native_import).run_id == result.run_id
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (1,)
