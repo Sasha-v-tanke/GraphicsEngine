@@ -30,10 +30,10 @@ VulkanComputeRepresentationOwner::IssuePipeline(VkPipeline pipeline,
                                                 VkPipelineLayout layout,
                                                 std::span<const VulkanComputeSetLayout> sets) const {
     VulkanResolvedComputePipeline result;
-    result.Pipeline = pipeline;
-    result.Layout = layout;
-    result.RequiredSets.assign(sets.begin(), sets.end());
-    result.Lease = IssueLease();
+    result.m_pipeline = pipeline;
+    result.m_layout = layout;
+    result.m_requiredSets.assign(sets.begin(), sets.end());
+    result.m_lease = IssueLease();
     return result;
 }
 
@@ -43,12 +43,12 @@ VulkanComputeBufferBinding VulkanComputeRepresentationOwner::IssueBuffer(std::ui
                                                                          VkDeviceSize size,
                                                                          EVulkanResourceUsage access) const {
     VulkanComputeBufferBinding result;
-    result.Binding = slot;
-    result.Buffer = buffer;
-    result.Offset = offset;
-    result.Size = size;
-    result.Access = access;
-    result.Lease = IssueLease();
+    result.m_binding = slot;
+    result.m_buffer = buffer;
+    result.m_offset = offset;
+    result.m_size = size;
+    result.m_access = access;
+    result.m_lease = IssueLease();
     return result;
 }
 
@@ -57,11 +57,11 @@ VulkanComputeImageBinding VulkanComputeRepresentationOwner::IssueImage(std::uint
                                                                        VkImageSubresourceRange range,
                                                                        EVulkanResourceUsage access) const {
     VulkanComputeImageBinding result;
-    result.Binding = slot;
-    result.Image = image;
-    result.Range = range;
-    result.Access = access;
-    result.Lease = IssueLease();
+    result.m_binding = slot;
+    result.m_image = image;
+    result.m_range = range;
+    result.m_access = access;
+    result.m_lease = IssueLease();
     return result;
 }
 
@@ -71,11 +71,11 @@ VulkanComputeRepresentationOwner::IssueSet(VkDescriptorSet set,
                                            std::span<const VulkanComputeBufferBinding> buffers,
                                            std::span<const VulkanComputeImageBinding> images) const {
     VulkanComputeDescriptorSetBinding result;
-    result.Set = set;
-    result.Layout = layout;
-    result.Buffers.assign(buffers.begin(), buffers.end());
-    result.Images.assign(images.begin(), images.end());
-    result.Lease = IssueLease();
+    result.m_set = set;
+    result.m_layout = layout;
+    result.m_buffers.assign(buffers.begin(), buffers.end());
+    result.m_images.assign(images.begin(), images.end());
+    result.m_lease = IssueLease();
     return result;
 }
 
@@ -213,22 +213,22 @@ bool VulkanComputeScope::SameRange(VkImageSubresourceRange left, VkImageSubresou
 
 void VulkanComputeScope::BindPipeline(const VulkanResolvedComputePipeline& pipeline) {
     EnsureOpen();
-    m_recording.ValidateLease(pipeline.Lease);
-    if (pipeline.Pipeline == VK_NULL_HANDLE || pipeline.Layout == VK_NULL_HANDLE ||
-        std::ranges::any_of(pipeline.RequiredSets, [](const auto& set) { return set.Layout == VK_NULL_HANDLE; })) {
+    m_recording.ValidateLease(pipeline.m_lease);
+    if (pipeline.m_pipeline == VK_NULL_HANDLE || pipeline.m_layout == VK_NULL_HANDLE ||
+        std::ranges::any_of(pipeline.m_requiredSets, [](const auto& set) { return set.Layout == VK_NULL_HANDLE; })) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid compute pipeline binding");
     }
     try {
         std::vector<BoundSet> boundSets;
-        boundSets.reserve(pipeline.RequiredSets.size());
-        for (const auto& set: pipeline.RequiredSets) {
+        boundSets.reserve(pipeline.m_requiredSets.size());
+        for (const auto& set: pipeline.m_requiredSets) {
             std::vector<VulkanComputeBindingSlot> slots{set.StorageSlots.begin(), set.StorageSlots.end()};
             boundSets.push_back({.RequiredLayout = set.Layout, .RequiredSlots = std::move(slots)});
         }
-        m_recording.Retain(pipeline.Lease);
-        vkCmdBindPipeline(m_commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Pipeline);
-        m_layout = pipeline.Layout;
-        m_pipelineLease = pipeline.Lease;
+        m_recording.Retain(pipeline.m_lease);
+        vkCmdBindPipeline(m_commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.m_pipeline);
+        m_layout = pipeline.m_layout;
+        m_pipelineLease = pipeline.m_lease;
         m_boundSets.swap(boundSets);
         m_bufferUses.clear();
         m_imageUses.clear();
@@ -240,63 +240,64 @@ void VulkanComputeScope::BindPipeline(const VulkanResolvedComputePipeline& pipel
 
 void VulkanComputeScope::BindDescriptorSet(std::uint32_t setIndex, const VulkanComputeDescriptorSetBinding& binding) {
     EnsureOpen();
-    if (m_layout == VK_NULL_HANDLE || setIndex >= m_boundSets.size() || binding.Set == VK_NULL_HANDLE ||
-        binding.Layout != m_boundSets[setIndex].RequiredLayout) {
+    if (m_layout == VK_NULL_HANDLE || setIndex >= m_boundSets.size() || binding.m_set == VK_NULL_HANDLE ||
+        binding.m_layout != m_boundSets[setIndex].RequiredLayout) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid compute descriptor set or layout");
     }
     const auto& requiredSlots = m_boundSets[setIndex].RequiredSlots;
-    if (binding.Buffers.size() + binding.Images.size() != requiredSlots.size()) {
+    if (binding.m_buffers.size() + binding.m_images.size() != requiredSlots.size()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
                               "Compute descriptor set has missing or extra storage slots");
     }
     for (const auto& slot: requiredSlots) {
         const auto matches = [&](const auto& bound) {
-            return bound.Binding == slot.Binding && bound.Access == slot.Access;
+            return bound.m_binding == slot.Binding && bound.m_access == slot.Access;
         };
-        const auto count = slot.Image ? std::ranges::count_if(binding.Images, matches)
-                                      : std::ranges::count_if(binding.Buffers, matches);
+        const auto count = slot.Image ? std::ranges::count_if(binding.m_images, matches)
+                                      : std::ranges::count_if(binding.m_buffers, matches);
         if (count != 1) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
                                   "Compute descriptor set has an incompatible storage slot");
         }
     }
-    m_recording.ValidateLease(binding.Lease);
-    for (const auto& buffer: binding.Buffers) {
-        m_recording.ValidateLease(buffer.Lease);
-        CheckStorageUsage(buffer.Access);
-        if (buffer.Buffer == VK_NULL_HANDLE || buffer.Size == 0 ||
-            (buffer.Size != VK_WHOLE_SIZE && buffer.Offset > std::numeric_limits<VkDeviceSize>::max() - buffer.Size)) {
+    m_recording.ValidateLease(binding.m_lease);
+    for (const auto& buffer: binding.m_buffers) {
+        m_recording.ValidateLease(buffer.m_lease);
+        CheckStorageUsage(buffer.m_access);
+        if (buffer.m_buffer == VK_NULL_HANDLE || buffer.m_size == 0 ||
+            (buffer.m_size != VK_WHOLE_SIZE &&
+             buffer.m_offset > std::numeric_limits<VkDeviceSize>::max() - buffer.m_size)) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid compute descriptor buffer");
         }
     }
-    for (const auto& image: binding.Images) {
-        m_recording.ValidateLease(image.Lease);
-        CheckStorageUsage(image.Access);
-        if (image.Image == VK_NULL_HANDLE || image.Range.aspectMask == 0 || image.Range.levelCount == 0 ||
-            image.Range.layerCount == 0 || image.Range.levelCount == VK_REMAINING_MIP_LEVELS ||
-            image.Range.layerCount == VK_REMAINING_ARRAY_LAYERS) {
+    for (const auto& image: binding.m_images) {
+        m_recording.ValidateLease(image.m_lease);
+        CheckStorageUsage(image.m_access);
+        if (image.m_image == VK_NULL_HANDLE || image.m_range.aspectMask == 0 || image.m_range.levelCount == 0 ||
+            image.m_range.layerCount == 0 || image.m_range.levelCount == VK_REMAINING_MIP_LEVELS ||
+            image.m_range.layerCount == VK_REMAINING_ARRAY_LAYERS) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid compute descriptor image");
         }
     }
     try {
         BoundSet snapshot;
         snapshot.IsBound = true;
-        snapshot.Lease = binding.Lease;
-        snapshot.Buffers.assign(binding.Buffers.begin(), binding.Buffers.end());
-        snapshot.Images.assign(binding.Images.begin(), binding.Images.end());
-        m_recording.Retain(binding.Lease);
-        for (const auto& buffer: binding.Buffers) {
-            m_recording.Retain(buffer.Lease);
+        snapshot.Lease = binding.m_lease;
+        snapshot.Buffers.assign(binding.m_buffers.begin(), binding.m_buffers.end());
+        snapshot.Images.assign(binding.m_images.begin(), binding.m_images.end());
+        m_recording.Retain(binding.m_lease);
+        for (const auto& buffer: binding.m_buffers) {
+            m_recording.Retain(buffer.m_lease);
         }
-        for (const auto& image: binding.Images) {
-            m_recording.Retain(image.Lease);
+        for (const auto& image: binding.m_images) {
+            m_recording.Retain(image.m_lease);
         }
         vkCmdBindDescriptorSets(m_commands,
                                 VK_PIPELINE_BIND_POINT_COMPUTE,
                                 m_layout,
                                 setIndex,
                                 1,
-                                &binding.Set,
+                                &binding.m_set,
                                 0,
                                 nullptr);
         auto& current = m_boundSets[setIndex];
@@ -321,8 +322,8 @@ bool VulkanComputeScope::HasBoundBuffer(VkBuffer buffer,
             continue;
         }
         for (const auto& resource: set.Buffers) {
-            if (resource.Buffer == buffer && resource.Offset == offset && resource.Size == size &&
-                resource.Access == usage) {
+            if (resource.m_buffer == buffer && resource.m_offset == offset && resource.m_size == size &&
+                resource.m_access == usage) {
                 return true;
             }
         }
@@ -336,7 +337,7 @@ bool VulkanComputeScope::HasBoundImage(VkImage image, VkImageSubresourceRange ra
             continue;
         }
         for (const auto& resource: set.Images) {
-            if (resource.Image == image && SameRange(resource.Range, range) && resource.Access == usage) {
+            if (resource.m_image == image && SameRange(resource.m_range, range) && resource.m_access == usage) {
                 return true;
             }
         }
@@ -435,19 +436,19 @@ void VulkanComputeScope::ValidateDispatchBindings() const {
         }
         m_recording.ValidateLease(bound.Lease);
         for (const auto& resource: bound.Buffers) {
-            m_recording.ValidateLease(resource.Lease);
+            m_recording.ValidateLease(resource.m_lease);
             if (!std::ranges::any_of(m_bufferUses, [&](const auto& use) {
-                    return use.Buffer == resource.Buffer && use.Offset == resource.Offset &&
-                           use.Size == resource.Size && resource.Access == use.Usage;
+                    return use.Buffer == resource.m_buffer && use.Offset == resource.m_offset &&
+                           use.Size == resource.m_size && resource.m_access == use.Usage;
                 })) {
                 GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Bound compute buffer was not declared");
             }
         }
         for (const auto& resource: bound.Images) {
-            m_recording.ValidateLease(resource.Lease);
+            m_recording.ValidateLease(resource.m_lease);
             if (!std::ranges::any_of(m_imageUses, [&](const auto& use) {
-                    return use.Image == resource.Image && SameRange(use.SubresourceRange, resource.Range) &&
-                           resource.Access == use.Usage;
+                    return use.Image == resource.m_image && SameRange(use.SubresourceRange, resource.m_range) &&
+                           resource.m_access == use.Usage;
                 })) {
                 GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Bound compute image was not declared");
             }

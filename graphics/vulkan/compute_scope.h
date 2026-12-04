@@ -94,44 +94,44 @@ class VulkanResolvedComputePipeline {
     friend class VulkanComputeRepresentationOwner;
     friend class VulkanComputeScope;
 
-    VkPipeline Pipeline = VK_NULL_HANDLE;
-    VkPipelineLayout Layout = VK_NULL_HANDLE;
-    std::vector<VulkanComputeSetLayout> RequiredSets;
-    VulkanComputeLease Lease;
+    VkPipeline m_pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout m_layout = VK_NULL_HANDLE;
+    std::vector<VulkanComputeSetLayout> m_requiredSets;
+    VulkanComputeLease m_lease;
 };
 
 class VulkanComputeBufferBinding {
     friend class VulkanComputeRepresentationOwner;
     friend class VulkanComputeScope;
 
-    std::uint32_t Binding = 0;
-    VkBuffer Buffer = VK_NULL_HANDLE;
-    VkDeviceSize Offset = 0;
-    VkDeviceSize Size = VK_WHOLE_SIZE;
-    EVulkanResourceUsage Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ;
-    VulkanComputeLease Lease;
+    std::uint32_t m_binding = 0;
+    VkBuffer m_buffer = VK_NULL_HANDLE;
+    VkDeviceSize m_offset = 0;
+    VkDeviceSize m_size = VK_WHOLE_SIZE;
+    EVulkanResourceUsage m_access = EVulkanResourceUsage::COMPUTE_STORAGE_READ;
+    VulkanComputeLease m_lease;
 };
 
 class VulkanComputeImageBinding {
     friend class VulkanComputeRepresentationOwner;
     friend class VulkanComputeScope;
 
-    std::uint32_t Binding = 0;
-    VkImage Image = VK_NULL_HANDLE;
-    VkImageSubresourceRange Range{};
-    EVulkanResourceUsage Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ;
-    VulkanComputeLease Lease;
+    std::uint32_t m_binding = 0;
+    VkImage m_image = VK_NULL_HANDLE;
+    VkImageSubresourceRange m_range{};
+    EVulkanResourceUsage m_access = EVulkanResourceUsage::COMPUTE_STORAGE_READ;
+    VulkanComputeLease m_lease;
 };
 
 class VulkanComputeDescriptorSetBinding {
     friend class VulkanComputeRepresentationOwner;
     friend class VulkanComputeScope;
 
-    VkDescriptorSet Set = VK_NULL_HANDLE;
-    VkDescriptorSetLayout Layout = VK_NULL_HANDLE;
-    std::vector<VulkanComputeBufferBinding> Buffers;
-    std::vector<VulkanComputeImageBinding> Images;
-    VulkanComputeLease Lease;
+    VkDescriptorSet m_set = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_layout = VK_NULL_HANDLE;
+    std::vector<VulkanComputeBufferBinding> m_buffers;
+    std::vector<VulkanComputeImageBinding> m_images;
+    VulkanComputeLease m_lease;
 };
 
 // Narrow backend-only trust boundary: only a native representation owner may issue snapshots, and

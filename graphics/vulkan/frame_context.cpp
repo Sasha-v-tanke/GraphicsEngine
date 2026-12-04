@@ -1,10 +1,10 @@
-#include "compute_scope.h"
 #include "frame_context.h"
 
 #include <exception>
 #include <limits>
 #include <string_view>
 
+#include <graphics/vulkan/compute_scope.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 
