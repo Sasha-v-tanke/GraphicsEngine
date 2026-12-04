@@ -168,6 +168,37 @@ jobs:
             --benchmark_repetitions=3 \
             --benchmark_report_aggregates_only=true
 
+  vulkan-compute-linux:
+    name: Vulkan compute / Linux (lavapipe)
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'workflow_dispatch'
+
+    env:
+      CC: clang-23
+      CXX: clang++-23
+      GRAPHICS_ENGINE_REQUIRE_COMPUTE_VULKAN: '1'
+      VK_LAYER_ENABLES: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Vulkan software driver and build dependencies
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key +            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" +            | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-23 libglm-dev libgtest-dev libglfw3-dev +            libvulkan-dev libvulkan-volk-dev mesa-vulkan-drivers vulkan-validationlayers
+          icd="$(dpkg -L mesa-vulkan-drivers | grep -E '/lvp_icd(\.[^.]+)?\.json$')"
+          test -f "$icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+
+      - name: Run mandatory Vulkan compute execution and resource-state regressions
+        run: |
+          cmake --preset ci-vulkan-glfw
+          cmake --build --preset ci-vulkan-glfw --target GraphicsEngineVulkanComputeExecutionTests
+          ctest --test-dir cmake-build-ci-vulkan-glfw --no-tests=error --output-on-failure +            -R '^GraphicsEngineVulkanComputeExecutionTests$'
+
   medium-macos:
     name: Medium / MacOS
     runs-on: macos-26

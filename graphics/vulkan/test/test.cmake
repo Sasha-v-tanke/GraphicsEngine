@@ -12,7 +12,6 @@ SOURCES(
     frame_context.cpp
     instance.cpp
     physical_device.cpp
-    resource_state.cpp
     submission_manager.cpp
     swapchain.cpp
 )
@@ -43,6 +42,7 @@ PRIVATE_DEPENDS(
 SOURCES(
     compute_execution.cpp
     compute_scope.cpp
+    resource_state.cpp
 )
 
 TEST_LABELS(

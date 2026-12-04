@@ -82,6 +82,7 @@ public:
 
     [[nodiscard]] Transaction BeginTransaction();
 
+    // Replace from an authoritative snapshot; preserve explicit LastWrite* provenance on read-only imports.
     void ImportImage(VkImage image, VkImageSubresourceRange subresourceRange, VulkanImageState state);
 
     void ForgetImage(VkImage image) noexcept;
@@ -91,6 +92,7 @@ public:
 
     [[nodiscard]] std::optional<VkImageMemoryBarrier2> TransitionImage(const VulkanImageTransition& transition);
 
+    // Same snapshot replacement contract as ImportImage.
     void ImportBuffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VulkanBufferState state);
 
     void ForgetBuffer(VkBuffer buffer) noexcept;
@@ -126,6 +128,7 @@ private:
     [[nodiscard]] static ImageKey MakeImageKey(VkImage image, VkImageSubresourceRange subresourceRange);
     [[nodiscard]] static std::vector<ImageKey> MakeImageKeys(VkImage image, VkImageSubresourceRange subresourceRange);
 
+private:
     friend class VulkanComputeRecording;
     std::atomic_flag m_recording = {};
     std::unordered_map<ImageKey, VulkanImageState, ImageKeyHash> m_images;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -32,28 +33,18 @@ struct VulkanComputeLease {
 struct VulkanComputeBindingSlot {
     std::uint32_t Binding = 0;
     bool Image = false;
+    EVulkanResourceUsage Access = EVulkanResourceUsage::COMPUTE_STORAGE_READ;
 };
 
 struct VulkanComputeSetLayout {
     VkDescriptorSetLayout Layout = VK_NULL_HANDLE;
-    std::span<const VulkanComputeBindingSlot> StorageSlots;
-};
-
-struct VulkanResolvedComputePipeline {
-    VkPipeline Pipeline = VK_NULL_HANDLE;
-    VkPipelineLayout Layout = VK_NULL_HANDLE;
-    std::span<const VulkanComputeSetLayout> RequiredSets;
-    VulkanComputeLease Lease;
+    std::vector<VulkanComputeBindingSlot> StorageSlots;
 };
 
 // Owner-lane invocation around an already begun command buffer, outside rendering.
 // Recorded states are isolated until the frame/queue owner reports accepted native submit.
 class VulkanComputeRecording final: public NCommon::NonTransferable {
 public:
-    VulkanComputeRecording(VkCommandBuffer commands,
-                           VulkanComputeDomain domain,
-                           const NGraphics::GraphicsShaderComputeCapabilities& capabilities,
-                           VulkanResourceStateTracker& states);
     ~VulkanComputeRecording();
 
     [[nodiscard]] VulkanResourceStateTracker& States();
@@ -66,6 +57,13 @@ private:
     friend class VulkanComputeScope;
     friend class VulkanRenderingScope;
     friend class VulkanFrameContextRing;
+    friend struct VulkanComputeRecordingTestAccess;
+
+    VulkanComputeRecording(VkCommandBuffer commands,
+                           VulkanComputeDomain domain,
+                           const NGraphics::GraphicsShaderComputeCapabilities& capabilities,
+                           VulkanResourceStateTracker& states,
+                           bool allowRendering = true);
 
     void PublishAccepted() noexcept;
     void EnterScope();
@@ -74,12 +72,14 @@ private:
     void Retain(const VulkanComputeLease& lease);
     void EnsureIdle() const;
     void EnsureOwner() const;
+    [[nodiscard]] VkCommandBuffer CommandsForRendering() const;
 
 private:
     VulkanResourceStateTracker& m_published;
     VulkanResourceStateTracker m_local;
     VkCommandBuffer m_commands;
     VulkanComputeDomain m_domain;
+    const bool m_allowRendering;
     const std::thread::id m_ownerLane = std::this_thread::get_id();
     NGraphics::GraphicsShaderComputeCapabilities m_capabilities;
     std::vector<std::shared_ptr<const void>> m_owners;
@@ -88,7 +88,22 @@ private:
     bool m_publishedOnce = false;
 };
 
-struct VulkanComputeBufferBinding {
+class VulkanComputeRepresentationOwner;
+
+class VulkanResolvedComputePipeline {
+    friend class VulkanComputeRepresentationOwner;
+    friend class VulkanComputeScope;
+
+    VkPipeline Pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout Layout = VK_NULL_HANDLE;
+    std::vector<VulkanComputeSetLayout> RequiredSets;
+    VulkanComputeLease Lease;
+};
+
+class VulkanComputeBufferBinding {
+    friend class VulkanComputeRepresentationOwner;
+    friend class VulkanComputeScope;
+
     std::uint32_t Binding = 0;
     VkBuffer Buffer = VK_NULL_HANDLE;
     VkDeviceSize Offset = 0;
@@ -97,7 +112,10 @@ struct VulkanComputeBufferBinding {
     VulkanComputeLease Lease;
 };
 
-struct VulkanComputeImageBinding {
+class VulkanComputeImageBinding {
+    friend class VulkanComputeRepresentationOwner;
+    friend class VulkanComputeScope;
+
     std::uint32_t Binding = 0;
     VkImage Image = VK_NULL_HANDLE;
     VkImageSubresourceRange Range{};
@@ -105,14 +123,51 @@ struct VulkanComputeImageBinding {
     VulkanComputeLease Lease;
 };
 
-// Snapshot of backend-owned vkUpdateDescriptorSets writes and shader access metadata. The caller must ensure
-// that Set/Layout and the listed resources correspond to the actual VkDescriptorSet and pipeline layout.
-struct VulkanComputeDescriptorSetBinding {
+class VulkanComputeDescriptorSetBinding {
+    friend class VulkanComputeRepresentationOwner;
+    friend class VulkanComputeScope;
+
     VkDescriptorSet Set = VK_NULL_HANDLE;
     VkDescriptorSetLayout Layout = VK_NULL_HANDLE;
-    std::span<const VulkanComputeBufferBinding> Buffers;
-    std::span<const VulkanComputeImageBinding> Images;
+    std::vector<VulkanComputeBufferBinding> Buffers;
+    std::vector<VulkanComputeImageBinding> Images;
     VulkanComputeLease Lease;
+};
+
+// Narrow backend-only trust boundary: only a native representation owner may issue snapshots, and
+// cannot supply another object's owner or generation. A derived owner issues handles it actually owns
+// and records the real descriptor writes and kernel metadata, never arbitrary client inputs.
+class VulkanComputeRepresentationOwner: public std::enable_shared_from_this<VulkanComputeRepresentationOwner>,
+                                        public NCommon::NonTransferable {
+public:
+    virtual ~VulkanComputeRepresentationOwner() = default;
+
+protected:
+    explicit VulkanComputeRepresentationOwner(VulkanComputeDomain domain);
+
+    void Invalidate() noexcept;
+    [[nodiscard]] VulkanResolvedComputePipeline IssuePipeline(VkPipeline pipeline,
+                                                              VkPipelineLayout layout,
+                                                              std::span<const VulkanComputeSetLayout> sets = {}) const;
+    [[nodiscard]] VulkanComputeBufferBinding IssueBuffer(std::uint32_t slot,
+                                                         VkBuffer buffer,
+                                                         VkDeviceSize offset,
+                                                         VkDeviceSize size,
+                                                         EVulkanResourceUsage access) const;
+    [[nodiscard]] VulkanComputeImageBinding
+    IssueImage(std::uint32_t slot, VkImage image, VkImageSubresourceRange range, EVulkanResourceUsage access) const;
+    [[nodiscard]] VulkanComputeDescriptorSetBinding
+    IssueSet(VkDescriptorSet set,
+             VkDescriptorSetLayout layout,
+             std::span<const VulkanComputeBufferBinding> buffers = {},
+             std::span<const VulkanComputeImageBinding> images = {}) const;
+
+private:
+    [[nodiscard]] VulkanComputeLease IssueLease() const;
+
+private:
+    const VulkanComputeDomain m_domain;
+    std::shared_ptr<std::atomic_uint64_t> m_generation;
 };
 
 // Backend-private recording scope. A real, backend-owned compute VkPipeline and descriptor set are borrowed,
@@ -143,7 +198,6 @@ private:
     void EnsureOpen() const;
     static void CheckStorageUsage(EVulkanResourceUsage usage);
     static bool SameRange(VkImageSubresourceRange left, VkImageSubresourceRange right) noexcept;
-    static bool SupportsAccess(EVulkanResourceUsage allowed, EVulkanResourceUsage requested) noexcept;
     bool HasBoundBuffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, EVulkanResourceUsage usage) const;
     bool HasBoundImage(VkImage image, VkImageSubresourceRange range, EVulkanResourceUsage usage) const;
     void ApplyResourceTransitions();

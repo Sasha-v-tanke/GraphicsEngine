@@ -14,7 +14,7 @@ VulkanRenderingScope::VulkanRenderingScope(VulkanComputeRecording& recording,
                                            VkRect2D area,
                                            std::span<const VulkanColorAttachment> colors,
                                            ERenderingContents contents)
-    : VulkanRenderingScope((recording.EnsureIdle(), recording.m_commands), area, colors, contents) {
+    : VulkanRenderingScope(recording.CommandsForRendering(), area, colors, contents) {
     recording.EnterScope();
     m_recording = &recording;
 }

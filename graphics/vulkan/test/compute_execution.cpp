@@ -2,10 +2,12 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -67,6 +69,63 @@ struct ComputeExecutionFixture {
     }
 };
 
+class FixtureDescriptorOwner final: public NVulkan::VulkanComputeRepresentationOwner {
+public:
+    FixtureDescriptorOwner(NVulkan::VulkanComputeDomain domain,
+                           std::shared_ptr<ComputeExecutionFixture> fixture,
+                           VkDescriptorSet set)
+        : VulkanComputeRepresentationOwner(domain)
+        , m_fixture(std::move(fixture))
+        , m_set(set)
+        , m_buffer{m_fixture->Storage, 0, 16} {
+        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                         .dstSet = m_set,
+                                         .dstBinding = 0,
+                                         .descriptorCount = 1,
+                                         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                         .pBufferInfo = &m_buffer};
+        vkUpdateDescriptorSets(m_fixture->Device, 1, &write, 0, nullptr);
+    }
+
+    [[nodiscard]] NVulkan::VulkanComputeDescriptorSetBinding Resolve() const {
+        const std::array buffers{IssueBuffer(0,
+                                             m_buffer.buffer,
+                                             m_buffer.offset,
+                                             m_buffer.range,
+                                             NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE)};
+        return IssueSet(m_set, m_fixture->SetLayout, buffers);
+    }
+
+private:
+    const std::shared_ptr<ComputeExecutionFixture> m_fixture;
+    const VkDescriptorSet m_set;
+    const VkDescriptorBufferInfo m_buffer;
+};
+
+class FixturePipelineOwner final: public NVulkan::VulkanComputeRepresentationOwner {
+public:
+    FixturePipelineOwner(NVulkan::VulkanComputeDomain domain, std::shared_ptr<ComputeExecutionFixture> fixture)
+        : VulkanComputeRepresentationOwner(domain)
+        , m_fixture(std::move(fixture))
+        , m_pipeline(std::exchange(m_fixture->ComputePipeline, VK_NULL_HANDLE)) {
+    }
+
+    ~FixturePipelineOwner() override {
+        vkDestroyPipeline(m_fixture->Device, m_pipeline, nullptr);
+    }
+
+    [[nodiscard]] NVulkan::VulkanResolvedComputePipeline Resolve() const {
+        const std::array layouts{
+                NVulkan::VulkanComputeSetLayout{m_fixture->SetLayout,
+                                                {{0, false, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE}}}};
+        return IssuePipeline(m_pipeline, m_fixture->PipelineLayout, layouts);
+    }
+
+private:
+    const std::shared_ptr<ComputeExecutionFixture> m_fixture;
+    const VkPipeline m_pipeline;
+};
+
 struct InstanceOwner {
     std::atomic<int> ValidationErrors = 0;
     VkInstance Instance = VK_NULL_HANDLE;
@@ -115,7 +174,9 @@ VkShaderModule MakeShaderModule(VkDevice device, const std::uint32_t* words, std
 }
 
 TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
+    const bool requireVulkan = std::getenv("GRAPHICS_ENGINE_REQUIRE_COMPUTE_VULKAN") != nullptr;
     if (volkInitialize() != VK_SUCCESS) {
+        ASSERT_FALSE(requireVulkan) << "Vulkan loader is required";
         GTEST_SKIP() << "Vulkan loader unavailable";
     }
     InstanceOwner instance;
@@ -144,6 +205,9 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
         portabilityAvailable |=
                 std::strcmp(extension.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
     }
+    if (requireVulkan) {
+        ASSERT_TRUE(validationAvailable && debugUtilsAvailable) << "Vulkan validation with debug-utils is required";
+    }
     const char* validationLayer = "VK_LAYER_KHRONOS_validation";
 
     std::vector<const char*> enabledExtensions{VK_KHR_SURFACE_EXTENSION_NAME};
@@ -163,6 +227,7 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
             .ppEnabledExtensionNames = enabledExtensions.data()};
     const VkResult instanceResult = vkCreateInstance(&instanceInfo, nullptr, &instance.Instance);
     if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER) {
+        ASSERT_FALSE(requireVulkan) << "Vulkan ICD is required";
         GTEST_SKIP() << "No Vulkan ICD";
     }
     ASSERT_EQ(instanceResult, VK_SUCCESS);
@@ -183,6 +248,7 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     std::uint32_t deviceCount = 0;
     ASSERT_EQ(vkEnumeratePhysicalDevices(instance.Instance, &deviceCount, nullptr), VK_SUCCESS);
     if (deviceCount == 0) {
+        ASSERT_FALSE(requireVulkan) << "Vulkan device is required";
         GTEST_SKIP() << "No Vulkan physical or software device";
     }
     std::vector<VkPhysicalDevice> devices(deviceCount);
@@ -207,6 +273,7 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
         }
     }
     if (physicalDevice == VK_NULL_HANDLE) {
+        ASSERT_FALSE(requireVulkan) << "Graphics+compute queue is required";
         GTEST_SKIP() << "No graphics+compute queue";
     }
     VkPhysicalDeviceVulkan12Features available12{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -216,7 +283,8 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     vkGetPhysicalDeviceFeatures2(physicalDevice, &available);
     if (available13.synchronization2 != VK_TRUE || available13.dynamicRendering != VK_TRUE ||
         available12.timelineSemaphore != VK_TRUE) {
-        GTEST_SKIP() << "Sync2 or dynamic rendering unavailable";
+        ASSERT_FALSE(requireVulkan) << "Sync2, dynamic rendering and timeline semaphores are required";
+        GTEST_SKIP() << "Sync2, dynamic rendering or timeline semaphores unavailable";
     }
     std::uint32_t deviceExtensionCount = 0;
     ASSERT_EQ(vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &deviceExtensionCount, nullptr),
@@ -244,7 +312,7 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     device = std::make_unique<NVulkan::VulkanDevice>(selected);
     fixture.Device = device->GetHandle();
     NVulkan::VulkanSubmissionManager submissions{*device};
-    NVulkan::VulkanFrameContextRing frames{*device, 1};
+    NVulkan::VulkanFrameContextRing frames{submissions, 1};
 
     const VkBufferCreateInfo storageInfo{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                          .size = 16,
@@ -330,14 +398,6 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
                                                     .pSetLayouts = &fixture.SetLayout};
     VkDescriptorSet set = VK_NULL_HANDLE;
     ASSERT_EQ(vkAllocateDescriptorSets(fixture.Device, &setAllocation, &set), VK_SUCCESS);
-    const VkDescriptorBufferInfo descriptorBuffer{fixture.Storage, 0, 16};
-    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                     .dstSet = set,
-                                     .dstBinding = 0,
-                                     .descriptorCount = 1,
-                                     .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                     .pBufferInfo = &descriptorBuffer};
-    vkUpdateDescriptorSets(fixture.Device, 1, &write, 0, nullptr);
     const VkPipelineLayoutCreateInfo layoutInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                                 .setLayoutCount = 1,
                                                 .pSetLayouts = &fixture.SetLayout};
@@ -453,47 +513,57 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
     const NVulkan::VulkanComputeDomain domain{fixture.Device,
                                               device->GetGraphicsCapabilities().DeviceEpoch,
                                               queueFamily};
-    const auto generation = std::make_shared<const std::atomic_uint64_t>(1);
-    auto pipelineOwner =
-            std::shared_ptr<VkPipeline>(new VkPipeline(std::exchange(fixture.ComputePipeline, VK_NULL_HANDLE)),
-                                        [layoutOwner = fixtureOwner](VkPipeline* pipeline) {
-                                            vkDestroyPipeline(layoutOwner->Device, *pipeline, nullptr);
-                                            delete pipeline;
-                                        });
-    std::weak_ptr<VkPipeline> pipelineLifetime = pipelineOwner;
+    auto pipelineOwner = std::make_shared<FixturePipelineOwner>(domain, fixtureOwner);
+    std::weak_ptr<FixturePipelineOwner> pipelineLifetime = pipelineOwner;
+    const auto descriptorOwner = std::make_shared<FixtureDescriptorOwner>(domain, fixtureOwner, set);
+    const auto recordCompute = [&](NVulkan::VulkanComputeRecording& recording) {
+        NVulkan::VulkanComputeScope compute{recording};
+        compute.BindPipeline(pipelineOwner->Resolve());
+        compute.BindDescriptorSet(0, descriptorOwner->Resolve());
+        compute.UseBuffer(fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
+        compute.Dispatch(1, 1, 1);
+        compute.End();
+    };
+    for (const auto workers: std::array<std::size_t, 2>{1, 8}) {
+        NCommon::TaskSystem scheduler{workers};
+        NVulkan::VulkanFrameContextRing workerFrames{submissions, 1, &scheduler};
+        const auto* acquired = workerFrames.TryAcquire(frame, {});
+        ASSERT_NE(acquired, nullptr);
+        EXPECT_EQ(acquired->GetWorkerCount(), workers);
+        const auto workerCompletion = workerFrames.SubmitComputeRecording(
+                frame,
+                submissions,
+                published,
+                [&](auto& recording) {
+                    EXPECT_TRUE(NCommon::TaskSystem::IsCurrentThreadWorker());
+                    recordCompute(recording);
+                },
+                {},
+                NVulkan::VulkanFrameContextRing::EComputeLane::WORKER);
+        submissions.Wait(workerCompletion, UINT64_MAX);
+        submissions.ReleaseCompleted();
+        EXPECT_TRUE(published.GetBufferState(fixture.Storage, 0, 16).has_value());
+    }
+    NVulkan::VulkanSubmissionManager foreignTimeline{*device};
+    EXPECT_THROW((void)frames.SubmitComputeRecording(frame, foreignTimeline, published, recordCompute),
+                 NCommon::Exception);
+    std::thread foreignOwner{[&] {
+        EXPECT_THROW((void)frames.SubmitComputeRecording(frame, submissions, published, recordCompute),
+                     NCommon::Exception);
+    }};
+    foreignOwner.join();
     const auto completion = frames.SubmitComputeRecording(
             frame,
             submissions,
             published,
             [&](auto& recording) {
                 const VkCommandBuffer commands = recording.Commands();
-
-                {
-                    NVulkan::VulkanComputeScope compute{recording};
-                    const std::array slots{NVulkan::VulkanComputeBindingSlot{0}};
-                    const std::array setLayouts{NVulkan::VulkanComputeSetLayout{fixture.SetLayout, slots}};
-                    const NVulkan::VulkanComputeLease resources{domain, generation, 1, fixtureOwner};
-                    const std::array storageBindings{NVulkan::VulkanComputeBufferBinding{
-                            .Binding = 0,
-                            .Buffer = fixture.Storage,
-                            .Offset = 0,
-                            .Size = 16,
-                            .Access = NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE,
-                            .Lease = resources}};
-                    compute.BindPipeline({*pipelineOwner,
-                                          fixture.PipelineLayout,
-                                          setLayouts,
-                                          {domain, generation, 1, pipelineOwner}});
-                    compute.BindDescriptorSet(
-                            0,
-                            {.Set = set, .Layout = fixture.SetLayout, .Buffers = storageBindings, .Lease = resources});
-                    compute.UseBuffer(fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE);
-                    compute.Dispatch(1, 1, 1);
-                    compute.End();
-                }
+                recordCompute(recording);
                 pipelineOwner.reset();
                 EXPECT_FALSE(pipelineLifetime.expired());
-                EXPECT_FALSE(published.GetBufferState(fixture.Storage, 0, 16).has_value());
+                const auto beforeAcceptance = published.GetBufferState(fixture.Storage, 0, 16);
+                EXPECT_EQ(beforeAcceptance.value_or(NVulkan::VulkanBufferState{}).AccessMask,
+                          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
                 auto& states = recording.States();
                 const auto storageBarrier = states.TransitionBuffer(
                         {fixture.Storage, 0, 16, NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ});
@@ -542,11 +612,11 @@ TEST(VulkanComputeExecution, ComputeWritesAndGraphicsReadsVerifiedPixel) {
                                        &copy);
             },
             waits);
-    EXPECT_TRUE(published.GetBufferState(fixture.Storage, 0, 16).has_value());
+    const auto accepted = published.GetBufferState(fixture.Storage, 0, 16);
+    EXPECT_EQ(accepted.value_or(NVulkan::VulkanBufferState{}).AccessMask, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     submissions.ReleaseCompleted();
     EXPECT_FALSE(pipelineLifetime.expired());
-    EXPECT_EQ(frames.TryAcquire({1, 0}, [&](std::uint64_t value) { return submissions.IsCompleted({value}); }),
-              nullptr);
+    EXPECT_EQ(frames.TryAcquire({1, 0}, [](std::uint64_t) { return true; }), nullptr);
     const VkSemaphoreSignalInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
                                        .semaphore = fixture.Gate,
                                        .value = 1};

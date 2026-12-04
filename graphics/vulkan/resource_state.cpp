@@ -481,7 +481,7 @@ void VulkanResourceStateTracker::ImportImage(VkImage image,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan image state import requires an image");
     }
 
-    state = AdvanceWriteProvenance(VulkanImageState{}, state);
+    state = AdvanceWriteProvenance(state, state);
     for (const ImageKey key: MakeImageKeys(image, subresourceRange)) {
         m_images[key] = state;
     }
@@ -635,7 +635,7 @@ void VulkanResourceStateTracker::ImportBuffer(VkBuffer buffer,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan buffer state import requires a buffer");
     }
 
-    ReplaceBufferRange(m_buffers, buffer, offset, size, AdvanceWriteProvenance(VulkanBufferState{}, state));
+    ReplaceBufferRange(m_buffers, buffer, offset, size, AdvanceWriteProvenance(state, state));
 }
 
 void VulkanResourceStateTracker::ForgetBuffer(VkBuffer buffer) noexcept {

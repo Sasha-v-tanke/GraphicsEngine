@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 #include <vulkan.h>
 
@@ -85,7 +86,8 @@ private:
 
     void WithWorkerContext(std::uint64_t frameIndex,
                            NCommon::TaskContext& task,
-                           const std::function<void(VulkanWorkerContext&)>& record);
+                           const std::function<void(VulkanWorkerContext&)>& record,
+                           bool compute = false);
 
     void Acquire(std::uint64_t frameIndex);
 
@@ -118,11 +120,20 @@ private:
 class VulkanFrameContextRing final: public NCommon::NonTransferable {
 public:
     using CompletionQuery = std::function<bool(std::uint64_t)>;
+    enum class EComputeLane {
+        OWNER,
+        WORKER
+    };
 
     VulkanFrameContextRing(const VulkanDevice& device, std::size_t maxActiveFrames);
 
     // The scheduler must outlive the ring; CPU recording tasks must finish before destruction.
     VulkanFrameContextRing(const VulkanDevice& device, std::size_t maxActiveFrames, const NCommon::TaskSystem& tasks);
+
+    // Both scheduler (if provided) and this exact timeline owner must outlive the ring.
+    VulkanFrameContextRing(VulkanSubmissionManager& submissions,
+                           std::size_t maxActiveFrames,
+                           NCommon::TaskSystem* tasks = nullptr);
 
     ~VulkanFrameContextRing();
 
@@ -144,19 +155,27 @@ public:
                            VulkanSubmissionManager& submissions,
                            VulkanResourceStateTracker& states,
                            const std::function<void(VulkanComputeRecording&)>& record,
-                           const std::vector<VkSemaphoreSubmitInfo>& waits = {});
+                           const std::vector<VkSemaphoreSubmitInfo>& waits = {},
+                           EComputeLane lane = EComputeLane::OWNER);
 
     void WithWorkerContext(VulkanFrameContextAcquire acquire,
                            NCommon::TaskContext& task,
                            const std::function<void(VulkanWorkerContext&)>& record);
 
 private:
-    VulkanFrameContextRing(const VulkanDevice& device, std::size_t maxActiveFrames, const NCommon::TaskSystem* tasks);
+    VulkanFrameContextRing(const VulkanDevice& device,
+                           std::size_t maxActiveFrames,
+                           const NCommon::TaskSystem* tasks,
+                           VulkanSubmissionManager* computeSubmissions = nullptr);
     [[nodiscard]] VulkanFrameContext& GetBySlot(std::size_t frameSlotIndex);
+    void EnsureComputeOwnerLane() const;
 
 private:
     VkDevice m_device = VK_NULL_HANDLE;
     const VulkanDevice& m_deviceOwner;
+    VulkanSubmissionManager* const m_computeSubmissions;
+    NCommon::TaskSystem* m_computeTasks = nullptr;
+    const std::thread::id m_ownerLane = std::this_thread::get_id();
     std::uint32_t m_graphicsQueueFamily = 0;
     std::vector<std::unique_ptr<VulkanFrameContext>> m_contexts;
 };

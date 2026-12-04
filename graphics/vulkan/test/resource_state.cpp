@@ -621,8 +621,12 @@ TEST(VulkanResourceStateTracker, PreservesComputeWriteVisibilityAcrossIntermedia
             tracker.TransitionBuffer({BufferA(), 0, 64, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_READ});
     ASSERT_TRUE(computeRead.has_value());
     EXPECT_EQ(computeRead->srcAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    const auto snapshot = tracker.GetBufferState(BufferA(), 0, 64);
+    ASSERT_TRUE(snapshot.has_value());
+    NVulkan::VulkanResourceStateTracker reader;
+    reader.ImportBuffer(BufferA(), 0, 64, *snapshot);
     const auto graphicsRead =
-            tracker.TransitionBuffer({BufferA(), 0, 64, NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ});
+            reader.TransitionBuffer({BufferA(), 0, 64, NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ});
     ASSERT_TRUE(graphicsRead.has_value());
     EXPECT_NE(graphicsRead->srcAccessMask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U);
     EXPECT_EQ(graphicsRead->dstAccessMask, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
@@ -637,8 +641,12 @@ TEST(VulkanResourceStateTracker, PreservesComputeWriteVisibilityAcrossIntermedia
     const auto computeRead =
             tracker.TransitionImage({ImageA(), NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_READ, ColorRange()});
     ASSERT_TRUE(computeRead.has_value());
+    const auto snapshot = tracker.GetImageState(ImageA(), ColorRange());
+    ASSERT_TRUE(snapshot.has_value());
+    NVulkan::VulkanResourceStateTracker reader;
+    reader.ImportImage(ImageA(), ColorRange(), *snapshot);
     const auto graphicsRead =
-            tracker.TransitionImage({ImageA(), NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ, ColorRange()});
+            reader.TransitionImage({ImageA(), NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ, ColorRange()});
     ASSERT_TRUE(graphicsRead.has_value());
     EXPECT_NE(graphicsRead->srcAccessMask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U);
     EXPECT_EQ(graphicsRead->oldLayout, VK_IMAGE_LAYOUT_GENERAL);
