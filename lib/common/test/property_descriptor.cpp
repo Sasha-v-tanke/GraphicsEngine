@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -45,6 +46,7 @@ constexpr PropertyId MODE{3};
 constexpr PropertyId MARKER{4};
 constexpr PropertyId BITS{5};
 constexpr PropertyId SAMPLES{6};
+constexpr PropertyId LABEL{7};
 
 enum class EMode : std::int8_t {
     IDLE = -1,
@@ -62,6 +64,7 @@ struct Settings {
     const int Marker = 127;
     std::vector<bool> Bits{false, true};
     float Samples[2]{1.0F, 2.0F};
+    std::string Label;
 };
 
 void RegisterSettings(TypeRegistry& registry, bool reverse = false, std::int64_t maximum = 10) {
@@ -86,6 +89,7 @@ void RegisterSettings(TypeRegistry& registry, bool reverse = false, std::int64_t
             MakeProperty<Settings, &Settings::Marker, MARKER.Value>("marker"),
             MakeProperty<Settings, &Settings::Bits, BITS.Value>("bits", {.Flags = EPropertyFlag::TRANSIENT}),
             MakeProperty<Settings, &Settings::Samples, SAMPLES.Value>("samples"),
+            MakeProperty<Settings, &Settings::Label, LABEL.Value>("label"),
     };
     if (reverse) {
         std::ranges::reverse(fields);
@@ -133,16 +137,34 @@ TEST(PropertyDescriptors, AccessesNestedArraysAndVectorsWithoutCopyingComponent)
     const std::array<PropertyPathSegment, 1> nodes{NODES};
     const std::array<PropertyPathSegment, 2> bit{BITS, std::size_t{0}};
     const std::array<PropertyPathSegment, 2> sample{SAMPLES, std::size_t{0}};
+    const std::array<PropertyPathSegment, 1> label{LABEL};
     EXPECT_EQ(EcsPropertyAccess::Read<Settings>(registry, COMPONENT_ID, entity, nodes),
               PropertyValue{PropertyCollectionSize{1}});
     EXPECT_EQ(EcsPropertyAccess::Read<Settings>(registry, COMPONENT_ID, entity, level), PropertyValue{std::int64_t{2}});
     ASSERT_TRUE(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, level, std::int64_t{7}));
     ASSERT_TRUE(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, bit, true));
     ASSERT_TRUE(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, sample, 3.5));
+    ASSERT_TRUE(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, label, std::string{"gain"}));
+    ExpectPropertyError(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, bit, 3.5),
+                        EPropertyError::TYPE_MISMATCH,
+                        COMPONENT_ID,
+                        BITS,
+                        1);
+    ExpectPropertyError(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, sample, true),
+                        EPropertyError::TYPE_MISMATCH,
+                        COMPONENT_ID,
+                        SAMPLES,
+                        1);
+    ExpectPropertyError(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, label, true),
+                        EPropertyError::TYPE_MISMATCH,
+                        COMPONENT_ID,
+                        LABEL,
+                        0);
     const Settings& settings = entity.GetComponent<Settings>();
     EXPECT_EQ(settings.Nodes[0].Level[1], 7);
     EXPECT_TRUE(settings.Bits[0]);
     EXPECT_FLOAT_EQ(settings.Samples[0], 3.5F);
+    EXPECT_EQ(settings.Label, "gain");
     EXPECT_EQ(settings.Resource.get(), resource);
     EXPECT_FALSE(registry.Get<Settings>()->GetCapabilities().CopyConstructible);
 

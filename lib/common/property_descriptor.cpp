@@ -77,28 +77,20 @@ enum class EFloatRounding {
 };
 
 std::optional<EPropertyError> ValidateRepresentation(const PropertyType& type, const PropertyValue& value) {
-    switch (type.Kind) {
-    case EPropertyKind::BOOLEAN:
-        if (std::holds_alternative<bool>(value)) {
-            return {};
-        }
-        break;
-    case EPropertyKind::FLOAT:
+    if ((type.Kind == EPropertyKind::BOOLEAN && std::holds_alternative<bool>(value)) ||
+        (type.Kind == EPropertyKind::STRING && std::holds_alternative<std::string>(value))) {
+        return {};
+    }
+    if (type.Kind == EPropertyKind::FLOAT) {
         if (const double* number = std::get_if<double>(&value)) {
             if (!std::isfinite(*number) || (type.Bits == 32 && std::abs(*number) > std::numeric_limits<float>::max())) {
                 return EPropertyError::OUT_OF_RANGE;
             }
             return {};
         }
-        break;
-    case EPropertyKind::STRING:
-        if (std::holds_alternative<std::string>(value)) {
-            return {};
-        }
-        break;
-    case EPropertyKind::SIGNED_INTEGER:
-    case EPropertyKind::UNSIGNED_INTEGER:
-    case EPropertyKind::ENUM:
+    }
+    if (type.Kind == EPropertyKind::SIGNED_INTEGER || type.Kind == EPropertyKind::UNSIGNED_INTEGER ||
+        type.Kind == EPropertyKind::ENUM) {
         if (type.Kind == EPropertyKind::SIGNED_INTEGER || type.IsSigned) {
             if (const std::int64_t* number = std::get_if<std::int64_t>(&value)) {
                 const std::int64_t max = std::numeric_limits<std::int64_t>::max() >> (64 - type.Bits);
@@ -108,11 +100,6 @@ std::optional<EPropertyError> ValidateRepresentation(const PropertyType& type, c
             const std::uint64_t max = std::numeric_limits<std::uint64_t>::max() >> (64 - type.Bits);
             return *number > max ? std::optional{EPropertyError::OUT_OF_RANGE} : std::nullopt;
         }
-        break;
-    case EPropertyKind::VECTOR:
-    case EPropertyKind::ARRAY:
-    case EPropertyKind::OBJECT:
-        break;
     }
     return EPropertyError::TYPE_MISMATCH;
 }
