@@ -25,6 +25,7 @@
 #include <GraphicsEngine/lib/common/change_tracker.h>
 #include <GraphicsEngine/lib/common/error/error.h>
 #include <GraphicsEngine/lib/common/resource_use_record.h>
+#include <GraphicsEngine/lib/common/schema_codec.h>
 #include <GraphicsEngine/lib/common/type_registry.h>
 #include <GraphicsEngine/lib/logging/logger.h>
 #include <GraphicsEngine/lib/thread/job.h>
@@ -102,6 +103,33 @@ private:
 };
 
 int main() {
+    {
+        NCommon::TypeRegistry metadata;
+        metadata.Freeze();
+        constexpr NCommon::CodecSchemaKey key{{101}, 1};
+        const auto catalog = NCommon::CodecCatalog::Create(metadata,
+                                                           {{key,
+                                                             {{.Id = {1},
+                                                               .Shape = {.Kind = NCommon::ECodecKind::BOOLEAN},
+                                                               .Presence = NCommon::ECodecPresence::REQUIRED}}}});
+        if (!catalog) {
+            return 118;
+        }
+        const auto writer = catalog->FindIdentity(key);
+        const NCommon::CodecRecord record{{{1}, {.Data = true}}};
+        if (!writer) {
+            return 119;
+        }
+        const auto encoded = catalog->Encode(*writer, record);
+        if (!encoded) {
+            return 120;
+        }
+        const auto decoded = catalog->Decode(*writer, *encoded);
+        if (!decoded || *decoded != record) {
+            return 121;
+        }
+    }
+
     {
         const auto root = std::filesystem::current_path() / "asset-metadata-sdk-fixture";
         if (!std::filesystem::create_directory(root))
