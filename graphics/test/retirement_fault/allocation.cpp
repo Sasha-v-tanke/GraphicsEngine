@@ -1,3 +1,4 @@
+#include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
@@ -5,6 +6,7 @@
 #include <utility>
 
 #include <graphics/backend/submission_uses.h>
+#include <graphics/completion_set.h>
 #include <gtest/gtest.h>
 
 namespace {
@@ -60,6 +62,26 @@ void operator delete(void* memory, const std::nothrow_t&) noexcept {
 namespace {
 using NGraphics::NBackend::SubmissionRetirementQueue;
 using NGraphics::NBackend::SubmissionUseSet;
+
+TEST(SubmissionRetirementFault, AcceptedCompletionRecordsPublishWithoutAllocating) {
+    SubmissionRetirementQueue queue;
+    const NGraphics::CompletionPoint first = queue.MakePoint(1, 1, 1);
+    const NGraphics::CompletionPoint second = queue.MakePoint(1, 2, 1);
+    const std::array points{first, second};
+    NGraphics::CompletionSet accepted{points};
+    NGraphics::CompletionSet published;
+    auto prepared = queue.Prepare(accepted, {});
+    AllocationBudget = 0;
+    prepared.Commit();
+    published = std::move(accepted);
+    const NGraphics::CompletionSet singleton{first};
+    const std::ptrdiff_t remaining = std::exchange(AllocationBudget, -1);
+    EXPECT_EQ(remaining, 0);
+    EXPECT_EQ(singleton.GetPoints().size(), 1U);
+    EXPECT_EQ(published.GetPoints().size(), 2U);
+    EXPECT_TRUE(queue.TakeCompleted(std::array{second}).empty());
+    EXPECT_EQ(queue.TakeCompleted(points).size(), 1U);
+}
 
 TEST(SubmissionRetirementFault, EveryPrepareAllocationFailurePreservesEarlierUsesAndCommitNeedsNoAllocation) {
     int failures = 0;

@@ -22,6 +22,9 @@ class TaskSystem;
 }
 
 namespace NRenderer {
+namespace NInternal {
+class GraphCompletionAccess;
+}
 
 enum class EGraphRecordingMode {
     SERIAL,
@@ -136,6 +139,13 @@ public:
     [[nodiscard]] bool IsCompleted(NGraphics::CompletionPoint completion) const;
 
 private:
+    [[nodiscard]] NGraphics::FrameSubmissionSetResult RenderWithCompletion(RenderFrameIdentity frame,
+                                                                           const BuildGraph& build);
+    [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(const NGraphics::CompletionSet& completion) const;
+    [[nodiscard]] NGraphics::ESubmissionDrainStatus DrainSubmissions(const NGraphics::CompletionSet& completion);
+
+    friend class NInternal::GraphCompletionAccess;
+
     struct Preparation;
     [[nodiscard]] NGraphics::FrameSubmissionResult
     Render(RenderFrameIdentity frame, const BuildGraph& build, Preparation* preparation);

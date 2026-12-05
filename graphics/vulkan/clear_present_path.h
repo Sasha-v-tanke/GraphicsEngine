@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 
+#include <GraphicsEngine/graphics/completion_set.h>
 #include <GraphicsEngine/graphics/vulkan/frame_context.h>
 #include <GraphicsEngine/graphics/vulkan/submission_manager.h>
 #include <GraphicsEngine/graphics/vulkan/swapchain.h>
@@ -68,6 +69,8 @@ public:
            const std::vector<std::shared_ptr<const void>>& resourceUses = {});
 
     [[nodiscard]] bool IsCompleted(VulkanQueueCompletion completion) const;
+    [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(VulkanQueueCompletion completion) const;
+    [[nodiscard]] NGraphics::ESubmissionDrainStatus DrainSubmissions();
 
     [[nodiscard]] std::vector<VulkanFrameCompletionEvent> PollCompletedFrames();
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <utility>
 
@@ -27,6 +28,14 @@ public:
     [[nodiscard]] virtual std::uint64_t SubmitFrame(FrameSubmission submission) = 0;
     [[nodiscard]] virtual BackendFrameResult TrySubmitFrame(FrameSubmission submission) {
         return {.Status = EFrameSubmissionStatus::PRESENTED, .CompletionValue = SubmitFrame(std::move(submission))};
+    }
+    // Prepare completion and use storage before native submission. After accepting
+    // work, return every accepted point even if later submission or presentation fails.
+    [[nodiscard]] virtual FrameSubmissionSetResult TrySubmitFrameSet(FrameSubmission submission, std::uint64_t owner);
+    [[nodiscard]] virtual ECompletionStatus GetCompletionStatus(CompletionPoint point) const;
+    // A definitive result proves safe retirement of every point in this set.
+    [[nodiscard]] virtual ESubmissionDrainStatus DrainSubmissions(const CompletionSet&) {
+        return ESubmissionDrainStatus::UNCONFIRMED;
     }
     virtual void SetPresentationSize(int, int) {
     }

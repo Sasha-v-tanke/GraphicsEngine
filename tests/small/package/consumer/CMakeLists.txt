@@ -68,3 +68,8 @@ add_test(
 # Built explicitly by the package regression; ordinary consumer builds use only the current API.
 add_library(GraphicsEngineLegacyCallback OBJECT EXCLUDE_FROM_ALL legacy_callback.cpp)
 target_link_libraries(GraphicsEngineLegacyCallback PRIVATE GraphicsEngine::GraphicsEngine)
+
+add_executable(GraphicsEngineCompletionPackageConsumer completion.cpp)
+target_link_libraries(GraphicsEngineCompletionPackageConsumer PRIVATE GraphicsEngine::GraphicsEngine)
+target_compile_features(GraphicsEngineCompletionPackageConsumer PRIVATE cxx_std_23)
+add_test(NAME GraphicsEngineCompletionPackageConsumerRun COMMAND GraphicsEngineCompletionPackageConsumer)
