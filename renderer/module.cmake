@@ -11,6 +11,7 @@ API(
 
 SOURCES(
     standard_graph.cpp
+    view_projection.h
     execution_validation.h
     execution_validation.cpp
     recording_plan.h

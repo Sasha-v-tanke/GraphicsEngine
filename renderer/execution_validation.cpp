@@ -7,6 +7,14 @@
 #include <math/transform.h>
 
 namespace NRenderer::NInternal {
+
+bool MatchesAttachments(const NGraphics::GraphicsPipelineDescriptor& pipeline, const GraphAttachmentFormats& formats) {
+    return pipeline.ColorAttachmentFormats.size() == 1 && pipeline.ColorAttachmentFormats[0] == formats.Color &&
+           pipeline.Samples == formats.Samples && pipeline.DepthAttachmentFormat == formats.Depth &&
+           (formats.Depth != NGraphics::EPixelFormat::UNDEFINED ||
+            (!pipeline.DepthState.TestEnabled && !pipeline.DepthState.WriteEnabled));
+}
+
 void ValidateColorExecution(
         const CompiledGraph& graph,
         RenderFrameIdentity frame,
@@ -15,19 +23,21 @@ void ValidateColorExecution(
     if (!resolve) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Graph requires a pipeline resolver");
     }
-    ValidatePreparedColorExecution(
+    ValidatePreparedExecution(
             graph,
             frame,
             target,
-            [&](const DrawCommandData& draw, const GraphImageDescription&) { return &resolve(draw); });
+            [&](const DrawCommandData& draw, const GraphAttachmentFormats&) { return &resolve(draw); },
+            false);
 }
 
-void ValidatePreparedColorExecution(
+void ValidatePreparedExecution(
         const CompiledGraph& graph,
         RenderFrameIdentity frame,
         const std::shared_ptr<const SwapchainGraphTarget>& target,
         const std::function<const NGraphics::GraphicsPipelineDescriptor*(const DrawCommandData&,
-                                                                         const GraphImageDescription&)>& resolve) {
+                                                                         const GraphAttachmentFormats&)>& resolve,
+        bool allowDepth) {
     graph.ValidateResources(frame);
     const auto invalid = [](std::string_view message) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "{}", message);
@@ -46,8 +56,9 @@ void ValidatePreparedColorExecution(
                    resource.Kind != EGraphResourceKind::IMAGE ||
                    resource.ImageDescription.Samples != NGraphics::ESampleCount::X1 ||
                    (resource.ImageDescription.Format != NGraphics::EPixelFormat::RGBA8_UNORM &&
-                    resource.ImageDescription.Format != NGraphics::EPixelFormat::BGRA8_UNORM)) {
-            invalid("Color executor supports single-sample RGBA8/BGRA8 transient images and the acquired target");
+                    resource.ImageDescription.Format != NGraphics::EPixelFormat::BGRA8_UNORM &&
+                    (!allowDepth || resource.ImageDescription.Format != NGraphics::EPixelFormat::D32_FLOAT))) {
+            invalid("Unsupported transient attachment in graph execution");
         }
     }
     if (targets != 1) {
@@ -55,13 +66,23 @@ void ValidatePreparedColorExecution(
     }
     for (const auto& pass: graph.GetPasses()) {
         const auto& desc = pass.Description;
-        if (desc.Writes.size() != 1 || desc.ColorAttachments.size() != 1 || desc.DepthAttachment) {
-            invalid("Color executor requires one color attachment per pass");
+        if (desc.Writes.size() != (desc.DepthAttachment ? 2U : 1U) || desc.ColorAttachments.size() != 1 ||
+            (desc.DepthAttachment && !allowDepth)) {
+            invalid("Graph execution requires one color attachment and supports optional standard depth");
         }
         if (!desc.Reads.empty()) {
             invalid("Color executor does not bind graph resources to material inputs");
         }
         const GraphImageDescription& attachment = graph.GetResource(desc.ColorAttachments[0].Resource).ImageDescription;
+        GraphAttachmentFormats formats{attachment.Format, NGraphics::EPixelFormat::UNDEFINED, attachment.Samples};
+        if (desc.DepthAttachment) {
+            const GraphImageDescription& depth = graph.GetResource(desc.DepthAttachment->Resource).ImageDescription;
+            formats.Depth = depth.Format;
+            if (formats.Depth != NGraphics::EPixelFormat::D32_FLOAT || depth.Extent.Width != attachment.Extent.Width ||
+                depth.Extent.Height != attachment.Extent.Height || depth.Samples != formats.Samples) {
+                invalid("Incompatible standard depth attachment");
+            }
+        }
         for (const auto& draw: desc.DrawCommands) {
             if (!draw.Mesh.IsValid() || !draw.Material.IsValid() || draw.MeshVersion == 0 ||
                 draw.MaterialVersion == 0) {
@@ -73,12 +94,9 @@ void ValidatePreparedColorExecution(
                 if (!std::isfinite(value))
                     invalid("Nonfinite draw transform");
             }
-            const NGraphics::GraphicsPipelineDescriptor* pipeline = resolve(draw, attachment);
-            if (pipeline && (pipeline->ColorAttachmentFormats != std::vector{attachment.Format} ||
-                             pipeline->Samples != attachment.Samples || pipeline->DepthState.TestEnabled ||
-                             pipeline->DepthState.WriteEnabled ||
-                             pipeline->DepthAttachmentFormat != NGraphics::EPixelFormat::UNDEFINED)) {
-                invalid("Prepared draw pipeline is incompatible with the acquired color target");
+            const NGraphics::GraphicsPipelineDescriptor* pipeline = resolve(draw, formats);
+            if (pipeline && !MatchesAttachments(*pipeline, formats)) {
+                invalid("Prepared draw pipeline is incompatible with the graph attachments");
             }
         }
     }

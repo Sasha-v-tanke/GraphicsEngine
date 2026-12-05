@@ -72,6 +72,34 @@ protected:
     }
 };
 
+TEST_F(StandardGraph, AcquiredExtentUpdatesSelectedCameraWithoutChangingPlan) {
+    const NRenderer::RenderPlan& plan = Prepare();
+    const NRenderer::DrawCommandData& original = plan.GetDrawCommands().back();
+    const NMath::Mat4 originalProjection = original.ViewProjection;
+    NRenderer::RenderView camera{.Id = original.ViewId,
+                                 .WorldTransform = {.Translation = {0, 0, 3}},
+                                 .Projection = {1.0F, 2.0F, 0.1F, 100.0F}};
+    const NRenderer::ViewSelection selected{plan.GetFrame(), 64, 32, camera};
+    const std::shared_ptr<NRenderer::SwapchainGraphTarget> wider = MakeTarget(2, 128);
+    const NRenderer::StandardViewGraph resized = NRenderer::BuildStandardViewGraph(plan, selected, wider);
+    ASSERT_TRUE(resized.HasCamera);
+    const auto& draws = resized.Graph.GetPasses()[0].Description.DrawCommands;
+    ASSERT_EQ(draws.size(), 3U);
+    for (const NRenderer::DrawCommandData& draw: draws) {
+        EXPECT_EQ(draw.ViewId, original.ViewId);
+        EXPECT_FLOAT_EQ(draw.ViewProjection(0, 0), originalProjection(0, 0) / 2.0F);
+        EXPECT_FLOAT_EQ(draw.ViewProjection(1, 1), originalProjection(1, 1));
+    }
+    EXPECT_EQ(original.ViewProjection.GetValues(), originalProjection.GetValues());
+
+    camera.Projection.NearPlane = -1.0F;
+    const NRenderer::StandardViewGraph invalid =
+            NRenderer::BuildStandardViewGraph(plan, NRenderer::ViewSelection{plan.GetFrame(), 64, 32, camera}, Target);
+    EXPECT_FALSE(invalid.HasCamera);
+    EXPECT_TRUE(invalid.Graph.GetPasses()[0].Description.DrawCommands.empty());
+    EXPECT_FALSE(invalid.Graph.GetPasses()[0].Description.DepthAttachment);
+}
+
 TEST_F(StandardGraph, FiltersSelectedViewPreservingEveryDrawAndCameraMatrix) {
     const auto& plan = Prepare();
     ASSERT_EQ(plan.GetDrawCommands().size(), 6U);

@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "view_projection.h"
 
 #include <algorithm>
 #include <array>
@@ -48,7 +49,9 @@ namespace {
     return views * objects;
 }
 
-[[nodiscard]] NMath::Mat4 ViewProjection(const RenderView& view) {
+} // namespace
+
+NMath::Mat4 NInternal::ViewProjection(const RenderView& view) {
     const NMath::PerspectiveProjection& projection = view.Projection;
     // A zero FOV preserves the original clip-space camera used by the R3/R4 samples.
     if (projection.VerticalFovRadians == 0.0F) {
@@ -118,6 +121,8 @@ namespace {
     return matrix;
 }
 
+namespace {
+
 [[nodiscard]] DrawCommandData PrepareItem(const RenderWorld& world, std::size_t index) {
     const auto& view = world.GetViews()[index / world.GetObjects().size()];
     const auto& object = world.GetObjects()[index % world.GetObjects().size()];
@@ -128,7 +133,7 @@ namespace {
             object.Mesh.GetVersion(),
             object.Material.GetResource(),
             object.Material.GetVersion(),
-            ViewProjection(view),
+            NInternal::ViewProjection(view),
             object.ResolvedWorldTransform};
 }
 

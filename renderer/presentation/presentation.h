@@ -11,6 +11,7 @@
 #include <GraphicsEngine/graphics/material.h>
 #include <GraphicsEngine/graphics/presentation.h>
 #include <GraphicsEngine/renderer/render_graph.h>
+#include <GraphicsEngine/renderer/standard_graph.h>
 #include <GraphicsEngine/resources/image_data.h>
 #include <GraphicsEngine/resources/mesh_data.h>
 #include <GraphicsEngine/resources/resource_manager.h>
@@ -50,9 +51,18 @@ struct GraphPipelineProvider {
                                                                        NGraphics::ESampleCount,
                                                                        std::span<const GraphShaderSnapshot>)>
             Describe;
+    // Optional descriptor for a pass with a depth attachment. Legacy color providers
+    // retain the original callback and are usable by color-only graphs.
+    std::function<std::optional<NGraphics::GraphicsPipelineDescriptor>(const NResources::ResourceIdentity&,
+                                                                       NGraphics::EPixelFormat,
+                                                                       NGraphics::EPixelFormat,
+                                                                       NGraphics::ESampleCount,
+                                                                       std::span<const GraphShaderSnapshot>)>
+            DescribeDepth = {};
 };
 
 enum class EGraphPreparationStatus {
+    CAMERA_UNAVAILABLE,
     PIPELINE_UNAVAILABLE,
     DEPENDENCY_UNAVAILABLE,
     DEPENDENCY_CHANGED,
@@ -116,6 +126,13 @@ public:
                                            NResources::ResourceManager& resources,
                                            const GraphPipelineProvider& pipelines,
                                            const BuildGraph& build);
+    // Standard 3D consumer. All three snapshots must identify the same frame.
+    // Completion is returned unchanged from the existing acquired-target submission path.
+    [[nodiscard]] GraphRenderResult Render(const RenderWorld& world,
+                                           const RenderPlan& plan,
+                                           const ViewSelection& view,
+                                           NResources::ResourceManager& resources,
+                                           const StandardGraphOptions& options = {});
     [[nodiscard]] bool IsCompleted(NGraphics::CompletionPoint completion) const;
 
 private:
@@ -126,4 +143,8 @@ private:
     std::unique_ptr<Impl> m_impl;
     std::uint64_t m_owner;
 };
+// Install the built-in CPU shader artifacts in the existing ResourceManager.
+// Call at startup, before submitting standard opaque materials.
+void LoadStandardGraphShaders(NResources::ResourceManager& resources);
+
 } // namespace NRenderer

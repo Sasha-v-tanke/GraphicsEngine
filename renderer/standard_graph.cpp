@@ -1,4 +1,5 @@
 #include "standard_graph.h"
+#include "view_projection.h"
 
 #include <utility>
 
@@ -6,12 +7,14 @@
 #include <GraphicsEngine/lib/common/error/exception.h>
 
 namespace NRenderer {
+namespace {
 
-CompiledGraph BuildStandardGraph(RenderFrameIdentity frame,
-                                 const RenderPlan& plan,
-                                 std::optional<RenderObjectId> camera,
-                                 const std::shared_ptr<const SwapchainGraphTarget>& target,
-                                 const StandardGraphOptions& options) {
+CompiledGraph BuildGraph(RenderFrameIdentity frame,
+                         const RenderPlan& plan,
+                         std::optional<RenderObjectId> camera,
+                         const std::shared_ptr<const SwapchainGraphTarget>& target,
+                         const StandardGraphOptions& options,
+                         const std::optional<NMath::Mat4>& viewProjection) {
     if (frame != plan.GetFrame() || (camera && !camera->IsValid())) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid standard graph frame or camera identity");
     }
@@ -28,7 +31,10 @@ CompiledGraph BuildStandardGraph(RenderFrameIdentity frame,
         for (const DrawCommandData& command: plan.GetDrawCommands()) {
             if (command.ViewId == *camera && command.Mesh.IsValid() && command.MeshVersion != 0 &&
                 command.Material.IsValid() && command.MaterialVersion != 0) {
-                pass.DrawCommands.push_back(command);
+                DrawCommandData& draw = pass.DrawCommands.emplace_back(command);
+                if (viewProjection) {
+                    draw.ViewProjection = *viewProjection;
+                }
             }
         }
     }
@@ -46,6 +52,43 @@ CompiledGraph BuildStandardGraph(RenderFrameIdentity frame,
         options.Extend(builder, {color, depth, opaque});
     }
     return builder.Compile();
+}
+
+} // namespace
+
+CompiledGraph BuildStandardGraph(RenderFrameIdentity frame,
+                                 const RenderPlan& plan,
+                                 std::optional<RenderObjectId> camera,
+                                 const std::shared_ptr<const SwapchainGraphTarget>& target,
+                                 const StandardGraphOptions& options) {
+    return BuildGraph(frame, plan, camera, target, options, std::nullopt);
+}
+
+StandardViewGraph BuildStandardViewGraph(const RenderPlan& plan,
+                                         const ViewSelection& selection,
+                                         const std::shared_ptr<const SwapchainGraphTarget>& target,
+                                         const StandardGraphOptions& options) {
+    if (selection.GetFrame() != plan.GetFrame() || !target || !target->IsValid()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid standard view frame or target");
+    }
+    std::optional<RenderObjectId> camera;
+    std::optional<NMath::Mat4> viewProjection;
+    if (selection.GetCamera() && selection.GetCamera()->Id.IsValid()) {
+        RenderView view = *selection.GetCamera();
+        const NGraphics::ImageExtent& extent = target->GetDescription().Extent;
+        if (extent.Width != 0 && extent.Height != 0) {
+            view.Projection.AspectRatio = static_cast<float>(extent.Width) / static_cast<float>(extent.Height);
+            try {
+                viewProjection = NInternal::ViewProjection(view);
+                camera = view.Id;
+            } catch (const NCommon::Exception& error) {
+                if (error.code() != NCommon::EError::INVALID_ARGUMENT) {
+                    throw;
+                }
+            }
+        }
+    }
+    return {BuildGraph(selection.GetFrame(), plan, camera, target, options, viewProjection), camera.has_value()};
 }
 
 } // namespace NRenderer

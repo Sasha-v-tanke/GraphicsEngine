@@ -6,6 +6,7 @@
 #include <optional>
 
 #include <GraphicsEngine/renderer/render_graph.h>
+#include <GraphicsEngine/renderer/view_selection.h>
 
 namespace NRenderer {
 
@@ -35,5 +36,17 @@ struct StandardGraphOptions {
                                                std::optional<RenderObjectId> camera,
                                                const std::shared_ptr<const SwapchainGraphTarget>& target,
                                                const StandardGraphOptions& options = {});
+
+struct StandardViewGraph {
+    CompiledGraph Graph;
+    bool HasCamera;
+};
+
+// Uses the selected camera snapshot and the acquired attachment's aspect ratio.
+// An absent or invalid camera builds the clear-only graph.
+[[nodiscard]] StandardViewGraph BuildStandardViewGraph(const RenderPlan& plan,
+                                                       const ViewSelection& selection,
+                                                       const std::shared_ptr<const SwapchainGraphTarget>& target,
+                                                       const StandardGraphOptions& options = {});
 
 } // namespace NRenderer
