@@ -8,11 +8,14 @@
 #include <utility>
 #include <vector>
 
+#include <gtest/gtest.h>
+
+// clang-format off: Preserve the separate project-header group.
 #include <GraphicsEngine/lib/common/metadata.h>
 #include <GraphicsEngine/lib/common/schema_codec.h>
 #include <GraphicsEngine/lib/common/type_registry.h>
 #include <GraphicsEngine/lib/common/value_codec.h>
-#include <gtest/gtest.h>
+// clang-format on
 
 namespace {
 
@@ -201,6 +204,32 @@ TEST(SchemaCodec, RequiresExplicitCodecAndReconcilesCurrentMetadata) {
                 {40});
     count.Shape.Bits = 64;
     ExpectError(CodecCatalog::Create(registry, {{V2, {count, title}}}), ECodecError::SCHEMA_MISMATCH, V2, COUNT);
+}
+
+TEST(SchemaCodec, RestrictsLegacyLayoutToHistoricalVersionsOfKnownTypes) {
+    TypeRegistry registry;
+    RegisterCurrent(registry);
+    const CodecField historicalCount = Field(COUNT, STRING);
+    const CodecField forwardCount = Field(COUNT, INTEGER);
+
+    ExpectError(CodecCatalog::Create(registry, {{.Key = V2, .Fields = {forwardCount}, .Legacy = true}}),
+                ECodecError::SCHEMA_MISMATCH,
+                V2);
+    ExpectError(CodecCatalog::Create(registry, {{.Key = V3, .Fields = {forwardCount}, .Legacy = true}}),
+                ECodecError::SCHEMA_MISMATCH,
+                V3);
+
+    const auto catalog = CodecCatalog::Create(
+            registry,
+            {{.Key = V1, .Fields = {historicalCount}, .Legacy = true}, {.Key = V3, .Fields = {forwardCount}}});
+    ASSERT_TRUE(catalog);
+    EXPECT_TRUE(catalog->FindIdentity(V3));
+    const auto legacy = catalog->FindIdentity(V1);
+    ASSERT_TRUE(legacy);
+    const CodecRecord record{{COUNT, String("historical")}};
+    const auto bytes = catalog->Encode(*legacy, record);
+    ASSERT_TRUE(bytes);
+    EXPECT_EQ(catalog->Decode(*legacy, *bytes), CodecResult<CodecRecord>{record});
 }
 
 TEST(SchemaCodec, FingerprintsCanonicalDefinitionsAndRejectsInvalidRegistration) {

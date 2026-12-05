@@ -187,7 +187,7 @@ void MatchMetadata(const CodecSchema& schema,
                    const TypeDescriptor& type,
                    const TypeRegistry& registry,
                    Budget& budget) {
-    if (type.GetKind() == ETypeKind::ENUM || schema.Legacy) {
+    if (type.GetKind() == ETypeKind::ENUM) {
         budget.Fail(ECodecError::SCHEMA_MISMATCH);
     }
     for (const CodecField& field: schema.Fields) {
@@ -668,9 +668,15 @@ CodecResult<CodecCatalog> CodecCatalog::Create(const TypeRegistry& metadata,
                 ValidateDeclaration(field.Shape, budget, 0);
                 ValidateRules(field, budget);
             }
-            if (const auto type = metadata.Find(schema.Key.Type);
-                type && type->GetSchemaVersion() == schema.Key.Version) {
-                MatchMetadata(schema, *type, metadata, budget);
+            if (const auto type = metadata.Find(schema.Key.Type)) {
+                const std::uint32_t currentVersion = type->GetSchemaVersion();
+                if (schema.Legacy && schema.Key.Version >= currentVersion) {
+                    SetContext(budget, schema.Key);
+                    budget.Fail(ECodecError::SCHEMA_MISMATCH);
+                }
+                if (schema.Key.Version == currentVersion) {
+                    MatchMetadata(schema, *type, metadata, budget);
+                }
             }
             catalog.m_entries.push_back({std::move(schema)});
         }
