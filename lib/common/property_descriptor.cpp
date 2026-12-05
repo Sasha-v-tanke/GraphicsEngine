@@ -5,6 +5,7 @@
 #include <climits>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -59,6 +60,22 @@ void HashOptionalValue(std::uint64_t& hash, const std::optional<PropertyValue>& 
     }
 }
 
+void HashPropertyType(std::uint64_t& hash, std::span<const PropertyType> layers) noexcept {
+    HashInteger(hash, layers.size());
+    for (const PropertyType& type: layers) {
+        HashInteger(hash, static_cast<std::uint8_t>(type.Kind));
+        HashInteger(hash, type.Bits);
+        HashInteger(hash, type.Extent);
+        HashInteger(hash, type.IsSigned);
+    }
+}
+
+enum class EFloatRounding {
+    NEAREST,
+    UP,
+    DOWN,
+};
+
 std::optional<EPropertyError> ValidateRepresentation(const PropertyType& type, const PropertyValue& value) {
     switch (type.Kind) {
     case EPropertyKind::BOOLEAN:
@@ -100,6 +117,35 @@ std::optional<EPropertyError> ValidateRepresentation(const PropertyType& type, c
     return EPropertyError::TYPE_MISMATCH;
 }
 
+// Find the adjacent floats first so normalization is independent of the current rounding mode.
+float RoundToFloat(double value, EFloatRounding rounding) noexcept {
+    const float converted = static_cast<float>(value);
+    if (static_cast<double>(converted) == value) {
+        return converted;
+    }
+    const float infinity = std::numeric_limits<float>::infinity();
+    const bool isLower = static_cast<double>(converted) < value;
+    const float lower = isLower ? converted : std::nextafter(converted, -infinity);
+    const float upper = isLower ? std::nextafter(converted, infinity) : converted;
+    if (rounding == EFloatRounding::UP) {
+        return upper;
+    }
+    if (rounding == EFloatRounding::DOWN) {
+        return lower;
+    }
+    const double midpoint = (static_cast<double>(lower) + static_cast<double>(upper)) * 0.5;
+    if (value == midpoint) {
+        return (std::bit_cast<std::uint32_t>(lower) & 1U) == 0 ? lower : upper;
+    }
+    return value < midpoint ? lower : upper;
+}
+
+void NormalizeFloatMetadata(const PropertyType& type, std::optional<PropertyValue>& value, EFloatRounding rounding) {
+    if (value && !ValidateRepresentation(type, *value)) {
+        *value = static_cast<double>(RoundToFloat(std::get<double>(*value), rounding));
+    }
+}
+
 } // namespace
 
 PropertyBinding::PropertyBinding(std::vector<PropertyType> type,
@@ -116,6 +162,13 @@ PropertyBinding::PropertyBinding(std::vector<PropertyType> type,
     , m_options(std::move(options))
     , m_read(read)
     , m_write(write) {
+    const PropertyType& leaf = m_type.back();
+    if (leaf.Kind == EPropertyKind::FLOAT && leaf.Bits == 32) {
+        // Round bounds inward so every accepted stored value obeys the declared interval.
+        NormalizeFloatMetadata(leaf, m_options.Minimum, EFloatRounding::UP);
+        NormalizeFloatMetadata(leaf, m_options.Maximum, EFloatRounding::DOWN);
+        NormalizeFloatMetadata(leaf, m_options.Default, EFloatRounding::NEAREST);
+    }
     std::ranges::sort(m_options.Attributes, {}, &PropertyAttribute::Name);
     // Validate enum variants before sorting so the ordering never sees NaN.
     if (m_type.back().Kind == EPropertyKind::ENUM &&
@@ -145,6 +198,17 @@ std::optional<EPropertyError> PropertyBinding::ValidateValue(const PropertyValue
         return EPropertyError::INVALID_ENUM;
     }
     return {};
+}
+
+std::expected<float, EPropertyError> PropertyBinding::ValidateFloatValue(const PropertyValue& input) const {
+    if (const auto error = ValidateRepresentation(m_type.back(), input)) {
+        return std::unexpected(*error);
+    }
+    const float value = RoundToFloat(std::get<double>(input), EFloatRounding::NEAREST);
+    if (const auto error = ValidateValue(PropertyValue{static_cast<double>(value)})) {
+        return std::unexpected(*error);
+    }
+    return value;
 }
 
 void PropertyBinding::ValidateDeclaration(TypeId owner, PropertyId property) const {
@@ -179,13 +243,7 @@ void PropertyBinding::ValidateDeclaration(TypeId owner, PropertyId property) con
 }
 
 void PropertyBinding::AddToFingerprint(std::uint64_t& hash) const noexcept {
-    HashInteger(hash, m_type.size());
-    for (const PropertyType& type: m_type) {
-        HashInteger(hash, static_cast<std::uint8_t>(type.Kind));
-        HashInteger(hash, type.Bits);
-        HashInteger(hash, type.Extent);
-        HashInteger(hash, type.IsSigned);
-    }
+    HashPropertyType(hash, m_type);
     HashInteger(hash, static_cast<std::uint8_t>(m_options.Flags));
     HashInteger(hash, m_options.ReferencedType.Value);
     HashOptionalValue(hash, m_options.Minimum);
@@ -202,9 +260,10 @@ void PropertyBinding::AddToFingerprint(std::uint64_t& hash) const noexcept {
     }
 }
 
-std::uint64_t TypeRegistry::BuildSchemaFingerprint() const {
+std::optional<std::uint64_t> TypeRegistry::BuildSchemaFingerprint() const {
     std::uint64_t hash = 14695981039346656037ULL;
-    HashString(hash, "GraphicsEngine.PropertySchema.v1");
+    HashString(hash, "GraphicsEngine.PropertySchema.v2");
+    bool hasCompleteSchema = true;
     HashInteger(hash, m_types.size());
     for (const std::shared_ptr<const TypeDescriptor>& type: m_types) {
         HashInteger(hash, type->GetId().Value);
@@ -221,6 +280,9 @@ std::uint64_t TypeRegistry::BuildSchemaFingerprint() const {
             HashString(hash, property.Name);
             HashInteger(hash, property.Binding != nullptr);
             if (property.Binding == nullptr) {
+                hasCompleteSchema &= property.DeclaredTypeId.IsValid() || !property.DeclaredType.empty();
+                HashInteger(hash, property.DeclaredTypeId.Value);
+                HashPropertyType(hash, property.DeclaredType);
                 continue;
             }
             const PropertyBinding& binding = *property.Binding;
@@ -247,7 +309,7 @@ std::uint64_t TypeRegistry::BuildSchemaFingerprint() const {
             binding.AddToFingerprint(hash);
         }
     }
-    return hash;
+    return hasCompleteSchema ? std::optional{hash} : std::nullopt;
 }
 
 } // namespace NCommon

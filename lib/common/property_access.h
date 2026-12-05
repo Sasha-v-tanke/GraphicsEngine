@@ -4,6 +4,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -84,17 +85,36 @@ constexpr PropertyType DescribeLeaf() {
     }
 }
 
+template<typename T, typename Sequence = PropertySequence<std::remove_cv_t<T>>>
+struct PropertyLeaf {
+    using Type = std::remove_cv_t<T>;
+};
+
+template<typename T, typename Sequence>
+    requires Sequence::IS_SEQUENCE
+struct PropertyLeaf<T, Sequence>: PropertyLeaf<typename Sequence::Element> {};
+
 template<typename T>
-std::type_index DescribeProperty(std::vector<PropertyType>& layers) {
+void DescribeProperty(std::vector<PropertyType>& layers) {
     using Value = std::remove_cv_t<T>;
     using Sequence = PropertySequence<Value>;
     if constexpr (Sequence::IS_SEQUENCE) {
         layers.push_back(Sequence::TYPE);
-        return DescribeProperty<typename Sequence::Element>(layers);
+        DescribeProperty<typename Sequence::Element>(layers);
     } else {
         layers.push_back(DescribeLeaf<Value>());
-        return typeid(Value);
     }
+}
+
+template<typename T>
+std::vector<PropertyType> DescribeDeclaredProperty() {
+    using Leaf = typename PropertyLeaf<T>::Type;
+    std::vector<PropertyType> type;
+    if constexpr (std::is_integral_v<Leaf> || std::is_same_v<Leaf, float> || std::is_same_v<Leaf, double> ||
+                  std::is_same_v<Leaf, std::string>) {
+        DescribeProperty<T>(type);
+    }
+    return type;
 }
 
 template<typename T>
@@ -112,13 +132,13 @@ public:
         using Field = typename MemberTraits<decltype(Member)>::FieldType;
         static_assert(!std::is_volatile_v<Field>, "Volatile properties are unsupported");
         std::vector<PropertyType> type;
-        const std::type_index leafType = DescribeProperty<Field>(type);
+        DescribeProperty<Field>(type);
         if constexpr (std::is_const_v<Field>) {
             options.Flags = options.Flags | EPropertyFlag::READ_ONLY;
         }
         return std::shared_ptr<const PropertyBinding>{new PropertyBinding{
                 std::move(type),
-                leafType,
+                typeid(typename PropertyLeaf<Field>::Type),
                 typeid(Owner),
                 typeid(Field),
                 std::move(options),
@@ -218,6 +238,13 @@ private:
                 return PropertyValue{static_cast<Canonical>(field)};
             } else if constexpr (std::is_const_v<Field>) {
                 return Fail(context, EPropertyError::READ_ONLY);
+            } else if constexpr (std::is_same_v<Value, float>) {
+                const std::expected<float, EPropertyError> value = property.ValidateFloatValue(*input);
+                if (!value) {
+                    return Fail(context, value.error());
+                }
+                field = *value;
+                return {};
             } else {
                 if (const auto error = property.ValidateValue(*input)) {
                     return Fail(context, *error);

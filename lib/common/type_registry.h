@@ -194,7 +194,8 @@ public:
     // Idempotent on the owner. Enumerations are sorted by explicit ID, independent of module registration order.
     void Freeze();
     [[nodiscard]] bool IsFrozen() const noexcept;
-    // Canonical registry schema digest, available after Freeze. Includes registered nested schemas.
+    // Canonical registry schema digest after Freeze, including registered nested schemas.
+    // Throws UNSUPPORTED if a declaration-only field lacks a stable schema type.
     [[nodiscard]] std::uint64_t GetSchemaFingerprint() const;
 
     // All lookup/creation methods require Freeze. Find returns nullptr for an unknown type.
@@ -224,7 +225,7 @@ public:
     }
 
 private:
-    [[nodiscard]] std::uint64_t BuildSchemaFingerprint() const;
+    [[nodiscard]] std::optional<std::uint64_t> BuildSchemaFingerprint() const;
     void ValidateOwner() const;
     void ValidateFrozen() const;
     [[nodiscard]] std::shared_ptr<const TypeDescriptor> FindCppType(std::type_index type) const;
@@ -242,7 +243,7 @@ private:
 private:
     const std::thread::id m_owner = std::this_thread::get_id();
     std::vector<std::shared_ptr<const TypeDescriptor>> m_types;
-    std::uint64_t m_schemaFingerprint = 0;
+    std::optional<std::uint64_t> m_schemaFingerprint;
     std::atomic_bool m_frozen = false;
 };
 

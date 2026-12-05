@@ -89,6 +89,8 @@ struct PropertyOptions {
     std::optional<PropertyValue> Minimum = {};
     std::optional<PropertyValue> Maximum = {};
     std::vector<PropertyValue> EnumValues = {};
+    // Applies to the scalar leaf, including each selected sequence element. Nested objects
+    // carry their defaults on their own leaf properties.
     std::optional<PropertyValue> Default = {};
     std::vector<PropertyAttribute> Attributes = {};
 };
@@ -156,6 +158,7 @@ private:
                     Write write);
 
     [[nodiscard]] std::optional<EPropertyError> ValidateValue(const PropertyValue& value) const;
+    [[nodiscard]] std::expected<float, EPropertyError> ValidateFloatValue(const PropertyValue& input) const;
     void ValidateDeclaration(TypeId owner, PropertyId property) const;
     void AddToFingerprint(std::uint64_t& hash) const noexcept;
 
@@ -175,6 +178,9 @@ struct PropertyDescriptor {
     std::type_index CppType = typeid(void);
     std::type_index OwnerType = typeid(void);
     std::shared_ptr<const PropertyBinding> Binding = {};
+    // For declarations without a binding. An explicit ID identifies the entire schema type.
+    std::vector<PropertyType> DeclaredType = {};
+    TypeId DeclaredTypeId = {};
 };
 
 // Declaration-only registrations from FEATURE-0107 remain valid.

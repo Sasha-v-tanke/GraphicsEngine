@@ -92,7 +92,7 @@ def load_schemas(paths):
                     raise ValueError("fields must be an array; enum declarations cannot contain object fields")
                 normalized_fields = []
                 for field in fields:
-                    keys(field, ("id", "member", "name", "cpp_type"), ("property_flags",))
+                    keys(field, ("id", "member", "name", "cpp_type"), ("property_flags", "schema_type_id"))
                     member = text(field["member"])
                     if not IDENTIFIER.fullmatch(member):
                         raise ValueError(f"invalid C++ member identifier {member!r}")
@@ -106,6 +106,10 @@ def load_schemas(paths):
                                 or {"TRANSIENT", "PERSISTENT"}.issubset(flags)):
                             raise ValueError("invalid property_flags")
                         normalized["property_flags"] = sorted(flags)
+                    if "schema_type_id" in field:
+                        if "property_flags" in field:
+                            raise ValueError("schema_type_id requires a declaration-only field")
+                        normalized["schema_type_id"] = positive_integer(field["schema_type_id"], 64)
                     normalized_fields.append(normalized)
                 for key in ("id", "member", "name"):
                     unique(normalized_fields, key, "field")
@@ -159,6 +163,9 @@ def generate(types, function, header_name):
                 flags = " | ".join(f"::NCommon::EPropertyFlag::{flag}" for flag in field["property_flags"] or ["NONE"])
                 source.append(f"            ::NCommon::MakeProperty<{alias}, &{alias}::{member}, {property_id}ULL>("
                               f"{name}, {{.Flags = {flags}}}),")
+            elif "schema_type_id" in field:
+                source.append(f"            ::NCommon::MakeFieldMetadata<{alias}, &{alias}::{member}, {property_id}ULL>("
+                              f"{name}, {{{field['schema_type_id']}ULL}}),")
             else:
                 source.append(f"            GRAPHICS_ENGINE_METADATA_FIELD({alias}, {member}, {property_id}ULL, {name}),")
         source.append("        });")

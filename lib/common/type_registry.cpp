@@ -253,7 +253,11 @@ bool TypeRegistry::IsFrozen() const noexcept {
 
 std::uint64_t TypeRegistry::GetSchemaFingerprint() const {
     ValidateFrozen();
-    return m_schemaFingerprint;
+    if (!m_schemaFingerprint) {
+        GRAPHICS_ENGINE_THROW(EError::UNSUPPORTED,
+                              "Schema fingerprint requires a stable type for each declaration-only property");
+    }
+    return *m_schemaFingerprint;
 }
 
 std::shared_ptr<const TypeDescriptor> TypeRegistry::Find(TypeId id) const {

@@ -1,17 +1,22 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+// clang-format off: STYLE.md orders third-party headers before project headers.
+#include <gtest/gtest.h>
+
 #include <GraphicsEngine/lib/common/ecs_property_access.h>
 #include <GraphicsEngine/lib/common/metadata.h>
 #include <GraphicsEngine/lib/thread/task/task_system.h>
 #include <GraphicsEngine/scene/scene.h>
-#include <gtest/gtest.h>
+// clang-format on
 
 namespace {
 
@@ -292,6 +297,111 @@ TEST(PropertyDescriptors, FingerprintUsesCanonicalMetadataAndNestedSchema) {
     RegisterSettings(changed, false, 12);
     EXPECT_EQ(first.GetSchemaFingerprint(), second.GetSchemaFingerprint());
     EXPECT_NE(first.GetSchemaFingerprint(), changed.GetSchemaFingerprint());
+}
+
+TEST(PropertyDescriptors, FloatWritesHonorRepresentableBoundsBeforeMutation) {
+    const float upper = std::nextafter(0.1F, 0.0F);
+    const float lower = -upper;
+    TypeRegistry registry;
+    registry.Register<Settings>(
+            COMPONENT_ID,
+            "test.settings",
+            1,
+            ETypeKind::COMPONENT,
+            {MakeProperty<Settings, &Settings::Samples, SAMPLES.Value>(
+                    "samples",
+                    {.Minimum = PropertyValue{-0.1}, .Maximum = PropertyValue{0.1}, .Default = PropertyValue{0.03}})});
+    registry.Freeze();
+
+    const auto descriptor = registry.Get<Settings>();
+    const PropertyOptions& options = descriptor->FindProperty(SAMPLES)->Binding->GetOptions();
+    EXPECT_EQ(options.Minimum, PropertyValue{static_cast<double>(lower)});
+    EXPECT_EQ(options.Maximum, PropertyValue{static_cast<double>(upper)});
+    EXPECT_EQ(options.Default, PropertyValue{static_cast<double>(0.03F)});
+
+    NScene::Scene scene;
+    const NEcs::EntityRef entity = scene.CreateEntity().AddComponent<Settings>();
+    scene.CommitPending();
+    const std::array<PropertyPathSegment, 2> path{SAMPLES, std::size_t{0}};
+    for (const double invalid: {0.1,
+                                -0.1,
+                                std::nextafter(0.1, 0.0),
+                                std::nextafter(-0.1, 0.0),
+                                std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::max()}) {
+        ExpectPropertyError(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, path, invalid),
+                            EPropertyError::OUT_OF_RANGE,
+                            COMPONENT_ID,
+                            SAMPLES,
+                            1);
+        EXPECT_EQ(entity.GetComponent<Settings>().Samples[0], 1.0F);
+    }
+    const double even = 0.03125;
+    const double odd = static_cast<double>(std::nextafter(0.03125F, 1.0F));
+    ASSERT_TRUE(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, path, (even + odd) * 0.5));
+    EXPECT_EQ(entity.GetComponent<Settings>().Samples[0], 0.03125F);
+    ASSERT_TRUE(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, path, static_cast<double>(upper)));
+    EXPECT_EQ(entity.GetComponent<Settings>().Samples[0], upper);
+    ASSERT_TRUE(EcsPropertyAccess::Write<Settings>(registry, COMPONENT_ID, entity, path, static_cast<double>(lower)));
+    EXPECT_EQ(entity.GetComponent<Settings>().Samples[0], lower);
+}
+
+TEST(PropertyDescriptors, RejectsFloatDefaultsAndIntervalsWithoutARepresentableValue) {
+    TypeRegistry registry;
+    EXPECT_THROW(registry.Register<Settings>(COMPONENT_ID,
+                                             "test.settings",
+                                             1,
+                                             ETypeKind::COMPONENT,
+                                             {MakeProperty<Settings, &Settings::Samples, SAMPLES.Value>(
+                                                     "samples",
+                                                     {.Maximum = PropertyValue{0.1}, .Default = PropertyValue{0.1}})}),
+                 NCommon::Exception);
+    EXPECT_THROW(registry.Register<Settings>(COMPONENT_ID,
+                                             "test.settings",
+                                             1,
+                                             ETypeKind::COMPONENT,
+                                             {MakeProperty<Settings, &Settings::Samples, SAMPLES.Value>(
+                                                     "samples",
+                                                     {.Minimum = PropertyValue{0.1}, .Maximum = PropertyValue{0.1}})}),
+                 NCommon::Exception);
+}
+
+template<typename T>
+struct DeclaredField {
+    T Value{};
+};
+
+template<typename T>
+std::uint64_t DeclarationFingerprint(TypeId declaredTypeId = {}) {
+    TypeRegistry registry;
+    using Record = DeclaredField<T>;
+    registry.Register<Record>(COMPONENT_ID,
+                              "test.declaration",
+                              1,
+                              ETypeKind::VALUE,
+                              {NCommon::MakeFieldMetadata<Record, &Record::Value, 1>("value", declaredTypeId)});
+    registry.Freeze();
+    return registry.GetSchemaFingerprint();
+}
+
+TEST(PropertyDescriptors, FingerprintIncludesDeclarationOnlyTypes) {
+    EXPECT_NE(DeclarationFingerprint<float>(), DeclarationFingerprint<std::int32_t>());
+    const std::uint64_t two = DeclarationFingerprint<std::array<std::int32_t, 2>>();
+    const std::uint64_t three = DeclarationFingerprint<std::array<std::int32_t, 3>>();
+    EXPECT_NE(two, three);
+    EXPECT_EQ(two, DeclarationFingerprint<std::int32_t[2]>());
+    EXPECT_NE(DeclarationFingerprint<Node>({12}), DeclarationFingerprint<Node>({13}));
+
+    TypeRegistry legacy;
+    using Record = DeclaredField<Node>;
+    legacy.Register<Record>(COMPONENT_ID,
+                            "test.declaration",
+                            1,
+                            ETypeKind::VALUE,
+                            {NCommon::MakeFieldMetadata<Record, &Record::Value, 1>("value")});
+    legacy.Freeze();
+    EXPECT_EQ(legacy.Get<Record>()->GetFields().size(), 1);
+    EXPECT_THROW((void)legacy.GetSchemaFingerprint(), NCommon::Exception);
 }
 
 TEST(PropertyDescriptors, RejectsInvalidDefaultsAndUnregisteredNestedTypes) {
