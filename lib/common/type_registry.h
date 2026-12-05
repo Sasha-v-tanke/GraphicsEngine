@@ -17,19 +17,11 @@
 
 #include <GraphicsEngine/lib/common/error/error.h>
 #include <GraphicsEngine/lib/common/error/exception.h>
+#include <GraphicsEngine/lib/common/property_descriptor.h>
 #include <GraphicsEngine/lib/common/wrapper/non_copyable.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
 namespace NCommon {
-
-// Assigned by the schema author. Zero is invalid; never derive this value from RTTI or registration order.
-struct TypeId {
-    std::uint64_t Value = 0;
-    [[nodiscard]] bool IsValid() const noexcept {
-        return Value != 0;
-    }
-    bool operator==(const TypeId&) const noexcept = default;
-};
 
 enum class ETypeKind {
     VALUE,
@@ -50,20 +42,6 @@ struct EnumTypeInfo {
     bool IsSigned = false;
 };
 
-// Stable within its declaring TypeId; renaming/reordering a C++ member does not change this ID.
-struct PropertyId {
-    std::uint64_t Value = 0;
-    bool operator==(const PropertyId&) const noexcept = default;
-};
-
-// Declaration metadata only. No live component pointer, getter, setter or serialization codec.
-struct FieldMetadata {
-    PropertyId Id;
-    std::string Name;
-    std::type_index CppType = typeid(void);
-    std::type_index OwnerType = typeid(void);
-};
-
 class TypeRegistry;
 class TypeValue;
 
@@ -81,6 +59,7 @@ public:
     // An in-process binding only. It is never the persistent identity.
     [[nodiscard]] std::type_index GetCppType() const noexcept;
     [[nodiscard]] std::span<const FieldMetadata> GetFields() const noexcept;
+    [[nodiscard]] const PropertyDescriptor* FindProperty(PropertyId id) const noexcept;
 
 private:
     friend class TypeRegistry;
@@ -215,6 +194,9 @@ public:
     // Idempotent on the owner. Enumerations are sorted by explicit ID, independent of module registration order.
     void Freeze();
     [[nodiscard]] bool IsFrozen() const noexcept;
+    // Canonical registry schema digest after Freeze, including registered nested schemas.
+    // Throws UNSUPPORTED if a declaration-only field lacks a stable schema type.
+    [[nodiscard]] std::uint64_t GetSchemaFingerprint() const;
 
     // All lookup/creation methods require Freeze. Find returns nullptr for an unknown type.
     [[nodiscard]] std::shared_ptr<const TypeDescriptor> Find(TypeId id) const;
@@ -243,6 +225,7 @@ public:
     }
 
 private:
+    [[nodiscard]] std::optional<std::uint64_t> BuildSchemaFingerprint() const;
     void ValidateOwner() const;
     void ValidateFrozen() const;
     [[nodiscard]] std::shared_ptr<const TypeDescriptor> FindCppType(std::type_index type) const;
@@ -260,6 +243,7 @@ private:
 private:
     const std::thread::id m_owner = std::this_thread::get_id();
     std::vector<std::shared_ptr<const TypeDescriptor>> m_types;
+    std::optional<std::uint64_t> m_schemaFingerprint;
     std::atomic_bool m_frozen = false;
 };
 
