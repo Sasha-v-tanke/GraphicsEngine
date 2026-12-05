@@ -391,8 +391,11 @@ WSI и GPU lifetime — прежним владельцам. Mutable global stat
 
 ## Стандартный 3D consumer (FEATURE-0096)
 
-Вызывайте `GraphPresentation::Render(world, plan, view, resources, options)` на
-потоке владельца окна. У `RenderWorld`, `RenderPlan` и `ViewSelection` должна
+Готовьте план через `Renderer::PrepareStandard(world, memory)` и передавайте его в
+`GraphPresentation::Render(world, plan, view, resources, options)` на потоке
+владельца окна. Стандартный путь вычисляет проекцию выбранной камеры после
+acquire. `Renderer::Prepare` и `Renderer::SchedulePrepare` вычисляют проекции
+при подготовке команд и сообщают об ошибках камеры вызывающему коду. У `RenderWorld`, `RenderPlan` и `ViewSelection` должна
 совпадать полная идентичность кадра, включая поколение слота. View публикует
 композиция кадра. Пустой, невалидный или отсутствующий в этом `RenderWorld` camera
 ID приводит к очистке и диагностике `CAMERA_UNAVAILABLE`. Граф и расширение

@@ -822,25 +822,38 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
                 far,
                 NRenderer::RenderableComponent{farMesh, scene.Material});
 
+        const NEcs::Entity badCamera = scene.World.CreateEntity();
+        scene.World.AddComponent<NRenderer::TransformComponent>(badCamera);
+        scene.World.AddComponent<NRenderer::CameraComponent>(
+                badCamera,
+                NRenderer::CameraComponent{.Projection = {-1.0F, 1.0F, 0.1F, 100.0F}});
+
         std::size_t buildCalls = 0;
+        bool hasDepth = false;
         const NRenderer::StandardGraphOptions options{
                 .Extend =
-                        [&](NRenderer::RenderGraphBuilder&, const NRenderer::StandardGraphOutputs&) {
+                        [&](NRenderer::RenderGraphBuilder&, const NRenderer::StandardGraphOutputs& outputs) {
+                            hasDepth = outputs.Depth.has_value();
                             EXPECT_FALSE(NCommon::TaskSystem::IsCurrentThreadWorker());
                             ++buildCalls;
                         },
         };
-        const auto attempt = [&](const NRenderer::RenderWorld& world, const NRenderer::RenderPlan& plan, bool select) {
+        const auto attempt = [&](const NRenderer::RenderWorld& world,
+                                 const NRenderer::RenderPlan& plan,
+                                 std::optional<std::size_t> cameraIndex) {
             const NRenderer::ViewSelection view{world.GetFrame(),
                                                 800,
                                                 600,
-                                                select ? std::optional{world.GetViews()[0]} : std::nullopt};
+                                                cameraIndex ? std::optional{world.GetViews()[*cameraIndex]}
+                                                            : std::nullopt};
             return presentation.Render(world, plan, view, resources, options);
         };
-        const auto finish = [&](const NRenderer::RenderWorld& world, const NRenderer::RenderPlan& plan, bool select) {
+        const auto finish = [&](const NRenderer::RenderWorld& world,
+                                const NRenderer::RenderPlan& plan,
+                                std::optional<std::size_t> cameraIndex) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
             for (;;) {
-                NRenderer::GraphRenderResult result = attempt(world, plan, select);
+                NRenderer::GraphRenderResult result = attempt(world, plan, cameraIndex);
                 if (result.Submission.Failure) {
                     std::rethrow_exception(result.Submission.Failure);
                 }
@@ -854,16 +867,16 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
                 std::this_thread::yield();
             }
         };
-        const auto submit = [&](bool select = true) {
+        const auto submit = [&](std::optional<std::size_t> cameraIndex = 0U) {
             const NRenderer::RenderWorld& world = frames.Capture(scene.World, resources);
             std::pmr::monotonic_buffer_resource arena;
-            const NRenderer::RenderPlan& plan = NRenderer::Renderer::Prepare(world, arena);
-            return finish(world, plan, select);
+            const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(world, arena);
+            return finish(world, plan, cameraIndex);
         };
 
         const NRenderer::RenderWorld& first = frames.Capture(scene.World, resources);
         std::pmr::monotonic_buffer_resource arena;
-        const NRenderer::RenderPlan& plan = NRenderer::Renderer::Prepare(first, arena);
+        const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(first, arena);
         NRenderer::RenderFrameIdentity stale = first.GetFrame();
         ++stale.Generation;
         EXPECT_THROW((void)presentation
@@ -871,15 +884,15 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
                      NCommon::Exception);
         const auto size = window.GetFramebufferSize();
         presentation.SetPresentationSize(0, 0);
-        EXPECT_EQ(attempt(first, plan, false).Submission.Status, ESubmissionStatus::SUSPENDED);
+        EXPECT_EQ(attempt(first, plan, std::nullopt).Submission.Status, ESubmissionStatus::SUSPENDED);
         presentation.SetPresentationSize(size.Width, size.Height);
         NVulkan::NTest::SwapchainResultOverride::NextAcquire = VK_NOT_READY;
-        EXPECT_EQ(attempt(first, plan, false).Submission.Status, ESubmissionStatus::NOT_READY);
+        EXPECT_EQ(attempt(first, plan, std::nullopt).Submission.Status, ESubmissionStatus::NOT_READY);
         NVulkan::NTest::SwapchainResultOverride::NextAcquire = VK_ERROR_OUT_OF_DATE_KHR;
-        EXPECT_EQ(attempt(first, plan, false).Submission.Status, ESubmissionStatus::OUT_OF_DATE);
+        EXPECT_EQ(attempt(first, plan, std::nullopt).Submission.Status, ESubmissionStatus::OUT_OF_DATE);
         EXPECT_EQ(buildCalls, 0U);
         EXPECT_EQ(probe.FrameSubmissions, 0U);
-        const NRenderer::GraphRenderResult clear = finish(first, plan, false);
+        const NRenderer::GraphRenderResult clear = finish(first, plan, std::nullopt);
         ASSERT_EQ(clear.Diagnostics.size(), 1U);
         EXPECT_EQ(clear.Diagnostics[0].Status, EStatus::CAMERA_UNAVAILABLE);
         EXPECT_TRUE(probe.IndexCounts.empty());
@@ -914,16 +927,35 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
                 resources.BeginLoading(scene.Material),
                 std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "standard/opaque"}));
 
+        const NRenderer::RenderWorld& invalid = frames.Capture(scene.World, resources);
+        std::pmr::monotonic_buffer_resource invalidArena;
+        ASSERT_EQ(invalid.GetObjects().size(), 2U);
+        ASSERT_EQ(invalid.GetViews().size(), 2U);
+        ASSERT_LT(invalid.GetViews()[1].Projection.VerticalFovRadians, 0.0F);
+        const NRenderer::RenderPlan& invalidPlan = NRenderer::Renderer::PrepareStandard(invalid, invalidArena);
+        ASSERT_EQ(invalidPlan.GetDrawCommands().size(), 4U);
+        const NRenderer::RenderObjectId invalidCameraId = invalid.GetViews()[1].Id;
+        const NRenderer::GraphRenderResult invalidCamera = finish(invalid, invalidPlan, 1U);
+        ASSERT_EQ(invalidCamera.Diagnostics.size(), 1U);
+        EXPECT_EQ(invalidCamera.Diagnostics[0].Object, invalidCameraId);
+        EXPECT_EQ(invalidCamera.Diagnostics[0].Status, EStatus::CAMERA_UNAVAILABLE);
+        EXPECT_FALSE(hasDepth);
+        EXPECT_TRUE(probe.IndexCounts.empty());
+        EXPECT_TRUE(probe.UploadTimelines.empty());
+        EXPECT_EQ(probe.FrameSubmissions, 5U);
+        EXPECT_EQ(buildCalls, 5U);
+
         probe.StartDepthQueries();
         const NRenderer::GraphRenderResult ready = submit();
         EXPECT_TRUE(ready.Diagnostics.empty());
+        EXPECT_TRUE(hasDepth);
         const std::array<std::uint64_t, 2> samples = probe.FinishDepthQueries();
         EXPECT_GT(samples[0], 0U);
         EXPECT_EQ(samples[1], 0U);
         EXPECT_EQ(probe.IndexCounts.size(), 2U);
-        EXPECT_EQ(probe.FrameSubmissions, 5U);
+        EXPECT_EQ(probe.FrameSubmissions, 6U);
         EXPECT_EQ(probe.UploadTimelines.size(), 0U);
-        EXPECT_EQ(buildCalls, 5U);
+        EXPECT_EQ(buildCalls, 6U);
         EXPECT_TRUE(presentation.IsCompleted(ready.Submission.Completion));
 
         probe.GateNextFrame(true);
@@ -932,21 +964,21 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
         EXPECT_FALSE(presentation.IsCompleted(previous.Submission.Completion));
         const NRenderer::RenderWorld& pending = frames.Capture(scene.World, resources);
         std::pmr::monotonic_buffer_resource pendingArena;
-        const NRenderer::RenderPlan& pendingPlan = NRenderer::Renderer::Prepare(pending, pendingArena);
+        const NRenderer::RenderPlan& pendingPlan = NRenderer::Renderer::PrepareStandard(pending, pendingArena);
         presentation.SetPresentationSize(0, 0);
-        EXPECT_EQ(attempt(pending, pendingPlan, true).Submission.Status, ESubmissionStatus::SUSPENDED);
+        EXPECT_EQ(attempt(pending, pendingPlan, 0U).Submission.Status, ESubmissionStatus::SUSPENDED);
         window.SetSize({size.Width + 64, size.Height + 32});
         const NWindow::WindowSize resized = window.GetFramebufferSize();
         presentation.SetPresentationSize(resized.Width, resized.Height);
-        EXPECT_EQ(attempt(pending, pendingPlan, true).Submission.Status, ESubmissionStatus::NOT_READY);
-        EXPECT_EQ(probe.FrameSubmissions, 6U);
-        EXPECT_EQ(buildCalls, 6U);
+        EXPECT_EQ(attempt(pending, pendingPlan, 0U).Submission.Status, ESubmissionStatus::NOT_READY);
+        EXPECT_EQ(probe.FrameSubmissions, 7U);
+        EXPECT_EQ(buildCalls, 7U);
         probe.WaitIdle();
         probe.PresentDrainedFrames();
         EXPECT_TRUE(presentation.IsCompleted(previous.Submission.Completion));
-        EXPECT_TRUE(finish(pending, pendingPlan, true).Diagnostics.empty());
-        EXPECT_EQ(probe.FrameSubmissions, 7U);
-        EXPECT_EQ(buildCalls, 7U);
+        EXPECT_TRUE(finish(pending, pendingPlan, 0U).Diagnostics.empty());
+        EXPECT_EQ(probe.FrameSubmissions, 8U);
+        EXPECT_EQ(buildCalls, 8U);
     } catch (const NCommon::Exception& error) {
         if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors == 0) {
             GTEST_SKIP() << error.GetMessage();
@@ -985,7 +1017,7 @@ TEST(GraphPresentation, StandardTexturedDepthUsesVersionedBindingsAndAttachmentF
         const auto submit = [&](bool formatVariant = false) {
             const NRenderer::RenderWorld& world = frames.Capture(scene.World, resources);
             std::pmr::monotonic_buffer_resource arena;
-            const NRenderer::RenderPlan& plan = NRenderer::Renderer::Prepare(world, arena);
+            const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(world, arena);
             const NRenderer::ViewSelection view{world.GetFrame(), 800, 600, world.GetViews()[0]};
             NRenderer::StandardGraphOptions options;
             if (formatVariant) {

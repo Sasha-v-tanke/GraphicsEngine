@@ -1,10 +1,10 @@
 #include "standard_graph.h"
-#include "view_projection.h"
 
 #include <utility>
 
 #include <GraphicsEngine/lib/common/error/error.h>
 #include <GraphicsEngine/lib/common/error/exception.h>
+#include <renderer/view_projection.h>
 
 namespace NRenderer {
 namespace {

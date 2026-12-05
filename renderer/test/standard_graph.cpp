@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <memory>
+#include <memory_resource>
 #include <vector>
 
 #include <GraphicsEngine/graphics/material.h>
@@ -19,6 +20,7 @@ protected:
     std::vector<NEcs::Entity> Entities;
     NEngine::NController::FrameScheduler Frames{{.MaxActiveFrames = 1}};
     std::shared_ptr<NRenderer::SwapchainGraphTarget> Target = MakeTarget(1, 64);
+    std::pmr::monotonic_buffer_resource Arena;
 
     static std::shared_ptr<NRenderer::SwapchainGraphTarget> MakeTarget(std::uint64_t id, std::uint32_t width) {
         return std::make_shared<NRenderer::SwapchainGraphTarget>(
@@ -59,7 +61,7 @@ protected:
         }
     }
 
-    const NRenderer::RenderPlan& Prepare() {
+    const NRenderer::RenderWorld& Capture() {
         const auto frame = *Frames.TryAcquireFrame();
         Frames.ArmFrame(frame);
         Frames.BeginUpdate(frame);
@@ -67,8 +69,12 @@ protected:
         Frames.SignalDraw(frame);
         Frames.BeginFinalize(frame);
         const auto storage = Frames.GetFrameStorage(frame);
-        const auto& world = NRenderer::NInternal::ExtractRenderWorld(World, Resources, storage);
-        return NRenderer::Renderer::Prepare(world, storage.GetMemoryResource());
+        return NRenderer::NInternal::ExtractRenderWorld(World, Resources, storage);
+    }
+
+    const NRenderer::RenderPlan& Prepare() {
+        const NRenderer::RenderWorld& world = Capture();
+        return NRenderer::Renderer::Prepare(world, Arena);
     }
 };
 
@@ -98,6 +104,39 @@ TEST_F(StandardGraph, AcquiredExtentUpdatesSelectedCameraWithoutChangingPlan) {
     EXPECT_FALSE(invalid.HasCamera);
     EXPECT_TRUE(invalid.Graph.GetPasses()[0].Description.DrawCommands.empty());
     EXPECT_FALSE(invalid.Graph.GetPasses()[0].Description.DepthAttachment);
+}
+
+TEST_F(StandardGraph, InvalidCameraReachesClearAfterStandardPreparation) {
+    World.GetComponent<NRenderer::CameraComponent>(Entities.front()).Projection.VerticalFovRadians = -1.0F;
+    const NRenderer::RenderWorld& world = Capture();
+    ASSERT_EQ(world.GetViews().size(), 2U);
+    ASSERT_EQ(world.GetObjects().size(), 3U);
+    const NRenderer::RenderView& invalidCamera = world.GetViews().front();
+    ASSERT_LT(invalidCamera.Projection.VerticalFovRadians, 0.0F);
+
+    NTest::ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)NRenderer::Renderer::Prepare(world, Arena); });
+
+    const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(world, Arena);
+    ASSERT_EQ(plan.GetDrawCommands().size(), 6U);
+    const NRenderer::StandardViewGraph clear =
+            NRenderer::BuildStandardViewGraph(plan,
+                                              NRenderer::ViewSelection{world.GetFrame(), 64, 32, invalidCamera},
+                                              Target);
+    EXPECT_FALSE(clear.HasCamera);
+    ASSERT_EQ(clear.Graph.GetPasses().size(), 1U);
+    const NRenderer::GraphicsPassDescription& pass = clear.Graph.GetPasses()[0].Description;
+    ASSERT_EQ(pass.ColorAttachments.size(), 1U);
+    EXPECT_EQ(pass.ColorAttachments[0].Load, NRenderer::EAttachmentLoad::CLEAR);
+    EXPECT_FALSE(pass.DepthAttachment);
+    EXPECT_TRUE(pass.DrawCommands.empty());
+
+    const NRenderer::StandardViewGraph opaque = NRenderer::BuildStandardViewGraph(
+            plan,
+            NRenderer::ViewSelection{world.GetFrame(), 64, 32, world.GetViews().back()},
+            Target);
+    EXPECT_TRUE(opaque.HasCamera);
+    EXPECT_TRUE(opaque.Graph.GetPasses()[0].Description.DepthAttachment);
+    EXPECT_EQ(opaque.Graph.GetPasses()[0].Description.DrawCommands.size(), 3U);
 }
 
 TEST_F(StandardGraph, FiltersSelectedViewPreservingEveryDrawAndCameraMatrix) {
