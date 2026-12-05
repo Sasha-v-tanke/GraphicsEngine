@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -125,6 +126,316 @@ TEST(TypedSystems, AccessAndLifetimeMatchForSerialAndAsyncRuns) {
             EXPECT_NO_THROW(scene.CommitPending());
         }
     }
+}
+
+using CreateAccess = NEcs::NSystem::Access<NEcs::NSystem::Write<Position>>;
+using CreateContext = NEcs::NSystem::SystemContext<CreateAccess>;
+
+class CreateSystem {
+public:
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    explicit CreateSystem(NEcs::EntityRef& created)
+        : m_created(created) {
+    }
+
+    void Update(CreateContext& context) {
+        m_created = context.CreateEntity().AddComponent<Position>(12.0);
+        EXPECT_TRUE(m_created.IsPending());
+        EXPECT_FALSE(m_created.TryGetComponent<Position>());
+    }
+
+private:
+    NEcs::EntityRef& m_created;
+};
+
+class ExhaustCreateSystem {
+public:
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    explicit ExhaustCreateSystem(NEcs::EntityRef& created)
+        : m_created(created) {
+    }
+
+    void Update(CreateContext& context) {
+        m_created = context.CreateEntity();
+        static_cast<void>(context.CreateEntity());
+    }
+
+private:
+    NEcs::EntityRef& m_created;
+};
+
+class NamedCreateSystem {
+public:
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    NamedCreateSystem(NScene::Scene& scene, NEcs::EntityReference& created)
+        : m_scene(scene)
+        , m_created(created) {
+    }
+
+    void Update(CreateContext&) {
+        m_created = m_scene.CreateEntity("from system").AddComponent<Position>(4.0).GetReference();
+    }
+
+private:
+    NScene::Scene& m_scene;
+    NEcs::EntityReference& m_created;
+};
+
+class NoCreateSystem {
+public:
+    using Access = CreateAccess;
+    using Before = NEcs::NSystem::Before<CreateSystem>;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 3;
+
+    void Update(CreateContext&) {
+    }
+};
+
+TEST(TypedSystems, ReservedCreatesPublishAfterUpdateAndExhaustionRollsBack) {
+    for (unsigned workers: {0U, 1U, 2U, 8U}) {
+        NScene::Scene scene;
+        NEcs::EntityRef created;
+        scene.AddSystem<CreateSystem>(created);
+        if (workers == 0) {
+            scene.GetWorld().RunSystems();
+        } else {
+            NCommon::TaskSystem tasks{workers};
+            scene.GetWorld().RunSystems(tasks);
+        }
+        const auto published = scene.GetWorld().GetEntityRef(created.GetReference());
+        EXPECT_DOUBLE_EQ(published.GetComponent<Position>().Value, 12.0);
+        EXPECT_EQ(scene.GetWorld().GetAliveEntityCount(), 1U);
+
+        NScene::Scene failing;
+        NEcs::EntityRef cancelled;
+        failing.AddSystem<ExhaustCreateSystem>(cancelled);
+        const auto run = [&] {
+            if (workers == 0) {
+                failing.GetWorld().RunSystems();
+            } else {
+                NCommon::TaskSystem tasks{workers};
+                failing.GetWorld().RunSystems(tasks);
+            }
+        };
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, run);
+        EXPECT_EQ(failing.GetWorld().GetAliveEntityCount(), 0U);
+        NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                           [&] { static_cast<void>(failing.GetWorld().GetEntityRef(cancelled.GetReference())); });
+        EXPECT_FALSE(failing.GetWorld().IsExecutionPoisoned());
+    }
+}
+
+TEST(TypedSystems, ParallelSystemCreatesHaveStableIdentitiesAcrossRegistrationOrder) {
+    std::optional<std::pair<NEcs::Entity, NEcs::Entity>> baseline;
+    for (unsigned workers: {1U, 2U, 8U}) {
+        for (bool reverse: {false, true}) {
+            NScene::Scene scene;
+            NEcs::EntityRef first;
+            NEcs::EntityReference second;
+            if (reverse) {
+                scene.AddSystem<NamedCreateSystem>(scene, second);
+                scene.AddSystem<CreateSystem>(first);
+            } else {
+                scene.AddSystem<CreateSystem>(first);
+                scene.AddSystem<NamedCreateSystem>(scene, second);
+            }
+            NCommon::TaskSystem tasks{workers};
+            scene.GetWorld().RunSystems(tasks);
+            const auto entities = std::pair{first.GetReference().Identity, second.Identity};
+            if (!baseline) {
+                baseline = entities;
+            } else {
+                EXPECT_EQ(entities, *baseline);
+            }
+            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(second).GetComponent<Position>().Value, 4.0);
+            EXPECT_EQ(scene.GetWorld().GetEntityRef(second).GetComponent<NEcs::NameComponent>().Value, "from system");
+        }
+    }
+}
+
+class ProducerOrder {
+public:
+    void Mark(bool early, unsigned& marker) {
+        if (early) {
+            Wait(m_lateQueued);
+            marker = 1;
+            m_earlyMarked.set_value();
+        } else {
+            // Both producers have enqueued their creates before either records its marker.
+            m_lateQueued.set_value();
+            Wait(m_earlyMarked);
+            marker = 2;
+        }
+    }
+
+private:
+    static void Wait(std::promise<void>& signal) {
+        if (signal.get_future().wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+            throw std::runtime_error{"independent producers did not overlap"};
+        }
+    }
+
+    std::promise<void> m_lateQueued;
+    std::promise<void> m_earlyMarked;
+};
+
+struct ProducerResult {
+    NEcs::EntityReference Created;
+    unsigned Marker = 0;
+};
+
+template<typename TComponent>
+class IndependentProducer {
+public:
+    using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<TComponent>>;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    IndependentProducer(ProducerOrder& order, ProducerResult& result, bool early, double value)
+        : m_order(order)
+        , m_result(result)
+        , m_early(early)
+        , m_value(value) {
+    }
+
+    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        m_result.Created = context.CreateEntity().template AddComponent<TComponent>(m_value).GetReference();
+        m_order.Mark(m_early, m_result.Marker);
+    }
+
+private:
+    ProducerOrder& m_order;
+    ProducerResult& m_result;
+    bool m_early;
+    double m_value;
+};
+
+TEST(TypedSystems, IndependentOverlappingProducersKeepIdentitiesAcrossOppositeMarkerOrders) {
+    std::optional<std::pair<NEcs::Entity, NEcs::Entity>> baseline;
+    for (unsigned workers: {2U, 8U}) {
+        for (bool positionFirst: {true, false}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", positionFirst=" << positionFirst);
+            ProducerOrder order;
+            ProducerResult position;
+            ProducerResult velocity;
+            NScene::Scene scene;
+            scene.AddSystem<IndependentProducer<Position>>(order, position, positionFirst, 12.0);
+            scene.AddSystem<IndependentProducer<Velocity>>(order, velocity, !positionFirst, 8.0);
+            NCommon::TaskSystem tasks{workers};
+            scene.GetWorld().RunSystems(tasks);
+            // Markers are inside Update; they do not measure worker or task retirement.
+            EXPECT_EQ(position.Marker, positionFirst ? 1U : 2U);
+            EXPECT_EQ(velocity.Marker, positionFirst ? 2U : 1U);
+            const auto entities = std::pair{position.Created.Identity, velocity.Created.Identity};
+            EXPECT_NE(entities.first, entities.second);
+            if (baseline) {
+                EXPECT_EQ(entities, *baseline);
+            } else {
+                baseline = entities;
+            }
+            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(position.Created).GetComponent<Position>().Value, 12.0);
+            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(velocity.Created).GetComponent<Velocity>().Value, 8.0);
+        }
+    }
+}
+
+struct GatedCreateSystem {
+    using Access = CreateAccess;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    GatedCreateSystem(std::promise<void>& queued, std::shared_future<void> release, NEcs::EntityReference& created)
+        : Queued(queued)
+        , Release(std::move(release))
+        , Created(created) {
+    }
+
+    void Update(CreateContext& context) {
+        Created = context.CreateEntity().AddComponent<Position>(12.0).GetReference();
+        if (!HasQueued.exchange(true)) {
+            Queued.set_value();
+        }
+        if (Release.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+            throw std::runtime_error{"cancelled producer was not released"};
+        }
+    }
+
+    std::promise<void>& Queued;
+    std::atomic_bool HasQueued = false;
+    std::shared_future<void> Release;
+    NEcs::EntityReference& Created;
+};
+
+TEST(TypedSystems, ActiveCancellationAfterEnqueueDiscardsAndReleasesReservations) {
+    for (unsigned workers: {1U, 2U, 8U}) {
+        std::promise<void> queued;
+        auto queuedFuture = queued.get_future();
+        std::promise<void> release;
+        auto releaseFuture = release.get_future().share();
+        NEcs::EntityReference created;
+        auto scene = std::make_shared<NScene::Scene>();
+        auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+        scene->AddSystem<GatedCreateSystem>(queued, releaseFuture, created);
+        NCommon::TaskSystem tasks{workers};
+        // The completion callback may run while TaskSystem drains after a test timeout.
+        auto finished = std::make_shared<std::promise<NEcs::NInternal::SystemRunOutcome>>();
+        auto finishedFuture = finished->get_future();
+        auto prepared = NEcs::NInternal::PrepareSystems(world, tasks, [finished](const auto& outcome) {
+            finished->set_value(outcome);
+        });
+        auto handle = prepared.GetHandle();
+        prepared.Start();
+        const bool enqueued = queuedFuture.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
+        if (enqueued) {
+            handle.RequestCancel();
+        }
+        release.set_value();
+        ASSERT_TRUE(enqueued);
+        ASSERT_EQ(finishedFuture.wait_for(std::chrono::seconds{5}), std::future_status::ready);
+        EXPECT_EQ(finishedFuture.get().Status, NEcs::NInternal::ESystemRunStatus::CANCELLED);
+        EXPECT_EQ(world->GetAliveEntityCount(), 0U);
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { static_cast<void>(world->GetEntityRef(created)); });
+        world->RunSystems(tasks);
+        EXPECT_EQ(world->GetAliveEntityCount(), 1U);
+        EXPECT_DOUBLE_EQ(world->GetEntityRef(created).GetComponent<Position>().Value, 12.0);
+        EXPECT_FALSE(world->IsExecutionPoisoned());
+    }
+}
+
+TEST(TypedSystems, UnusedReservationsDoNotLeaveHolesOrBlockNextRun) {
+    NScene::Scene scene;
+    NEcs::EntityRef created;
+    scene.AddSystem<NoCreateSystem>();
+    scene.AddSystem<CreateSystem>(created);
+    NCommon::TaskSystem tasks{2};
+    scene.GetWorld().RunSystems(tasks);
+    EXPECT_EQ(scene.GetWorld().GetAliveEntityCount(), 1U);
+    EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(created.GetReference()).GetComponent<Position>().Value, 12.0);
+    scene.GetWorld().RunSystems(tasks);
+    EXPECT_EQ(scene.GetWorld().GetAliveEntityCount(), 2U);
+}
+
+TEST(TypedSystems, CancelBeforePublicationReleasesSystemReservations) {
+    auto scene = std::make_shared<NScene::Scene>();
+    NEcs::EntityRef created;
+    scene->AddSystem<CreateSystem>(created);
+    NCommon::TaskSystem tasks{1};
+    std::promise<NEcs::NInternal::SystemRunOutcome> finished;
+    auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+    auto prepared =
+            NEcs::NInternal::PrepareSystems(world, tasks, [&](const NEcs::NInternal::SystemRunOutcome& outcome) {
+                finished.set_value(outcome);
+            });
+    prepared.GetHandle().RequestCancel();
+    prepared.Start();
+    EXPECT_EQ(finished.get_future().get().Status, NEcs::NInternal::ESystemRunStatus::CANCELLED);
+    EXPECT_EQ(world->GetAliveEntityCount(), 0U);
+    world->RunSystems(tasks);
+    EXPECT_EQ(world->GetAliveEntityCount(), 1U);
 }
 
 constexpr std::uint32_t LARGE_QUERY_COUNT = 16384;

@@ -412,6 +412,13 @@ this order is not a serialized identity or a semantic producer/consumer guarante
 form conservative World barriers in mixed typed runs. Structural edits through scoped EntityRef
 are queued for the existing run's commit; failed or cancelled runs discard queued edits.
 
+A typed system may declare `static constexpr std::uint32_t MAX_ENTITY_CREATES = N` to create up to N
+entities per Update. `SystemContext::CreateEntity()` and `Scene::CreateEntity(name)` reserve identities
+before parallel execution and return pending EntityRef values; exceeding the declared limit fails the
+run. Identity allocation follows the stable system graph order, independent of worker completion.
+Unused reservations and creations from failed or cancelled runs are released before completion.
+The returned EntityRef is invocation-bound inside a system; keep its EntityReference for later use.
+
 The context and query capabilities are invocation-bound; do not retain component references or use
 the context from detached work. DeltaTime is seconds, supplied by the existing run admission;
 offline callers can pass an explicit value to RunSystems. Scene runtime uses monotonic admission
