@@ -39,7 +39,7 @@ struct StandardGraphOptions {
 
 struct StandardViewGraph {
     CompiledGraph Graph;
-    bool HasCamera;
+    bool HasCamera = false;
 };
 
 // Uses the selected camera snapshot and the acquired attachment's aspect ratio.

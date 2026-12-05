@@ -7,9 +7,9 @@
 namespace NRenderer::NInternal {
 
 struct GraphAttachmentFormats {
-    NGraphics::EPixelFormat Color;
-    NGraphics::EPixelFormat Depth;
-    NGraphics::ESampleCount Samples;
+    NGraphics::EPixelFormat Color = NGraphics::EPixelFormat::UNDEFINED;
+    NGraphics::EPixelFormat Depth = NGraphics::EPixelFormat::UNDEFINED;
+    NGraphics::ESampleCount Samples = NGraphics::ESampleCount::X1;
 
     friend bool operator==(const GraphAttachmentFormats&, const GraphAttachmentFormats&) = default;
 };

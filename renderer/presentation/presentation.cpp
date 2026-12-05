@@ -26,6 +26,7 @@
 #include <graphics/vulkan/resource_conversion.h>
 #include <graphics/vulkan/upload_manager.h>
 #include <lib/common/error/exception.h>
+#include <lib/common/wrapper/non_transferable.h>
 #include <math/transform.h>
 #include <renderer/execution_validation.h>
 #include <renderer/presentation/graph_state.h>
