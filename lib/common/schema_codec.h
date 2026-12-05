@@ -191,7 +191,7 @@ private:
     [[nodiscard]] std::vector<std::byte> EncodeRecord(const CodecSchema& schema,
                                                       const CodecRecord& record,
                                                       NCodecInternal::Budget& budget,
-                                                      std::span<const CodecRecord::value_type> opaque = {}) const;
+                                                      std::span<const CodecRecord::value_type> opaque) const;
 
 private:
     std::vector<Entry> m_entries;

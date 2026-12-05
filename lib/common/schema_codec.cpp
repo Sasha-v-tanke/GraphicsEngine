@@ -548,7 +548,7 @@ std::vector<std::byte> CodecCatalog::EncodeRecord(const CodecSchema& schema,
 CodecResult<std::vector<std::byte>>
 CodecCatalog::Encode(CodecIdentity writer, const CodecRecord& record, const CodecLimits& limits) const {
     Budget budget(limits);
-    return NCodecInternal::Run(budget, [&] { return EncodeRecord(Resolve(writer, budget), record, budget); });
+    return NCodecInternal::Run(budget, [&] { return EncodeRecord(Resolve(writer, budget), record, budget, {}); });
 }
 
 CodecResult<CodecRecord>
