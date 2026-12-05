@@ -26,5 +26,26 @@
     "type": "refresh",
     "timestamp": "2026-01-01T00:00:00Z",
     "available": false
+  },
+  "preset_create": {
+    "name": "Standard",
+    "description": "",
+    "tags": [],
+    "cases": ["BM_Renderer/64", "BM_Task/2"],
+    "build_profile": "benchmark",
+    "measurement": {
+      "warmup_seconds": 0,
+      "repetitions": 3,
+      "min_time_seconds": 0.1,
+      "flags": []
+    },
+    "build_if_needed": false,
+    "workload": null
+  },
+  "revision_conflict": {
+    "error": {
+      "code": "revision_conflict",
+      "message": "Preset revision has changed"
+    }
   }
 }
