@@ -1,12 +1,20 @@
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <condition_variable>
+#include <functional>
+#include <latch>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <GraphicsEngine/lib/logging/logger.h>
+#include <GraphicsEngine/lib/logging/sinks.h>
 #include <gtest/gtest.h>
 
 namespace {
@@ -233,7 +241,7 @@ TEST(Logger, ConcurrentShutdownWaitsForFinalFlush) {
     EXPECT_TRUE(hasSecondReturned.load());
 }
 
-TEST(Logger, ConcurrentPublishersKeepUniqueSequences) {
+TEST(Logger, ConcurrentPublishersDeliverIncreasingSequences) {
     Logger logger;
     const std::shared_ptr<CollectingSink> sink = std::make_shared<CollectingSink>();
     logger.AddSink(sink);
@@ -257,7 +265,240 @@ TEST(Logger, ConcurrentPublishersKeepUniqueSequences) {
     for (const LogRecord& record: sink->Records) {
         sequences.push_back(record.Sequence);
     }
-    std::ranges::sort(sequences);
-    EXPECT_EQ(std::ranges::adjacent_find(sequences), sequences.end());
+    EXPECT_EQ(std::ranges::adjacent_find(sequences, std::greater_equal{}), sequences.end());
+}
+
+TEST(Logger, LongestPrefixOverridesSeverityAndRoutesToSelectedSinks) {
+    Logger logger;
+    const std::shared_ptr<NLogging::RingLogSink> general = std::make_shared<NLogging::RingLogSink>(8);
+    const std::shared_ptr<NLogging::RingLogSink> scene = std::make_shared<NLogging::RingLogSink>(8);
+    logger.AddSink(general);
+    const NLogging::LogSinkId sceneId =
+            logger.RegisterSink(scene, {.MinimumSeverity = ESeverity::DEBUG, .UseByDefault = false});
+    logger.SetRoutingConfig(
+            {.Filter = {.MinimumSeverity = ESeverity::WARNING, .DisabledCategories = {"game.scene.secret"}},
+             .Categories = {
+                     {.Prefix = "game.", .Enabled = false},
+                     {.Prefix = "game.scene.", .MinimumSeverity = ESeverity::TRACE, .Sinks = {{sceneId}}},
+                     {.Prefix = "game.scene.", .Enabled = false},
+                     {.Prefix = "mute.", .Sinks = std::vector<NLogging::LogSinkId>{}},
+             }});
+    const auto [minimumSeverity, isEnabled, disabledCategories] = logger.GetConfig();
+    EXPECT_EQ(minimumSeverity, ESeverity::WARNING);
+    EXPECT_TRUE(isEnabled);
+    EXPECT_EQ(disabledCategories, (std::vector<std::string>{"game.scene.secret"}));
+    logger.Start();
+
+    EXPECT_FALSE(logger.Log(ESeverity::INFO, "other", "below default"));
+    EXPECT_TRUE(logger.Log(ESeverity::WARNING, "other", "general"));
+    EXPECT_FALSE(logger.Log(ESeverity::FATAL, "game.menu", "disabled prefix"));
+    EXPECT_FALSE(logger.Log(ESeverity::FATAL, "game.scene.secret", "legacy exact exclusion"));
+    EXPECT_TRUE(logger.Log(ESeverity::TRACE, "game.scene.load", "below sink minimum"));
+    EXPECT_TRUE(logger.Log(ESeverity::INFO, "game.scene.load", "scene"));
+    EXPECT_TRUE(logger.Log(ESeverity::ERROR, "mute.events", "empty route"));
+    EXPECT_FALSE(logger.Log(ESeverity::INFO, "Game.scene.load", "case-sensitive"));
+    ASSERT_EQ(general->Snapshot().size(), 1U);
+    EXPECT_EQ(general->Snapshot().front().Message, "general");
+    ASSERT_EQ(scene->Snapshot().size(), 1U);
+    EXPECT_EQ(scene->Snapshot().front().Message, "scene");
+
+    EXPECT_TRUE(logger.UnregisterSink(sceneId));
+    EXPECT_FALSE(logger.UnregisterSink(sceneId));
+    const NLogging::LogSinkId replacement = logger.RegisterSink(scene);
+    EXPECT_NE(sceneId, replacement);
+    EXPECT_TRUE(logger.Log(ESeverity::ERROR, "game.scene.load", "stale route"));
+    EXPECT_EQ(scene->Snapshot().size(), 1U);
+    logger.SetRoutingConfig({.DefaultSinks = {{replacement}}});
+    logger.SetConfig({.MinimumSeverity = ESeverity::INFO, .DisabledCategories = {}});
+    EXPECT_EQ(logger.GetRoutingConfig().DefaultSinks, (std::vector<NLogging::LogSinkId>{replacement}));
+    EXPECT_FALSE(logger.Log(ESeverity::TRACE, "other", "filtered by compatibility API"));
+    EXPECT_TRUE(logger.Log(ESeverity::INFO, "other", "new route"));
+    EXPECT_EQ(general->Snapshot().size(), 1U);
+    ASSERT_EQ(scene->Snapshot().size(), 2U);
+    EXPECT_EQ(scene->Snapshot().back().Message, "new route");
+}
+
+TEST(Logger, ForeignRegistrationIdsCannotRouteOrUnregister) {
+    Logger first;
+    Logger second;
+    const std::shared_ptr<NLogging::RingLogSink> firstRing = std::make_shared<NLogging::RingLogSink>(4);
+    const std::shared_ptr<NLogging::RingLogSink> secondRing = std::make_shared<NLogging::RingLogSink>(4);
+    const NLogging::LogSinkId firstId = first.RegisterSink(firstRing);
+    const NLogging::LogSinkId secondId = second.RegisterSink(secondRing);
+    ASSERT_EQ(firstId.Value, secondId.Value);
+    EXPECT_NE(firstId, secondId);
+    EXPECT_FALSE(first.UnregisterSink(secondId));
+    EXPECT_FALSE(second.UnregisterSink(firstId));
+    EXPECT_FALSE(first.UnregisterSink(NLogging::LogSinkId{firstId.Value}));
+
+    first.Start();
+    second.Start();
+    first.SetRoutingConfig({.DefaultSinks = {{secondId}}});
+    second.SetRoutingConfig({.Categories = {{.Prefix = "core.", .Sinks = {{firstId}}}}});
+    EXPECT_TRUE(first.Log(ESeverity::INFO, "core.frame", "foreign default route"));
+    EXPECT_TRUE(second.Log(ESeverity::INFO, "core.frame", "foreign category route"));
+    EXPECT_TRUE(firstRing->Snapshot().empty());
+    EXPECT_TRUE(secondRing->Snapshot().empty());
+
+    first.SetRoutingConfig({.DefaultSinks = {{secondId, firstId}}});
+    second.SetRoutingConfig({.DefaultSinks = {{firstId, secondId}}});
+    EXPECT_TRUE(first.Log(ESeverity::INFO, "core.frame", "first local route"));
+    EXPECT_TRUE(second.Log(ESeverity::INFO, "core.frame", "second local route"));
+    const std::vector<LogRecord> firstRecords = firstRing->Snapshot();
+    const std::vector<LogRecord> secondRecords = secondRing->Snapshot();
+    ASSERT_EQ(firstRecords.size(), 1U);
+    ASSERT_EQ(secondRecords.size(), 1U);
+    EXPECT_EQ(firstRecords.front().Message, "first local route");
+    EXPECT_EQ(secondRecords.front().Message, "second local route");
+    EXPECT_TRUE(first.UnregisterSink(firstId));
+    EXPECT_TRUE(second.UnregisterSink(secondId));
+}
+
+TEST(Logger, RegistrationIdDoesNotRetainSinkOrMatchRecreatedLogger) {
+    std::optional<Logger> logger(std::in_place);
+    std::shared_ptr<NLogging::RingLogSink> ring = std::make_shared<NLogging::RingLogSink>(1);
+    const std::weak_ptr<NLogging::RingLogSink> lifetime = ring;
+    const NLogging::LogSinkId retiredId = logger->RegisterSink(std::move(ring));
+    logger.reset();
+    EXPECT_TRUE(lifetime.expired());
+
+    logger.emplace();
+    const NLogging::LogSinkId currentId = logger->RegisterSink(std::make_shared<NLogging::RingLogSink>(1));
+    ASSERT_EQ(retiredId.Value, currentId.Value);
+    EXPECT_NE(retiredId, currentId);
+    EXPECT_FALSE(logger->UnregisterSink(retiredId));
+    EXPECT_TRUE(logger->UnregisterSink(currentId));
+}
+
+class RetiringSink final: public ILogSink {
+public:
+    RetiringSink(std::latch& entered, std::latch& release, std::atomic_int& flushes)
+        : m_entered(entered)
+        , m_release(release)
+        , m_flushes(flushes) {
+    }
+
+    void Consume(const LogRecord&) override {
+        m_entered.count_down();
+        m_release.wait();
+    }
+
+    void Flush() override {
+        ++m_flushes;
+    }
+
+private:
+    std::latch& m_entered;
+    std::latch& m_release;
+    std::atomic_int& m_flushes;
+};
+
+TEST(Logger, RemovedSinkFlushesAndReleasesAfterItsInFlightPublication) {
+    std::latch entered{1};
+    std::latch release{1};
+    std::atomic_int flushes = 0;
+    Logger logger;
+    std::shared_ptr<RetiringSink> sink = std::make_shared<RetiringSink>(entered, release, flushes);
+    const std::weak_ptr<RetiringSink> lifetime = sink;
+    const NLogging::LogSinkId id = logger.RegisterSink(std::move(sink));
+    logger.Start();
+    std::jthread producer([&] { EXPECT_TRUE(logger.Log(ESeverity::INFO, "core", "in flight")); });
+    entered.wait();
+
+    EXPECT_TRUE(logger.UnregisterSink(id));
+    EXPECT_FALSE(lifetime.expired());
+    EXPECT_EQ(flushes.load(), 0);
+
+    release.count_down();
+    logger.Flush();
+    producer.join();
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_EQ(flushes.load(), 1);
+}
+
+class ReentrantThrowingSink final: public ILogSink {
+public:
+    explicit ReentrantThrowingSink(Logger& logger)
+        : m_logger(logger) {
+    }
+
+    void Consume(const LogRecord&) override {
+        EXPECT_FALSE(m_logger.Log(ESeverity::ERROR, "sink", "nested logging"));
+        m_logger.Flush();
+        m_logger.Stop();
+        m_logger.SetConfig({.MinimumSeverity = ESeverity::ERROR, .DisabledCategories = {}});
+        throw std::runtime_error{"sink failure after reentry"};
+    }
+
+    void Flush() override {
+        LogRecord record{};
+        record.Message = "nested publish";
+        EXPECT_FALSE(m_logger.Publish(std::move(record)));
+    }
+
+private:
+    Logger& m_logger;
+};
+
+TEST(Logger, SinkReentryCanConfigureButCannotRecursivelyDispatch) {
+    Logger logger;
+    logger.AddSink(std::make_shared<ReentrantThrowingSink>(logger));
+    const std::shared_ptr<NLogging::RingLogSink> ring = std::make_shared<NLogging::RingLogSink>(4);
+    logger.AddSink(ring);
+    logger.Start();
+    EXPECT_TRUE(logger.Log(ESeverity::INFO, "core", "admitted with previous configuration"));
+    EXPECT_FALSE(logger.Log(ESeverity::INFO, "core", "filtered with new configuration"));
+    EXPECT_EQ(logger.GetState(), ELoggerState::RUNNING);
+    EXPECT_EQ(logger.GetSinkFailureCount(), 1U);
+    ASSERT_EQ(ring->Snapshot().size(), 1U);
+    EXPECT_EQ(ring->Snapshot().front().Message, "admitted with previous configuration");
+    logger.Stop();
+}
+
+TEST(Logger, ConcurrentRegistrationRoutingAndFlushKeepDeliveryOrdered) {
+    constexpr int publisherCount = 4;
+    constexpr int iterations = 150;
+    Logger logger;
+    const std::shared_ptr<NLogging::RingLogSink> ring =
+            std::make_shared<NLogging::RingLogSink>(publisherCount * iterations);
+    logger.AddSink(ring);
+    logger.Start();
+    std::barrier start{publisherCount + 2};
+    std::vector<std::jthread> publishers;
+    publishers.reserve(publisherCount);
+    for (int producer = 0; producer < publisherCount; ++producer) {
+        publishers.emplace_back([&] {
+            start.arrive_and_wait();
+            for (int index = 0; index < iterations; ++index) {
+                EXPECT_TRUE(logger.Log(ESeverity::INFO, "core", "entry"));
+            }
+        });
+    }
+    std::jthread mutator([&] {
+        start.arrive_and_wait();
+        for (int index = 0; index < iterations; ++index) {
+            const std::shared_ptr<CollectingSink> sink = std::make_shared<CollectingSink>();
+            const NLogging::LogSinkId id = logger.RegisterSink(sink);
+            logger.SetRoutingConfig({.Categories = {{.Prefix = "filtered.", .Enabled = false}}});
+            EXPECT_TRUE(logger.UnregisterSink(id));
+            logger.Flush();
+            std::scoped_lock lock(sink->Mutex);
+            EXPECT_TRUE(std::ranges::is_sorted(sink->Records, {}, &LogRecord::Sequence));
+        }
+    });
+    std::jthread flusher([&] {
+        start.arrive_and_wait();
+        for (int index = 0; index < iterations; ++index) {
+            logger.Flush();
+        }
+    });
+    publishers.clear();
+    mutator.join();
+    flusher.join();
+    logger.Stop();
+    const std::vector<LogRecord> records = ring->Snapshot();
+    ASSERT_EQ(records.size(), publisherCount * iterations);
+    EXPECT_TRUE(std::ranges::is_sorted(records, {}, &LogRecord::Sequence));
+    EXPECT_EQ(logger.GetSinkFailureCount(), 0U);
 }
 } // namespace

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -10,6 +11,10 @@
 
 #include <GraphicsEngine/graphics/material.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
+
+namespace NRenderer::NInternal {
+class GraphDescriptorAccess;
+}
 
 namespace NVulkan {
 
@@ -114,6 +119,12 @@ public:
     }
 
 private:
+    friend class NRenderer::NInternal::GraphDescriptorAccess;
+
+    // Backend-internal, uncached allocation. The manager must outlive this owner;
+    // release it on the owner thread once all submissions using the set retire.
+    [[nodiscard]] std::shared_ptr<const VulkanDescriptorSetLease>
+    AllocateTransient(const VulkanDescriptorRequest& request);
     struct DescriptorKey {
         struct LayoutEntry {
             std::uint32_t Binding = 0;
