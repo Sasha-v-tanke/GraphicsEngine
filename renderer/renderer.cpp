@@ -170,15 +170,15 @@ const RenderPlan& Renderer::Publish(RenderFrameIdentity frame,
 }
 
 const RenderPlan& Renderer::Prepare(const RenderWorld& world, std::pmr::memory_resource& memory) {
-    return Prepare(world, memory, true);
+    return PreparePlan(world, memory, true);
 }
 
 const RenderPlan& Renderer::PrepareStandard(const RenderWorld& world, std::pmr::memory_resource& memory) {
-    return Prepare(world, memory, false);
+    return PreparePlan(world, memory, false);
 }
 
 const RenderPlan&
-Renderer::Prepare(const RenderWorld& world, std::pmr::memory_resource& memory, bool resolveProjection) {
+Renderer::PreparePlan(const RenderWorld& world, std::pmr::memory_resource& memory, bool resolveProjection) {
     const auto count = ItemCount(world);
     auto* commands = AllocateCommands(count, memory);
     for (std::size_t index = 0; index < count; ++index) {

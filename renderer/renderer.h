@@ -93,7 +93,7 @@ public:
 
 private:
     [[nodiscard]] static const RenderPlan&
-    Prepare(const RenderWorld& world, std::pmr::memory_resource& memory, bool resolveProjection);
+    PreparePlan(const RenderWorld& world, std::pmr::memory_resource& memory, bool resolveProjection);
     [[nodiscard]] static const RenderPlan& Publish(RenderFrameIdentity frame,
                                                    std::span<const DrawCommandData> sortedCommands,
                                                    std::pmr::memory_resource& memory);
