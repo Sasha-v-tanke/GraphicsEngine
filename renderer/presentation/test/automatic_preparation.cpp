@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -6,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -47,6 +49,18 @@ public:
     }
 
     ~SubmissionProbe() {
+        if (m_gate != VK_NULL_HANDLE && m_gatedValue == 0) {
+            vkDestroySemaphore(Device, m_gate, nullptr);
+            m_gate = VK_NULL_HANDLE;
+        }
+        if (m_gate != VK_NULL_HANDLE && m_drainOnDestruction) {
+            WaitIdle();
+            PresentDrainedFrames();
+        }
+        if (m_queries != VK_NULL_HANDLE) {
+            WaitIdle();
+            vkDestroyQueryPool(Device, m_queries, nullptr);
+        }
         vkGetSemaphoreCounterValue = m_readCounter;
         vkQueueSubmit2 = m_submit;
         vkCmdBindVertexBuffers = m_bindVertex;
@@ -67,7 +81,37 @@ public:
         ASSERT_EQ(vkDeviceWaitIdle(Device), VK_SUCCESS);
     }
 
-    void GateNextFrame() {
+    void StartDepthQueries() {
+        ASSERT_NE(Device, VK_NULL_HANDLE);
+        VkQueryPoolCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        info.queryType = VK_QUERY_TYPE_OCCLUSION;
+        info.queryCount = 2;
+        ASSERT_EQ(vkCreateQueryPool(Device, &info, nullptr, &m_queries), VK_SUCCESS);
+    }
+
+    [[nodiscard]] std::array<std::uint64_t, 2> FinishDepthQueries() {
+        WaitIdle();
+        std::array<std::uint64_t, 2> samples{};
+        if (m_queryIndex == samples.size()) {
+            EXPECT_EQ(vkGetQueryPoolResults(Device,
+                                            m_queries,
+                                            0,
+                                            2,
+                                            sizeof(samples),
+                                            samples.data(),
+                                            sizeof(samples[0]),
+                                            VK_QUERY_RESULT_64_BIT),
+                      VK_SUCCESS);
+        }
+        EXPECT_EQ(m_queryIndex, samples.size());
+        vkDestroyQueryPool(Device, m_queries, nullptr);
+        m_queries = VK_NULL_HANDLE;
+        return samples;
+    }
+
+    void GateNextFrame(bool drainOnDestruction = false) {
+        m_drainOnDestruction = drainOnDestruction;
         ASSERT_EQ(m_gate, VK_NULL_HANDLE);
         m_gatedValue = 0;
         const VkSemaphoreTypeCreateInfo timeline{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -122,6 +166,7 @@ public:
     std::size_t ExecutedSecondaries = 0;
     std::size_t DrainedPendingFrames = 0;
     std::size_t DeviceIdleCalls = 0;
+    std::size_t FrameSubmissions = 0;
     bool FreedBeforeDrain = false;
 
 private:
@@ -153,6 +198,7 @@ private:
                 if (submit.waitSemaphoreInfoCount == 0) {
                     m_active->UploadTimelines.push_back(signalInfo.semaphore);
                 } else {
+                    ++m_active->FrameSubmissions;
                     m_active->FrameTimeline = signalInfo.semaphore;
                     if (m_active->m_gate != VK_NULL_HANDLE && m_active->m_gatedValue == 0) {
                         shouldGate = true;
@@ -225,6 +271,10 @@ private:
 
     static VKAPI_ATTR VkResult VKAPI_CALL BeginCommands(VkCommandBuffer command, const VkCommandBufferBeginInfo* info) {
         const VkResult result = m_active->m_begin(command, info);
+        if (result == VK_SUCCESS && m_active->m_queries != VK_NULL_HANDLE) {
+            m_active->m_queryIndex = 0;
+            vkCmdResetQueryPool(command, m_active->m_queries, 0, 2);
+        }
         if (result == VK_SUCCESS && (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0) {
             EXPECT_TRUE(NCommon::TaskSystem::IsCurrentThreadWorker());
             ++m_active->SecondaryBegins;
@@ -268,6 +318,13 @@ private:
         {
             const std::scoped_lock lock{m_active->m_recordingMutex};
             m_active->IndexCounts.push_back(count);
+        }
+        if (m_active->m_queries != VK_NULL_HANDLE && m_active->m_queryIndex < 2) {
+            const std::uint32_t query = m_active->m_queryIndex++;
+            vkCmdBeginQuery(command, m_active->m_queries, query, 0);
+            m_active->m_draw(command, count, instances, first, offset, firstInstance);
+            vkCmdEndQuery(command, m_active->m_queries, query);
+            return;
         }
         m_active->m_draw(command, count, instances, first, offset, firstInstance);
     }
@@ -355,8 +412,11 @@ private:
     std::condition_variable m_secondaryReady;
     std::size_t m_secondaryArrivals = 0;
     std::vector<DeferredPresent> m_deferredPresents;
+    VkQueryPool m_queries = VK_NULL_HANDLE;
+    std::uint32_t m_queryIndex = 0;
     VkSemaphore m_gate = VK_NULL_HANDLE;
     std::uint64_t m_gatedValue = 0;
+    bool m_drainOnDestruction = false;
 };
 
 NEcs::Entity AddObject(NEcs::World& world, const NTextured::Scene& shared) {
@@ -724,6 +784,341 @@ TEST(GraphPresentation, AutomaticPreparationPreservesIntentAcrossWsiRetryAndHand
         // The real driver was idle before simulating device loss. Destroy the presentation with
         // the successful frame still tracked by the presentation path, plus the failed candidate.
         presentation.reset();
+    } catch (const NCommon::Exception& error) {
+        if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors == 0) {
+            GTEST_SKIP() << error.GetMessage();
+        }
+        throw;
+    }
+    EXPECT_EQ(validationErrors, 0U);
+}
+
+TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
+    std::size_t validationErrors = 0;
+    try {
+        NWindow::WindowRuntime runtime;
+        NWindow::Window window{NWindow::WindowConfig{NWindow::EWindowType::GLFW}};
+        NRenderer::GraphPresentation presentation{window,
+                                                  {.MaxActiveFrames = 3,
+                                                   .RequireValidation = true,
+                                                   .ValidationErrorHandler = [&](std::string_view message) {
+                                                       ++validationErrors;
+                                                       std::cerr << message << '\n';
+                                                   }}};
+        SubmissionProbe probe;
+        NVulkan::NTest::SwapchainResultOverride wsi;
+        NTextured::Scene scene;
+        SceneFrames frames;
+        NResources::ResourceManager& resources = scene.Resources;
+        const NResources::ResourceHandle<NResources::MeshData> farMesh =
+                resources.Request<NResources::MeshData>({"mesh", "far"});
+        resources.PublishReady(resources.BeginLoading(farMesh),
+                               std::make_shared<NResources::MeshData>(*resources.GetCpuResource(scene.Mesh)));
+        const NEcs::Entity far = scene.World.CreateEntity();
+        scene.World.AddComponent<NRenderer::TransformComponent>(
+                far,
+                NRenderer::TransformComponent{.Value = {.Translation = {0.0F, 0.0F, 0.5F}}});
+        scene.World.AddComponent<NRenderer::RenderableComponent>(
+                far,
+                NRenderer::RenderableComponent{farMesh, scene.Material});
+
+        const NEcs::Entity badCamera = scene.World.CreateEntity();
+        scene.World.AddComponent<NRenderer::TransformComponent>(badCamera);
+        scene.World.AddComponent<NRenderer::CameraComponent>(
+                badCamera,
+                NRenderer::CameraComponent{.Projection = {-1.0F, 1.0F, 0.1F, 100.0F}});
+
+        std::size_t buildCalls = 0;
+        bool hasDepth = false;
+        const NRenderer::StandardGraphOptions options{
+                .Extend =
+                        [&](NRenderer::RenderGraphBuilder&, const NRenderer::StandardGraphOutputs& outputs) {
+                            hasDepth = outputs.Depth.has_value();
+                            EXPECT_FALSE(NCommon::TaskSystem::IsCurrentThreadWorker());
+                            ++buildCalls;
+                        },
+        };
+        const auto attempt = [&](const NRenderer::RenderWorld& world,
+                                 const NRenderer::RenderPlan& plan,
+                                 std::optional<std::size_t> cameraIndex) {
+            const NRenderer::ViewSelection view{world.GetFrame(),
+                                                800,
+                                                600,
+                                                cameraIndex ? std::optional{world.GetViews()[*cameraIndex]}
+                                                            : std::nullopt};
+            return presentation.Render(world, plan, view, resources, options);
+        };
+        const auto finish = [&](const NRenderer::RenderWorld& world,
+                                const NRenderer::RenderPlan& plan,
+                                std::optional<std::size_t> cameraIndex) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            for (;;) {
+                NRenderer::GraphRenderResult result = attempt(world, plan, cameraIndex);
+                if (result.Submission.Failure) {
+                    std::rethrow_exception(result.Submission.Failure);
+                }
+                if (result.Submission.Completion.IsValid()) {
+                    frames.Release();
+                    return result;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("Timed out waiting for standard graph submission");
+                }
+                std::this_thread::yield();
+            }
+        };
+        const auto submit = [&](std::optional<std::size_t> cameraIndex = 0U) {
+            const NRenderer::RenderWorld& world = frames.Capture(scene.World, resources);
+            std::pmr::monotonic_buffer_resource arena;
+            const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(world, arena);
+            return finish(world, plan, cameraIndex);
+        };
+
+        const NRenderer::RenderWorld& first = frames.Capture(scene.World, resources);
+        std::pmr::monotonic_buffer_resource arena;
+        const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(first, arena);
+        NRenderer::RenderFrameIdentity stale = first.GetFrame();
+        ++stale.Generation;
+        EXPECT_THROW((void)presentation
+                             .Render(first, plan, NRenderer::ViewSelection{stale, 800, 600, {}}, resources, options),
+                     NCommon::Exception);
+        const auto size = window.GetFramebufferSize();
+        presentation.SetPresentationSize(0, 0);
+        EXPECT_EQ(attempt(first, plan, std::nullopt).Submission.Status, ESubmissionStatus::SUSPENDED);
+        presentation.SetPresentationSize(size.Width, size.Height);
+        NVulkan::NTest::SwapchainResultOverride::NextAcquire = VK_NOT_READY;
+        EXPECT_EQ(attempt(first, plan, std::nullopt).Submission.Status, ESubmissionStatus::NOT_READY);
+        NVulkan::NTest::SwapchainResultOverride::NextAcquire = VK_ERROR_OUT_OF_DATE_KHR;
+        EXPECT_EQ(attempt(first, plan, std::nullopt).Submission.Status, ESubmissionStatus::OUT_OF_DATE);
+        EXPECT_EQ(buildCalls, 0U);
+        EXPECT_EQ(probe.FrameSubmissions, 0U);
+        const NRenderer::GraphRenderResult clear = finish(first, plan, std::nullopt);
+        ASSERT_EQ(clear.Diagnostics.size(), 1U);
+        EXPECT_EQ(clear.Diagnostics[0].Status, EStatus::CAMERA_UNAVAILABLE);
+        EXPECT_TRUE(probe.IndexCounts.empty());
+
+        const NRenderer::GraphRenderResult unknown = submit();
+        ASSERT_EQ(unknown.Diagnostics.size(), 2U);
+        EXPECT_EQ(unknown.Diagnostics[0].Status, EStatus::PIPELINE_UNAVAILABLE);
+        EXPECT_TRUE(probe.IndexCounts.empty());
+        const std::shared_ptr<const NGraphics::Material> textured = resources.GetCpuResource(scene.Material);
+        Unload(resources, scene.Material);
+        resources.PublishReady(
+                resources.BeginLoading(scene.Material),
+                std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "standard/opaque"}));
+        const NRenderer::GraphRenderResult delayed = submit();
+        ASSERT_EQ(delayed.Diagnostics.size(), 2U);
+        EXPECT_EQ(delayed.Diagnostics[0].Status, EStatus::DEPENDENCY_UNAVAILABLE);
+        EXPECT_TRUE(probe.IndexCounts.empty());
+
+        NRenderer::LoadStandardGraphShaders(resources);
+        Unload(resources, scene.Material);
+        resources.PublishReady(resources.BeginLoading(scene.Material),
+                               std::make_shared<NGraphics::Material>(
+                                       NResources::ResourceIdentity{"pipeline", "standard/opaque"},
+                                       std::vector(textured->GetLayout().begin(), textured->GetLayout().end()),
+                                       std::vector(textured->GetBindings().begin(), textured->GetBindings().end())));
+        const NRenderer::GraphRenderResult incompatible = submit();
+        ASSERT_EQ(incompatible.Diagnostics.size(), 2U);
+        EXPECT_EQ(incompatible.Diagnostics[0].Status, EStatus::UNSUPPORTED);
+        EXPECT_TRUE(probe.IndexCounts.empty());
+        Unload(resources, scene.Material);
+        resources.PublishReady(
+                resources.BeginLoading(scene.Material),
+                std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "standard/opaque"}));
+
+        const NRenderer::RenderWorld& invalid = frames.Capture(scene.World, resources);
+        std::pmr::monotonic_buffer_resource invalidArena;
+        ASSERT_EQ(invalid.GetObjects().size(), 2U);
+        ASSERT_EQ(invalid.GetViews().size(), 2U);
+        ASSERT_LT(invalid.GetViews()[1].Projection.VerticalFovRadians, 0.0F);
+        const NRenderer::RenderPlan& invalidPlan = NRenderer::Renderer::PrepareStandard(invalid, invalidArena);
+        ASSERT_EQ(invalidPlan.GetDrawCommands().size(), 4U);
+        const NRenderer::RenderObjectId invalidCameraId = invalid.GetViews()[1].Id;
+        const NRenderer::GraphRenderResult invalidCamera = finish(invalid, invalidPlan, 1U);
+        ASSERT_EQ(invalidCamera.Diagnostics.size(), 1U);
+        EXPECT_EQ(invalidCamera.Diagnostics[0].Object, invalidCameraId);
+        EXPECT_EQ(invalidCamera.Diagnostics[0].Status, EStatus::CAMERA_UNAVAILABLE);
+        EXPECT_FALSE(hasDepth);
+        EXPECT_TRUE(probe.IndexCounts.empty());
+        EXPECT_TRUE(probe.UploadTimelines.empty());
+        EXPECT_EQ(probe.FrameSubmissions, 5U);
+        EXPECT_EQ(buildCalls, 5U);
+
+        probe.StartDepthQueries();
+        const NRenderer::GraphRenderResult ready = submit();
+        EXPECT_TRUE(ready.Diagnostics.empty());
+        EXPECT_TRUE(hasDepth);
+        const std::array<std::uint64_t, 2> samples = probe.FinishDepthQueries();
+        EXPECT_GT(samples[0], 0U);
+        EXPECT_EQ(samples[1], 0U);
+        EXPECT_EQ(probe.IndexCounts.size(), 2U);
+        EXPECT_EQ(probe.FrameSubmissions, 6U);
+        EXPECT_EQ(probe.UploadTimelines.size(), 0U);
+        EXPECT_EQ(buildCalls, 6U);
+        EXPECT_TRUE(presentation.IsCompleted(ready.Submission.Completion));
+
+        probe.GateNextFrame(true);
+        const NRenderer::GraphRenderResult previous = submit();
+        EXPECT_TRUE(probe.IsFramePending());
+        EXPECT_FALSE(presentation.IsCompleted(previous.Submission.Completion));
+        const NRenderer::RenderWorld& pending = frames.Capture(scene.World, resources);
+        std::pmr::monotonic_buffer_resource pendingArena;
+        const NRenderer::RenderPlan& pendingPlan = NRenderer::Renderer::PrepareStandard(pending, pendingArena);
+        presentation.SetPresentationSize(0, 0);
+        EXPECT_EQ(attempt(pending, pendingPlan, 0U).Submission.Status, ESubmissionStatus::SUSPENDED);
+        window.SetSize({size.Width + 64, size.Height + 32});
+        const NWindow::WindowSize resized = window.GetFramebufferSize();
+        presentation.SetPresentationSize(resized.Width, resized.Height);
+        EXPECT_EQ(attempt(pending, pendingPlan, 0U).Submission.Status, ESubmissionStatus::NOT_READY);
+        EXPECT_EQ(probe.FrameSubmissions, 7U);
+        EXPECT_EQ(buildCalls, 7U);
+        probe.WaitIdle();
+        probe.PresentDrainedFrames();
+        EXPECT_TRUE(presentation.IsCompleted(previous.Submission.Completion));
+        EXPECT_TRUE(finish(pending, pendingPlan, 0U).Diagnostics.empty());
+        EXPECT_EQ(probe.FrameSubmissions, 8U);
+        EXPECT_EQ(buildCalls, 8U);
+    } catch (const NCommon::Exception& error) {
+        if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors == 0) {
+            GTEST_SKIP() << error.GetMessage();
+        }
+        throw;
+    }
+    EXPECT_EQ(validationErrors, 0U);
+}
+
+TEST(GraphPresentation, StandardTexturedDepthUsesVersionedBindingsAndAttachmentFormats) {
+    std::size_t validationErrors = 0;
+    try {
+        NWindow::WindowRuntime runtime;
+        NWindow::Window window{NWindow::WindowConfig{NWindow::EWindowType::GLFW}};
+        NRenderer::GraphPresentation presentation{window,
+                                                  {.MaxActiveFrames = 3,
+                                                   .RequireValidation = true,
+                                                   .ValidationErrorHandler = [&](std::string_view message) {
+                                                       ++validationErrors;
+                                                       std::cerr << message << '\n';
+                                                   }}};
+        SubmissionProbe probe;
+        NTextured::Scene scene;
+        SceneFrames frames;
+        NResources::ResourceManager& resources = scene.Resources;
+        const auto oldMaterial = resources.GetCpuResource(scene.Material);
+        Unload(resources, scene.Material);
+        resources.PublishReady(
+                resources.BeginLoading(scene.Material),
+                std::make_shared<NGraphics::Material>(
+                        NResources::ResourceIdentity{"pipeline", "standard/opaque_textured"},
+                        std::vector(oldMaterial->GetLayout().begin(), oldMaterial->GetLayout().end()),
+                        std::vector(oldMaterial->GetBindings().begin(), oldMaterial->GetBindings().end())));
+        const std::uint64_t materialVersion = resources.Observe(scene.Material).Lease->GetVersion();
+        NRenderer::LoadStandardGraphShaders(resources);
+        const auto submit = [&](bool formatVariant = false) {
+            const NRenderer::RenderWorld& world = frames.Capture(scene.World, resources);
+            std::pmr::monotonic_buffer_resource arena;
+            const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(world, arena);
+            const NRenderer::ViewSelection view{world.GetFrame(), 800, 600, world.GetViews()[0]};
+            NRenderer::StandardGraphOptions options;
+            if (formatVariant) {
+                options.Extend = [&](NRenderer::RenderGraphBuilder& builder,
+                                     const NRenderer::StandardGraphOutputs& outputs) {
+                    const NGraphics::EPixelFormat format =
+                            presentation.GetColorFormat() == NGraphics::EPixelFormat::RGBA8_UNORM
+                                    ? NGraphics::EPixelFormat::BGRA8_UNORM
+                                    : NGraphics::EPixelFormat::RGBA8_UNORM;
+                    const auto color = builder.CreateTransientImage(
+                            {{32, 32, 1},
+                             format,
+                             NGraphics::ESampleCount::X1,
+                             NGraphics::ImageUsage(NGraphics::EImageUsage::ColorAttachment)});
+                    const auto depth = builder.CreateTransientImage(
+                            {{32, 32, 1},
+                             NGraphics::EPixelFormat::D32_FLOAT,
+                             NGraphics::ESampleCount::X1,
+                             NGraphics::ImageUsage(NGraphics::EImageUsage::DepthStencilAttachment)});
+                    NRenderer::GraphicsPassDescription pass;
+                    pass.HasSideEffects = true;
+                    pass.Writes = {{color, NRenderer::EResourceUsage::COLOR_ATTACHMENT_WRITE},
+                                   {depth, NRenderer::EResourceUsage::DEPTH_STENCIL_WRITE}};
+                    pass.ColorAttachments = {{.Resource = color}};
+                    pass.DepthAttachment = NRenderer::GraphAttachment{.Resource = depth};
+                    pass.DrawCommands = {plan.GetDrawCommands()[0]};
+                    builder.AddDependency(outputs.OpaquePass, builder.AddGraphicsPass(std::move(pass)));
+                };
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            for (;;) {
+                NRenderer::GraphRenderResult result = presentation.Render(world, plan, view, resources, options);
+                if (result.Submission.Failure) {
+                    std::rethrow_exception(result.Submission.Failure);
+                }
+                if (result.Submission.Completion.IsValid()) {
+                    frames.Release();
+                    EXPECT_EQ(resources.Observe(scene.Material).Lease->GetVersion(), materialVersion);
+                    return result;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("Timed out waiting for standard textured graph");
+                }
+                std::this_thread::yield();
+            }
+        };
+
+        probe.DelayUploads = true;
+        const NRenderer::GraphRenderResult loading = submit();
+        ASSERT_EQ(loading.Diagnostics.size(), 1U);
+        EXPECT_EQ(loading.Diagnostics[0].Status, EStatus::UPLOAD_PENDING);
+        EXPECT_TRUE(probe.Sets.empty());
+        probe.WaitIdle();
+        probe.DelayUploads = false;
+        ASSERT_TRUE(submit().Diagnostics.empty());
+        ASSERT_EQ(probe.Sets.size(), 1U);
+        probe.WaitIdle();
+
+        const auto shader = resources.Request<NResources::ShaderArtifact>({"shader", "standard/opaque_textured.frag"});
+        const std::weak_ptr<const NResources::ShaderArtifact> oldShader = resources.GetCpuResource(shader);
+        auto replacementShader = std::make_shared<NResources::ShaderArtifact>(*resources.GetCpuResource(shader));
+        const VkDescriptorSet original = probe.Sets.back();
+        probe.GateNextFrame(true);
+        const NRenderer::GraphRenderResult previous = submit();
+        EXPECT_TRUE(previous.Diagnostics.empty());
+        EXPECT_TRUE(probe.IsFramePending());
+        Unload(resources, shader);
+        resources.PublishReady(resources.BeginLoading(shader), std::move(replacementShader));
+        ASSERT_TRUE(submit().Diagnostics.empty());
+        EXPECT_FALSE(presentation.IsCompleted(previous.Submission.Completion));
+        EXPECT_NE(probe.Sets.back(), original);
+        EXPECT_FALSE(std::ranges::contains(probe.FreedSets, original));
+        EXPECT_FALSE(oldShader.expired());
+        probe.WaitIdle();
+        probe.PresentDrainedFrames();
+        const VkDescriptorSet shaderSet = probe.Sets.back();
+
+        auto replacementImage = std::make_shared<NResources::ImageData>(*resources.GetCpuResource(scene.Image));
+        Unload(resources, scene.Image);
+        resources.PublishReady(resources.BeginLoading(scene.Image), std::move(replacementImage));
+        probe.DelayUploads = true;
+        const NRenderer::GraphRenderResult pending = submit();
+        ASSERT_EQ(pending.Diagnostics.size(), 1U);
+        EXPECT_EQ(pending.Diagnostics[0].Status, EStatus::UPLOAD_PENDING);
+        probe.WaitIdle();
+        probe.DelayUploads = false;
+        ASSERT_TRUE(submit().Diagnostics.empty());
+        const VkDescriptorSet imageSet = probe.Sets.back();
+        EXPECT_NE(imageSet, shaderSet);
+
+        auto replacementSampler =
+                std::make_shared<NGraphics::SamplerDescriptor>(*resources.GetCpuResource(scene.Sampler));
+        Unload(resources, scene.Sampler);
+        resources.PublishReady(resources.BeginLoading(scene.Sampler), std::move(replacementSampler));
+        probe.WaitIdle();
+        ASSERT_TRUE(submit(true).Diagnostics.empty());
+        ASSERT_EQ(probe.Sets.size(), 6U);
+        EXPECT_NE(probe.Sets[probe.Sets.size() - 2], imageSet);
+        EXPECT_NE(probe.Sets[probe.Sets.size() - 2], probe.Sets.back());
+        EXPECT_EQ(probe.UploadTimelines.size(), 2U);
+        EXPECT_EQ(probe.FrameSubmissions, 7U);
     } catch (const NCommon::Exception& error) {
         if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors == 0) {
             GTEST_SKIP() << error.GetMessage();

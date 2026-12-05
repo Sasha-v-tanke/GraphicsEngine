@@ -23,13 +23,14 @@
 #include <graphics/vulkan/glfw_surface.h>
 #include <graphics/vulkan/memory.h>
 #include <graphics/vulkan/pipeline_manager.h>
-#include <graphics/vulkan/rendering_scope.h>
 #include <graphics/vulkan/resource_conversion.h>
 #include <graphics/vulkan/upload_manager.h>
 #include <lib/common/error/exception.h>
+#include <lib/common/wrapper/non_transferable.h>
 #include <math/transform.h>
 #include <renderer/execution_validation.h>
 #include <renderer/presentation/graph_state.h>
+#include <renderer/presentation/standard_pipeline.h>
 #include <renderer/recording_plan.h>
 
 namespace NRenderer {
@@ -183,10 +184,56 @@ BindingIdentity<NGraphics::SamplerDescriptor>(const NGraphics::MaterialBinding& 
     }
 }
 
+VkImageAspectFlags AttachmentAspect(NGraphics::EPixelFormat format) {
+    return format == NGraphics::EPixelFormat::D32_FLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+NGraphics::EImageFormat TransientFormat(NGraphics::EPixelFormat format) {
+    switch (format) {
+    case NGraphics::EPixelFormat::RGBA8_UNORM:
+        return NGraphics::EImageFormat::RGBA8_UNORM;
+    case NGraphics::EPixelFormat::BGRA8_UNORM:
+        return NGraphics::EImageFormat::BGRA8_UNORM;
+    case NGraphics::EPixelFormat::D32_FLOAT:
+        return NGraphics::EImageFormat::D32_FLOAT;
+    default:
+        Invalid("Unsupported transient attachment format");
+    }
+}
+
+// The graph has already validated its attachment declarations and resolved the native views.
+class GraphRenderingScope final: public NCommon::NonTransferable {
+public:
+    GraphRenderingScope(VkCommandBuffer command,
+                        VkExtent2D extent,
+                        const VkRenderingAttachmentInfo& color,
+                        const VkRenderingAttachmentInfo* depth,
+                        bool secondary)
+        : m_command(command) {
+        VkRenderingInfo rendering{};
+        rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        if (secondary) {
+            rendering.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        }
+        rendering.renderArea.extent = extent;
+        rendering.layerCount = 1;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachments = &color;
+        rendering.pDepthAttachment = depth;
+        vkCmdBeginRendering(command, &rendering);
+    }
+
+    ~GraphRenderingScope() {
+        vkCmdEndRendering(m_command);
+    }
+
+private:
+    VkCommandBuffer m_command;
+};
+
 bool SupportsMaterial(const NGraphics::GraphicsPipelineDescriptor& pipeline) {
     return (pipeline.VertexPushConstantBytes == 0 || pipeline.VertexPushConstantBytes == 64) &&
            pipeline.Samples == NGraphics::ESampleCount::X1 &&
-           pipeline.DepthAttachmentFormat == NGraphics::EPixelFormat::UNDEFINED &&
            pipeline.Topology == NGraphics::EPrimitiveTopology::TRIANGLE_LIST &&
            pipeline.VertexLayout.Bindings ==
                    std::vector<NGraphics::VertexBindingDescriptor>{
@@ -199,6 +246,7 @@ struct GraphPresentation::Preparation {
     NResources::ResourceManager& Resources;
     const GraphPipelineProvider& Pipelines;
     std::vector<GraphPreparationDiagnostic>& Diagnostics;
+    bool StandardLayout = false;
 };
 
 class GraphPresentation::Impl {
@@ -428,7 +476,7 @@ public:
                                        const DependencyVersions& versions);
     static std::expected<NGraphics::GraphicsPipelineDescriptor, MaterialSelection>
     DescribePipeline(const NGraphics::Material& material,
-                     const GraphImageDescription& attachment,
+                     const NInternal::GraphAttachmentFormats& attachments,
                      const Preparation& preparation,
                      const MaterialSnapshot& snapshot);
     std::shared_ptr<Material> PrepareMaterialBundle(const RenderObject& object,
@@ -438,7 +486,7 @@ public:
     void PublishMaterial(const std::shared_ptr<Material>& entry, DependencyVersions versions);
 
     MaterialSelection PrepareAutomaticMaterial(const RenderObject& object,
-                                               const GraphImageDescription& attachment,
+                                               const NInternal::GraphAttachmentFormats& attachments,
                                                Preparation& preparation);
     void CollectUnusedAssets();
 
@@ -458,9 +506,7 @@ public:
         created->Device = Device.GetHandle();
         created->Description = description;
         const NGraphics::ImageDescriptor image{.Extent = description.Extent,
-                                               .Format = description.Format == NGraphics::EPixelFormat::RGBA8_UNORM
-                                                               ? NGraphics::EImageFormat::RGBA8_UNORM
-                                                               : NGraphics::EImageFormat::BGRA8_UNORM,
+                                               .Format = TransientFormat(description.Format),
                                                .Usage = description.Usage,
                                                .Access = NGraphics::EImageAccess::GpuRead |
                                                          NGraphics::EImageAccess::GpuWrite,
@@ -473,7 +519,7 @@ public:
                                          .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                          .format = NVulkan::ToVulkanFormat(image.Format),
                                          .components = {},
-                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                                         .subresourceRange = {AttachmentAspect(description.Format), 0, 1, 0, 1}};
         Check(vkCreateImageView(Device.GetHandle(), &view, nullptr, &created->View));
         cached = created;
         return created;
@@ -591,7 +637,8 @@ public:
                                                     .viewMask = 0,
                                                     .colorAttachmentCount = 1,
                                                     .pColorAttachmentFormats = &format,
-                                                    .depthAttachmentFormat = VK_FORMAT_UNDEFINED,
+                                                    .depthAttachmentFormat = pass.DepthAttachment ? VK_FORMAT_D32_SFLOAT
+                                                                                                  : VK_FORMAT_UNDEFINED,
                                                     .stencilAttachmentFormat = VK_FORMAT_UNDEFINED,
                                                     .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
                                             };
@@ -667,8 +714,7 @@ public:
         struct MaterialChoice {
             NResources::ResourceHandle<NGraphics::Material> Handle;
             std::uint64_t Version;
-            NGraphics::EPixelFormat Format;
-            NGraphics::ESampleCount Samples;
+            NInternal::GraphAttachmentFormats Attachments;
             MaterialSelection Selection;
         };
         std::vector<MaterialChoice> choices;
@@ -680,12 +726,12 @@ public:
                 objects.emplace(object.Id, &object);
             }
         }
-        NInternal::ValidatePreparedColorExecution(
+        NInternal::ValidatePreparedExecution(
                 graph,
                 frame,
                 target,
-                [&](const DrawCommandData& draw,
-                    const GraphImageDescription& attachment) -> const NGraphics::GraphicsPipelineDescriptor* {
+                [&](const DrawCommandData& draw, const NInternal::GraphAttachmentFormats& attachments)
+                        -> const NGraphics::GraphicsPipelineDescriptor* {
                     ResolvedDraw selected;
                     if (preparation) {
                         const auto found = objects.find(draw.ObjectId);
@@ -700,14 +746,13 @@ public:
                         }
                         auto choice = std::ranges::find_if(choices, [&](const MaterialChoice& candidate) {
                             return candidate.Handle == draw.Material && candidate.Version == draw.MaterialVersion &&
-                                   candidate.Format == attachment.Format && candidate.Samples == attachment.Samples;
+                                   candidate.Attachments == attachments;
                         });
                         if (choice == choices.end()) {
                             choices.push_back({draw.Material,
                                                draw.MaterialVersion,
-                                               attachment.Format,
-                                               attachment.Samples,
-                                               PrepareAutomaticMaterial(object, attachment, *preparation)});
+                                               attachments,
+                                               PrepareAutomaticMaterial(object, attachments, *preparation)});
                             choice = std::prev(choices.end());
                         }
                         selected.Surface = choice->Selection.Surface;
@@ -737,7 +782,8 @@ public:
                     const auto& descriptor = selected.Surface->Key.GetDescriptor();
                     resolved.emplace(&draw, std::move(selected));
                     return &descriptor;
-                });
+                },
+                preparation&& static_cast<bool>(preparation->Pipelines.DescribeDepth));
         const auto chunks = RecordSecondaries(graph, frame, resolved);
         std::vector<std::pair<GraphResourceId, std::shared_ptr<TransientImage>>> transients;
         for (const GraphResourceLifetime& lifetime: graph.GetLifetimes()) {
@@ -767,7 +813,7 @@ public:
         tracker.ImportImage(image, range, NVulkan::MakeVulkanImageState(NVulkan::EVulkanResourceUsage::Undefined));
         for (const auto& entry: transients) {
             tracker.ImportImage(entry.second->Allocation.GetImage(),
-                                range,
+                                {AttachmentAspect(entry.second->Description.Format), 0, 1, 0, 1},
                                 NVulkan::MakeVulkanImageState(NVulkan::EVulkanResourceUsage::Undefined));
         }
         std::size_t transitionIndex = 0;
@@ -777,8 +823,14 @@ public:
                 const GraphTransition& transition = transitions[transitionIndex++];
                 if (const auto barrier = tracker.TransitionImage(
                             {nativeImage(transition.Resource),
-                             NInternal::VulkanUsage(transition.After, transition.ReadsAttachment),
-                             range})) {
+                             NInternal::VulkanUsage(transition.After,
+                                                    transition.ReadsAttachment ||
+                                                            transition.After == EResourceUsage::DEPTH_STENCIL_WRITE),
+                             {AttachmentAspect(graph.GetResource(transition.Resource).ImageDescription.Format),
+                              0,
+                              1,
+                              0,
+                              1}})) {
                     NVulkan::RecordVulkanResourceBarrier(command, *barrier);
                 }
             }
@@ -790,20 +842,30 @@ public:
             const auto& color = pass.Description.ColorAttachments[0];
             const auto& extent = graph.GetResource(color.Resource).ImageDescription.Extent;
             const VkExtent2D renderExtent{extent.Width, extent.Height};
-            VkClearColorValue clear{};
-            std::copy(color.ClearColor.begin(), color.ClearColor.end(), clear.float32);
-            const NVulkan::VulkanColorAttachment attachment{nativeView(color.Resource),
-                                                            Load(color.Load),
-                                                            Store(color.Store),
-                                                            clear};
+            VkRenderingAttachmentInfo attachment{};
+            attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            attachment.imageView = nativeView(color.Resource);
+            attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            attachment.loadOp = Load(color.Load);
+            attachment.storeOp = Store(color.Store);
+            std::copy(color.ClearColor.begin(), color.ClearColor.end(), attachment.clearValue.color.float32);
+            VkRenderingAttachmentInfo depth{};
+            if (pass.Description.DepthAttachment) {
+                const GraphAttachment& description = *pass.Description.DepthAttachment;
+                depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                depth.imageView = nativeView(description.Resource);
+                depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                depth.loadOp = Load(description.Load);
+                depth.storeOp = Store(description.Store);
+                depth.clearValue.depthStencil.depth = description.ClearDepth;
+            }
             const bool parallelPass = chunkIndex < chunks.size() && chunks[chunkIndex].Range.PassIndex == passIndex &&
                                       chunks[chunkIndex].Secondary;
-            const NVulkan::VulkanRenderingScope rendering{
-                    command,
-                    {.offset = {}, .extent = renderExtent},
-                    std::span{&attachment, 1},
-                    parallelPass ? NVulkan::ERenderingContents::SECONDARY_COMMAND_BUFFERS
-                                 : NVulkan::ERenderingContents::INLINE};
+            const GraphRenderingScope rendering{command,
+                                                renderExtent,
+                                                attachment,
+                                                pass.Description.DepthAttachment ? &depth : nullptr,
+                                                parallelPass};
             if (parallelPass) {
                 while (chunkIndex < chunks.size() && chunks[chunkIndex].Range.PassIndex == passIndex) {
                     VkCommandBuffer secondary = chunks[chunkIndex++].Command;
@@ -894,7 +956,8 @@ void GraphPresentation::PrepareMesh(NResources::ResourceLease<NResources::MeshDa
 void GraphPresentation::PrepareMaterial(NResources::ResourceLease<NGraphics::Material> material,
                                         NGraphics::GraphicsPipelineDescriptor pipeline) {
     m_impl->CheckThread();
-    if (!material.IsValid() || !SupportsMaterial(pipeline)) {
+    if (!material.IsValid() || !SupportsMaterial(pipeline) ||
+        pipeline.DepthAttachmentFormat != NGraphics::EPixelFormat::UNDEFINED) {
         Invalid("Unsupported material/pipeline layout");
     }
     const std::vector layout(material->GetLayout().begin(), material->GetLayout().end());
@@ -1139,7 +1202,7 @@ bool GraphPresentation::Impl::DependenciesAreCurrent(const NResources::ResourceM
 
 std::expected<NGraphics::GraphicsPipelineDescriptor, GraphPresentation::Impl::MaterialSelection>
 GraphPresentation::Impl::DescribePipeline(const NGraphics::Material& material,
-                                          const GraphImageDescription& attachment,
+                                          const NInternal::GraphAttachmentFormats& attachments,
                                           const Preparation& preparation,
                                           const MaterialSnapshot& snapshot) {
     using EStatus = EGraphPreparationStatus;
@@ -1148,10 +1211,18 @@ GraphPresentation::Impl::DescribePipeline(const NGraphics::Material& material,
     // Both the exact artifact pointers and the versions must match our capture.
     std::optional<NGraphics::GraphicsPipelineDescriptor> pipeline;
     try {
-        pipeline = preparation.Pipelines.Describe(material.GetPipeline(),
-                                                  attachment.Format,
-                                                  attachment.Samples,
-                                                  snapshot.Shaders);
+        if (attachments.Depth == NGraphics::EPixelFormat::UNDEFINED && preparation.Pipelines.Describe) {
+            pipeline = preparation.Pipelines.Describe(material.GetPipeline(),
+                                                      attachments.Color,
+                                                      attachments.Samples,
+                                                      snapshot.Shaders);
+        } else if (attachments.Depth != NGraphics::EPixelFormat::UNDEFINED && preparation.Pipelines.DescribeDepth) {
+            pipeline = preparation.Pipelines.DescribeDepth(material.GetPipeline(),
+                                                           attachments.Color,
+                                                           attachments.Depth,
+                                                           attachments.Samples,
+                                                           snapshot.Shaders);
+        }
     } catch (const NCommon::Exception&) {
         if (!DependenciesAreCurrent(resources, snapshot.Versions)) {
             return std::unexpected(MaterialSelection{.Status = EStatus::DEPENDENCY_CHANGED});
@@ -1181,9 +1252,8 @@ GraphPresentation::Impl::DescribePipeline(const NGraphics::Material& material,
     }
 
     const std::vector layout(material.GetLayout().begin(), material.GetLayout().end());
-    if (!SupportsMaterial(*pipeline) || pipeline->ColorAttachmentFormats != std::vector{attachment.Format} ||
-        pipeline->DepthState.TestEnabled || pipeline->DepthState.WriteEnabled ||
-        (!pipeline->MaterialBindings.empty() && pipeline->MaterialBindings != layout)) {
+    if (!SupportsMaterial(*pipeline) || !NInternal::MatchesAttachments(*pipeline, attachments) ||
+        ((preparation.StandardLayout || !pipeline->MaterialBindings.empty()) && pipeline->MaterialBindings != layout)) {
         return std::unexpected(MaterialSelection{.Status = EStatus::UNSUPPORTED});
     }
     pipeline->MaterialBindings = layout;
@@ -1268,14 +1338,14 @@ void GraphPresentation::Impl::PublishMaterial(const std::shared_ptr<Material>& e
 
 GraphPresentation::Impl::MaterialSelection
 GraphPresentation::Impl::PrepareAutomaticMaterial(const RenderObject& object,
-                                                  const GraphImageDescription& attachment,
+                                                  const NInternal::GraphAttachmentFormats& attachments,
                                                   Preparation& preparation) {
     using EStatus = EGraphPreparationStatus;
     auto snapshot = CaptureDependencies(object.Material->GetPipeline(), *object.Material, preparation);
     if (!snapshot) {
         return std::move(snapshot.error());
     }
-    auto pipeline = DescribePipeline(*object.Material, attachment, preparation, *snapshot);
+    auto pipeline = DescribePipeline(*object.Material, attachments, preparation, *snapshot);
     if (!pipeline) {
         return std::move(pipeline.error());
     }
@@ -1343,6 +1413,38 @@ GraphRenderResult GraphPresentation::Render(const RenderWorld& world,
     GraphRenderResult result;
     Preparation preparation{world, resources, pipelines, result.Diagnostics};
     result.Submission = Render(world.GetFrame(), build, &preparation);
+    return result;
+}
+
+GraphRenderResult GraphPresentation::Render(const RenderWorld& world,
+                                            const RenderPlan& plan,
+                                            const ViewSelection& view,
+                                            NResources::ResourceManager& resources,
+                                            const StandardGraphOptions& options) {
+    m_impl->CheckThread();
+    if (world.GetFrame() != plan.GetFrame() || world.GetFrame() != view.GetFrame()) {
+        Invalid("Standard 3D world, plan and view must identify the same frame");
+    }
+
+    GraphRenderResult result;
+    const GraphPipelineProvider pipelines = NInternal::MakeStandardPipelineProvider(resources);
+    Preparation preparation{world, resources, pipelines, result.Diagnostics, true};
+    result.Submission = Render(
+            world.GetFrame(),
+            [&](const std::shared_ptr<const SwapchainGraphTarget>& target) {
+                const bool hasCamera =
+                        view.GetCamera() && std::ranges::any_of(world.GetViews(), [&](const RenderView& candidate) {
+                            return candidate.Id == view.GetCamera()->Id;
+                        });
+                const ViewSelection& selection = hasCamera ? view : ViewSelection{world.GetFrame(), 0, 0, std::nullopt};
+                StandardViewGraph graph = BuildStandardViewGraph(plan, selection, target, options);
+                if (!graph.HasCamera) {
+                    result.Diagnostics.push_back({view.GetCamera() ? view.GetCamera()->Id : RenderObjectId{},
+                                                  EGraphPreparationStatus::CAMERA_UNAVAILABLE});
+                }
+                return std::move(graph.Graph);
+            },
+            &preparation);
     return result;
 }
 
