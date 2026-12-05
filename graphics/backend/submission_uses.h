@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 
+#include <GraphicsEngine/graphics/completion_set.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
 namespace NGraphics::NBackend {
@@ -15,12 +16,13 @@ namespace NGraphics::NBackend {
 // Capture during recording, before logical owners can unload or replace them.
 using SubmissionUseSet = std::vector<std::shared_ptr<const void>>;
 
-// One completion owner/timeline; externally serialized with submission and collection.
+// One completion owner; externally serialized with submission and collection.
 // The native owner must drain or establish device loss before destroying this queue.
 class SubmissionRetirementQueue final: private NCommon::NonTransferable {
 private:
     struct Entry {
-        std::uint64_t Completion = 0;
+        CompletionSet Completion;
+        std::uint64_t LegacyValue = 0;
         SubmissionUseSet Uses;
         bool Accepted = false;
     };
@@ -28,6 +30,8 @@ private:
 
 public:
     using RetiredUses = Entries;
+
+    SubmissionRetirementQueue();
     class Prepared final {
     public:
         Prepared(Prepared&& other) noexcept;
@@ -50,14 +54,21 @@ public:
     // All allocations and validation precede native submit. Destruction rolls back an
     // unaccepted reservation; no bookkeeping after acceptance may throw or allocate.
     [[nodiscard]] Prepared Prepare(std::uint64_t completion, std::span<const std::shared_ptr<const void>> uses);
+    [[nodiscard]] Prepared Prepare(const CompletionSet& completion, std::span<const std::shared_ptr<const void>> uses);
+    [[nodiscard]] CompletionPoint
+    MakePoint(std::uint64_t value, std::uint32_t queue, std::uint64_t epoch) const noexcept;
+
     // Destroy detached owners outside native locks: deleters may reenter backend code.
     [[nodiscard]] RetiredUses TakeCompleted(std::uint64_t observedCompletion) noexcept;
+    // Supply the current observed frontier of each queue used by these submissions.
+    [[nodiscard]] RetiredUses TakeCompleted(std::span<const CompletionPoint> observed) noexcept;
     // Only after successful native idle/drain, or confirmed device loss with admission stopped.
     [[nodiscard]] RetiredUses TakeAfterShutdown() noexcept;
     [[nodiscard]] std::size_t GetPendingSubmissionCount() const noexcept;
     [[nodiscard]] std::size_t GetPendingUseCount() const noexcept;
 
 private:
+    const std::uint64_t m_ownerId;
     Entries m_entries;
     std::uint64_t m_lastAccepted = 0;
     bool m_closed = false;

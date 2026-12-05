@@ -16,9 +16,13 @@ public:
     virtual ~IGameOutput() = default;
     virtual void Start() = 0;
     virtual void SetPresentationSize(int width, int height) = 0;
-    [[nodiscard]] virtual NGraphics::FrameSubmissionResult TrySubmit(const NRenderer::RenderWorld& world,
-                                                                     const NRenderer::RenderPlan& plan) = 0;
-    [[nodiscard]] virtual bool IsCompleted(NGraphics::CompletionPoint completion) const = 0;
+    [[nodiscard]] virtual NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
+                                                                        const NRenderer::RenderPlan& plan) = 0;
+    [[nodiscard]] virtual NGraphics::ECompletionStatus
+    GetCompletionStatus(const NGraphics::CompletionSet& completion) const = 0;
+    // A definitive result proves the accepted work of this output is safe to retire.
+    [[nodiscard]] virtual NGraphics::ESubmissionDrainStatus
+    DrainSubmissions(const NGraphics::CompletionSet& completion) = 0;
     virtual void Stop() noexcept = 0;
 };
 

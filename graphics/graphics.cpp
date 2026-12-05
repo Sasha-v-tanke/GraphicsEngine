@@ -7,6 +7,7 @@
 #include <utility>
 
 #include <graphics/backend/backend.h>
+#include <graphics/backend/completion_access.h>
 #include <graphics/backend/factory.h>
 #include <graphics/graphics.h>
 #include <lib/common/error/error.h>
@@ -159,6 +160,40 @@ FrameSubmissionResult Graphics::TrySubmitFrame(FrameSubmission submission) {
                                                       : CompletionPoint{m_ownerId, result.CompletionValue},
             .Failure = result.Failure,
     };
+}
+
+FrameSubmissionSetResult Graphics::TrySubmitFrameSet(FrameSubmission submission) {
+    if (submission.FrameSlotIndex >= m_capabilities.MaxFramesInFlight ||
+        (submission.RequiresPresentation && !m_capabilities.Presentation)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid presentation frame submission");
+    }
+    return m_backend->TrySubmitFrameSet(std::move(submission), m_ownerId);
+}
+
+ECompletionStatus Graphics::GetCompletionStatus(const CompletionSet& completion) const {
+    return NBackend::CompletionAccess::GetStatus(completion, m_ownerId, [this](CompletionPoint point) {
+        return m_backend->GetCompletionStatus(point);
+    });
+}
+
+FrameSubmissionSetResult NBackend::IGraphicsBackend::TrySubmitFrameSet(FrameSubmission submission,
+                                                                       std::uint64_t owner) {
+    const BackendFrameResult result = TrySubmitFrame(std::move(submission));
+    return {
+            .Status = result.Status,
+            .Completion = CompletionSet{CompletionAccess::Make(owner, result.CompletionValue)},
+            .Failure = result.Failure,
+    };
+}
+
+ECompletionStatus NBackend::IGraphicsBackend::GetCompletionStatus(CompletionPoint point) const {
+    CompletionAccess::ValidateDefaultQueue(point);
+    return IsCompleted(point.GetValue()) ? ECompletionStatus::SUCCEEDED : ECompletionStatus::PENDING;
+}
+
+ESubmissionDrainStatus NBackend::CompletionAccess::Drain(Graphics& graphics, const CompletionSet& completion) {
+    ValidateOwner(completion, graphics.m_ownerId);
+    return graphics.m_backend->DrainSubmissions(completion);
 }
 
 void Graphics::SetPresentationSize(int width, int height) {
@@ -664,7 +699,7 @@ void Graphics::ValidateCompletionOwner(CompletionPoint completion) const {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Completion point is invalid");
     }
 
-    if (completion.m_ownerId != m_ownerId) {
+    if (completion.m_ownerId != m_ownerId || completion.m_queueId != 1 || completion.m_queueEpoch != 1) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Completion point belongs to another Graphics");
     }
 }

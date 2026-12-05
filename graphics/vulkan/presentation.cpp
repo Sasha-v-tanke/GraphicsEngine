@@ -4,6 +4,7 @@
 #include <utility>
 
 #include <graphics/backend/backend.h>
+#include <graphics/backend/completion_access.h>
 #include <graphics/backend/factory.h>
 #include <graphics/presentation.h>
 #include <graphics/vulkan/clear_present_path.h>
@@ -63,10 +64,11 @@ public:
             for (std::size_t index = 0; index < submission.ClearColor.size(); ++index) {
                 color.float32[index] = submission.ClearColor[index];
             }
-            const auto rendered =
-                    m_path.Render(submission.FrameIndex, color, [&result](NVulkan::VulkanQueueCompletion completion) {
-                        result.CompletionValue = completion.Value;
-                    });
+            const auto rendered = m_path.Render(submission.FrameIndex,
+                                                color,
+                                                [&result](NVulkan::VulkanQueueCompletion completion) noexcept {
+                                                    result.CompletionValue = completion.Value;
+                                                });
             switch (rendered.Status) {
             case NVulkan::EVulkanClearPresentStatus::PRESENTED:
                 result.Status = EFrameSubmissionStatus::PRESENTED;
@@ -94,6 +96,18 @@ public:
 
     [[nodiscard]] bool IsCompleted(std::uint64_t value) const override {
         return m_path.IsCompleted({.Value = value});
+    }
+
+    [[nodiscard]] ECompletionStatus GetCompletionStatus(CompletionPoint point) const override {
+        NBackend::CompletionAccess::ValidateDefaultQueue(point);
+        return m_path.GetCompletionStatus({.Value = point.GetValue()});
+    }
+
+    [[nodiscard]] ESubmissionDrainStatus DrainSubmissions(const CompletionSet& completion) override {
+        for (const CompletionPoint point: completion.GetPoints()) {
+            NBackend::CompletionAccess::ValidateDefaultQueue(point);
+        }
+        return m_path.DrainSubmissions();
     }
 
     std::uint64_t CreateBuffer(const BufferDescriptor&) override {

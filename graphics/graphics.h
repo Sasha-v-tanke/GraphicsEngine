@@ -6,6 +6,7 @@
 
 #include <GraphicsEngine/graphics/buffer.h>
 #include <GraphicsEngine/graphics/completion_point.h>
+#include <GraphicsEngine/graphics/completion_set.h>
 #include <GraphicsEngine/graphics/frame_submission.h>
 #include <GraphicsEngine/graphics/graphics_capabilities.h>
 #include <GraphicsEngine/graphics/graphics_config.h>
@@ -35,6 +36,9 @@ public:
     [[nodiscard]] CompletionPoint SubmitFrame(FrameSubmission submission);
     // Nonblocking acquire; retries retain the same frame identity. Inspect Completion before Failure.
     [[nodiscard]] FrameSubmissionResult TrySubmitFrame(FrameSubmission submission);
+    [[nodiscard]] FrameSubmissionSetResult TrySubmitFrameSet(FrameSubmission submission);
+    // Invalid or stale points are rejected. Backend query errors can be retried.
+    [[nodiscard]] ECompletionStatus GetCompletionStatus(const CompletionSet& completion) const;
     void SetPresentationSize(int width, int height);
     [[nodiscard]] bool IsCompleted(CompletionPoint completion) const;
 

@@ -5,6 +5,7 @@
 #include <vector>
 #include <vulkan.h>
 
+#include <GraphicsEngine/graphics/completion_set.h>
 #include <GraphicsEngine/graphics/vulkan/device.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
@@ -45,6 +46,8 @@ public:
     }
 
     [[nodiscard]] bool IsCompleted(VulkanQueueCompletion completion) const;
+
+    [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(VulkanQueueCompletion completion) const;
 
     // Host observation only; completion polling/waiting never runs representation deleters.
     void Wait(VulkanQueueCompletion completion, std::uint64_t timeoutNanoseconds) const;
