@@ -105,9 +105,9 @@ cmake --build "$consumer_dir/build-lite"
 "$consumer_dir/build-lite/FirstApplication"
 ```
 
-Ожидается строка `normal.z=1` и код 0. Для оконного варианта замените строку поиска пакета на
-`find_package(GraphicsEngine REQUIRED CONFIG COMPONENTS Vulkan GLFW)`. Затем из корня репозитория
-скопируйте полный пример `ClearFrame` и соберите приложение с другим префиксом:
+Ожидается строка `normal.z=1` и код 0. Для оконного варианта используйте тот же `CMakeLists.txt`.
+Из корня репозитория скопируйте полный пример `ClearFrame` и соберите приложение с префиксом
+установки Vulkan/GLFW:
 
 ```sh
 cp samples/sample_4_clear_frame/main.cpp "$consumer_dir/main.cpp"
@@ -117,17 +117,18 @@ cmake --build "$consumer_dir/build-vulkan"
 ```
 
 Ожидаются тот же очищенный кадр и те же условия завершения, что у `ClearFrame`. Пакет экспортирует
-публичные заголовки `<GraphicsEngine/...>` и цель `GraphicsEngine::GraphicsEngine`. Компоненты проверяют
-возможности сборки. Цели `GraphicsEngineSample…`, внутренний `NEngine::Engine` и тестовая фабрика
-окон предназначены для дерева исходников. Подробнее в [описании пакета](../../cmake/README.md#устанавливаемый-пакет).
+публичные заголовки `<GraphicsEngine/...>` и цель `GraphicsEngine::GraphicsEngine`. Выбор префикса
+определяет набор backend. Цели `GraphicsEngineSample…`, внутренний `NEngine::Engine` и тестовая фабрика
+окон предназначены для дерева исходников.
 
 ## Если сборка или запуск не удались
 
 - CMake не находит `GraphicsEngine` или его зависимости. Проверьте префикс установки и наличие GLM,
   а для оконного SDK — GLFW, Vulkan и Vulkan Volk. Для зависимостей вне системных путей добавьте их
   префиксы в `CMAKE_PREFIX_PATH`. Для смены компилятора или SDK используйте отдельный каталог сборки.
-- `GraphicsEngine_FOUND=FALSE` после запроса компонентов. Проверьте, что выбран установленный SDK с
-  обоими компонентами `Vulkan` и `GLFW`. Пакет из `ci-lite` их не предоставляет.
+- `GraphicsEngine_FOUND=FALSE` после запроса `COMPONENTS Vulkan GLFW`. Текущий установленный пакет
+  оставляет `GraphicsEngine_AVAILABLE_COMPONENTS` пустым даже в сборке Vulkan/GLFW. Используйте
+  `find_package(GraphicsEngine REQUIRED CONFIG)` и укажите префикс нужной сборки.
 - `UNSUPPORTED` при создании приложения. Проверьте выбранный backend, параметры сборки и наличие
   устройства с требуемыми возможностями. Если не загружается Vulkan, проверьте драйвер и выбранный ICD.
 - `INVALID_STATE` при инициализации GLFW или создании окна. Запускайте из рабочей оконной сессии
