@@ -5,9 +5,12 @@
 #include <new>
 #include <utility>
 
+// clang-format off
+#include <gtest/gtest.h>
+
 #include <graphics/backend/submission_uses.h>
 #include <graphics/completion_set.h>
-#include <gtest/gtest.h>
+// clang-format on
 
 namespace {
 thread_local std::ptrdiff_t AllocationBudget = -1;

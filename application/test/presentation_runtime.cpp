@@ -16,17 +16,20 @@
 #include <utility>
 #include <vector>
 
+// clang-format off
+#include <gtest/gtest.h>
+
 #include <application/runtime/presentation_runtime.h>
 #include <ecs/world.h>
 #include <engine/controller/frame_scheduler.h>
 #include <graphics/backend/backend.h>
 #include <graphics/backend/completion_access.h>
 #include <graphics/backend/factory.h>
-#include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 #include <renderer/extraction.h>
 #include <renderer/renderer.h>
 #include <resources/resource_manager.h>
+// clang-format on
 
 namespace {
 
@@ -123,6 +126,7 @@ public:
     bool FailOtherQueue = false;
     bool RejectOtherQueue = false;
     bool QueryUnavailable = false;
+    mutable unsigned int UnavailableQueries = 0;
     std::uint64_t CompletedOther = 0;
     std::uint64_t QueueEpoch = 1;
     std::function<NGraphics::ESubmissionDrainStatus()> OnDrain;
@@ -198,6 +202,7 @@ public:
         using NGraphics::ECompletionStatus;
         using NGraphics::NBackend::CompletionAccess;
         if (QueryUnavailable) {
+            ++UnavailableQueries;
             throw std::runtime_error{"completion query unavailable"};
         }
         if (CompletionAccess::GetQueue(point) == 2 && CompletionAccess::GetQueueEpoch(point) != QueueEpoch) {
@@ -583,6 +588,38 @@ TEST_P(CompletionFailures, DrainPreservesAcceptedWorkThroughUnknownErrors) {
     fixture.Runtime->Drain();
     EXPECT_EQ(attempts, 4);
     EXPECT_THROW(completion.get(), std::runtime_error);
+}
+
+TEST_P(CompletionFailures, ConfirmedDrainSettlesUnavailableQueriesWithFailure) {
+    Fixture fixture{1, GetParam()};
+    const NEngine::NController::FrameHandle frame = fixture.Enqueue();
+    const std::shared_future<void> completion = fixture.Scheduler.GetGpuCompletion(frame);
+    fixture.Backend->TwoQueues = true;
+    fixture.Runtime->Pump(64, 64);
+    ASSERT_EQ(fixture.Runtime->GetDiagnostics().Submitted, 1);
+    fixture.Scheduler.BeginGpu(frame);
+    fixture.Backend->QueryUnavailable = true;
+
+    unsigned int drainAttempts = 0;
+    unsigned int queriesAtConfirmation = 0;
+    fixture.Backend->OnDrain = [&] {
+        EXPECT_EQ(completion.wait_for(std::chrono::seconds{0}), std::future_status::timeout);
+        EXPECT_EQ(fixture.Scheduler.GetState(frame), NEngine::NController::EFrameState::GPU_IN_FLIGHT);
+        EXPECT_FALSE(fixture.Scheduler.TryAcquireFrame());
+        if (++drainAttempts == 1) {
+            return ESubmissionDrainStatus::UNCONFIRMED;
+        }
+        queriesAtConfirmation = fixture.Backend->UnavailableQueries;
+        return ESubmissionDrainStatus::DRAINED;
+    };
+
+    fixture.Runtime->Drain();
+    EXPECT_EQ(drainAttempts, 2U);
+    EXPECT_EQ(fixture.Backend->UnavailableQueries, queriesAtConfirmation + 1);
+    ASSERT_EQ(completion.wait_for(std::chrono::seconds{0}), std::future_status::ready);
+    EXPECT_THROW(completion.get(), std::runtime_error);
+    EXPECT_EQ(fixture.Runtime->GetDiagnostics().Completed, 0);
+    EXPECT_FALSE(fixture.Scheduler.TryAcquireFrame());
 }
 
 TEST_P(CompletionFailures, ConfirmedOwnerLossCanSettleAllAcceptedTokensDuringDrain) {
