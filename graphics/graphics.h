@@ -12,6 +12,8 @@
 #include <GraphicsEngine/graphics/graphics_config.h>
 #include <GraphicsEngine/graphics/graphics_pipeline.h>
 #include <GraphicsEngine/graphics/image.h>
+#include <GraphicsEngine/graphics/readback.h>
+#include <GraphicsEngine/lib/common/resource_use_record.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
 namespace NGraphics {
@@ -42,6 +44,15 @@ public:
     [[nodiscard]] ECompletionStatus GetCompletionStatus(const CompletionSet& completion) const;
     void SetPresentationSize(int width, int height);
     [[nodiscard]] bool IsCompleted(CompletionPoint completion) const;
+
+    // Initiate and collect on the graphics owner thread. Admission errors throw
+    // NCommon::Exception (including UNSUPPORTED without a readback backend).
+    [[nodiscard]] ReadbackOperation
+    ReadBuffer(BufferHandle buffer, BufferReadbackRange range, NCommon::ResourceUseRecord resourceUse = {});
+    [[nodiscard]] ReadbackOperation
+    ReadImage(ImageHandle image, ImageReadbackSubresource subresource, NCommon::ResourceUseRecord resourceUse = {});
+    // Nonblocking progress and retirement. Operation copies can be observed on workers.
+    void PollReadbacks();
 
     [[nodiscard]] BufferHandle CreateBuffer(const BufferDescriptor& descriptor);
     void DestroyBuffer(BufferHandle buffer, CompletionPoint completedAfter = {});

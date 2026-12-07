@@ -206,7 +206,40 @@ bool Graphics::IsCompleted(CompletionPoint completion) const {
     return m_backend->IsCompleted(completion.m_value);
 }
 
+ReadbackOperation
+Graphics::ReadBuffer(BufferHandle buffer, BufferReadbackRange range, NCommon::ResourceUseRecord resourceUse) {
+    return m_backend->ReadBuffer(*this, buffer, range, std::move(resourceUse));
+}
+
+ReadbackOperation
+Graphics::ReadImage(ImageHandle image, ImageReadbackSubresource subresource, NCommon::ResourceUseRecord resourceUse) {
+    return m_backend->ReadImage(*this, image, subresource, std::move(resourceUse));
+}
+
+void Graphics::PollReadbacks() {
+    m_backend->PollReadbacks();
+}
+
+ReadbackOperation NBackend::IGraphicsBackend::ReadBuffer(const Graphics&,
+                                                         BufferHandle,
+                                                         BufferReadbackRange,
+                                                         NCommon::ResourceUseRecord&&) {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Buffer readback is unavailable on this graphics backend");
+}
+
+ReadbackOperation NBackend::IGraphicsBackend::ReadImage(const Graphics&,
+                                                        ImageHandle,
+                                                        ImageReadbackSubresource,
+                                                        NCommon::ResourceUseRecord&&) {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Image readback is unavailable on this graphics backend");
+}
+
+void NBackend::IGraphicsBackend::PollReadbacks() {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "GPU readback is unavailable on this graphics backend");
+}
+
 BufferHandle Graphics::CreateBuffer(const BufferDescriptor& descriptor) {
+    m_backend->CheckResourceOwner();
     if (descriptor.SizeBytes == 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Buffer size must be greater than zero");
     }
@@ -268,6 +301,7 @@ BufferHandle Graphics::CreateBuffer(const BufferDescriptor& descriptor) {
 }
 
 void Graphics::DestroyBuffer(BufferHandle buffer, CompletionPoint completedAfter) {
+    m_backend->CheckResourceOwner();
     const BufferRecord& record = ResolveBuffer(buffer);
     (void)record;
 
@@ -346,6 +380,7 @@ GraphicsPipelineDescriptor Graphics::GetGraphicsPipelineDescriptor(GraphicsPipel
 }
 
 ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
+    m_backend->CheckResourceOwner();
     if (descriptor.Extent.Width == 0 || descriptor.Extent.Height == 0 || descriptor.Extent.Depth == 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Image extent must be greater than zero");
     }
@@ -436,6 +471,7 @@ ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
 }
 
 void Graphics::DestroyImage(ImageHandle image, CompletionPoint completedAfter) {
+    m_backend->CheckResourceOwner();
     const ImageRecord& record = ResolveImage(image);
     (void)record;
 
@@ -602,6 +638,10 @@ void Graphics::DestroySampler(SamplerHandle sampler, CompletionPoint completedAf
 
 SamplerDescriptor Graphics::GetSamplerDescriptor(SamplerHandle sampler) const {
     return ResolveSampler(sampler).Descriptor;
+}
+
+NBackend::IGraphicsBackend& NBackend::ReadbackAccess::GetBackend(Graphics& graphics) noexcept {
+    return *graphics.m_backend;
 }
 
 std::uint64_t NBackend::ReadbackAccess::ResolveBuffer(const Graphics& graphics,

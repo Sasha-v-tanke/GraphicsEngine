@@ -555,6 +555,13 @@ TEST_F(GraphicsTest, DestroysBufferAfterCompletionPoint) {
     EXPECT_EQ(*m_state.DestroyedBuffers[0].second, completion.GetValue());
 }
 
+TEST(GraphicsReadback, StandaloneGraphicsReportsStructuredUnsupported) {
+    NGraphics::Graphics graphics{NGraphics::GraphicsConfig{.RequiredCapabilities = {.Presentation = false}}};
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.ReadBuffer({}, {.SizeBytes = 1}); });
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.ReadImage({}, {}); });
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { graphics.PollReadbacks(); });
+}
+
 TEST_F(GraphicsTest, ReadbackResolutionUsesTheIssuingBackendAndCurrentGeneration) {
     auto backend = std::make_unique<FakeGraphicsBackend>(m_state);
     const FakeGraphicsBackend& owner = *backend;

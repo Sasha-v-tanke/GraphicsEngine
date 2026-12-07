@@ -14,6 +14,10 @@
 #include <GraphicsEngine/graphics/vulkan/swapchain.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
+namespace NGraphics::NBackend {
+class PresentationBackend;
+}
+
 namespace NVulkan {
 
 enum class EVulkanClearPresentStatus {
@@ -90,6 +94,8 @@ private:
     RecordClear(VkCommandBuffer commandBuffer, VkImage image, VkImageView view, VkClearColorValue clearColor) const;
 
 private:
+    friend class NGraphics::NBackend::PresentationBackend;
+
     const VulkanDevice& m_device;
     VulkanSwapchain& m_swapchain;
     VulkanSubmissionManager m_submissions;

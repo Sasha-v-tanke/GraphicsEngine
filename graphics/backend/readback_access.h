@@ -16,6 +16,7 @@ class IGraphicsBackend;
 // Only the Graphics that issued a live handle can resolve its backend resource ID.
 class ReadbackAccess final {
 public:
+    [[nodiscard]] static IGraphicsBackend& GetBackend(Graphics& graphics) noexcept;
     [[nodiscard]] static std::uint64_t
     ResolveBuffer(const Graphics& graphics, const IGraphicsBackend& backend, BufferHandle handle);
     [[nodiscard]] static std::uint64_t

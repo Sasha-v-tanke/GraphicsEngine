@@ -52,3 +52,7 @@ TEST_LABELS(
     cpp
     vulkan
 )
+
+if (GRAPHICS_ENGINE_BUILD_GLFW)
+    target_compile_definitions(GraphicsEngineVulkanComputeExecutionTests PRIVATE GRAPHICS_ENGINE_TEST_PRESENTATION_READBACK)
+endif ()

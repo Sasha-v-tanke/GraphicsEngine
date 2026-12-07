@@ -429,4 +429,8 @@ std::uint64_t VulkanReadbackManager::GetPendingBytes() const {
     return m_pendingBytes;
 }
 
+std::uint64_t VulkanReadbackManager::GetMaxBufferBytes() const noexcept {
+    return m_maxBufferBytes;
+}
+
 } // namespace NVulkan

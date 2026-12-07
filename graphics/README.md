@@ -132,11 +132,17 @@ Benchmark собирается с `GRAPHICS_ENGINE_BUILD_BENCHMARKS=ON`, Vulkan 
 
 ### Асинхронное чтение GPU
 
-`VulkanReadbackManager` принимает на потоке-владельце `BufferHandle` и диапазон или `ImageHandle` и один mip и array layer 2D image.
-Он разрешает handle через существующий реестр `Graphics` с проверкой владельца и логического поколения,
-затем сверяет эпохи устройства и очереди и получает native representation из того же backend.
-Источник должен иметь `TransferSource`, содержать инициализированные данные и принадлежать allocator и
-graphics queue запроса. Текущий реестр `Graphics` выдаёт handles для однослойных 2D images. Для изображения байты упакованы по строкам без отступов, в исходном формате.
+`Graphics::ReadBuffer` и `Graphics::ReadImage` принимают `BufferHandle` с диапазоном или `ImageHandle`
+с одним mip/layer, возвращают `ReadbackOperation` и выполняются на потоке-владельце. `Graphics::PollReadbacks`
+продвигает запросы и освобождает завершённые GPU-использования без ожидания. Экземпляр `Graphics`, созданный
+через `CreatePresentationGraphics`, использует собственные VMA-буферы и изображения, общий с их записью
+resource-state tracker и timeline существующей очереди отображения. Backend разрешает handle через реестр
+`Graphics` с проверкой владельца и логического поколения, сверяет эпохи устройства и очереди и получает
+native representation из того же backend.
+
+Для standalone `Graphics` с `RequiredCapabilities.Presentation = false` запросы и продвижение сообщают
+`NCommon::EError::UNSUPPORTED`. В Vulkan источнику требуется `TransferSource` и инициализированное содержимое.
+Источник принадлежит allocator и graphics queue запроса. Текущий реестр `Graphics` выдаёт handles для однослойных 2D images. Для изображения байты упакованы по строкам без отступов, в исходном формате.
 Владелец сериализует запись и `Poll()` с остальными изменениями общего resource-state tracker.
 После копирования tracker сохраняет новое состояние transfer-read для последующих переходов.
 
@@ -284,7 +290,7 @@ arenas могут добавляться к тому же worker owner без и
 
 ### Публичная интеграция отображения
 
-`CreatePresentationGraphics(Window&, PresentationConfig)` объединяет один экземпляр, поверхность GLFW, выбранное устройство, цепочку изображений и `VulkanClearPresentPath` за публичным интерфейсом `Graphics`. Фабрика требует Vulkan и GLFW; `Window` должен пережить `Graphics`. Публичный код приложения и примера не использует физические дескрипторы.
+`CreatePresentationGraphics(Window&, PresentationConfig)` объединяет один экземпляр, поверхность GLFW, выбранное устройство, цепочку изображений и `VulkanClearPresentPath` за публичным интерфейсом `Graphics`. Фабрика требует Vulkan и GLFW; `Window` должен пережить `Graphics`. Публичный код приложения и примера не использует физические дескрипторы. Этот backend владеет буферами и изображениями для GPU readback.
 
 `TrySubmitFrame` возвращает статус и независимый `CompletionPoint`; `OUT_OF_DATE` может означать уже принятую отправку. Проверяйте завершение до обработки `Failure`. Неотправленный кадр повторяется с той же логической идентичностью и слотом. Реализация только с очисткой отклоняет операции с ресурсами и графом до подключения исполнения графа; это не заменяет отдельные примитивы ресурсов Vulkan.
 

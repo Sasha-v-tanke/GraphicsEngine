@@ -8,19 +8,25 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 #include <vulkan.h>
 
 #include <graphics/backend/factory.h>
+#include <graphics/presentation.h>
 #include <graphics/vulkan/frame_context.h>
 #include <graphics/vulkan/instance.h>
+#include <graphics/vulkan/presentation_access.h>
 #include <graphics/vulkan/readback_manager.h>
 #include <graphics/vulkan/upload_manager.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
+#include <tests/common/test_error.h>
+#include <window/window.h>
+#include <window/window_runtime.h>
 
 namespace {
 
@@ -756,5 +762,248 @@ TEST_F(VulkanReadback, SubmitRollbackAndDeviceLossPublishNoBytes) {
     EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = PATTERN.size()}),
                  NCommon::Exception);
 }
+
+#if defined(GRAPHICS_ENGINE_TEST_PRESENTATION_READBACK)
+
+class VulkanPresentationReadback: public testing::Test {
+protected:
+    void SetUp() override {
+        const bool required = std::getenv("GRAPHICS_ENGINE_REQUIRE_COMPUTE_VULKAN") != nullptr;
+        try {
+            m_runtime = std::make_unique<NWindow::WindowRuntime>();
+            NWindow::WindowConfig config{NWindow::EWindowType::GLFW};
+            config.Size = {.Width = 128, .Height = 96};
+            m_window = std::make_unique<NWindow::Window>(config);
+            m_graphics = NGraphics::CreatePresentationGraphics(
+                    *m_window,
+                    {.RequireValidation = required, .ValidationErrorHandler = [this](std::string_view message) {
+                         ++m_validationErrors;
+                         ADD_FAILURE() << message;
+                     }});
+        } catch (const NCommon::Exception& error) {
+            ASSERT_FALSE(required) << error.what();
+            ASSERT_EQ(m_validationErrors.load(), 0U);
+            const std::string_view message = error.GetMessage();
+            ASSERT_TRUE(message.contains("Failed to initialize GLFW") ||
+                        message.contains("Failed to create GLFW window") ||
+                        message.contains("Failed to get GLFW Vulkan instance extensions") ||
+                        message.contains("validation layer") ||
+                        message.contains("No suitable Vulkan physical device") || message.contains("Vulkan loader"))
+                    << error.what();
+            GTEST_SKIP() << error.what();
+        }
+    }
+
+    void TearDown() override {
+        m_graphics.reset();
+        m_window.reset();
+        m_runtime.reset();
+        EXPECT_EQ(m_validationErrors.load(), 0U);
+    }
+
+    static NGraphics::BufferHandle MakeBuffer(NGraphics::Graphics& graphics) {
+        return graphics.CreateBuffer(
+                {.SizeBytes = PATTERN.size(),
+                 .Usage = NGraphics::EBufferUsage::TransferSource | NGraphics::EBufferUsage::TransferDestination,
+                 .Access = NGraphics::EBufferAccess::GpuRead | NGraphics::EBufferAccess::GpuWrite});
+    }
+
+    static NGraphics::ImageHandle MakeImage(NGraphics::Graphics& graphics) {
+        return graphics.CreateImage(
+                {.Extent = {.Width = 6, .Height = 4},
+                 .MipLevels = 2,
+                 .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::TransferSource,
+                 .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite)});
+    }
+
+    static void FillMip(const NVulkan::VulkanPresentationContext& context,
+                        NVulkan::VulkanFrameContextRing& frames,
+                        const NVulkan::VulkanImageAllocation& image) {
+        NVulkan::VulkanFrameContext* frame = frames.TryAcquire({.FrameIndex = 0, .FrameSlotIndex = 0}, nullptr);
+        ASSERT_NE(frame, nullptr);
+        VkCommandBufferAllocateInfo allocation{};
+        allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        allocation.commandPool = frame->GetCommandPool();
+        allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocation.commandBufferCount = 1;
+        VkCommandBuffer command = VK_NULL_HANDLE;
+        ASSERT_EQ(vkAllocateCommandBuffers(context.Device.GetHandle(), &allocation, &command), VK_SUCCESS);
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        ASSERT_EQ(vkBeginCommandBuffer(command, &begin), VK_SUCCESS);
+        const VkImageSubresourceRange range{
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .baseMipLevel = 1,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+        };
+        NVulkan::VulkanResourceStateTracker& states = context.Allocator.GetResourceStates();
+        NVulkan::VulkanResourceStateTracker::Transaction transaction = states.BeginTransaction();
+        const std::optional<VkImageMemoryBarrier2> barrier = states.TransitionImage({
+                .Image = image.GetImage(),
+                .Usage = NVulkan::EVulkanResourceUsage::TransferWrite,
+                .SubresourceRange = range,
+        });
+        ASSERT_TRUE(barrier);
+        NVulkan::RecordVulkanResourceBarrier(command, *barrier);
+        const VkClearColorValue color{.float32 = {1.0F, 0.0F, 1.0F, 1.0F}};
+        vkCmdClearColorImage(command, image.GetImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+        ASSERT_EQ(vkEndCommandBuffer(command), VK_SUCCESS);
+        VkCommandBufferSubmitInfo commandInfo{};
+        commandInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        commandInfo.commandBuffer = command;
+        NVulkan::VulkanQueueSubmitInfo submit;
+        submit.CommandBuffers = {commandInfo};
+        submit.ResourceUses = {image.GetRetentionToken()};
+        const NVulkan::VulkanQueueCompletion completion = context.Submissions.SubmitGraphics(submit);
+        frames.MarkSubmitted({.FrameIndex = 0, .FrameSlotIndex = 0}, completion.Value);
+        transaction.Commit();
+    }
+
+    static void WaitThrough(NVulkan::VulkanSubmissionManager& submissions) {
+        submissions.Wait(submissions.SubmitGraphics({}), WAIT_TIMEOUT_NS);
+    }
+
+protected:
+    std::unique_ptr<NGraphics::Graphics> m_graphics;
+
+private:
+    std::atomic<unsigned> m_validationErrors = 0;
+    std::unique_ptr<NWindow::WindowRuntime> m_runtime;
+    std::unique_ptr<NWindow::Window> m_window;
+};
+
+TEST_F(VulkanPresentationReadback, GraphicsCopiesBufferAndMipAndRetainsRecycledSources) {
+    using NVulkan::VulkanPresentationAccess;
+    const NVulkan::VulkanPresentationContext context = VulkanPresentationAccess::GetContext(*m_graphics);
+    const auto gate = std::make_shared<TimelineGate>(context.Device.GetHandle());
+    NVulkan::VulkanUploadManager uploads{context.Device,
+                                         context.Allocator,
+                                         context.Submissions,
+                                         context.Allocator.GetResourceStates()};
+    NVulkan::VulkanFrameContextRing frames{context.Device, 1};
+    GateRelease releaseGate{*gate};
+    const NGraphics::BufferHandle buffer = MakeBuffer(*m_graphics);
+    const NGraphics::ImageHandle image = MakeImage(*m_graphics);
+    NVulkan::VulkanBufferAllocation& nativeBuffer = VulkanPresentationAccess::GetBuffer(*m_graphics, buffer);
+    const NVulkan::VulkanImageAllocation& nativeImage = VulkanPresentationAccess::GetImage(*m_graphics, image);
+    const std::weak_ptr<void> bufferLifetime = nativeBuffer.GetRetentionToken();
+    const std::weak_ptr<void> imageLifetime = nativeImage.GetRetentionToken();
+    (void)uploads.UploadBuffer(nativeBuffer, PATTERN);
+    ASSERT_NO_FATAL_FAILURE(FillMip(context, frames, nativeImage));
+    WaitThrough(context.Submissions);
+    uploads.ReleaseCompleted();
+
+    (void)context.Submissions.SubmitGraphics({.WaitSemaphores = {gate->WaitInfo(1)},
+                                              .CommandBuffers = {},
+                                              .SignalSemaphores = {},
+                                              .ResourceUses = {gate}});
+    const NGraphics::ReadbackOperation bufferRead = m_graphics->ReadBuffer(buffer, {.OffsetBytes = 1, .SizeBytes = 11});
+    auto asset = std::make_shared<const int>(42);
+    const std::weak_ptr<const int> assetLifetime = asset;
+    const NGraphics::ReadbackOperation imageRead =
+            m_graphics->ReadImage(image, {.MipLevel = 1, .ArrayLayer = 0}, {1, std::move(asset)});
+    const NGraphics::ReadbackOperation cancelled = m_graphics->ReadBuffer(buffer, {.SizeBytes = 4});
+    m_graphics->PollReadbacks();
+    std::jthread worker([&] {
+        EXPECT_EQ(bufferRead.GetStatus(), NGraphics::EReadbackStatus::PENDING);
+        EXPECT_EQ(imageRead.GetStatus(), NGraphics::EReadbackStatus::PENDING);
+        EXPECT_TRUE(bufferRead.GetBytes().empty());
+        EXPECT_TRUE(imageRead.GetBytes().empty());
+        NGraphics::ReadbackOperation consumer = cancelled;
+        EXPECT_TRUE(consumer.Cancel());
+        consumer.Release();
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { m_graphics->PollReadbacks(); });
+        NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                           [&] { (void)m_graphics->ReadBuffer(buffer, {.SizeBytes = 4}); });
+    });
+    worker.join();
+
+    m_graphics->DestroyBuffer(buffer);
+    m_graphics->DestroyImage(image);
+    const NGraphics::BufferHandle replacementBuffer = MakeBuffer(*m_graphics);
+    const NGraphics::ImageHandle replacementImage = MakeImage(*m_graphics);
+    EXPECT_EQ(replacementBuffer.GetValue(), buffer.GetValue());
+    EXPECT_NE(replacementBuffer.GetGeneration(), buffer.GetGeneration());
+    EXPECT_EQ(replacementImage.GetValue(), image.GetValue());
+    EXPECT_NE(replacementImage.GetGeneration(), image.GetGeneration());
+    // Another logical registry on the same device supplies foreign handles.
+    ReadbackGraphics foreign{context.Allocator, context.Submissions};
+    const NGraphics::BufferHandle foreignBuffer = MakeBuffer(foreign.Graphics);
+    const NGraphics::ImageHandle foreignImage = MakeImage(foreign.Graphics);
+    for (NGraphics::BufferHandle rejected: {NGraphics::BufferHandle{}, buffer, foreignBuffer}) {
+        NTest::ExpectError(NCommon::EError::INVALID_ARGUMENT,
+                           [&] { (void)m_graphics->ReadBuffer(rejected, {.SizeBytes = 1}); });
+    }
+    for (NGraphics::ImageHandle rejected: {NGraphics::ImageHandle{}, image, foreignImage}) {
+        NTest::ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)m_graphics->ReadImage(rejected, {}); });
+    }
+    EXPECT_FALSE(bufferLifetime.expired());
+    EXPECT_FALSE(imageLifetime.expired());
+    EXPECT_FALSE(assetLifetime.expired());
+    gate->Signal(1);
+    WaitThrough(context.Submissions);
+    EXPECT_TRUE(bufferRead.GetBytes().empty());
+    EXPECT_TRUE(imageRead.GetBytes().empty());
+    m_graphics->PollReadbacks();
+    EXPECT_TRUE(bufferLifetime.expired());
+    EXPECT_TRUE(imageLifetime.expired());
+    EXPECT_TRUE(assetLifetime.expired());
+
+    EXPECT_EQ(bufferRead.GetStatus(), NGraphics::EReadbackStatus::READY);
+    EXPECT_TRUE(std::ranges::equal(bufferRead.GetBytes(), std::span{PATTERN}.subspan(1, 11)));
+    EXPECT_EQ(imageRead.GetStatus(), NGraphics::EReadbackStatus::READY);
+    ASSERT_EQ(imageRead.GetBytes().size(), 24U);
+    const std::array pixel{std::byte{0xFF}, std::byte{0x00}, std::byte{0xFF}, std::byte{0xFF}};
+    for (std::size_t offset = 0; offset < imageRead.GetBytes().size(); offset += pixel.size()) {
+        EXPECT_TRUE(std::ranges::equal(imageRead.GetBytes().subspan(offset, pixel.size()), pixel));
+    }
+    EXPECT_EQ(cancelled.GetStatus(), NGraphics::EReadbackStatus::CANCELLED);
+    EXPECT_TRUE(cancelled.GetBytes().empty());
+}
+
+TEST_F(VulkanPresentationReadback, GraphicsRetainsAcceptedWorkThroughSubmitAndQueryFailures) {
+    using NVulkan::VulkanPresentationAccess;
+    const NVulkan::VulkanPresentationContext context = VulkanPresentationAccess::GetContext(*m_graphics);
+    const auto gate = std::make_shared<TimelineGate>(context.Device.GetHandle());
+    NVulkan::VulkanUploadManager uploads{context.Device,
+                                         context.Allocator,
+                                         context.Submissions,
+                                         context.Allocator.GetResourceStates()};
+    GateRelease releaseGate{*gate};
+    const NGraphics::BufferHandle buffer = MakeBuffer(*m_graphics);
+    NVulkan::VulkanBufferAllocation& native = VulkanPresentationAccess::GetBuffer(*m_graphics, buffer);
+    const std::weak_ptr<void> lifetime = native.GetRetentionToken();
+    (void)uploads.UploadBuffer(native, PATTERN);
+    WaitThrough(context.Submissions);
+    uploads.ReleaseCompleted();
+    const ScopedReadbackFaults faults;
+    (void)context.Submissions.SubmitGraphics({.WaitSemaphores = {gate->WaitInfo(1)},
+                                              .CommandBuffers = {},
+                                              .SignalSemaphores = {},
+                                              .ResourceUses = {gate}});
+    const NGraphics::ReadbackOperation accepted = m_graphics->ReadBuffer(buffer, {.SizeBytes = PATTERN.size()});
+    ScopedReadbackFaults::SubmitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                       [&] { (void)m_graphics->ReadBuffer(buffer, {.SizeBytes = PATTERN.size()}); });
+    m_graphics->DestroyBuffer(buffer);
+    ScopedReadbackFaults::CounterResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { m_graphics->PollReadbacks(); });
+    EXPECT_FALSE(lifetime.expired());
+    EXPECT_EQ(accepted.GetStatus(), NGraphics::EReadbackStatus::PENDING);
+    EXPECT_TRUE(accepted.GetBytes().empty());
+
+    gate->Signal(1);
+    WaitThrough(context.Submissions);
+    // Keep real Vulkan work safe when injecting a device-loss observation.
+    ScopedReadbackFaults::CounterResult = VK_ERROR_DEVICE_LOST;
+    m_graphics->PollReadbacks();
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_EQ(accepted.GetStatus(), NGraphics::EReadbackStatus::DEVICE_LOST);
+    EXPECT_TRUE(accepted.GetBytes().empty());
+}
+
+#endif
 
 } // namespace

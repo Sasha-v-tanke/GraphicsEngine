@@ -57,6 +57,7 @@ public:
     // Progress is explicit and never waits for GPU work. Retry transient query exceptions.
     void Poll();
     [[nodiscard]] std::uint64_t GetPendingBytes() const;
+    [[nodiscard]] std::uint64_t GetMaxBufferBytes() const noexcept;
 
 private:
     struct CommandPool;
