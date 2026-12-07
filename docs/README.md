@@ -20,11 +20,14 @@
 
 - [Application: Game config, Scene и сервисы](about/application.md).
 - [Logging: structured records и sinks](about/logging.md).
+- [Scene — создание, переключение и выгрузка сцен](about/scene.md).
+- [Resources — загрузка и удержание версий ресурсов](about/resources.md).
+- [Math — векторы, преобразования и камера](about/math.md).
 
 **Запланированные описания** (пока не опубликованы):
 
 - Engine, Window и TaskSystem.
-- ECS, Scene, Resources и Math.
+- ECS.
 - Renderer, RenderGraph и Graphics.
 
 До появления пользовательских руководств технические сведения о текущей реализации доступны в README исходных модулей.
