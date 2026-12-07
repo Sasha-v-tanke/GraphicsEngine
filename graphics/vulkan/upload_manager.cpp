@@ -287,6 +287,8 @@ void VulkanUploadManager::ValidateImageState(const VulkanImageCopy& copy) const 
 
 VulkanQueueCompletion VulkanUploadManager::SubmitBatch(std::span<const VulkanBufferUpload> buffers,
                                                        std::span<const VulkanImageCopy> images) {
+    // Plan all aligned staging slices before touching the arena or resource state.
+    // The layout uses packed block rows, so source padding never becomes part of a GPU copy.
     std::uint64_t sizeBytes = 0;
     std::uint64_t payloadBytes = 0;
     std::vector<std::uint64_t> offsets;
@@ -310,6 +312,8 @@ VulkanQueueCompletion VulkanUploadManager::SubmitBatch(std::span<const VulkanBuf
                                                        std::max<std::size_t>(4, upload.Layout.BlockBytes)));
         payloadBytes += packedBytes;
     }
+    // Each arena owns one command buffer and one in-flight batch. Only exact timeline
+    // completion makes a previously submitted arena eligible for reset and host writes.
     ReleaseCompleted();
     StagingArena& arena = AcquireArena(sizeBytes);
     arena.Destinations.clear();
@@ -322,6 +326,8 @@ VulkanQueueCompletion VulkanUploadManager::SubmitBatch(std::span<const VulkanBuf
     }
     try {
         BeginCommandBuffer(arena.CommandBuffer);
+        // Recording owns provisional state transitions. If recording or submission throws,
+        // the transaction restores the tracker and the catch releases temporary destination owners.
         VulkanResourceStateTracker::Transaction stateTransaction = m_resourceStates.BeginTransaction();
         std::size_t index = 0;
         for (const VulkanBufferUpload& upload: buffers) {
@@ -364,6 +370,8 @@ VulkanQueueCompletion VulkanUploadManager::SubmitBatch(std::span<const VulkanBuf
 
             VkImage image = upload.Destination->GetImage();
             const VkImageSubresourceRange range = GetSubresourceRange(region);
+            // Disjoint boxes sharing this aspect/mip/layer use the same transfer state.
+            // Retain the native destination on the first box and finalize its state on the last.
             if (upload.IsFirstInSubresource) {
                 arena.Destinations.push_back(upload.Destination->GetRetentionToken());
                 if (const auto barrier = m_resourceStates.TransitionImage({
@@ -417,7 +425,9 @@ VulkanQueueCompletion VulkanUploadManager::SubmitBatch(std::span<const VulkanBuf
                                                                                .SignalSemaphores = {},
                                                                                .Fence = VK_NULL_HANDLE,
                                                                                .ResourceUses = arena.Destinations});
-        // Nothing after successful submit may allocate or fail: all retention is already installed.
+        // Successful submission transfers a copy of the destination owners to submission
+        // retirement. Publish the matching completion on the arena and commit tracked state
+        // without allocation or failure. The arena keeps staging alive until ReleaseCompleted.
         arena.Completion = completion;
         arena.PayloadBytes = payloadBytes;
         arena.UploadCount = offsets.size();
