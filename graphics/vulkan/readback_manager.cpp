@@ -172,6 +172,21 @@ NGraphics::ReadbackOperation VulkanReadbackManager::Submit(std::uint64_t sizeByt
 
         VulkanResourceStateTracker::Transaction transaction = states.BeginTransaction();
         VkBuffer staging = work->Staging.GetBuffer();
+        // VMA can bind staging to memory previously written through a different
+        // buffer. Order those writes before copying into the recycled memory.
+        const VkMemoryBarrier2 reuseBarrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                .pNext = nullptr,
+                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        };
+        VkDependencyInfo reuseDependency{};
+        reuseDependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        reuseDependency.memoryBarrierCount = 1;
+        reuseDependency.pMemoryBarriers = &reuseBarrier;
+        vkCmdPipelineBarrier2(command, &reuseDependency);
         record(states, command, staging);
 
         const VkBufferMemoryBarrier2 hostBarrier{
