@@ -699,6 +699,27 @@ VulkanResourceStateTracker::TransitionBuffer(const VulkanBufferTransition& trans
     return MakeBufferBarrier(transition.Buffer, transition.Offset, transition.Size, *source, destination);
 }
 
+void VulkanResourceStateTracker::ValidateBufferReadback(VkBuffer buffer,
+                                                        VkDeviceSize offset,
+                                                        VkDeviceSize size,
+                                                        std::uint32_t queueFamily) const {
+    const VkDeviceSize end = RangeEnd(offset, size);
+    while (offset < end) {
+        const auto source = std::ranges::find_if(m_buffers, [buffer, offset](const BufferRangeState& range) {
+            return range.Buffer == buffer && range.Offset <= offset && offset < RangeEnd(range.Offset, range.Size);
+        });
+        if (source == m_buffers.end() || source->State.StageMask == VK_PIPELINE_STAGE_2_NONE) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Vulkan readback buffer range is uninitialized");
+        }
+        if (source->State.QueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
+            source->State.QueueFamilyIndex != queueFamily) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
+                                  "Vulkan readback buffer belongs to another queue family");
+        }
+        offset = RangeEnd(source->Offset, source->Size);
+    }
+}
+
 std::vector<VkBufferMemoryBarrier2>
 VulkanResourceStateTracker::TransitionBufferRanges(const VulkanBufferTransition& transition) {
     if (transition.Buffer == VK_NULL_HANDLE) {

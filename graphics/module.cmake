@@ -14,11 +14,13 @@ API(
     image.h
     material.h
     presentation.h
+    readback.h
 )
 
 SOURCES(
     completion_set.cpp
     graphics.cpp
+    readback.cpp
     pipeline_key.cpp
     graphics_pipeline.cpp
     shader.cpp

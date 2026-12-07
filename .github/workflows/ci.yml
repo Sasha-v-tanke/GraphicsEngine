@@ -191,16 +191,17 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
           sudo apt-get install -y clang-23 libglm-dev libgtest-dev libglfw3-dev \
-            libvulkan-dev libvulkan-volk-dev mesa-vulkan-drivers vulkan-validationlayers
+            libvulkan-dev libvulkan-volk-dev mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
           icd="$(dpkg -L mesa-vulkan-drivers | grep -E '/lvp_icd(\.[^.]+)?\.json$')"
           test -f "$icd"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
 
-      - name: Run mandatory Vulkan compute execution and resource-state regressions
+      - name: Run mandatory Vulkan compute, readback and resource-state regressions
         run: |
           cmake --preset ci-vulkan-glfw
           cmake --build --preset ci-vulkan-glfw --target GraphicsEngineVulkanComputeExecutionTests
-          ctest --test-dir cmake-build-ci-vulkan-glfw --no-tests=error --output-on-failure \
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
+            ctest --test-dir cmake-build-ci-vulkan-glfw --no-tests=error --output-on-failure \
             -R '^GraphicsEngineVulkanComputeExecutionTests$'
 
   medium-macos:

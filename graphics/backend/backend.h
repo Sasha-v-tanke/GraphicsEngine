@@ -10,7 +10,13 @@
 #include <graphics/graphics_capabilities.h>
 #include <graphics/graphics_pipeline.h>
 #include <graphics/image.h>
+#include <graphics/readback.h>
+#include <lib/common/resource_use_record.h>
 #include <lib/common/wrapper/non_transferable.h>
+
+namespace NGraphics {
+class Graphics;
+}
 
 namespace NGraphics::NBackend {
 
@@ -40,6 +46,19 @@ public:
     virtual void SetPresentationSize(int, int) {
     }
     [[nodiscard]] virtual bool IsCompleted(std::uint64_t completionValue) const = 0;
+    [[nodiscard]] virtual ReadbackOperation ReadBuffer(const Graphics& graphics,
+                                                       BufferHandle buffer,
+                                                       BufferReadbackRange range,
+                                                       NCommon::ResourceUseRecord&& resourceUse);
+    [[nodiscard]] virtual ReadbackOperation ReadImage(const Graphics& graphics,
+                                                      ImageHandle image,
+                                                      ImageReadbackSubresource subresource,
+                                                      NCommon::ResourceUseRecord&& resourceUse);
+    virtual void PollReadbacks();
+
+    virtual void CheckResourceOwner() const {
+    }
+
     [[nodiscard]] virtual std::uint64_t CreateBuffer(const BufferDescriptor& descriptor) = 0;
     virtual void DestroyBuffer(std::uint64_t bufferValue, std::optional<std::uint64_t> completedAfter) noexcept = 0;
     [[nodiscard]] virtual std::uint64_t CreateGraphicsPipeline(const GraphicsPipelineDescriptor& descriptor) = 0;

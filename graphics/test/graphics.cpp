@@ -8,6 +8,7 @@
 
 #include <graphics/backend/backend.h>
 #include <graphics/backend/factory.h>
+#include <graphics/backend/readback_access.h>
 #include <graphics/graphics.h>
 #include <graphics/material.h>
 #include <graphics/pipeline_key.h>
@@ -552,6 +553,47 @@ TEST_F(GraphicsTest, DestroysBufferAfterCompletionPoint) {
     EXPECT_EQ(m_state.DestroyedBuffers[0].first, buffer.GetValue());
     ASSERT_TRUE(m_state.DestroyedBuffers[0].second.has_value());
     EXPECT_EQ(*m_state.DestroyedBuffers[0].second, completion.GetValue());
+}
+
+TEST(GraphicsReadback, StandaloneGraphicsReportsStructuredUnsupported) {
+    NGraphics::Graphics graphics{NGraphics::GraphicsConfig{.RequiredCapabilities = {.Presentation = false}}};
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.ReadBuffer({}, {.SizeBytes = 1}); });
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.ReadImage({}, {}); });
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { graphics.PollReadbacks(); });
+}
+
+TEST_F(GraphicsTest, ReadbackResolutionUsesTheIssuingBackendAndCurrentGeneration) {
+    auto backend = std::make_unique<FakeGraphicsBackend>(m_state);
+    const FakeGraphicsBackend& owner = *backend;
+    NGraphics::Graphics graphics = NGraphics::NBackend::CreateGraphicsForBackend(std::move(backend), {});
+    const FakeGraphicsBackend foreign{m_state};
+    const NGraphics::BufferDescriptor bufferDescriptor{
+            .SizeBytes = 4,
+            .Usage = NGraphics::BufferUsage(NGraphics::EBufferUsage::TransferSource),
+            .Access = NGraphics::BufferAccess(NGraphics::EBufferAccess::GpuRead),
+    };
+    const NGraphics::ImageDescriptor imageDescriptor{
+            .Extent = {.Width = 1, .Height = 1},
+            .Usage = NGraphics::ImageUsage(NGraphics::EImageUsage::TransferSource),
+            .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuRead),
+    };
+    const NGraphics::BufferHandle oldBuffer = graphics.CreateBuffer(bufferDescriptor);
+    const NGraphics::ImageHandle oldImage = graphics.CreateImage(imageDescriptor);
+    graphics.DestroyBuffer(oldBuffer);
+    graphics.DestroyImage(oldImage);
+    m_state.NextBuffer = oldBuffer.GetValue();
+    m_state.NextImage = oldImage.GetValue();
+    const NGraphics::BufferHandle buffer = graphics.CreateBuffer(bufferDescriptor);
+    const NGraphics::ImageHandle image = graphics.CreateImage(imageDescriptor);
+    EXPECT_EQ(NGraphics::NBackend::ReadbackAccess::ResolveBuffer(graphics, owner, buffer), oldBuffer.GetValue());
+    EXPECT_EQ(NGraphics::NBackend::ReadbackAccess::ResolveImage(graphics, owner, image), oldImage.GetValue());
+    EXPECT_THROW((void)NGraphics::NBackend::ReadbackAccess::ResolveBuffer(graphics, owner, oldBuffer),
+                 NCommon::Exception);
+    EXPECT_THROW((void)NGraphics::NBackend::ReadbackAccess::ResolveImage(graphics, owner, oldImage),
+                 NCommon::Exception);
+    EXPECT_THROW((void)NGraphics::NBackend::ReadbackAccess::ResolveBuffer(graphics, foreign, buffer),
+                 NCommon::Exception);
+    EXPECT_THROW((void)NGraphics::NBackend::ReadbackAccess::ResolveImage(graphics, foreign, image), NCommon::Exception);
 }
 
 TEST_F(GraphicsTest, RejectsInvalidForeignAndStaleBufferHandles) {

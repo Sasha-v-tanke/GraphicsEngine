@@ -130,6 +130,38 @@ Heavy `VulkanUploadManager.RetainsStagingUntilTimelineCompletion` проверя
 
 Benchmark собирается с `GRAPHICS_ENGINE_BUILD_BENCHMARKS=ON`, Vulkan и GLFW. Команда: `GraphicsEngineBenchmarks --benchmark_filter=BM_UploadBatches`. Один проход передаёт 64 buffers по 4096 bytes, batch sizes 1/8/64 дают 64/8/1 submissions. Counters показывают allocations/high-water; время включает ожидание последнего completion в benchmark harness, чтобы сравнение было ограничено одинаковым объёмом работы. Такой wait не выполняется в production upload path.
 
+### Асинхронное чтение GPU
+
+`Graphics::ReadBuffer` и `Graphics::ReadImage` принимают `BufferHandle` с диапазоном или `ImageHandle`
+с одним mip/layer, возвращают `ReadbackOperation` и выполняются на потоке-владельце. `Graphics::PollReadbacks`
+продвигает запросы и освобождает завершённые GPU-использования без ожидания. Экземпляр `Graphics`, созданный
+через `CreatePresentationGraphics`, использует собственные VMA-буферы и изображения, общий с их записью
+resource-state tracker и timeline существующей очереди отображения. Backend разрешает handle через реестр
+`Graphics` с проверкой владельца и логического поколения, сверяет эпохи устройства и очереди и получает
+native representation из того же backend.
+
+Для standalone `Graphics` с `RequiredCapabilities.Presentation = false` запросы и продвижение сообщают
+`NCommon::EError::UNSUPPORTED`. В Vulkan источнику требуется `TransferSource` и инициализированное содержимое.
+Источник принадлежит allocator и graphics queue запроса. Текущий реестр `Graphics` выдаёт handles для однослойных 2D images. Для изображения байты упакованы по строкам без отступов, в исходном формате.
+Владелец сериализует запись и `Poll()` с остальными изменениями общего resource-state tracker.
+После копирования tracker сохраняет новое состояние transfer-read для последующих переходов.
+
+Перед отправкой проверяются границы, ненулевой размер, максимальный размер буфера устройства и бюджет
+pending bytes (64 МиБ по умолчанию).
+При занятом бюджете возвращается `NOT_READY`. Такой запрос можно повторить после `Poll()`. Бюджет учитывает
+полезный объём staging до обработки completion, включая отменённые запросы. Поколение представления
+удерживается через strong allocation token. Уничтожение логического handle и переиспользование его ID
+после принятия заявки не отменяют чтение ранее разрешённого представления. Точка completion связана с конкретным owner и epoch
+graphics timeline. Source, дополнительный `ResourceUseRecord`, staging и команды сохраняются до retirement.
+
+`Poll()` проверяет completion без ожидания, инвалидирует VMA allocation и публикует полную CPU-копию.
+Рабочий поток использует независимую копию `ReadbackOperation` из `graphics/readback.h`. Он может проверять
+статус и отменять pending запрос без обращения к GPU. Отмена препятствует публикации bytes и сохраняет
+очередное retirement. `GetBytes()` возвращает неизменяемый view до освобождения последней копии handle.
+Ошибка подготовки или submit выбрасывается вызывающему, device loss имеет отдельный terminal status, а
+ошибка CPU-публикации доступна через `GetFailure()`. При уничтожении менеджера запросы отменяются,
+дальнейшее retirement остаётся за submission manager.
+
 ### Цепочка изображений
 
 ### Descriptor Manager
@@ -258,7 +290,7 @@ arenas могут добавляться к тому же worker owner без и
 
 ### Публичная интеграция отображения
 
-`CreatePresentationGraphics(Window&, PresentationConfig)` объединяет один экземпляр, поверхность GLFW, выбранное устройство, цепочку изображений и `VulkanClearPresentPath` за публичным интерфейсом `Graphics`. Фабрика требует Vulkan и GLFW; `Window` должен пережить `Graphics`. Публичный код приложения и примера не использует физические дескрипторы.
+`CreatePresentationGraphics(Window&, PresentationConfig)` объединяет один экземпляр, поверхность GLFW, выбранное устройство, цепочку изображений и `VulkanClearPresentPath` за публичным интерфейсом `Graphics`. Фабрика требует Vulkan и GLFW; `Window` должен пережить `Graphics`. Публичный код приложения и примера не использует физические дескрипторы. Этот backend владеет буферами и изображениями для GPU readback.
 
 `TrySubmitFrame` возвращает статус и независимый `CompletionPoint`; `OUT_OF_DATE` может означать уже принятую отправку. Проверяйте завершение до обработки `Failure`. Неотправленный кадр повторяется с той же логической идентичностью и слотом. Реализация только с очисткой отклоняет операции с ресурсами и графом до подключения исполнения графа; это не заменяет отдельные примитивы ресурсов Vulkan.
 

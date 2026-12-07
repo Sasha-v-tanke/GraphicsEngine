@@ -10,6 +10,8 @@ enum class EGraphicsBackend {
 
 struct GraphicsConfig {
     EGraphicsBackend Backend = EGraphicsBackend::DEFAULT;
+    // Without a presentation requirement, standalone Graphics can represent an
+    // unavailable GPU. GPU operations then report NCommon::EError::UNSUPPORTED.
     RequiredGraphicsCapabilities RequiredCapabilities;
 };
 

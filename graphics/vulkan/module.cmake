@@ -34,6 +34,8 @@ SOURCES(
     resource_state.cpp
     submission_manager.cpp
     swapchain.cpp
+    readback_manager.h
+    readback_manager.cpp
     upload_layout.h
     upload_manager.h
     upload_manager.cpp
@@ -58,6 +60,7 @@ if (GRAPHICS_ENGINE_BUILD_GLFW)
     SOURCES(
         glfw_surface.cpp
         presentation.cpp
+        presentation_access.h
     )
 
     PUBLIC_DEPENDS(

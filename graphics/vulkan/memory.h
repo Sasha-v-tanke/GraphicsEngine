@@ -34,10 +34,12 @@ public:
     ~VulkanMemoryAllocator();
 
     [[nodiscard]] VmaAllocator GetHandle() const noexcept;
+    [[nodiscard]] const VulkanDevice& GetDevice() const noexcept;
     [[nodiscard]] VulkanResourceStateTracker& GetResourceStates() const noexcept;
 
 private:
     VmaAllocator m_allocator = VK_NULL_HANDLE;
+    const VulkanDevice& m_device;
     VulkanResourceStateTracker& m_resourceStates;
 };
 
@@ -58,6 +60,7 @@ public:
     [[nodiscard]] std::uint64_t GetSizeBytes() const noexcept;
     [[nodiscard]] VkBufferUsageFlags GetUsage() const noexcept;
     [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool BelongsTo(const VulkanMemoryAllocator& allocator) const noexcept;
 
     [[nodiscard]] void* Map();
     void Flush(std::uint64_t offsetBytes, std::uint64_t sizeBytes);
@@ -98,6 +101,7 @@ public:
     [[nodiscard]] const NGraphics::ImageDescriptor& GetDescriptor() const noexcept;
     [[nodiscard]] VkImageUsageFlags GetUsage() const noexcept;
     [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool BelongsTo(const VulkanMemoryAllocator& allocator) const noexcept;
 
     [[nodiscard]] std::shared_ptr<void> GetRetentionToken() const noexcept;
 

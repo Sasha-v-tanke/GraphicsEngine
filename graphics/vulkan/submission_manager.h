@@ -45,9 +45,14 @@ public:
         return m_device;
     }
 
+    // Identifies this submission manager's graphics timeline, even if native handles recycle.
+    [[nodiscard]] std::uint64_t GetQueueEpoch() const noexcept;
+
     [[nodiscard]] bool IsCompleted(VulkanQueueCompletion completion) const;
 
     [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(VulkanQueueCompletion completion) const;
+
+    [[nodiscard]] bool IsDeviceLost() const;
 
     // Host observation only; completion polling/waiting never runs representation deleters.
     void Wait(VulkanQueueCompletion completion, std::uint64_t timeoutNanoseconds) const;
@@ -66,6 +71,7 @@ private:
     const VulkanDevice& m_device;
     VkDevice m_handle = VK_NULL_HANDLE;
     VkSemaphore m_graphicsTimeline = VK_NULL_HANDLE;
+    const std::uint64_t m_queueEpoch;
     std::uint64_t m_nextGraphicsValue = 1;
     std::unique_ptr<NGraphics::NBackend::SubmissionRetirementQueue> m_retirements;
     mutable bool m_deviceLost = false;

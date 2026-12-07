@@ -130,6 +130,12 @@ private:
 
 private:
     friend class VulkanComputeRecording;
+    friend class VulkanReadbackManager;
+
+    void
+    ValidateBufferReadback(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, std::uint32_t queueFamily) const;
+
+private:
     std::atomic_flag m_recording = {};
     std::unordered_map<ImageKey, VulkanImageState, ImageKeyHash> m_images;
     std::vector<BufferRangeState> m_buffers;

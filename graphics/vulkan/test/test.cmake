@@ -37,11 +37,13 @@ TEST_MODULE(VulkanComputeExecution)
 
 PRIVATE_DEPENDS(
     VulkanBackend
+    VulkanMemoryAllocator
 )
 
 SOURCES(
     compute_execution.cpp
     compute_scope.cpp
+    readback.cpp
     resource_state.cpp
 )
 
@@ -50,3 +52,7 @@ TEST_LABELS(
     cpp
     vulkan
 )
+
+if (GRAPHICS_ENGINE_BUILD_GLFW)
+    target_compile_definitions(GraphicsEngineVulkanComputeExecutionTests PRIVATE GRAPHICS_ENGINE_TEST_PRESENTATION_READBACK)
+endif ()
