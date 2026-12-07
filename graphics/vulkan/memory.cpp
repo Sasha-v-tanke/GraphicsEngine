@@ -109,7 +109,8 @@ VulkanMemoryAllocator::VulkanMemoryAllocator(VkInstance instance,
                                              VkPhysicalDevice physicalDevice,
                                              const VulkanDevice& device,
                                              VulkanResourceStateTracker& resourceStates)
-    : m_resourceStates(resourceStates) {
+    : m_device(device)
+    , m_resourceStates(resourceStates) {
     if (instance == VK_NULL_HANDLE) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan memory allocator requires an instance");
     }
@@ -156,6 +157,10 @@ VulkanMemoryAllocator::~VulkanMemoryAllocator() {
 
 VmaAllocator VulkanMemoryAllocator::GetHandle() const noexcept {
     return m_allocator;
+}
+
+const VulkanDevice& VulkanMemoryAllocator::GetDevice() const noexcept {
+    return m_device;
 }
 
 VulkanResourceStateTracker& VulkanMemoryAllocator::GetResourceStates() const noexcept {
@@ -312,6 +317,10 @@ void VulkanBufferAllocation::Unmap() noexcept {
     }
 }
 
+bool VulkanBufferAllocation::BelongsTo(const VulkanMemoryAllocator& allocator) const noexcept {
+    return IsValid() && m_allocator == allocator.GetHandle();
+}
+
 std::shared_ptr<void> VulkanBufferAllocation::GetRetentionToken() const noexcept {
     return m_lifetime;
 }
@@ -408,6 +417,10 @@ VkImageUsageFlags VulkanImageAllocation::GetUsage() const noexcept {
 
 bool VulkanImageAllocation::IsValid() const noexcept {
     return m_allocator != VK_NULL_HANDLE && m_image != VK_NULL_HANDLE && m_allocation != VK_NULL_HANDLE;
+}
+
+bool VulkanImageAllocation::BelongsTo(const VulkanMemoryAllocator& allocator) const noexcept {
+    return IsValid() && m_allocator == allocator.GetHandle();
 }
 
 std::shared_ptr<void> VulkanImageAllocation::GetRetentionToken() const noexcept {

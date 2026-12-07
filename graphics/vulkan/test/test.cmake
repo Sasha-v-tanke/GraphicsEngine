@@ -37,11 +37,13 @@ TEST_MODULE(VulkanComputeExecution)
 
 PRIVATE_DEPENDS(
     VulkanBackend
+    VulkanMemoryAllocator
 )
 
 SOURCES(
     compute_execution.cpp
     compute_scope.cpp
+    readback.cpp
     resource_state.cpp
 )
 

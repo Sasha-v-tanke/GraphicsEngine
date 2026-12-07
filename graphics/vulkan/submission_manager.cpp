@@ -4,6 +4,7 @@
 #include <limits>
 #include <string_view>
 
+#include <graphics/backend/completion_access.h>
 #include <graphics/backend/submission_uses.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
@@ -34,6 +35,7 @@ std::string_view GetVkResultName(VkResult result) {
 VulkanSubmissionManager::VulkanSubmissionManager(const VulkanDevice& device)
     : m_device(device)
     , m_handle(device.GetHandle())
+    , m_queueEpoch(NGraphics::NBackend::CompletionAccess::NewOwner())
     , m_retirements(std::make_unique<NGraphics::NBackend::SubmissionRetirementQueue>()) {
     if (m_handle == VK_NULL_HANDLE) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan submission manager requires a device");
@@ -135,6 +137,10 @@ VulkanQueueCompletion VulkanSubmissionManager::SubmitGraphics(const VulkanQueueS
     };
 }
 
+std::uint64_t VulkanSubmissionManager::GetQueueEpoch() const noexcept {
+    return m_queueEpoch;
+}
+
 bool VulkanSubmissionManager::IsCompleted(VulkanQueueCompletion completion) const {
     if (completion.Value == 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan queue completion value must be valid");
@@ -161,6 +167,11 @@ NGraphics::ECompletionStatus VulkanSubmissionManager::GetCompletionStatus(Vulkan
         }
         throw;
     }
+}
+
+bool VulkanSubmissionManager::IsDeviceLost() const {
+    const VulkanLockedQueue queue = m_device.LockGraphicsQueue();
+    return m_deviceLost;
 }
 
 std::uint64_t VulkanSubmissionManager::GetCompletedValueLocked() const {

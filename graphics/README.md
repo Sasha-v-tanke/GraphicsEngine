@@ -130,6 +130,28 @@ Heavy `VulkanUploadManager.RetainsStagingUntilTimelineCompletion` проверя
 
 Benchmark собирается с `GRAPHICS_ENGINE_BUILD_BENCHMARKS=ON`, Vulkan и GLFW. Команда: `GraphicsEngineBenchmarks --benchmark_filter=BM_UploadBatches`. Один проход передаёт 64 buffers по 4096 bytes, batch sizes 1/8/64 дают 64/8/1 submissions. Counters показывают allocations/high-water; время включает ожидание последнего completion в benchmark harness, чтобы сравнение было ограничено одинаковым объёмом работы. Такой wait не выполняется в production upload path.
 
+### Асинхронное чтение GPU
+
+`VulkanReadbackManager` принимает на потоке-владельце диапазон buffer или один mip и array layer 2D image.
+Источник должен иметь `TransferSource`, содержать инициализированные данные и принадлежать allocator и
+graphics queue запроса. Для изображения байты упакованы по строкам без отступов, в исходном формате.
+Владелец сериализует запись и `Poll()` с остальными изменениями общего resource-state tracker.
+После копирования tracker сохраняет новое состояние transfer-read для последующих переходов.
+
+Перед отправкой проверяются границы, ненулевой размер и бюджет pending bytes (64 МиБ по умолчанию).
+При занятом бюджете возвращается `NOT_READY`. Такой запрос можно повторить после `Poll()`. Бюджет учитывает
+полезный объём staging до обработки completion, включая отменённые запросы. Поколение представления
+удерживается через strong allocation token, а точка completion связана с конкретным owner и epoch
+graphics timeline. Source, дополнительный `ResourceUseRecord`, staging и команды сохраняются до retirement.
+
+`Poll()` проверяет completion без ожидания, инвалидирует VMA allocation и публикует полную CPU-копию.
+Рабочий поток использует независимую копию `ReadbackOperation` из `graphics/readback.h`. Он может проверять
+статус и отменять pending запрос без обращения к GPU. Отмена препятствует публикации bytes и сохраняет
+очередное retirement. `GetBytes()` возвращает неизменяемый view до освобождения последней копии handle.
+Ошибка подготовки или submit выбрасывается вызывающему, device loss имеет отдельный terminal status, а
+ошибка CPU-публикации доступна через `GetFailure()`. При уничтожении менеджера запросы отменяются,
+дальнейшее retirement остаётся за submission manager.
+
 ### Цепочка изображений
 
 ### Descriptor Manager
