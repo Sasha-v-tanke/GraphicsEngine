@@ -1466,7 +1466,7 @@ GraphPresentation::Render(RenderFrameIdentity frame, const BuildGraph& build, Pr
         const auto submitted = m_impl->Path.Render(
                 frame.ApplicationFrameIndex,
                 {},
-                [&](NVulkan::VulkanQueueCompletion completion) {
+                [&](NVulkan::VulkanQueueCompletion completion) noexcept {
                     result.Completion = NGraphics::NBackend::CompletionAccess::Make(m_owner, completion.Value);
                     ++m_impl->NextFrame;
                 },
@@ -1502,5 +1502,34 @@ bool GraphPresentation::IsCompleted(NGraphics::CompletionPoint completion) const
     if (!completion.IsValid() || !NGraphics::NBackend::CompletionAccess::Owns(completion, m_owner))
         Invalid("Foreign graph completion");
     return m_impl->Path.IsCompleted({.Value = completion.GetValue()});
+}
+NGraphics::FrameSubmissionSetResult GraphPresentation::RenderWithCompletion(RenderFrameIdentity frame,
+                                                                            const BuildGraph& build) {
+    const NGraphics::FrameSubmissionResult result = Render(frame, build);
+    return {
+            .Status = result.Status,
+            .Completion = NGraphics::CompletionSet{result.Completion},
+            .Failure = result.Failure,
+    };
+}
+
+NGraphics::ECompletionStatus GraphPresentation::GetCompletionStatus(const NGraphics::CompletionSet& completion) const {
+    m_impl->CheckThread();
+    return NGraphics::NBackend::CompletionAccess::GetStatus(
+            completion,
+            m_owner,
+            [this](NGraphics::CompletionPoint point) {
+                NGraphics::NBackend::CompletionAccess::ValidateDefaultQueue(point);
+                return m_impl->Path.GetCompletionStatus({.Value = point.GetValue()});
+            });
+}
+
+NGraphics::ESubmissionDrainStatus GraphPresentation::DrainSubmissions(const NGraphics::CompletionSet& completion) {
+    m_impl->CheckThread();
+    NGraphics::NBackend::CompletionAccess::ValidateOwner(completion, m_owner);
+    for (const NGraphics::CompletionPoint point: completion.GetPoints()) {
+        NGraphics::NBackend::CompletionAccess::ValidateDefaultQueue(point);
+    }
+    return m_impl->Path.DrainSubmissions();
 }
 } // namespace NRenderer

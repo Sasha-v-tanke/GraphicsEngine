@@ -113,8 +113,8 @@ public:
         EXPECT_EQ(std::this_thread::get_id(), m_state.Owner);
         m_state.Suspended = width <= 0 || height <= 0;
     }
-    NGraphics::FrameSubmissionResult TrySubmit(const NRenderer::RenderWorld& world,
-                                               const NRenderer::RenderPlan& plan) override {
+    NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
+                                                  const NRenderer::RenderPlan& plan) override {
         EXPECT_EQ(std::this_thread::get_id(), m_state.Owner);
         EXPECT_FALSE(NCommon::TaskSystem::IsCurrentThreadWorker());
         EXPECT_EQ(plan.GetFrame(), world.GetFrame());
@@ -133,11 +133,15 @@ public:
         m_state.Frames.push_back(plan.GetFrame());
         m_state.Views.push_back(world.GetViews().size());
         return {.Status = NGraphics::EFrameSubmissionStatus::PRESENTED,
-                .Completion = NGraphics::NBackend::CompletionAccess::Make(1, ++m_next)};
+                .Completion = NGraphics::CompletionSet{NGraphics::NBackend::CompletionAccess::Make(1, ++m_next)}};
     }
-    [[nodiscard]] bool IsCompleted(NGraphics::CompletionPoint) const override {
+    [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(const NGraphics::CompletionSet&) const override {
         EXPECT_EQ(std::this_thread::get_id(), m_state.Owner);
-        return m_state.Completed;
+        return m_state.Completed ? NGraphics::ECompletionStatus::SUCCEEDED : NGraphics::ECompletionStatus::PENDING;
+    }
+
+    [[nodiscard]] NGraphics::ESubmissionDrainStatus DrainSubmissions(const NGraphics::CompletionSet&) override {
+        return NGraphics::ESubmissionDrainStatus::UNCONFIRMED;
     }
     void Stop() noexcept override {
         EXPECT_EQ(std::this_thread::get_id(), m_state.Owner);

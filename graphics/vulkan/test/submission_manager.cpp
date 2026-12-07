@@ -24,6 +24,7 @@
 extern char** environ;
 #endif
 
+#include <graphics/completion_set.h>
 #include <graphics/vulkan/device.h>
 #include <graphics/vulkan/frame_context.h>
 #include <graphics/vulkan/glfw_surface.h>
@@ -314,12 +315,14 @@ TEST(VulkanSubmissionManagerChild, DISABLED_BlocksFrameReuseUntilTimelineComplet
         ring.MarkSubmitted({.FrameIndex = 0, .FrameSlotIndex = 0}, completion.Value);
 
         EXPECT_FALSE(submissions.IsCompleted(completion));
+        EXPECT_EQ(submissions.GetCompletionStatus(completion), NGraphics::ECompletionStatus::PENDING);
         EXPECT_EQ(ring.TryAcquire({.FrameIndex = 1, .FrameSlotIndex = 0},
                                   [&](std::uint64_t value) { return submissions.IsCompleted({.Value = value}); }),
                   nullptr);
 
         SignalTimelineSemaphore(runtime.Device.GetHandle(), gate.get(), 1);
         submissions.Wait(completion, WaitTimeoutNs);
+        EXPECT_EQ(submissions.GetCompletionStatus(completion), NGraphics::ECompletionStatus::SUCCEEDED);
 
         NVulkan::VulkanFrameContext* recycled =
                 ring.TryAcquire({.FrameIndex = 1, .FrameSlotIndex = 0},

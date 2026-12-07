@@ -3,6 +3,7 @@ MODULE(Graphics)
 API(
     buffer.h
     completion_point.h
+    completion_set.h
     frame_submission.h
     graphics.h
     graphics_capabilities.h
@@ -16,6 +17,7 @@ API(
 )
 
 SOURCES(
+    completion_set.cpp
     graphics.cpp
     pipeline_key.cpp
     graphics_pipeline.cpp

@@ -161,6 +161,16 @@ bool VulkanClearPresentPath::IsCompleted(VulkanQueueCompletion completion) const
     return m_submissions.IsCompleted(completion);
 }
 
+NGraphics::ECompletionStatus VulkanClearPresentPath::GetCompletionStatus(VulkanQueueCompletion completion) const {
+    return m_submissions.GetCompletionStatus(completion);
+}
+
+NGraphics::ESubmissionDrainStatus VulkanClearPresentPath::DrainSubmissions() {
+    return m_submissions.Shutdown() == EVulkanSubmissionShutdown::DEVICE_LOST
+                 ? NGraphics::ESubmissionDrainStatus::DEVICE_LOST
+                 : NGraphics::ESubmissionDrainStatus::DRAINED;
+}
+
 VulkanClearPresentResult VulkanClearPresentPath::Render(
         std::uint64_t frameIndex,
         VkClearColorValue clearColor,
@@ -203,6 +213,7 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
     }
 
     bool submitted = false;
+    bool reservedEvent = false;
     try {
         FrameResources& resources = GetFrameResources(*context);
         const VulkanSwapchainAcquireResult acquired =
@@ -252,6 +263,9 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
         signalSemaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         signalSemaphore.semaphore = presentResources->PresentReady;
         signalSemaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        const std::vector<VkSemaphore> presentWaits{presentResources->PresentReady};
+        m_pendingCompletions.push_back({.FrameIndex = frameIndex, .Completion = {}});
+        reservedEvent = true;
         const VulkanQueueCompletion completion = m_submissions.SubmitGraphics({
                 .WaitSemaphores = {waitSemaphore},
                 .CommandBuffers = {commandBuffer},
@@ -260,6 +274,7 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
         });
         submitted = true;
         m_lastSubmission = completion;
+        m_pendingCompletions.back().Completion = completion;
         // Publish ownership before any fallible bookkeeping or presentation operation.
         if (onSubmitted) {
             onSubmitted(completion);
@@ -269,14 +284,10 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
             m_retirementCompletion = completion;
         }
         m_frames.MarkSubmitted(acquire, completion.Value);
-        m_pendingCompletions.push_back({
-                .FrameIndex = frameIndex,
-                .Completion = completion,
-        });
 
         const VulkanLockedQueue presentQueue = m_device.LockPresentQueue();
         const EVulkanSwapchainPresentStatus present =
-                m_swapchain.Present(presentQueue, acquired.ImageIndex, {presentResources->PresentReady});
+                m_swapchain.Present(presentQueue, acquired.ImageIndex, presentWaits);
         if (!m_firstPresentedImage.has_value() && (present == EVulkanSwapchainPresentStatus::PRESENTED ||
                                                    present == EVulkanSwapchainPresentStatus::SUBOPTIMAL)) {
             m_firstPresentedImage = acquired.ImageIndex;
@@ -293,6 +304,9 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
     } catch (...) {
         m_failed = true;
         if (!submitted) {
+            if (reservedEvent) {
+                m_pendingCompletions.pop_back();
+            }
             m_frames.ReleaseAcquired(acquire);
         }
         throw;
@@ -313,10 +327,11 @@ std::vector<VulkanFrameCompletionEvent> VulkanClearPresentPath::PollCompletedFra
 VulkanClearPresentPath::FrameResources& VulkanClearPresentPath::GetFrameResources(VulkanFrameContext& context) {
     std::unique_ptr<FrameResources>& resources = m_frameResources[context.GetFrameSlotIndex()];
     if (resources == nullptr) {
-        resources = std::make_unique<FrameResources>();
-        resources->Device = m_device.GetHandle();
-        resources->CommandBuffer = AllocateCommandBuffer(m_device.GetHandle(), context.GetCommandPool());
-        resources->ImageAvailable = CreateSemaphore(m_device.GetHandle());
+        auto created = std::make_unique<FrameResources>();
+        created->Device = m_device.GetHandle();
+        created->CommandBuffer = AllocateCommandBuffer(m_device.GetHandle(), context.GetCommandPool());
+        created->ImageAvailable = CreateSemaphore(m_device.GetHandle());
+        resources = std::move(created);
     }
     return *resources;
 }

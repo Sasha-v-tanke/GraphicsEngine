@@ -144,6 +144,25 @@ bool VulkanSubmissionManager::IsCompleted(VulkanQueueCompletion completion) cons
     return GetCompletedValueLocked() >= completion.Value;
 }
 
+NGraphics::ECompletionStatus VulkanSubmissionManager::GetCompletionStatus(VulkanQueueCompletion completion) const {
+    const VulkanLockedQueue queue = m_device.LockGraphicsQueue();
+    if (completion.Value == 0 || completion.Value >= m_nextGraphicsValue) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan queue completion value was not issued");
+    }
+    if (m_deviceLost) {
+        return NGraphics::ECompletionStatus::FAILED;
+    }
+    try {
+        return GetCompletedValueLocked() >= completion.Value ? NGraphics::ECompletionStatus::SUCCEEDED
+                                                             : NGraphics::ECompletionStatus::PENDING;
+    } catch (...) {
+        if (m_deviceLost) {
+            return NGraphics::ECompletionStatus::FAILED;
+        }
+        throw;
+    }
+}
+
 std::uint64_t VulkanSubmissionManager::GetCompletedValueLocked() const {
     if (m_deviceLost) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Vulkan device was lost");
