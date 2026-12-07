@@ -54,3 +54,8 @@ NApplication::ApplicationConfig MakeFrameConfig() {
 возвращаются исключением из `Run()` после остановки runtime. Ошибки независимых вычислений доступны через их
 `Job`. См. [завершение Application](application.md#ошибки-и-завершение),
 [Window](window.md#размер-и-сворачивание) и [внутренний контракт Engine](../../engine/README.md).
+
+## Связанные сценарии
+
+- [Установить GraphicsEngine и запустить первое приложение](../how_to/first_application.md).
+- [Открыть окно, обработать события и завершить приложение](../how_to/window_and_lifecycle.md).

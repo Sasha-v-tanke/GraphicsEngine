@@ -258,3 +258,8 @@ public:
 закрытое окно остаётся закрытым при повторном `Run()`.
 
 [Внутренний контракт Application](../../application/README.md).
+
+## Связанные сценарии
+
+- [Установить GraphicsEngine и запустить первое приложение](../how_to/first_application.md).
+- [Открыть окно, обработать события и завершить приложение](../how_to/window_and_lifecycle.md).
