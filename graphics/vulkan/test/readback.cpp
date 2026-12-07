@@ -944,6 +944,7 @@ TEST_F(VulkanPresentationReadback, UploadsBatchAcrossMipsCubeFacesAndArrayLayers
     m_graphics->PollUploads();
 
     std::vector<NGraphics::ReadbackOperation> reads;
+    reads.reserve(uploads.size());
     for (const NGraphics::ImageUpload& upload: uploads) {
         reads.push_back(
                 m_graphics->ReadImage(upload.Destination,

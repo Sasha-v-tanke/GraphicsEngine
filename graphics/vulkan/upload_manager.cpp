@@ -362,7 +362,7 @@ VulkanQueueCompletion VulkanUploadManager::SubmitBatch(std::span<const VulkanBuf
                 }
             }
 
-            const VkImage image = upload.Destination->GetImage();
+            VkImage image = upload.Destination->GetImage();
             const VkImageSubresourceRange range = GetSubresourceRange(region);
             if (upload.IsFirstInSubresource) {
                 arena.Destinations.push_back(upload.Destination->GetRetentionToken());
