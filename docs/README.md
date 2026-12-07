@@ -18,7 +18,10 @@
 
 Здесь описываются назначение и публичные возможности отдельных модулей: когда ими пользоваться, как настроить, какие классы и методы доступны, что они возвращают и какие ограничения должен учитывать вызывающий код. Сведения о внутренней реализации здесь не дублируются.
 
-- [Application: Game config, Scene и сервисы](about/application.md).
+- [Application — жизненный цикл, обработчики, Game mode и пользовательские задачи](about/application.md).
+- [Engine — настройки и диагностика кадров через Application](about/engine.md).
+- [Window — создание окна, размеры и события](about/window.md).
+- [TaskSystem — задачи CPU, зависимости и группы](about/task_system.md).
 - [Logging: structured records и sinks](about/logging.md).
 - [Scene — создание, переключение и выгрузка сцен](about/scene.md).
 - [Resources — загрузка и удержание версий ресурсов](about/resources.md).
@@ -26,7 +29,6 @@
 
 **Запланированные описания** (пока не опубликованы):
 
-- Engine, Window и TaskSystem.
 - ECS.
 - Renderer, RenderGraph и Graphics.
 
