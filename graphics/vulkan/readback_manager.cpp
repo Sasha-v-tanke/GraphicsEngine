@@ -89,6 +89,16 @@ VulkanReadbackManager::VulkanReadbackManager(VulkanMemoryAllocator& allocator,
     if (&allocator.GetDevice() != &submissions.GetDevice() || maxPendingBytes == 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid Vulkan readback manager configuration");
     }
+    VmaAllocatorInfo allocatorInfo{};
+    vmaGetAllocatorInfo(allocator.GetHandle(), &allocatorInfo);
+    VkPhysicalDeviceMaintenance4Properties maintenance{};
+    maintenance.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &maintenance;
+    vkGetPhysicalDeviceProperties2(allocatorInfo.physicalDevice, &properties);
+    m_maxBufferBytes = maintenance.maxBufferSize;
+
     m_commandPool = std::make_shared<CommandPool>();
     m_commandPool->Device = allocator.GetDevice().GetHandle();
     m_commandPool->QueueFamily = allocator.GetDevice().LockGraphicsQueue().GetFamilyIndex();
@@ -120,7 +130,8 @@ NGraphics::ReadbackOperation VulkanReadbackManager::Submit(std::uint64_t sizeByt
                                                            std::shared_ptr<const void> source,
                                                            NCommon::ResourceUseRecord resourceUse,
                                                            Record record) {
-    if (sizeBytes > std::vector<std::byte>{}.max_size() || sizeBytes > m_maxPendingBytes) {
+    if (sizeBytes > m_maxBufferBytes || sizeBytes > m_maxPendingBytes ||
+        sizeBytes > std::vector<std::byte>{}.max_size()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan readback exceeds maximum payload size");
     }
 

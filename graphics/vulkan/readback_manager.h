@@ -62,6 +62,7 @@ private:
     const std::thread::id m_ownerThread;
     std::shared_ptr<CommandPool> m_commandPool;
     std::list<PendingReadback> m_pending;
+    std::uint64_t m_maxBufferBytes = 0;
     std::uint64_t m_pendingBytes = 0;
 };
 
