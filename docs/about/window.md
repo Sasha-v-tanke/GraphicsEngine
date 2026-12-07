@@ -64,3 +64,8 @@ GLFW сообщает о недопустимом вызове метода че
 Application передаёт текущий размер framebuffer своему runtime, см. [настройки кадров](engine.md).
 
 [Внутренний контракт Window](../../window/README.md).
+
+## Связанные сценарии
+
+- [Установить GraphicsEngine и запустить первое приложение](../how_to/first_application.md).
+- [Открыть окно, обработать события и завершить приложение](../how_to/window_and_lifecycle.md).
