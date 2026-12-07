@@ -21,6 +21,7 @@ class Graphics;
 namespace NBackend {
 
 class IGraphicsBackend;
+class ReadbackAccess;
 [[nodiscard]] Graphics CreateGraphicsForBackend(std::unique_ptr<IGraphicsBackend> backend,
                                                 const RequiredGraphicsCapabilities& requiredCapabilities);
 
@@ -64,6 +65,7 @@ private:
                       const RequiredGraphicsCapabilities& requiredCapabilities = {});
 
     friend class NBackend::CompletionAccess;
+    friend class NBackend::ReadbackAccess;
     [[nodiscard]] static std::uint64_t AcquireOwnerId();
 
     struct BufferRecord {

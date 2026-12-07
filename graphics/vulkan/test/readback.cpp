@@ -13,11 +13,13 @@
 #include <vector>
 #include <vulkan.h>
 
+#include <graphics/backend/factory.h>
 #include <graphics/vulkan/frame_context.h>
 #include <graphics/vulkan/instance.h>
 #include <graphics/vulkan/readback_manager.h>
 #include <graphics/vulkan/upload_manager.h>
 #include <gtest/gtest.h>
+#include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 
 namespace {
@@ -107,23 +109,34 @@ public:
     ScopedReadbackFaults() {
         m_submit = std::exchange(vkQueueSubmit2, Submit);
         m_counter = std::exchange(vkGetSemaphoreCounterValue, Counter);
+        m_properties = std::exchange(vkGetPhysicalDeviceProperties2, Properties);
+        m_allocateCommands = std::exchange(vkAllocateCommandBuffers, AllocateCommands);
     }
 
     ~ScopedReadbackFaults() {
         vkQueueSubmit2 = m_submit;
         vkGetSemaphoreCounterValue = m_counter;
+        vkGetPhysicalDeviceProperties2 = m_properties;
+        vkAllocateCommandBuffers = m_allocateCommands;
+        MaxBufferBytes.reset();
+        SubmitCalls = 0;
+        CommandAllocations = 0;
         SubmitResult = VK_SUCCESS;
         CounterResult = VK_SUCCESS;
     }
 
     inline static VkResult SubmitResult = VK_SUCCESS;
     inline static VkResult CounterResult = VK_SUCCESS;
+    inline static std::optional<std::uint64_t> MaxBufferBytes;
+    inline static std::uint32_t SubmitCalls = 0;
+    inline static std::uint32_t CommandAllocations = 0;
 
 private:
     static VKAPI_ATTR VkResult VKAPI_CALL Submit(VkQueue queue,
                                                  std::uint32_t count,
                                                  const VkSubmitInfo2* submissions,
                                                  VkFence fence) {
+        ++SubmitCalls;
         const VkResult result = std::exchange(SubmitResult, VK_SUCCESS);
         return result == VK_SUCCESS ? m_submit(queue, count, submissions, fence) : result;
     }
@@ -133,9 +146,137 @@ private:
         return result == VK_SUCCESS ? m_counter(device, semaphore, value) : result;
     }
 
+    static VKAPI_ATTR void VKAPI_CALL Properties(VkPhysicalDevice device, VkPhysicalDeviceProperties2* properties) {
+        m_properties(device, properties);
+        if (MaxBufferBytes && properties->pNext != nullptr) {
+            auto* extension = static_cast<VkBaseOutStructure*>(properties->pNext);
+            if (extension->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES) {
+                static_cast<VkPhysicalDeviceMaintenance4Properties*>(properties->pNext)->maxBufferSize =
+                        *MaxBufferBytes;
+            }
+        }
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL AllocateCommands(VkDevice device,
+                                                           const VkCommandBufferAllocateInfo* info,
+                                                           VkCommandBuffer* buffers) {
+        ++CommandAllocations;
+        return m_allocateCommands(device, info, buffers);
+    }
+
 private:
     inline static PFN_vkQueueSubmit2 m_submit = nullptr;
     inline static PFN_vkGetSemaphoreCounterValue m_counter = nullptr;
+    inline static PFN_vkGetPhysicalDeviceProperties2 m_properties = nullptr;
+    inline static PFN_vkAllocateCommandBuffers m_allocateCommands = nullptr;
+};
+
+// One reusable native slot per resource kind, with the real Graphics registry
+// assigning logical generations independently of the deliberately recycled IDs.
+class ReadbackBackend final: public NVulkan::IVulkanReadbackBackend {
+public:
+    ReadbackBackend(NVulkan::VulkanMemoryAllocator& allocator, const NVulkan::VulkanSubmissionManager& submissions)
+        : Capabilities(allocator.GetDevice().GetGraphicsCapabilities())
+        , QueueEpoch(submissions.GetQueueEpoch())
+        , m_allocator(allocator) {
+    }
+
+    const NGraphics::GraphicsCapabilities& GetCapabilities() const noexcept override {
+        return Capabilities;
+    }
+
+    std::uint64_t GetReadbackQueueEpoch() const noexcept override {
+        return QueueEpoch;
+    }
+
+    std::uint64_t CreateBuffer(const NGraphics::BufferDescriptor& descriptor) override {
+        m_buffer = NVulkan::CreateVulkanBuffer(m_allocator, descriptor);
+        return 1;
+    }
+
+    void DestroyBuffer(std::uint64_t, std::optional<std::uint64_t>) noexcept override {
+        m_buffer = {};
+    }
+
+    std::uint64_t CreateImage(const NGraphics::ImageDescriptor& descriptor) override {
+        m_image = NVulkan::CreateVulkanImage(m_allocator, descriptor);
+        return 1;
+    }
+
+    void DestroyImage(std::uint64_t, std::optional<std::uint64_t>) noexcept override {
+        m_image = {};
+    }
+
+    const NVulkan::VulkanBufferAllocation& GetReadbackBuffer(std::uint64_t id) const override {
+        EXPECT_EQ(id, 1U);
+        ++ReadbackLookups;
+        return m_buffer;
+    }
+
+    const NVulkan::VulkanImageAllocation& GetReadbackImage(std::uint64_t id) const override {
+        EXPECT_EQ(id, 1U);
+        ++ReadbackLookups;
+        return m_image;
+    }
+
+    NVulkan::VulkanBufferAllocation& Buffer() {
+        return m_buffer;
+    }
+
+    const NVulkan::VulkanImageAllocation& Image() const {
+        return m_image;
+    }
+
+    std::uint64_t SubmitFrame(NGraphics::FrameSubmission) override {
+        return 0;
+    }
+
+    bool IsCompleted(std::uint64_t) const override {
+        return false;
+    }
+
+    std::uint64_t CreateGraphicsPipeline(const NGraphics::GraphicsPipelineDescriptor&) override {
+        return 0;
+    }
+    void DestroyGraphicsPipeline(std::uint64_t, std::optional<std::uint64_t>) noexcept override {
+    }
+    std::uint64_t CreateImageView(const NGraphics::ImageViewDescriptor&) override {
+        return 0;
+    }
+    void DestroyImageView(std::uint64_t, std::optional<std::uint64_t>) noexcept override {
+    }
+    std::uint64_t CreateSampler(const NGraphics::SamplerDescriptor&) override {
+        return 0;
+    }
+    void DestroySampler(std::uint64_t, std::optional<std::uint64_t>) noexcept override {
+    }
+
+public:
+    NGraphics::GraphicsCapabilities Capabilities;
+    std::uint64_t QueueEpoch;
+    mutable std::uint32_t ReadbackLookups = 0;
+
+private:
+    NVulkan::VulkanMemoryAllocator& m_allocator;
+    NVulkan::VulkanBufferAllocation m_buffer;
+    NVulkan::VulkanImageAllocation m_image;
+};
+
+class ReadbackGraphics {
+public:
+    ReadbackGraphics(NVulkan::VulkanMemoryAllocator& allocator, const NVulkan::VulkanSubmissionManager& submissions)
+        : ReadbackGraphics(std::make_unique<ReadbackBackend>(allocator, submissions)) {
+    }
+
+private:
+    explicit ReadbackGraphics(std::unique_ptr<ReadbackBackend> backend)
+        : Backend(*backend)
+        , Graphics(NGraphics::NBackend::CreateGraphicsForBackend(std::move(backend), {.Presentation = false})) {
+    }
+
+public:
+    ReadbackBackend& Backend;
+    NGraphics::Graphics Graphics;
 };
 
 class VulkanReadback: public testing::Test {
@@ -193,12 +334,20 @@ protected:
         EXPECT_EQ(m_errors.load(), 0U);
     }
 
-    [[nodiscard]] NVulkan::VulkanBufferAllocation MakeBuffer() {
-        return NVulkan::CreateVulkanBuffer(
-                *m_allocator,
+    [[nodiscard]] static NGraphics::BufferHandle MakeBuffer(NGraphics::Graphics& graphics) {
+        return graphics.CreateBuffer(
                 {.SizeBytes = PATTERN.size(),
                  .Usage = NGraphics::EBufferUsage::TransferSource | NGraphics::EBufferUsage::TransferDestination,
                  .Access = NGraphics::EBufferAccess::GpuRead | NGraphics::EBufferAccess::GpuWrite});
+    }
+
+    [[nodiscard]] static NGraphics::ImageHandle MakeImage(NGraphics::Graphics& graphics) {
+        return graphics.CreateImage(
+                {.Extent = {.Width = 6, .Height = 4},
+                 .MipLevels = 2,
+                 .ArrayLayers = 1,
+                 .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::TransferSource,
+                 .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite)});
     }
 
     static void WaitThrough(NVulkan::VulkanSubmissionManager& submissions) {
@@ -272,32 +421,122 @@ private:
     std::atomic<unsigned> m_errors = 0;
 };
 
+TEST_F(VulkanReadback, RejectsInvalidForeignAndRecycledHandlesBeforeNativeLookup) {
+    NVulkan::VulkanSubmissionManager submissions{*m_device};
+    ReadbackGraphics resources{*m_allocator, submissions};
+    ReadbackGraphics foreign{*m_allocator, submissions};
+    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, resources.Backend};
+    const NGraphics::BufferHandle staleBuffer = MakeBuffer(resources.Graphics);
+    const NGraphics::ImageHandle staleImage = MakeImage(resources.Graphics);
+    resources.Graphics.DestroyBuffer(staleBuffer);
+    resources.Graphics.DestroyImage(staleImage);
+    const NGraphics::BufferHandle liveBuffer = MakeBuffer(resources.Graphics);
+    const NGraphics::ImageHandle liveImage = MakeImage(resources.Graphics);
+    const NGraphics::BufferHandle foreignBuffer = MakeBuffer(foreign.Graphics);
+    const NGraphics::ImageHandle foreignImage = MakeImage(foreign.Graphics);
+    ASSERT_EQ(liveBuffer.GetValue(), staleBuffer.GetValue());
+    ASSERT_EQ(liveImage.GetValue(), staleImage.GetValue());
+    ASSERT_NE(liveBuffer.GetGeneration(), staleBuffer.GetGeneration());
+    ASSERT_NE(liveImage.GetGeneration(), staleImage.GetGeneration());
+    const ScopedReadbackFaults faults;
+
+    for (NGraphics::BufferHandle handle: {NGraphics::BufferHandle{}, staleBuffer, foreignBuffer}) {
+        EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, handle, {.SizeBytes = 1}), NCommon::Exception);
+    }
+    for (NGraphics::ImageHandle handle: {NGraphics::ImageHandle{}, staleImage, foreignImage}) {
+        EXPECT_THROW((void)readbacks.ReadImage(resources.Graphics, handle, {}), NCommon::Exception);
+    }
+    EXPECT_THROW((void)readbacks.ReadBuffer(foreign.Graphics, foreignBuffer, {.SizeBytes = 1}), NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadImage(foreign.Graphics, foreignImage, {}), NCommon::Exception);
+    EXPECT_EQ(resources.Backend.ReadbackLookups, 0U);
+    EXPECT_EQ(foreign.Backend.ReadbackLookups, 0U);
+    EXPECT_EQ(ScopedReadbackFaults::CommandAllocations, 0U);
+    EXPECT_EQ(ScopedReadbackFaults::SubmitCalls, 0U);
+    EXPECT_EQ(readbacks.GetPendingBytes(), 0U);
+}
+
+TEST_F(VulkanReadback, RejectsStaleDeviceAndForeignOrInvalidQueueEpochBeforeNativeLookup) {
+    NVulkan::VulkanSubmissionManager submissions{*m_device};
+    NVulkan::VulkanSubmissionManager foreignTimeline{*m_device};
+    ReadbackGraphics resources{*m_allocator, submissions};
+    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, resources.Backend};
+    const NGraphics::BufferHandle buffer = MakeBuffer(resources.Graphics);
+    const NGraphics::ImageHandle image = MakeImage(resources.Graphics);
+    const ScopedReadbackFaults faults;
+
+    const std::uint64_t deviceEpoch = resources.Backend.Capabilities.DeviceEpoch;
+    ++resources.Backend.Capabilities.DeviceEpoch;
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, buffer, {.SizeBytes = 1}), NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadImage(resources.Graphics, image, {}), NCommon::Exception);
+    resources.Backend.Capabilities.DeviceEpoch = deviceEpoch;
+
+    ASSERT_NE(submissions.GetQueueEpoch(), foreignTimeline.GetQueueEpoch());
+    for (std::uint64_t epoch: {std::uint64_t{0}, foreignTimeline.GetQueueEpoch()}) {
+        resources.Backend.QueueEpoch = epoch;
+        EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, buffer, {.SizeBytes = 1}), NCommon::Exception);
+        EXPECT_THROW((void)readbacks.ReadImage(resources.Graphics, image, {}), NCommon::Exception);
+    }
+    EXPECT_EQ(resources.Backend.ReadbackLookups, 0U);
+    EXPECT_EQ(ScopedReadbackFaults::CommandAllocations, 0U);
+    EXPECT_EQ(ScopedReadbackFaults::SubmitCalls, 0U);
+    EXPECT_EQ(readbacks.GetPendingBytes(), 0U);
+}
+
+TEST_F(VulkanReadback, EnforcesTheDeviceMaxBufferSizeAtTheBoundary) {
+    NVulkan::VulkanSubmissionManager submissions{*m_device};
+    NVulkan::VulkanUploadManager uploads{*m_device, *m_allocator, submissions, m_states};
+    ReadbackGraphics resources{*m_allocator, submissions};
+    const NGraphics::BufferHandle buffer = MakeBuffer(resources.Graphics);
+    (void)uploads.UploadBuffer(resources.Backend.Buffer(), PATTERN);
+    const ScopedReadbackFaults faults;
+    ScopedReadbackFaults::MaxBufferBytes = 8;
+    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, resources.Backend, PATTERN.size()};
+
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, buffer, {.SizeBytes = 9}), NCommon::Exception);
+    EXPECT_EQ(ScopedReadbackFaults::CommandAllocations, 0U);
+    EXPECT_EQ(ScopedReadbackFaults::SubmitCalls, 0U);
+    EXPECT_EQ(readbacks.GetPendingBytes(), 0U);
+
+    const NGraphics::ReadbackOperation operation = readbacks.ReadBuffer(resources.Graphics, buffer, {.SizeBytes = 8});
+    EXPECT_EQ(ScopedReadbackFaults::CommandAllocations, 1U);
+    EXPECT_EQ(ScopedReadbackFaults::SubmitCalls, 1U);
+    WaitThrough(submissions);
+    readbacks.Poll();
+    EXPECT_EQ(operation.GetStatus(), NGraphics::EReadbackStatus::READY);
+    EXPECT_TRUE(std::ranges::equal(operation.GetBytes(), std::span{PATTERN}.first<8>()));
+}
+
 TEST_F(VulkanReadback, ExactCompletionCancellationBudgetAndRecycle) {
     TimelineGate gate{m_device->GetHandle()};
     NVulkan::VulkanSubmissionManager submissions{*m_device};
     NVulkan::VulkanUploadManager uploads{*m_device, *m_allocator, submissions, m_states};
-    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, 24};
+    ReadbackGraphics resources{*m_allocator, submissions};
+    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, resources.Backend, 24};
     NVulkan::VulkanFrameContextRing frames{*m_device, 2};
     GateRelease releaseGate{gate};
-    NVulkan::VulkanBufferAllocation source = MakeBuffer();
-    EXPECT_THROW((void)readbacks.ReadBuffer(source, {.SizeBytes = 0}), NCommon::Exception);
-    EXPECT_THROW((void)readbacks.ReadBuffer(source,
+    const NGraphics::BufferHandle source = MakeBuffer(resources.Graphics);
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = 0}), NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics,
+                                            source,
                                             {.OffsetBytes = std::numeric_limits<std::uint64_t>::max(),
                                              .SizeBytes = std::numeric_limits<std::uint64_t>::max()}),
                  NCommon::Exception);
-    EXPECT_THROW((void)readbacks.ReadBuffer(source, {.OffsetBytes = 15, .SizeBytes = 2}), NCommon::Exception);
-    EXPECT_THROW((void)readbacks.ReadBuffer(source, {.SizeBytes = 1}), NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, source, {.OffsetBytes = 15, .SizeBytes = 2}),
+                 NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = 1}), NCommon::Exception);
     EXPECT_EQ(readbacks.GetPendingBytes(), 0U);
 
-    (void)uploads.UploadBuffer(source, PATTERN);
-    const std::weak_ptr<void> nativeLifetime = source.GetRetentionToken();
+    (void)uploads.UploadBuffer(resources.Backend.Buffer(), PATTERN);
+    const std::weak_ptr<void> nativeLifetime = resources.Backend.Buffer().GetRetentionToken();
     ASSERT_NE(frames.TryAcquire({.FrameIndex = 0, .FrameSlotIndex = 0}, nullptr), nullptr);
     (void)submissions.SubmitGraphics(
             {.WaitSemaphores = {gate.WaitInfo(1)}, .CommandBuffers = {}, .SignalSemaphores = {}});
     std::shared_ptr<const int> firstResource = std::make_shared<const int>(1);
     const std::weak_ptr<const int> firstLifetime = firstResource;
-    const NGraphics::ReadbackOperation first =
-            readbacks.ReadBuffer(source, {.OffsetBytes = 1, .SizeBytes = 11}, {1, std::move(firstResource)});
+    const NGraphics::ReadbackOperation first = readbacks.ReadBuffer(resources.Graphics,
+                                                                    source,
+                                                                    {.OffsetBytes = 1, .SizeBytes = 11},
+                                                                    {1, std::move(firstResource)});
     const NVulkan::VulkanQueueCompletion firstMarker = submissions.SubmitGraphics({});
     frames.MarkSubmitted({.FrameIndex = 0, .FrameSlotIndex = 0}, firstMarker.Value);
     ASSERT_NE(frames.TryAcquire({.FrameIndex = 1, .FrameSlotIndex = 1}, nullptr), nullptr);
@@ -305,8 +544,10 @@ TEST_F(VulkanReadback, ExactCompletionCancellationBudgetAndRecycle) {
             {.WaitSemaphores = {gate.WaitInfo(2)}, .CommandBuffers = {}, .SignalSemaphores = {}});
     std::shared_ptr<const int> secondResource = std::make_shared<const int>(2);
     const std::weak_ptr<const int> secondLifetime = secondResource;
-    const NGraphics::ReadbackOperation cancelled =
-            readbacks.ReadBuffer(source, {.OffsetBytes = 3, .SizeBytes = 13}, {2, std::move(secondResource)});
+    const NGraphics::ReadbackOperation cancelled = readbacks.ReadBuffer(resources.Graphics,
+                                                                        source,
+                                                                        {.OffsetBytes = 3, .SizeBytes = 13},
+                                                                        {2, std::move(secondResource)});
     const NVulkan::VulkanQueueCompletion secondMarker = submissions.SubmitGraphics({});
     frames.MarkSubmitted({.FrameIndex = 1, .FrameSlotIndex = 1}, secondMarker.Value);
     std::jthread worker([first, cancelled] {
@@ -316,8 +557,12 @@ TEST_F(VulkanReadback, ExactCompletionCancellationBudgetAndRecycle) {
     });
     worker.join();
     EXPECT_EQ(readbacks.GetPendingBytes(), 24U);
-    EXPECT_THROW((void)readbacks.ReadBuffer(source, {.SizeBytes = 1}), NCommon::Exception);
-    source = {};
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = 1}), NCommon::Exception);
+    resources.Graphics.DestroyBuffer(source);
+    const NGraphics::BufferHandle replacement = MakeBuffer(resources.Graphics);
+    EXPECT_EQ(source.GetValue(), replacement.GetValue());
+    EXPECT_NE(source.GetGeneration(), replacement.GetGeneration());
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = 8}), NCommon::Exception);
     readbacks.Poll();
     ASSERT_FALSE(nativeLifetime.expired());
     ASSERT_FALSE(firstLifetime.expired());
@@ -347,14 +592,14 @@ TEST_F(VulkanReadback, ExactCompletionCancellationBudgetAndRecycle) {
     EXPECT_TRUE(nativeLifetime.expired());
     EXPECT_TRUE(cancelled.GetBytes().empty());
 
-    NVulkan::VulkanBufferAllocation replacement = MakeBuffer();
     std::array reversed = PATTERN;
     std::ranges::reverse(reversed);
-    (void)uploads.UploadBuffer(replacement, reversed);
+    (void)uploads.UploadBuffer(resources.Backend.Buffer(), reversed);
     for (int round = 0; round < 32; ++round) {
-        const NGraphics::ReadbackOperation left = readbacks.ReadBuffer(replacement, {.SizeBytes = 8});
+        const NGraphics::ReadbackOperation left =
+                readbacks.ReadBuffer(resources.Graphics, replacement, {.SizeBytes = 8});
         const NGraphics::ReadbackOperation right =
-                readbacks.ReadBuffer(replacement, {.OffsetBytes = 8, .SizeBytes = 8});
+                readbacks.ReadBuffer(resources.Graphics, replacement, {.OffsetBytes = 8, .SizeBytes = 8});
         WaitThrough(submissions);
         readbacks.Poll();
         EXPECT_TRUE(std::ranges::equal(left.GetBytes(), std::span{reversed}.first<8>()));
@@ -364,20 +609,18 @@ TEST_F(VulkanReadback, ExactCompletionCancellationBudgetAndRecycle) {
     EXPECT_TRUE(std::ranges::equal(first.GetBytes(), std::span{PATTERN}.subspan(1, 11)));
 }
 
-TEST_F(VulkanReadback, CopiesOneMipAndArrayLayer) {
+TEST_F(VulkanReadback, CopiesOneMipFromTheCheckedImage) {
     NVulkan::VulkanSubmissionManager submissions{*m_device};
     NVulkan::VulkanFrameContextRing frames{*m_device, 1};
-    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, 24};
-    NVulkan::VulkanImageAllocation image = NVulkan::CreateVulkanImage(
-            *m_allocator,
-            {.Extent = {.Width = 6, .Height = 4},
-             .MipLevels = 2,
-             .ArrayLayers = 2,
-             .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::TransferSource,
-             .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite)});
-    EXPECT_THROW((void)readbacks.ReadImage(image, {.MipLevel = 2}), NCommon::Exception);
-    EXPECT_THROW((void)readbacks.ReadImage(image, {.MipLevel = 1, .ArrayLayer = 2}), NCommon::Exception);
-    EXPECT_THROW((void)readbacks.ReadImage(image, {.MipLevel = 1, .ArrayLayer = 1}), NCommon::Exception);
+    ReadbackGraphics resources{*m_allocator, submissions};
+    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, resources.Backend, 24};
+    const NGraphics::ImageHandle image = MakeImage(resources.Graphics);
+    const NVulkan::VulkanImageAllocation& native = resources.Backend.Image();
+    EXPECT_THROW((void)readbacks.ReadImage(resources.Graphics, image, {.MipLevel = 2}), NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadImage(resources.Graphics, image, {.MipLevel = 1, .ArrayLayer = 1}),
+                 NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadImage(resources.Graphics, image, {.MipLevel = 1, .ArrayLayer = 0}),
+                 NCommon::Exception);
     EXPECT_EQ(readbacks.GetPendingBytes(), 0U);
 
     NVulkan::VulkanFrameContext* frame = frames.TryAcquire({.FrameIndex = 0, .FrameSlotIndex = 0}, nullptr);
@@ -396,18 +639,18 @@ TEST_F(VulkanReadback, CopiesOneMipAndArrayLayer) {
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             .baseMipLevel = 1,
             .levelCount = 1,
-            .baseArrayLayer = 1,
+            .baseArrayLayer = 0,
             .layerCount = 1,
     };
     const std::optional<VkImageMemoryBarrier2> barrier = m_states.TransitionImage({
-            .Image = image.GetImage(),
+            .Image = native.GetImage(),
             .Usage = NVulkan::EVulkanResourceUsage::TransferWrite,
             .SubresourceRange = range,
     });
     ASSERT_TRUE(barrier);
     NVulkan::RecordVulkanResourceBarrier(command, *barrier);
     const VkClearColorValue color{.float32 = {1.0F, 0.0F, 1.0F, 1.0F}};
-    vkCmdClearColorImage(command, image.GetImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    vkCmdClearColorImage(command, native.GetImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     ASSERT_EQ(vkEndCommandBuffer(command), VK_SUCCESS);
     const NVulkan::VulkanQueueCompletion fill = submissions.SubmitGraphics({
             .WaitSemaphores = {},
@@ -416,44 +659,55 @@ TEST_F(VulkanReadback, CopiesOneMipAndArrayLayer) {
                                 .commandBuffer = command,
                                 .deviceMask = 0}},
             .SignalSemaphores = {},
-            .ResourceUses = {image.GetRetentionToken()},
+            .ResourceUses = {native.GetRetentionToken()},
     });
     frames.MarkSubmitted({.FrameIndex = 0, .FrameSlotIndex = 0}, fill.Value);
 
-    const NGraphics::ReadbackOperation operation = readbacks.ReadImage(image, {.MipLevel = 1, .ArrayLayer = 1});
-    EXPECT_THROW((void)readbacks.ReadImage(image, {.MipLevel = 1, .ArrayLayer = 0}), NCommon::Exception);
+    const NGraphics::ReadbackOperation operation =
+            readbacks.ReadImage(resources.Graphics, image, {.MipLevel = 1, .ArrayLayer = 0});
+    EXPECT_THROW((void)readbacks.ReadImage(resources.Graphics, image, {.MipLevel = 0, .ArrayLayer = 0}),
+                 NCommon::Exception);
+    VkImageSubresourceRange other = range;
+    other.baseMipLevel = 0;
+    EXPECT_FALSE(m_states.GetImageState(native.GetImage(), other));
+    const std::weak_ptr<void> imageLifetime = native.GetRetentionToken();
+    resources.Graphics.DestroyImage(image);
+    const NGraphics::ImageHandle replacement = MakeImage(resources.Graphics);
+    EXPECT_EQ(image.GetValue(), replacement.GetValue());
+    EXPECT_NE(image.GetGeneration(), replacement.GetGeneration());
+    EXPECT_THROW((void)readbacks.ReadImage(resources.Graphics, image, {.MipLevel = 1, .ArrayLayer = 0}),
+                 NCommon::Exception);
+    EXPECT_FALSE(imageLifetime.expired());
     WaitThrough(submissions);
     readbacks.Poll();
+    EXPECT_TRUE(imageLifetime.expired());
     EXPECT_EQ(operation.GetStatus(), NGraphics::EReadbackStatus::READY);
     ASSERT_EQ(operation.GetBytes().size(), 24U);
     const std::array pixel{std::byte{0xFF}, std::byte{0x00}, std::byte{0xFF}, std::byte{0xFF}};
     for (std::size_t offset = 0; offset < operation.GetBytes().size(); offset += pixel.size()) {
         EXPECT_TRUE(std::ranges::equal(operation.GetBytes().subspan(offset, pixel.size()), pixel));
     }
-    VkImageSubresourceRange other = range;
-    other.baseArrayLayer = 0;
-    const std::optional<NVulkan::VulkanImageState> otherState = m_states.GetImageState(image.GetImage(), other);
-    EXPECT_FALSE(otherState);
 }
 
 TEST_F(VulkanReadback, ManagerDestructionLeavesPendingNativeUsesRetiredByTheQueue) {
     TimelineGate gate{m_device->GetHandle()};
     NVulkan::VulkanSubmissionManager submissions{*m_device};
     NVulkan::VulkanUploadManager uploads{*m_device, *m_allocator, submissions, m_states};
+    ReadbackGraphics resources{*m_allocator, submissions};
     GateRelease releaseGate{gate};
-    NVulkan::VulkanBufferAllocation source = MakeBuffer();
-    (void)uploads.UploadBuffer(source, PATTERN);
+    const NGraphics::BufferHandle source = MakeBuffer(resources.Graphics);
+    (void)uploads.UploadBuffer(resources.Backend.Buffer(), PATTERN);
     WaitThrough(submissions);
     uploads.ReleaseCompleted();
 
-    const std::weak_ptr<void> nativeLifetime = source.GetRetentionToken();
+    const std::weak_ptr<void> nativeLifetime = resources.Backend.Buffer().GetRetentionToken();
     NGraphics::ReadbackOperation operation;
     (void)submissions.SubmitGraphics(
             {.WaitSemaphores = {gate.WaitInfo(1)}, .CommandBuffers = {}, .SignalSemaphores = {}});
     {
-        NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions};
-        operation = readbacks.ReadBuffer(source, {.SizeBytes = PATTERN.size()});
-        source = {};
+        NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, resources.Backend};
+        operation = readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = PATTERN.size()});
+        resources.Graphics.DestroyBuffer(source);
     }
     EXPECT_EQ(operation.GetStatus(), NGraphics::EReadbackStatus::CANCELLED);
     EXPECT_TRUE(operation.GetBytes().empty());
@@ -468,21 +722,24 @@ TEST_F(VulkanReadback, ManagerDestructionLeavesPendingNativeUsesRetiredByTheQueu
 TEST_F(VulkanReadback, SubmitRollbackAndDeviceLossPublishNoBytes) {
     NVulkan::VulkanSubmissionManager submissions{*m_device};
     NVulkan::VulkanUploadManager uploads{*m_device, *m_allocator, submissions, m_states};
-    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, PATTERN.size()};
-    NVulkan::VulkanBufferAllocation source = MakeBuffer();
-    (void)uploads.UploadBuffer(source, PATTERN);
+    ReadbackGraphics resources{*m_allocator, submissions};
+    NVulkan::VulkanReadbackManager readbacks{*m_allocator, submissions, resources.Backend, PATTERN.size()};
+    const NGraphics::BufferHandle source = MakeBuffer(resources.Graphics);
+    (void)uploads.UploadBuffer(resources.Backend.Buffer(), PATTERN);
     WaitThrough(submissions);
     uploads.ReleaseCompleted();
     ScopedReadbackFaults faults;
     ScopedReadbackFaults::SubmitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
-    EXPECT_THROW((void)readbacks.ReadBuffer(source, {.SizeBytes = PATTERN.size()}), NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = PATTERN.size()}),
+                 NCommon::Exception);
     EXPECT_EQ(readbacks.GetPendingBytes(), 0U);
     const std::optional<NVulkan::VulkanBufferState> state =
-            m_states.GetBufferState(source.GetBuffer(), 0, PATTERN.size());
+            m_states.GetBufferState(resources.Backend.Buffer().GetBuffer(), 0, PATTERN.size());
     ASSERT_TRUE(state);
     EXPECT_EQ(state->AccessMask, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
-    const NGraphics::ReadbackOperation lost = readbacks.ReadBuffer(source, {.SizeBytes = PATTERN.size()});
+    const NGraphics::ReadbackOperation lost =
+            readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = PATTERN.size()});
     WaitThrough(submissions);
     ScopedReadbackFaults::CounterResult = VK_ERROR_OUT_OF_HOST_MEMORY;
     EXPECT_THROW(readbacks.Poll(), NCommon::Exception);
@@ -496,7 +753,8 @@ TEST_F(VulkanReadback, SubmitRollbackAndDeviceLossPublishNoBytes) {
     EXPECT_EQ(lost.GetStatus(), NGraphics::EReadbackStatus::DEVICE_LOST);
     EXPECT_TRUE(lost.GetBytes().empty());
     EXPECT_EQ(readbacks.GetPendingBytes(), 0U);
-    EXPECT_THROW((void)readbacks.ReadBuffer(source, {.SizeBytes = PATTERN.size()}), NCommon::Exception);
+    EXPECT_THROW((void)readbacks.ReadBuffer(resources.Graphics, source, {.SizeBytes = PATTERN.size()}),
+                 NCommon::Exception);
 }
 
 } // namespace

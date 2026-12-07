@@ -9,6 +9,7 @@
 #include <graphics/backend/backend.h>
 #include <graphics/backend/completion_access.h>
 #include <graphics/backend/factory.h>
+#include <graphics/backend/readback_access.h>
 #include <graphics/graphics.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
@@ -601,6 +602,25 @@ void Graphics::DestroySampler(SamplerHandle sampler, CompletionPoint completedAf
 
 SamplerDescriptor Graphics::GetSamplerDescriptor(SamplerHandle sampler) const {
     return ResolveSampler(sampler).Descriptor;
+}
+
+std::uint64_t NBackend::ReadbackAccess::ResolveBuffer(const Graphics& graphics,
+                                                      const IGraphicsBackend& backend,
+                                                      BufferHandle handle) {
+    if (graphics.m_backend.get() != &backend) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Buffer readback belongs to another Graphics backend");
+    }
+    (void)graphics.ResolveBuffer(handle);
+    return handle.GetValue();
+}
+
+std::uint64_t
+NBackend::ReadbackAccess::ResolveImage(const Graphics& graphics, const IGraphicsBackend& backend, ImageHandle handle) {
+    if (graphics.m_backend.get() != &backend) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Image readback belongs to another Graphics backend");
+    }
+    (void)graphics.ResolveImage(handle);
+    return handle.GetValue();
 }
 
 const Graphics::BufferRecord& Graphics::ResolveBuffer(BufferHandle buffer) const {

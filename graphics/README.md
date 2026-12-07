@@ -132,9 +132,11 @@ Benchmark собирается с `GRAPHICS_ENGINE_BUILD_BENCHMARKS=ON`, Vulkan 
 
 ### Асинхронное чтение GPU
 
-`VulkanReadbackManager` принимает на потоке-владельце диапазон buffer или один mip и array layer 2D image.
+`VulkanReadbackManager` принимает на потоке-владельце `BufferHandle` и диапазон или `ImageHandle` и один mip и array layer 2D image.
+Он разрешает handle через существующий реестр `Graphics` с проверкой владельца и логического поколения,
+затем сверяет эпохи устройства и очереди и получает native representation из того же backend.
 Источник должен иметь `TransferSource`, содержать инициализированные данные и принадлежать allocator и
-graphics queue запроса. Для изображения байты упакованы по строкам без отступов, в исходном формате.
+graphics queue запроса. Текущий реестр `Graphics` выдаёт handles для однослойных 2D images. Для изображения байты упакованы по строкам без отступов, в исходном формате.
 Владелец сериализует запись и `Poll()` с остальными изменениями общего resource-state tracker.
 После копирования tracker сохраняет новое состояние transfer-read для последующих переходов.
 
@@ -142,7 +144,8 @@ graphics queue запроса. Для изображения байты упак
 pending bytes (64 МиБ по умолчанию).
 При занятом бюджете возвращается `NOT_READY`. Такой запрос можно повторить после `Poll()`. Бюджет учитывает
 полезный объём staging до обработки completion, включая отменённые запросы. Поколение представления
-удерживается через strong allocation token, а точка completion связана с конкретным owner и epoch
+удерживается через strong allocation token. Уничтожение логического handle и переиспользование его ID
+после принятия заявки не отменяют чтение ранее разрешённого представления. Точка completion связана с конкретным owner и epoch
 graphics timeline. Source, дополнительный `ResourceUseRecord`, staging и команды сохраняются до retirement.
 
 `Poll()` проверяет completion без ожидания, инвалидирует VMA allocation и публикует полную CPU-копию.

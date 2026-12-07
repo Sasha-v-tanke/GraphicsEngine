@@ -11,7 +11,9 @@
 #include <vulkan.h>
 
 #include <graphics/backend/completion_access.h>
+#include <graphics/backend/readback_access.h>
 #include <graphics/backend/readback_state.h>
+#include <graphics/graphics.h>
 #include <graphics/vulkan/memory.h>
 #include <graphics/vulkan/resource_state.h>
 #include <graphics/vulkan/submission_manager.h>
@@ -80,9 +82,11 @@ struct VulkanReadbackManager::PendingReadback {
 
 VulkanReadbackManager::VulkanReadbackManager(VulkanMemoryAllocator& allocator,
                                              VulkanSubmissionManager& submissions,
+                                             const IVulkanReadbackBackend& backend,
                                              std::uint64_t maxPendingBytes)
     : m_allocator(allocator)
     , m_submissions(submissions)
+    , m_backend(backend)
     , m_maxPendingBytes(maxPendingBytes)
     , m_completionOwner(NGraphics::NBackend::CompletionAccess::NewOwner())
     , m_ownerThread(std::this_thread::get_id()) {
@@ -122,6 +126,16 @@ VulkanReadbackManager::~VulkanReadbackManager() {
 void VulkanReadbackManager::CheckOwner() const {
     if (std::this_thread::get_id() != m_ownerThread) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Vulkan readback requires its graphics owner thread");
+    }
+}
+
+void VulkanReadbackManager::CheckSourceEpoch(const NGraphics::Graphics& graphics) const {
+    const std::uint64_t deviceEpoch = m_allocator.GetDevice().GetGraphicsCapabilities().DeviceEpoch;
+    if (deviceEpoch == 0 || graphics.GetCapabilities().DeviceEpoch != deviceEpoch ||
+        m_backend.GetCapabilities().DeviceEpoch != deviceEpoch ||
+        m_backend.GetReadbackQueueEpoch() != m_submissions.GetQueueEpoch()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
+                              "Stale or foreign Vulkan readback device or queue epoch");
     }
 }
 
@@ -256,10 +270,14 @@ NGraphics::ReadbackOperation VulkanReadbackManager::Submit(std::uint64_t sizeByt
     return operation;
 }
 
-NGraphics::ReadbackOperation VulkanReadbackManager::ReadBuffer(const VulkanBufferAllocation& source,
+NGraphics::ReadbackOperation VulkanReadbackManager::ReadBuffer(const NGraphics::Graphics& graphics,
+                                                               NGraphics::BufferHandle handle,
                                                                NGraphics::BufferReadbackRange range,
                                                                NCommon::ResourceUseRecord resourceUse) {
     CheckOwner();
+    const std::uint64_t id = NGraphics::NBackend::ReadbackAccess::ResolveBuffer(graphics, m_backend, handle);
+    CheckSourceEpoch(graphics);
+    const VulkanBufferAllocation& source = m_backend.GetReadbackBuffer(id);
     if (!source.BelongsTo(m_allocator) || (source.GetUsage() & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) == 0 ||
         range.SizeBytes == 0 || range.OffsetBytes > source.GetSizeBytes() ||
         range.SizeBytes > source.GetSizeBytes() - range.OffsetBytes) {
@@ -267,29 +285,35 @@ NGraphics::ReadbackOperation VulkanReadbackManager::ReadBuffer(const VulkanBuffe
     }
 
     VkBuffer buffer = source.GetBuffer();
-    return Submit(
-            range.SizeBytes,
-            source.GetRetentionToken(),
-            std::move(resourceUse),
-            [this, buffer, range](VulkanResourceStateTracker& states, VkCommandBuffer command, VkBuffer staging) {
-                states.ValidateBufferReadback(buffer, range.OffsetBytes, range.SizeBytes, m_commandPool->QueueFamily);
-                for (const VkBufferMemoryBarrier2& barrier: states.TransitionBufferRanges({
-                             .Buffer = buffer,
-                             .Offset = range.OffsetBytes,
-                             .Size = range.SizeBytes,
-                             .Usage = EVulkanResourceUsage::TransferRead,
-                     })) {
-                    RecordVulkanResourceBarrier(command, barrier);
-                }
-                const VkBufferCopy copy{.srcOffset = range.OffsetBytes, .dstOffset = 0, .size = range.SizeBytes};
-                vkCmdCopyBuffer(command, buffer, staging, 1, &copy);
-            });
+    m_allocator.GetResourceStates().ValidateBufferReadback(buffer,
+                                                           range.OffsetBytes,
+                                                           range.SizeBytes,
+                                                           m_commandPool->QueueFamily);
+    return Submit(range.SizeBytes,
+                  source.GetRetentionToken(),
+                  std::move(resourceUse),
+                  [buffer, range](VulkanResourceStateTracker& states, VkCommandBuffer command, VkBuffer staging) {
+                      for (const VkBufferMemoryBarrier2& barrier: states.TransitionBufferRanges({
+                                   .Buffer = buffer,
+                                   .Offset = range.OffsetBytes,
+                                   .Size = range.SizeBytes,
+                                   .Usage = EVulkanResourceUsage::TransferRead,
+                           })) {
+                          RecordVulkanResourceBarrier(command, barrier);
+                      }
+                      const VkBufferCopy copy{.srcOffset = range.OffsetBytes, .dstOffset = 0, .size = range.SizeBytes};
+                      vkCmdCopyBuffer(command, buffer, staging, 1, &copy);
+                  });
 }
 
-NGraphics::ReadbackOperation VulkanReadbackManager::ReadImage(const VulkanImageAllocation& source,
+NGraphics::ReadbackOperation VulkanReadbackManager::ReadImage(const NGraphics::Graphics& graphics,
+                                                              NGraphics::ImageHandle handle,
                                                               NGraphics::ImageReadbackSubresource subresource,
                                                               NCommon::ResourceUseRecord resourceUse) {
     CheckOwner();
+    const std::uint64_t id = NGraphics::NBackend::ReadbackAccess::ResolveImage(graphics, m_backend, handle);
+    CheckSourceEpoch(graphics);
+    const VulkanImageAllocation& source = m_backend.GetReadbackImage(id);
     const NGraphics::ImageDescriptor& descriptor = source.GetDescriptor();
     if (!source.BelongsTo(m_allocator) || (source.GetUsage() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0 ||
         subresource.MipLevel >= descriptor.MipLevels || subresource.MipLevel >= 32 ||
@@ -331,30 +355,29 @@ NGraphics::ReadbackOperation VulkanReadbackManager::ReadImage(const VulkanImageA
             .imageExtent = {.width = width, .height = height, .depth = 1},
     };
     VkImage image = source.GetImage();
-    return Submit(
-            texels * texelSize,
-            source.GetRetentionToken(),
-            std::move(resourceUse),
-            [this, image, range, copy](VulkanResourceStateTracker& states, VkCommandBuffer command, VkBuffer staging) {
-                const std::optional<VulkanImageState> previous = states.GetImageState(image, range);
-                if (!previous || previous->Layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-                    GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Vulkan readback image is uninitialized");
-                }
-                if (previous->QueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
-                    previous->QueueFamilyIndex != m_commandPool->QueueFamily) {
-                    GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
-                                          "Vulkan readback image belongs to another queue family");
-                }
-                const std::optional<VkImageMemoryBarrier2> barrier = states.TransitionImage({
-                        .Image = image,
-                        .Usage = EVulkanResourceUsage::TransferRead,
-                        .SubresourceRange = range,
-                });
-                if (barrier) {
-                    RecordVulkanResourceBarrier(command, *barrier);
-                }
-                vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1, &copy);
-            });
+    const std::optional<VulkanImageState> previous = m_allocator.GetResourceStates().GetImageState(image, range);
+    if (!previous || previous->Layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Vulkan readback image is uninitialized");
+    }
+    if (previous->QueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
+        previous->QueueFamilyIndex != m_commandPool->QueueFamily) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
+                              "Vulkan readback image belongs to another queue family");
+    }
+    return Submit(texels * texelSize,
+                  source.GetRetentionToken(),
+                  std::move(resourceUse),
+                  [image, range, copy](VulkanResourceStateTracker& states, VkCommandBuffer command, VkBuffer staging) {
+                      const std::optional<VkImageMemoryBarrier2> barrier = states.TransitionImage({
+                              .Image = image,
+                              .Usage = EVulkanResourceUsage::TransferRead,
+                              .SubresourceRange = range,
+                      });
+                      if (barrier) {
+                          RecordVulkanResourceBarrier(command, *barrier);
+                      }
+                      vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1, &copy);
+                  });
 }
 
 void VulkanReadbackManager::Poll() {
