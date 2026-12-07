@@ -43,6 +43,8 @@ std::uint64_t GetTexelSize(NGraphics::EImageFormat format) {
     case NGraphics::EImageFormat::BGRA8_UNORM:
     case NGraphics::EImageFormat::D32_FLOAT:
         return 4;
+    case NGraphics::EImageFormat::BC1_RGBA_UNORM:
+        break;
     }
     GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Unsupported Vulkan readback image format");
 }

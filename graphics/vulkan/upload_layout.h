@@ -11,8 +11,7 @@ namespace NVulkan::NInternal {
 
 // All slices share one submission. Atom-rounded non-coherent flushes cannot
 // touch in-flight host writes because arenas retire as a whole.
-inline std::uint64_t AppendUploadSlice(std::uint64_t& end, std::size_t size) {
-    constexpr std::uint64_t alignment = 4;
+inline std::uint64_t AppendUploadSlice(std::uint64_t& end, std::size_t size, std::uint64_t alignment = 4) {
     constexpr std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
     if (end > maximum - (alignment - 1)) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan upload batch size overflow");

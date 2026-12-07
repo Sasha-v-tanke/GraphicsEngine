@@ -82,6 +82,8 @@ VkFormat ToVulkanFormat(NGraphics::EImageFormat format) {
         return VK_FORMAT_B8G8R8A8_UNORM;
     case NGraphics::EImageFormat::D32_FLOAT:
         return VK_FORMAT_D32_SFLOAT;
+    case NGraphics::EImageFormat::BC1_RGBA_UNORM:
+        return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     }
 
     GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Unsupported image format");

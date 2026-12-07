@@ -510,7 +510,7 @@ VulkanImageAllocation CreateVulkanImage(VulkanMemoryAllocator& allocator,
     const VkImageCreateInfo imageInfo{
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext = nullptr,
-            .flags = 0,
+            .flags = descriptor.CubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0U,
             .imageType = VK_IMAGE_TYPE_2D,
             .format = format,
             .extent =

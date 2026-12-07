@@ -6,6 +6,7 @@
 #include <limits>
 #include <string_view>
 
+#include <graphics/vulkan/resource_conversion.h>
 #include <graphics/vulkan/upload_layout.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
@@ -52,67 +53,71 @@ void ValidateUploadRange(const VulkanBufferAllocation& destination,
     }
 }
 
-[[nodiscard]] std::uint32_t GetBytesPerPixel(NGraphics::EImageFormat format) {
-    switch (format) {
-    case NGraphics::EImageFormat::R8_UNORM:
-        return 1;
-    case NGraphics::EImageFormat::RG8_UNORM:
-        return 2;
-    case NGraphics::EImageFormat::RGBA8_UNORM:
-    case NGraphics::EImageFormat::BGRA8_UNORM:
-        return 4;
-    case NGraphics::EImageFormat::D32_FLOAT:
-        GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Vulkan upload does not support depth images");
-    }
-
-    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Vulkan upload does not support image format");
+VkImageSubresourceRange GetSubresourceRange(const NGraphics::ImageUploadRegion& region) {
+    return {
+            .aspectMask = ToVulkanImageAspect(NGraphics::ImageAspect(region.Aspect)),
+            .baseMipLevel = region.MipLevel,
+            .levelCount = 1,
+            .baseArrayLayer = region.ArrayLayer,
+            .layerCount = 1,
+    };
 }
 
-[[nodiscard]] VkImageAspectFlags GetImageAspect(NGraphics::EImageFormat format) {
-    if (format == NGraphics::EImageFormat::D32_FLOAT) {
-        return VK_IMAGE_ASPECT_DEPTH_BIT;
+VulkanImageCopy AdaptLegacyUpload(const VulkanImageUpload& upload) {
+    if (upload.Destination == nullptr || !upload.Destination->IsValid()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid Vulkan upload image");
     }
-
-    return VK_IMAGE_ASPECT_COLOR_BIT;
+    const NGraphics::ImageDescriptor& descriptor = upload.Destination->GetDescriptor();
+    if (descriptor.Format == NGraphics::EImageFormat::D32_FLOAT ||
+        descriptor.Format == NGraphics::EImageFormat::BC1_RGBA_UNORM) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED,
+                              "Legacy Vulkan upload requires an uncompressed color image");
+    }
+    if (descriptor.MipLevels != 1 || descriptor.ArrayLayers != 1 ||
+        upload.FinalUsage != EVulkanResourceUsage::ShaderSampledRead) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Legacy Vulkan upload requires one sampled mip/layer");
+    }
+    NGraphics::NBackend::ValidateImageUploadUsage(descriptor, NGraphics::EImageUploadUsage::SAMPLED, false);
+    const NGraphics::ImageUploadRegion region{.Width = descriptor.Extent.Width, .Height = descriptor.Extent.Height};
+    const NGraphics::NBackend::ImageUploadLayout layout =
+            NGraphics::NBackend::ValidateImageUploadLayout(descriptor, region, upload.Bytes.size());
+    if (upload.Bytes.size() != layout.RowBytes * layout.RowCount) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Legacy Vulkan upload requires an exact payload size");
+    }
+    return {.Destination = upload.Destination,
+            .Bytes = upload.Bytes,
+            .Region = region,
+            .Layout = layout,
+            .InitialUsage = std::nullopt,
+            .FinalUsage = upload.FinalUsage};
 }
 
-[[nodiscard]] std::uint64_t GetUploadSizeBytes(const NGraphics::ImageDescriptor& descriptor) {
-    const std::uint64_t bytesPerPixel = GetBytesPerPixel(descriptor.Format);
-    const std::uint64_t width = descriptor.Extent.Width;
-    const std::uint64_t height = descriptor.Extent.Height;
-
-    if (width == 0 || height == 0 || descriptor.Extent.Depth != 1 || descriptor.MipLevels != 1 ||
-        descriptor.ArrayLayers != 1 || width > std::numeric_limits<std::uint64_t>::max() / height ||
-        width * height > std::numeric_limits<std::uint64_t>::max() / bytesPerPixel) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
-                              "Vulkan upload requires a non-empty single-mip, single-layer 2D image");
-    }
-
-    return width * height * bytesPerPixel;
+bool MatchesImageState(const VulkanImageState& actual, EVulkanResourceUsage usage) {
+    const VulkanImageState expected = MakeVulkanImageState(usage);
+    return actual.Layout == expected.Layout && (actual.StageMask & expected.StageMask) == expected.StageMask &&
+           (actual.AccessMask & expected.AccessMask) == expected.AccessMask;
 }
 
-void ValidateImageUpload(const VulkanImageAllocation& destination,
-                         std::span<const std::byte> bytes,
-                         EVulkanResourceUsage finalUsage) {
-    if (!destination.IsValid()) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan upload destination image is invalid");
+bool MatchesInitialUsage(const VulkanImageState& actual, NGraphics::EImageUploadUsage usage) {
+    if (MatchesImageState(actual, ToVulkanUploadUsage(usage))) {
+        return true;
     }
+    switch (usage) {
+    case NGraphics::EImageUploadUsage::SAMPLED:
+        return MatchesImageState(actual, EVulkanResourceUsage::ShaderSampledRead);
+    case NGraphics::EImageUploadUsage::COLOR_ATTACHMENT:
+        return MatchesImageState(actual, EVulkanResourceUsage::ColorAttachmentWrite);
+    case NGraphics::EImageUploadUsage::DEPTH_ATTACHMENT:
+        return MatchesImageState(actual, EVulkanResourceUsage::DepthStencilWrite);
+    default:
+        return false;
+    }
+}
 
-    if ((destination.GetUsage() & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
-                              "Vulkan upload destination image requires transfer-destination usage");
-    }
-
-    if (finalUsage != EVulkanResourceUsage::ShaderSampledRead ||
-        (destination.GetUsage() & VK_IMAGE_USAGE_SAMPLED_BIT) == 0) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan sampled image upload requires sampled usage");
-    }
-
-    const std::uint64_t expectedSize = GetUploadSizeBytes(destination.GetDescriptor());
-    if (bytes.size() != expectedSize) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
-                              "Vulkan image upload payload size does not match image extent");
-    }
+bool IsComputeStorage(EVulkanResourceUsage usage) {
+    return usage == EVulkanResourceUsage::COMPUTE_STORAGE_READ ||
+           usage == EVulkanResourceUsage::COMPUTE_STORAGE_WRITE ||
+           usage == EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE;
 }
 
 void BeginCommandBuffer(VkCommandBuffer commandBuffer) {
@@ -142,6 +147,30 @@ void EndCommandBuffer(VkCommandBuffer commandBuffer) {
 
 } // namespace
 
+EVulkanResourceUsage ToVulkanUploadUsage(NGraphics::EImageUploadUsage usage) {
+    switch (usage) {
+    case NGraphics::EImageUploadUsage::UNDEFINED:
+        return EVulkanResourceUsage::Undefined;
+    case NGraphics::EImageUploadUsage::TRANSFER_SOURCE:
+        return EVulkanResourceUsage::TransferRead;
+    case NGraphics::EImageUploadUsage::TRANSFER_DESTINATION:
+        return EVulkanResourceUsage::TransferWrite;
+    case NGraphics::EImageUploadUsage::SAMPLED:
+        return EVulkanResourceUsage::GraphicsSampledRead;
+    case NGraphics::EImageUploadUsage::COLOR_ATTACHMENT:
+        return EVulkanResourceUsage::ColorAttachmentReadWrite;
+    case NGraphics::EImageUploadUsage::DEPTH_ATTACHMENT:
+        return EVulkanResourceUsage::DepthStencilReadWrite;
+    case NGraphics::EImageUploadUsage::COMPUTE_STORAGE_READ:
+        return EVulkanResourceUsage::COMPUTE_STORAGE_READ;
+    case NGraphics::EImageUploadUsage::COMPUTE_STORAGE_WRITE:
+        return EVulkanResourceUsage::COMPUTE_STORAGE_WRITE;
+    case NGraphics::EImageUploadUsage::COMPUTE_STORAGE_READ_WRITE:
+        return EVulkanResourceUsage::COMPUTE_STORAGE_READ_WRITE;
+    }
+    GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid Vulkan image upload usage");
+}
+
 VulkanUploadManager::VulkanUploadManager(const VulkanDevice& device,
                                          VulkanMemoryAllocator& memoryAllocator,
                                          VulkanSubmissionManager& submissions,
@@ -153,10 +182,12 @@ VulkanUploadManager::VulkanUploadManager(const VulkanDevice& device,
     , m_resourceStates(resourceStates)
     , m_config(config)
     , m_handle(device.GetHandle()) {
-    if (m_handle == VK_NULL_HANDLE || config.ArenaSizeBytes == 0 || config.ArenaSizeBytes > config.MaxStagingBytes ||
-        config.MaxBatchUploads == 0) {
+    if (m_handle == VK_NULL_HANDLE || &device != &memoryAllocator.GetDevice() || &device != &submissions.GetDevice() ||
+        &resourceStates != &memoryAllocator.GetResourceStates() || config.ArenaSizeBytes == 0 ||
+        config.ArenaSizeBytes > config.MaxStagingBytes || config.MaxBatchUploads == 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid Vulkan upload manager configuration");
     }
+    m_queueFamily = m_device.LockGraphicsQueue().GetFamilyIndex();
     m_commandPool = CreateCommandPool();
 }
 
@@ -203,6 +234,61 @@ VulkanQueueCompletion VulkanUploadManager::UploadBatch(std::span<const VulkanBuf
         (buffers.empty() && images.empty())) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid Vulkan upload batch count");
     }
+    CheckOwner();
+    std::vector<VulkanImageCopy> copies;
+    copies.reserve(images.size());
+    for (const VulkanImageUpload& image: images) {
+        copies.push_back(AdaptLegacyUpload(image));
+    }
+    return SubmitBatch(buffers, copies);
+}
+
+VulkanQueueCompletion VulkanUploadManager::UploadSubresources(std::span<const VulkanImageCopy> copies) {
+    CheckOwner();
+    if (copies.empty() || copies.size() > m_config.MaxBatchUploads) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid Vulkan image upload batch count");
+    }
+    return SubmitBatch({}, copies);
+}
+
+void VulkanUploadManager::CheckOwner() const {
+    if (std::this_thread::get_id() != m_ownerThread) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Vulkan upload requires its graphics owner thread");
+    }
+}
+
+void VulkanUploadManager::ValidateImageState(const VulkanImageCopy& copy) const {
+    if (copy.Destination == nullptr || !copy.Destination->BelongsTo(m_memoryAllocator) ||
+        (copy.Destination->GetUsage() & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid or foreign Vulkan upload destination image");
+    }
+    if (!copy.IsFirstInSubresource) {
+        return;
+    }
+    if (!m_device.GetGraphicsCapabilities().QueueTopology.Compute &&
+        (IsComputeStorage(copy.FinalUsage) ||
+         (copy.InitialUsage && IsComputeStorage(ToVulkanUploadUsage(*copy.InitialUsage))))) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Vulkan upload requires compute on its graphics queue");
+    }
+    const std::optional<VulkanImageState> previous =
+            m_resourceStates.GetImageState(copy.Destination->GetImage(), GetSubresourceRange(copy.Region));
+    if (previous && previous->QueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
+        previous->QueueFamilyIndex != m_queueFamily) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan upload image belongs to another queue family");
+    }
+    if (!copy.InitialUsage) {
+        return;
+    }
+    if (!MatchesInitialUsage(previous.value_or(VulkanImageState{}), *copy.InitialUsage)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
+                              "Vulkan upload initial usage disagrees with tracked state");
+    }
+}
+
+VulkanQueueCompletion VulkanUploadManager::SubmitBatch(std::span<const VulkanBufferUpload> buffers,
+                                                       std::span<const VulkanImageCopy> images) {
+    // Plan all aligned staging slices before touching the arena or resource state.
+    // The layout uses packed block rows, so source padding never becomes part of a GPU copy.
     std::uint64_t sizeBytes = 0;
     std::uint64_t payloadBytes = 0;
     std::vector<std::uint64_t> offsets;
@@ -211,18 +297,23 @@ VulkanQueueCompletion VulkanUploadManager::UploadBatch(std::span<const VulkanBuf
         if (upload.Destination == nullptr) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Null Vulkan upload buffer");
         }
+        if (!upload.Destination->BelongsTo(m_memoryAllocator)) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Foreign Vulkan upload destination buffer");
+        }
         ValidateUploadRange(*upload.Destination, upload.Bytes, upload.DestinationOffsetBytes);
         offsets.push_back(NInternal::AppendUploadSlice(sizeBytes, upload.Bytes.size()));
         payloadBytes += upload.Bytes.size();
     }
-    for (const VulkanImageUpload& upload: images) {
-        if (upload.Destination == nullptr) {
-            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Null Vulkan upload image");
-        }
-        ValidateImageUpload(*upload.Destination, upload.Bytes, upload.FinalUsage);
-        offsets.push_back(NInternal::AppendUploadSlice(sizeBytes, upload.Bytes.size()));
-        payloadBytes += upload.Bytes.size();
+    for (const VulkanImageCopy& upload: images) {
+        ValidateImageState(upload);
+        const std::size_t packedBytes = upload.Layout.RowBytes * upload.Layout.RowCount;
+        offsets.push_back(NInternal::AppendUploadSlice(sizeBytes,
+                                                       packedBytes,
+                                                       std::max<std::size_t>(4, upload.Layout.BlockBytes)));
+        payloadBytes += packedBytes;
     }
+    // Each arena owns one command buffer and one in-flight batch. Only exact timeline
+    // completion makes a previously submitted arena eligible for reset and host writes.
     ReleaseCompleted();
     StagingArena& arena = AcquireArena(sizeBytes);
     arena.Destinations.clear();
@@ -235,6 +326,8 @@ VulkanQueueCompletion VulkanUploadManager::UploadBatch(std::span<const VulkanBuf
     }
     try {
         BeginCommandBuffer(arena.CommandBuffer);
+        // Recording owns provisional state transitions. If recording or submission throws,
+        // the transaction restores the tracker and the catch releases temporary destination owners.
         VulkanResourceStateTracker::Transaction stateTransaction = m_resourceStates.BeginTransaction();
         std::size_t index = 0;
         for (const VulkanBufferUpload& upload: buffers) {
@@ -260,48 +353,62 @@ VulkanQueueCompletion VulkanUploadManager::UploadBatch(std::span<const VulkanBuf
                             1,
                             &copyRegion);
         }
-        for (const VulkanImageUpload& upload: images) {
+        for (const VulkanImageCopy& upload: images) {
             const std::uint64_t offset = offsets[index++];
-            std::memcpy(arena.Mapped + offset, upload.Bytes.data(), upload.Bytes.size());
-            arena.Destinations.push_back(upload.Destination->GetRetentionToken());
-            const NGraphics::ImageDescriptor& descriptor = upload.Destination->GetDescriptor();
-            const VkImageAspectFlags aspect = GetImageAspect(descriptor.Format);
-            const VkImageSubresourceRange range{
-                    .aspectMask = aspect,
-                    .baseMipLevel = 0,
-                    .levelCount = 1,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1,
-            };
-            if (const auto barrier = m_resourceStates.TransitionImage({
-                        .Image = upload.Destination->GetImage(),
-                        .Usage = EVulkanResourceUsage::TransferWrite,
-                        .SubresourceRange = range,
-                })) {
-                RecordVulkanResourceBarrier(arena.CommandBuffer, *barrier);
+            const NGraphics::ImageUploadRegion& region = upload.Region;
+            const NGraphics::NBackend::ImageUploadLayout& layout = upload.Layout;
+            const std::byte* source = upload.Bytes.data() + region.SourceOffsetBytes;
+            if (layout.RowBytes == layout.RowPitchBytes) {
+                std::memcpy(arena.Mapped + offset, source, layout.RowBytes * layout.RowCount);
+            } else {
+                for (std::size_t row = 0; row < layout.RowCount; ++row) {
+                    std::memcpy(arena.Mapped + offset + row * layout.RowBytes,
+                                source + row * layout.RowPitchBytes,
+                                layout.RowBytes);
+                }
+            }
+
+            VkImage image = upload.Destination->GetImage();
+            const VkImageSubresourceRange range = GetSubresourceRange(region);
+            // Disjoint boxes sharing this aspect/mip/layer use the same transfer state.
+            // Retain the native destination on the first box and finalize its state on the last.
+            if (upload.IsFirstInSubresource) {
+                arena.Destinations.push_back(upload.Destination->GetRetentionToken());
+                if (const auto barrier = m_resourceStates.TransitionImage({
+                            .Image = image,
+                            .Usage = EVulkanResourceUsage::TransferWrite,
+                            .SubresourceRange = range,
+                    })) {
+                    RecordVulkanResourceBarrier(arena.CommandBuffer, *barrier);
+                }
             }
             const VkBufferImageCopy copyRegion{
                     .bufferOffset = offset,
                     .bufferRowLength = 0,
                     .bufferImageHeight = 0,
-                    .imageSubresource = {.aspectMask = aspect, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1},
-                    .imageOffset = {.x = 0, .y = 0, .z = 0},
-                    .imageExtent = {.width = descriptor.Extent.Width,
-                                    .height = descriptor.Extent.Height,
-                                    .depth = descriptor.Extent.Depth},
+                    .imageSubresource = {.aspectMask = range.aspectMask,
+                                         .mipLevel = region.MipLevel,
+                                         .baseArrayLayer = region.ArrayLayer,
+                                         .layerCount = 1},
+                    .imageOffset = {.x = static_cast<std::int32_t>(region.OffsetX),
+                                    .y = static_cast<std::int32_t>(region.OffsetY),
+                                    .z = 0},
+                    .imageExtent = {.width = region.Width, .height = region.Height, .depth = 1},
             };
             vkCmdCopyBufferToImage(arena.CommandBuffer,
                                    arena.Staging.GetBuffer(),
-                                   upload.Destination->GetImage(),
+                                   image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                    1,
                                    &copyRegion);
-            if (const auto barrier = m_resourceStates.TransitionImage({
-                        .Image = upload.Destination->GetImage(),
-                        .Usage = upload.FinalUsage,
-                        .SubresourceRange = range,
-                })) {
-                RecordVulkanResourceBarrier(arena.CommandBuffer, *barrier);
+            if (upload.IsLastInSubresource) {
+                if (const auto barrier = m_resourceStates.TransitionImage({
+                            .Image = image,
+                            .Usage = upload.FinalUsage,
+                            .SubresourceRange = range,
+                    })) {
+                    RecordVulkanResourceBarrier(arena.CommandBuffer, *barrier);
+                }
             }
         }
         // VMA rounds non-coherent flushes to nonCoherentAtomSize and skips coherent memory.
@@ -318,7 +425,9 @@ VulkanQueueCompletion VulkanUploadManager::UploadBatch(std::span<const VulkanBuf
                                                                                .SignalSemaphores = {},
                                                                                .Fence = VK_NULL_HANDLE,
                                                                                .ResourceUses = arena.Destinations});
-        // Nothing after successful submit may allocate or fail: all retention is already installed.
+        // Successful submission transfers a copy of the destination owners to submission
+        // retirement. Publish the matching completion on the arena and commit tracked state
+        // without allocation or failure. The arena keeps staging alive until ReleaseCompleted.
         arena.Completion = completion;
         arena.PayloadBytes = payloadBytes;
         arena.UploadCount = offsets.size();
@@ -371,6 +480,7 @@ VulkanUploadManager::StagingArena& VulkanUploadManager::AcquireArena(std::uint64
 }
 
 void VulkanUploadManager::ReleaseCompleted() {
+    CheckOwner();
     m_submissions.ReleaseCompleted();
     for (const auto& arena: m_arenas) {
         if (arena->Completion.Value != 0 && m_submissions.IsCompleted(arena->Completion)) {
@@ -399,12 +509,11 @@ VulkanUploadStatistics VulkanUploadManager::GetStatistics() const noexcept {
 }
 
 VkCommandPool VulkanUploadManager::CreateCommandPool() const {
-    const VulkanLockedQueue graphicsQueue = m_device.LockGraphicsQueue();
     const VkCommandPoolCreateInfo createInfo{
             .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             .pNext = nullptr,
             .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-            .queueFamilyIndex = graphicsQueue.GetFamilyIndex(),
+            .queueFamilyIndex = m_queueFamily,
     };
 
     VkCommandPool commandPool = VK_NULL_HANDLE;

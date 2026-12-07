@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
+#include <thread>
 #include <vector>
 #include <vulkan.h>
 
@@ -12,6 +14,7 @@
 #include <GraphicsEngine/graphics/vulkan/resource_state.h>
 #include <GraphicsEngine/graphics/vulkan/submission_manager.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
+#include <graphics/backend/image_upload_layout.h>
 
 namespace NVulkan {
 
@@ -27,10 +30,23 @@ struct VulkanImageUpload {
     EVulkanResourceUsage FinalUsage = EVulkanResourceUsage::ShaderSampledRead;
 };
 
+struct VulkanImageCopy {
+    const VulkanImageAllocation* Destination = nullptr;
+    std::span<const std::byte> Bytes;
+    NGraphics::ImageUploadRegion Region;
+    NGraphics::NBackend::ImageUploadLayout Layout;
+    std::optional<NGraphics::EImageUploadUsage> InitialUsage;
+    EVulkanResourceUsage FinalUsage = EVulkanResourceUsage::ShaderSampledRead;
+    bool IsFirstInSubresource = true;
+    bool IsLastInSubresource = true;
+};
+
+[[nodiscard]] EVulkanResourceUsage ToVulkanUploadUsage(NGraphics::EImageUploadUsage usage);
+
 struct VulkanUploadConfig {
     std::uint64_t ArenaSizeBytes = 256 * 1024;
     std::uint64_t MaxStagingBytes = 64 * 1024 * 1024;
-    std::size_t MaxBatchUploads = 256;
+    std::size_t MaxBatchUploads = NGraphics::NBackend::MAX_IMAGE_UPLOADS_PER_BATCH;
 };
 
 struct VulkanUploadStatistics {
@@ -46,7 +62,7 @@ struct VulkanUploadStatistics {
     std::uint64_t ArenaAllocations = 0;
 };
 
-// Externally serialized with the resource-state tracker and other graphics recording.
+// Owner-thread only, serialized with the resource-state tracker and other graphics recording.
 // Device, allocator, submissions and tracker must outlive this manager.
 class VulkanUploadManager final: public NCommon::NonTransferable {
 public:
@@ -75,6 +91,9 @@ public:
     UploadBatch(std::span<const VulkanBufferUpload> buffers,
                 std::span<const VulkanImageUpload> images = std::span<const VulkanImageUpload>());
 
+    // Copies have already passed Graphics layout, usage and destination overlap validation.
+    [[nodiscard]] VulkanQueueCompletion UploadSubresources(std::span<const VulkanImageCopy> copies);
+
     void ReleaseCompleted();
 
     [[nodiscard]] std::size_t GetPendingUploadCount() const noexcept;
@@ -91,6 +110,11 @@ private:
         std::vector<std::shared_ptr<const void>> Destinations;
     };
 
+    [[nodiscard]] VulkanQueueCompletion SubmitBatch(std::span<const VulkanBufferUpload> buffers,
+                                                    std::span<const VulkanImageCopy> images);
+    void CheckOwner() const;
+    void ValidateImageState(const VulkanImageCopy& copy) const;
+
     [[nodiscard]] StagingArena& AcquireArena(std::uint64_t sizeBytes);
     [[nodiscard]] VkCommandPool CreateCommandPool() const;
     [[nodiscard]] VkCommandBuffer AllocateCommandBuffer() const;
@@ -102,6 +126,8 @@ private:
     VulkanResourceStateTracker& m_resourceStates;
     VulkanUploadConfig m_config;
     VulkanUploadStatistics m_statistics;
+    const std::thread::id m_ownerThread = std::this_thread::get_id();
+    std::uint32_t m_queueFamily = VK_QUEUE_FAMILY_IGNORED;
     VkDevice m_handle = VK_NULL_HANDLE;
     VkCommandPool m_commandPool = VK_NULL_HANDLE;
     std::vector<std::unique_ptr<StagingArena>> m_arenas;

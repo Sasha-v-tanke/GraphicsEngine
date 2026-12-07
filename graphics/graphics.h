@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <unordered_map>
 
 #include <GraphicsEngine/graphics/buffer.h>
@@ -13,6 +14,7 @@
 #include <GraphicsEngine/graphics/graphics_pipeline.h>
 #include <GraphicsEngine/graphics/image.h>
 #include <GraphicsEngine/graphics/readback.h>
+#include <GraphicsEngine/graphics/upload.h>
 #include <GraphicsEngine/lib/common/resource_use_record.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
@@ -53,6 +55,14 @@ public:
     ReadImage(ImageHandle image, ImageReadbackSubresource subresource, NCommon::ResourceUseRecord resourceUse = {});
     // Nonblocking progress and retirement. Operation copies can be observed on workers.
     void PollReadbacks();
+
+    // Owner thread. Copies source bytes before returning a completion for the whole batch.
+    // Boxes sharing an aspect/mip/layer must be disjoint and agree on initial and final usage.
+    // UNDEFINED requires an uninitialized subresource. Unwritten texels remain undefined.
+    // Admission throws before submission on malformed input, unavailable GPU or staging exhaustion.
+    [[nodiscard]] CompletionPoint UploadImages(std::span<const ImageUpload> uploads);
+    // Nonblocking staging and destination retirement on the owner thread.
+    void PollUploads();
 
     [[nodiscard]] BufferHandle CreateBuffer(const BufferDescriptor& descriptor);
     void DestroyBuffer(BufferHandle buffer, CompletionPoint completedAfter = {});

@@ -5,6 +5,7 @@
 
 #include <GraphicsEngine/graphics/graphics.h>
 #include <GraphicsEngine/graphics/readback.h>
+#include <GraphicsEngine/graphics/upload.h>
 #include <GraphicsEngine/lib/common/error/error.h>
 #include <GraphicsEngine/lib/common/error/exception.h>
 
@@ -29,5 +30,14 @@ int main() {
     const bool buffer = ReportsUnsupported([&] { (void)graphics.ReadBuffer({}, {.SizeBytes = 1}); });
     const bool image = ReportsUnsupported([&] { (void)graphics.ReadImage({}, {}); });
     const bool progress = ReportsUnsupported([&] { graphics.PollReadbacks(); });
-    return buffer && image && progress ? EXIT_SUCCESS : EXIT_FAILURE;
+    const NGraphics::ImageUpload upload{.Region = {.Width = 1, .Height = 1}};
+    static_assert(std::same_as<decltype(graphics.UploadImages({&upload, 1})), NGraphics::CompletionPoint>);
+    bool rejectsEmptyUpload = false;
+    try {
+        (void)graphics.UploadImages({});
+    } catch (const NCommon::Exception& error) {
+        rejectsEmptyUpload = error.code() == NCommon::EError::INVALID_ARGUMENT;
+    }
+    const bool uploadProgress = ReportsUnsupported([&] { graphics.PollUploads(); });
+    return buffer && image && progress && rejectsEmptyUpload && uploadProgress ? EXIT_SUCCESS : EXIT_FAILURE;
 }
