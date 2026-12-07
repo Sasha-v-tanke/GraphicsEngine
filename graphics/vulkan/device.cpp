@@ -269,7 +269,7 @@ public:
         const VkImageCreateInfo createInfo{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                 .pNext = nullptr,
-                .flags = 0,
+                .flags = descriptor.CubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0U,
                 .imageType = VK_IMAGE_TYPE_2D,
                 .format = format,
                 .extent =
@@ -406,6 +406,11 @@ private:
         features12.pNext = &features13;
         features12.timelineSemaphore = m_plan.Features.TimelineSemaphore ? VK_TRUE : VK_FALSE;
 
+        VkPhysicalDeviceFeatures available{};
+        vkGetPhysicalDeviceFeatures(m_physicalDevice, &available);
+        VkPhysicalDeviceFeatures enabled{};
+        enabled.textureCompressionBC = available.textureCompressionBC;
+
         const VkDeviceCreateInfo createInfo{
                 .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                 .pNext = &features12,
@@ -416,7 +421,7 @@ private:
                 .ppEnabledLayerNames = nullptr,
                 .enabledExtensionCount = static_cast<std::uint32_t>(extensionNames.size()),
                 .ppEnabledExtensionNames = extensionNames.data(),
-                .pEnabledFeatures = nullptr,
+                .pEnabledFeatures = &enabled,
         };
 
         VkDevice device = VK_NULL_HANDLE;
@@ -450,7 +455,7 @@ private:
                 .type = VK_IMAGE_TYPE_2D,
                 .tiling = VK_IMAGE_TILING_OPTIMAL,
                 .usage = usage,
-                .flags = 0,
+                .flags = descriptor.CubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0U,
         };
 
         VkImageFormatProperties2 properties{

@@ -5,8 +5,10 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <vulkan.h>
 
 #include <graphics/backend/backend.h>
@@ -20,6 +22,7 @@
 #include <graphics/vulkan/presentation_access.h>
 #include <graphics/vulkan/readback_manager.h>
 #include <graphics/vulkan/resource_conversion.h>
+#include <graphics/vulkan/upload_manager.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 
@@ -136,6 +139,7 @@ public:
         , m_swapchain(m_device, m_physicalDevice, m_surface.GetHandle(), window.GetFramebufferSize())
         , m_path(m_device, m_swapchain, config.MaxActiveFrames)
         , m_readbacks(m_allocator, m_path.m_submissions, *this)
+        , m_uploads(m_device, m_allocator, m_path.m_submissions, m_resourceStates)
         , m_capabilities(m_device.GetGraphicsCapabilities()) {
         m_capabilities.MaxFramesInFlight = static_cast<std::uint32_t>(config.MaxActiveFrames);
     }
@@ -196,15 +200,44 @@ public:
     }
 
     [[nodiscard]] ECompletionStatus GetCompletionStatus(CompletionPoint point) const override {
-        NBackend::CompletionAccess::ValidateDefaultQueue(point);
+        ValidateQueue(point);
         return m_path.GetCompletionStatus({.Value = point.GetValue()});
     }
 
     [[nodiscard]] ESubmissionDrainStatus DrainSubmissions(const CompletionSet& completion) override {
         for (const CompletionPoint point: completion.GetPoints()) {
-            NBackend::CompletionAccess::ValidateDefaultQueue(point);
+            ValidateQueue(point);
         }
         return m_path.DrainSubmissions();
+    }
+
+    [[nodiscard]] std::uint64_t GetGraphicsQueueEpoch() const noexcept override {
+        return m_path.m_submissions.GetQueueEpoch();
+    }
+
+    std::uint64_t UploadImages(std::span<const ImageUploadCopy> copies) override {
+        CheckResourceOwner();
+        std::vector<NVulkan::VulkanImageCopy> nativeCopies;
+        nativeCopies.reserve(copies.size());
+        for (const ImageUploadCopy& copy: copies) {
+            const ImageUpload& upload = *copy.Upload;
+            nativeCopies.push_back({
+                    .Destination = &m_images.Get(upload.Destination.GetValue()),
+                    .Bytes = upload.Bytes,
+                    .Region = upload.Region,
+                    .Layout = copy.Layout,
+                    .InitialUsage = upload.InitialUsage,
+                    .FinalUsage = NVulkan::ToVulkanUploadUsage(upload.FinalUsage),
+                    .IsFirstInSubresource = copy.IsFirstInSubresource,
+                    .IsLastInSubresource = copy.IsLastInSubresource,
+            });
+        }
+        return m_uploads.UploadSubresources(nativeCopies).Value;
+    }
+
+    void PollUploads() override {
+        m_uploads.ReleaseCompleted();
+        CollectRetired();
     }
 
     void CheckResourceOwner() const override {
@@ -262,13 +295,14 @@ public:
     }
     std::uint64_t CreateImage(const ImageDescriptor& descriptor) override {
         VkImageFormatProperties properties{};
-        const VkResult result = vkGetPhysicalDeviceImageFormatProperties(m_physicalDevice.Handle,
-                                                                         NVulkan::ToVulkanFormat(descriptor.Format),
-                                                                         VK_IMAGE_TYPE_2D,
-                                                                         VK_IMAGE_TILING_OPTIMAL,
-                                                                         NVulkan::ToVulkanImageUsage(descriptor.Usage),
-                                                                         0,
-                                                                         &properties);
+        const VkResult result = vkGetPhysicalDeviceImageFormatProperties(
+                m_physicalDevice.Handle,
+                NVulkan::ToVulkanFormat(descriptor.Format),
+                VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                NVulkan::ToVulkanImageUsage(descriptor.Usage),
+                descriptor.CubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0U,
+                &properties);
         if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Vulkan image format or usage is unsupported");
         }
@@ -299,6 +333,13 @@ public:
 private:
     friend class NVulkan::VulkanPresentationAccess;
 
+    void ValidateQueue(CompletionPoint point) const {
+        if (CompletionAccess::GetQueue(point) != 1 ||
+            CompletionAccess::GetQueueEpoch(point) != GetGraphicsQueueEpoch()) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Foreign or stale Vulkan graphics queue");
+        }
+    }
+
     void CollectRetired() {
         m_buffers.Collect(m_path.m_submissions);
         m_images.Collect(m_path.m_submissions);
@@ -328,6 +369,7 @@ private:
     NVulkan::VulkanSwapchain m_swapchain;
     NVulkan::VulkanClearPresentPath m_path;
     NVulkan::VulkanReadbackManager m_readbacks;
+    NVulkan::VulkanUploadManager m_uploads;
     GraphicsCapabilities m_capabilities;
 };
 } // namespace NGraphics::NBackend

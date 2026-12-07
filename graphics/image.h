@@ -10,6 +10,7 @@ enum class EImageFormat {
     RGBA8_UNORM,
     BGRA8_UNORM,
     D32_FLOAT,
+    BC1_RGBA_UNORM,
 };
 
 enum class EImageUsage : std::uint32_t {
@@ -103,6 +104,7 @@ struct ImageDescriptor {
     ImageUsageFlags Usage = 0;
     ImageAccessFlags Access = 0;
     EImageLifetime Lifetime = EImageLifetime::Persistent;
+    bool CubeCompatible = false;
 };
 
 class ImageHandle {

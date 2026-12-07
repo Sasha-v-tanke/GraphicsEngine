@@ -4,11 +4,14 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include <graphics/backend/backend.h>
 #include <graphics/backend/completion_access.h>
 #include <graphics/backend/factory.h>
+#include <graphics/backend/image_upload_layout.h>
 #include <graphics/backend/readback_access.h>
 #include <graphics/graphics.h>
 #include <lib/common/error/error.h>
@@ -146,7 +149,7 @@ CompletionPoint Graphics::SubmitFrame(FrameSubmission submission) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Graphics backend returned invalid completion value");
     }
 
-    return CompletionPoint{m_ownerId, value};
+    return NBackend::CompletionAccess::Make(m_ownerId, value, 1, m_backend->GetGraphicsQueueEpoch());
 }
 
 FrameSubmissionResult Graphics::TrySubmitFrame(FrameSubmission submission) {
@@ -157,8 +160,12 @@ FrameSubmissionResult Graphics::TrySubmitFrame(FrameSubmission submission) {
     const auto result = m_backend->TrySubmitFrame(std::move(submission));
     return {
             .Status = result.Status,
-            .Completion = result.CompletionValue == 0 ? CompletionPoint{}
-                                                      : CompletionPoint{m_ownerId, result.CompletionValue},
+            .Completion = result.CompletionValue == 0
+                                ? CompletionPoint{}
+                                : NBackend::CompletionAccess::Make(m_ownerId,
+                                                                   result.CompletionValue,
+                                                                   1,
+                                                                   m_backend->GetGraphicsQueueEpoch()),
             .Failure = result.Failure,
     };
 }
@@ -182,7 +189,8 @@ FrameSubmissionSetResult NBackend::IGraphicsBackend::TrySubmitFrameSet(FrameSubm
     const BackendFrameResult result = TrySubmitFrame(std::move(submission));
     return {
             .Status = result.Status,
-            .Completion = CompletionSet{CompletionAccess::Make(owner, result.CompletionValue)},
+            .Completion =
+                    CompletionSet{CompletionAccess::Make(owner, result.CompletionValue, 1, GetGraphicsQueueEpoch())},
             .Failure = result.Failure,
     };
 }
@@ -236,6 +244,52 @@ ReadbackOperation NBackend::IGraphicsBackend::ReadImage(const Graphics&,
 
 void NBackend::IGraphicsBackend::PollReadbacks() {
     GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "GPU readback is unavailable on this graphics backend");
+}
+
+CompletionPoint Graphics::UploadImages(std::span<const ImageUpload> uploads) {
+    m_backend->CheckResourceOwner();
+    if (uploads.empty() || uploads.size() > NBackend::MAX_IMAGE_UPLOADS_PER_BATCH) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid image upload batch count");
+    }
+    if (m_backend->GetCapabilities().DeviceEpoch != m_capabilities.DeviceEpoch) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Image upload device epoch is stale");
+    }
+    const std::uint64_t queueEpoch = m_backend->GetGraphicsQueueEpoch();
+    std::vector<NBackend::ImageUploadCopy> copies;
+    copies.reserve(uploads.size());
+    for (const ImageUpload& upload: uploads) {
+        const ImageDescriptor& descriptor = ResolveImage(upload.Destination).Descriptor;
+        const NBackend::ImageUploadLayout layout =
+                NBackend::ValidateImageUploadLayout(descriptor, upload.Region, upload.Bytes.size());
+        NBackend::ValidateImageUploadUsage(descriptor, EImageUploadUsage::TRANSFER_DESTINATION, false);
+        NBackend::ValidateImageUploadUsage(descriptor, upload.InitialUsage, true);
+        NBackend::ValidateImageUploadUsage(descriptor, upload.FinalUsage, false);
+        NBackend::ImageUploadCopy copy{.Upload = &upload, .Layout = layout};
+        for (NBackend::ImageUploadCopy& previous: copies) {
+            if (previous.Upload->Destination == upload.Destination &&
+                NBackend::IsSameImageSubresource(previous.Upload->Region, upload.Region)) {
+                NBackend::ValidateImageUploadPair(*previous.Upload, upload);
+                previous.IsLastInSubresource = false;
+                copy.IsFirstInSubresource = false;
+            }
+        }
+        copies.push_back(copy);
+    }
+    const std::uint64_t value = m_backend->UploadImages(copies);
+    return NBackend::CompletionAccess::Make(m_ownerId, value, 1, queueEpoch);
+}
+
+void Graphics::PollUploads() {
+    m_backend->CheckResourceOwner();
+    m_backend->PollUploads();
+}
+
+std::uint64_t NBackend::IGraphicsBackend::UploadImages(std::span<const ImageUploadCopy>) {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Image upload is unavailable on this graphics backend");
+}
+
+void NBackend::IGraphicsBackend::PollUploads() {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Image upload is unavailable on this graphics backend");
 }
 
 BufferHandle Graphics::CreateBuffer(const BufferDescriptor& descriptor) {
@@ -401,8 +455,9 @@ ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Image array layer count must be greater than zero");
     }
 
-    if (descriptor.ArrayLayers != 1) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Only single-layer 2D images are supported");
+    if (descriptor.CubeCompatible && (descriptor.Extent.Width != descriptor.Extent.Height ||
+                                      descriptor.ArrayLayers < 6 || descriptor.ArrayLayers % 6 != 0)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Cube images require square faces in groups of six");
     }
 
     if (descriptor.Usage == 0) {
@@ -759,7 +814,8 @@ void Graphics::ValidateCompletionOwner(CompletionPoint completion) const {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Completion point is invalid");
     }
 
-    if (completion.m_ownerId != m_ownerId || completion.m_queueId != 1 || completion.m_queueEpoch != 1) {
+    if (completion.m_ownerId != m_ownerId || completion.m_queueId != 1 ||
+        completion.m_queueEpoch != m_backend->GetGraphicsQueueEpoch()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Completion point belongs to another Graphics");
     }
 }

@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <span>
 #include <utility>
 
+#include <graphics/backend/image_upload_layout.h>
 #include <graphics/buffer.h>
 #include <graphics/frame_submission.h>
 #include <graphics/graphics_capabilities.h>
@@ -24,6 +26,13 @@ struct BackendFrameResult {
     EFrameSubmissionStatus Status = EFrameSubmissionStatus::NOT_READY;
     std::uint64_t CompletionValue = 0;
     std::exception_ptr Failure = {};
+};
+
+struct ImageUploadCopy {
+    const ImageUpload* Upload = nullptr;
+    ImageUploadLayout Layout;
+    bool IsFirstInSubresource = true;
+    bool IsLastInSubresource = true;
 };
 
 class IGraphicsBackend: public NCommon::NonTransferable {
@@ -55,6 +64,12 @@ public:
                                                       ImageReadbackSubresource subresource,
                                                       NCommon::ResourceUseRecord&& resourceUse);
     virtual void PollReadbacks();
+
+    [[nodiscard]] virtual std::uint64_t GetGraphicsQueueEpoch() const noexcept {
+        return 1;
+    }
+    [[nodiscard]] virtual std::uint64_t UploadImages(std::span<const ImageUploadCopy> copies);
+    virtual void PollUploads();
 
     virtual void CheckResourceOwner() const {
     }

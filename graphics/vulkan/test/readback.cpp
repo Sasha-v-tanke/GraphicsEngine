@@ -874,6 +874,227 @@ private:
     std::unique_ptr<NWindow::Window> m_window;
 };
 
+TEST_F(VulkanPresentationReadback, UploadsBatchAcrossMipsCubeFacesAndArrayLayers) {
+    using NVulkan::VulkanPresentationAccess;
+    const NVulkan::VulkanPresentationContext context = VulkanPresentationAccess::GetContext(*m_graphics);
+    const NGraphics::ImageUsageFlags usage = NGraphics::EImageUsage::TransferDestination |
+                                             NGraphics::EImageUsage::TransferSource | NGraphics::EImageUsage::Sampled;
+    const NGraphics::ImageAccessFlags access = NGraphics::EImageAccess::GpuRead | NGraphics::EImageAccess::GpuWrite;
+    const std::array descriptors{
+            NGraphics::ImageDescriptor{.Extent = {.Width = 2, .Height = 2}, .Usage = usage, .Access = access},
+            NGraphics::ImageDescriptor{.Extent = {.Width = 2048, .Height = 4},
+                                       .MipLevels = 12,
+                                       .Usage = usage,
+                                       .Access = access},
+            NGraphics::ImageDescriptor{.Extent = {.Width = 4, .Height = 4},
+                                       .ArrayLayers = 6,
+                                       .Usage = usage,
+                                       .Access = access,
+                                       .CubeCompatible = true},
+            NGraphics::ImageDescriptor{.Extent = {.Width = 2, .Height = 2},
+                                       .ArrayLayers = 16,
+                                       .Usage = usage,
+                                       .Access = access},
+    };
+    std::vector<std::vector<std::byte>> sources;
+    std::vector<NGraphics::ImageHandle> images;
+    std::vector<NGraphics::ImageUpload> uploads;
+    for (const NGraphics::ImageDescriptor& descriptor: descriptors) {
+        const NGraphics::ImageHandle image = m_graphics->CreateImage(descriptor);
+        images.push_back(image);
+        for (std::uint32_t layer = 0; layer < descriptor.ArrayLayers; ++layer) {
+            for (std::uint32_t mip = 0; mip < descriptor.MipLevels; ++mip) {
+                const std::uint32_t width = std::max(1U, descriptor.Extent.Width >> mip);
+                const std::uint32_t height = std::max(1U, descriptor.Extent.Height >> mip);
+                const std::size_t pitch = (width + 1) * 4;
+                const std::byte marker = static_cast<std::byte>(uploads.size() + 1);
+                std::vector<std::byte>& bytes = sources.emplace_back(pitch * height, std::byte{0});
+                for (std::size_t row = 0; row < height; ++row) {
+                    std::fill_n(bytes.data() + row * pitch + 4, width * 4, marker);
+                }
+                uploads.push_back({.Destination = image,
+                                   .Bytes = bytes,
+                                   .Region = {.MipLevel = mip,
+                                              .ArrayLayer = layer,
+                                              .Width = width,
+                                              .Height = height,
+                                              .SourceOffsetBytes = 4,
+                                              .RowPitchBytes = pitch}});
+            }
+        }
+    }
+
+    // A cube-compatible allocation must also accept an actual cube image view.
+    VkImageViewCreateInfo viewInfo{};
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewInfo.image = VulkanPresentationAccess::GetImage(*m_graphics, images[2]).GetImage();
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+    viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
+    VkImageView view = VK_NULL_HANDLE;
+    ASSERT_EQ(vkCreateImageView(context.Device.GetHandle(), &viewInfo, nullptr, &view), VK_SUCCESS);
+    vkDestroyImageView(context.Device.GetHandle(), view, nullptr);
+
+    const NVulkan::VulkanQueueCompletion before = context.Submissions.SubmitGraphics({});
+    const NGraphics::CompletionPoint completion = m_graphics->UploadImages(uploads);
+    EXPECT_EQ(completion.GetValue(), before.Value + 1);
+    const NGraphics::CompletionSet set{completion};
+    context.Submissions.Wait({.Value = completion.GetValue()}, WAIT_TIMEOUT_NS);
+    EXPECT_EQ(m_graphics->GetCompletionStatus(set), NGraphics::ECompletionStatus::SUCCEEDED);
+    m_graphics->PollUploads();
+
+    std::vector<NGraphics::ReadbackOperation> reads;
+    for (const NGraphics::ImageUpload& upload: uploads) {
+        reads.push_back(
+                m_graphics->ReadImage(upload.Destination,
+                                      {.MipLevel = upload.Region.MipLevel, .ArrayLayer = upload.Region.ArrayLayer}));
+    }
+    WaitThrough(context.Submissions);
+    m_graphics->PollReadbacks();
+    for (std::size_t index = 0; index < reads.size(); ++index) {
+        const NGraphics::ImageUploadRegion& region = uploads[index].Region;
+        const std::span<const std::byte> result = reads[index].GetBytes();
+        ASSERT_EQ(reads[index].GetStatus(), NGraphics::EReadbackStatus::READY);
+        ASSERT_EQ(result.size(), region.Width * region.Height * 4U);
+        const std::byte marker = static_cast<std::byte>(index + 1);
+        EXPECT_TRUE(std::ranges::all_of(result, [marker](std::byte value) { return value == marker; }))
+                << "copy " << index;
+    }
+}
+
+TEST_F(VulkanPresentationReadback, UploadRetiresStagingAndDestinationAtExactCompletion) {
+    using NVulkan::VulkanPresentationAccess;
+    const NVulkan::VulkanPresentationContext context = VulkanPresentationAccess::GetContext(*m_graphics);
+    const auto gate = std::make_shared<TimelineGate>(context.Device.GetHandle());
+    GateRelease releaseGate{*gate};
+    (void)context.Submissions.SubmitGraphics({.WaitSemaphores = {gate->WaitInfo(1)},
+                                              .CommandBuffers = {},
+                                              .SignalSemaphores = {},
+                                              .ResourceUses = {gate}});
+
+    const NGraphics::ImageHandle image = MakeImage(*m_graphics);
+    const std::weak_ptr<void> lifetime = VulkanPresentationAccess::GetImage(*m_graphics, image).GetRetentionToken();
+    std::array<std::byte, 24> pixels{};
+    std::ranges::fill(pixels, std::byte{0x41});
+    const std::array first{
+            NGraphics::ImageUpload{.Destination = image,
+                                   .Bytes = pixels,
+                                   .Region = {.MipLevel = 1, .Width = 1, .Height = 2, .RowPitchBytes = 12},
+                                   .FinalUsage = NGraphics::EImageUploadUsage::TRANSFER_SOURCE},
+            NGraphics::ImageUpload{.Destination = image,
+                                   .Bytes = pixels,
+                                   .Region = {.MipLevel = 1,
+                                              .OffsetX = 1,
+                                              .Width = 2,
+                                              .Height = 2,
+                                              .SourceOffsetBytes = 4,
+                                              .RowPitchBytes = 12},
+                                   .FinalUsage = NGraphics::EImageUploadUsage::TRANSFER_SOURCE},
+    };
+    {
+        const ScopedReadbackFaults faults;
+        ScopedReadbackFaults::SubmitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        EXPECT_THROW((void)m_graphics->UploadImages(first), NCommon::Exception);
+        EXPECT_EQ(ScopedReadbackFaults::SubmitCalls, 1U);
+    }
+    std::jthread wrongThread([&] {
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { (void)m_graphics->UploadImages(first); });
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { m_graphics->PollUploads(); });
+    });
+    wrongThread.join();
+    const NGraphics::CompletionPoint firstCompletion = m_graphics->UploadImages(first);
+    NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { (void)m_graphics->UploadImages(first); });
+    const NGraphics::ReadbackOperation firstRead = m_graphics->ReadImage(image, {.MipLevel = 1});
+    std::ranges::fill(pixels, std::byte{0x62});
+    const NGraphics::ImageUpload replacement{
+            .Destination = image,
+            .Bytes = pixels,
+            .Region = {.MipLevel = 1, .Width = 3, .Height = 2},
+            .InitialUsage = NGraphics::EImageUploadUsage::TRANSFER_SOURCE,
+            .FinalUsage = NGraphics::EImageUploadUsage::TRANSFER_SOURCE,
+    };
+    const NGraphics::CompletionPoint secondCompletion = m_graphics->UploadImages({&replacement, 1});
+    const NGraphics::ReadbackOperation secondRead = m_graphics->ReadImage(image, {.MipLevel = 1});
+    EXPECT_GT(secondCompletion.GetValue(), firstCompletion.GetValue());
+    EXPECT_FALSE(m_graphics->IsCompleted(firstCompletion));
+    EXPECT_EQ(m_graphics->GetCompletionStatus(NGraphics::CompletionSet{secondCompletion}),
+              NGraphics::ECompletionStatus::PENDING);
+    m_graphics->PollUploads();
+    EXPECT_EQ(firstRead.GetStatus(), NGraphics::EReadbackStatus::PENDING);
+    EXPECT_TRUE(firstRead.GetBytes().empty());
+
+    m_graphics->DestroyImage(image);
+    const NGraphics::ImageHandle reused = MakeImage(*m_graphics);
+    EXPECT_EQ(reused.GetValue(), image.GetValue());
+    EXPECT_NE(reused.GetGeneration(), image.GetGeneration());
+    NTest::ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)m_graphics->UploadImages(first); });
+    EXPECT_FALSE(lifetime.expired());
+
+    gate->Signal(1);
+    WaitThrough(context.Submissions);
+    m_graphics->PollReadbacks();
+    EXPECT_FALSE(lifetime.expired());
+    m_graphics->PollUploads();
+    EXPECT_TRUE(lifetime.expired());
+    ASSERT_EQ(firstRead.GetBytes().size(), pixels.size());
+    ASSERT_EQ(secondRead.GetBytes().size(), pixels.size());
+    EXPECT_TRUE(std::ranges::all_of(firstRead.GetBytes(), [](std::byte byte) { return byte == std::byte{0x41}; }));
+    EXPECT_TRUE(std::ranges::equal(secondRead.GetBytes(), pixels));
+}
+
+TEST_F(VulkanPresentationReadback, UploadsDepthAspectAndReadsMatchingBytes) {
+    const NVulkan::VulkanPresentationContext context = NVulkan::VulkanPresentationAccess::GetContext(*m_graphics);
+    const NGraphics::ImageHandle image = m_graphics->CreateImage({
+            .Extent = {.Width = 2, .Height = 2},
+            .Format = NGraphics::EImageFormat::D32_FLOAT,
+            .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::TransferSource |
+                     NGraphics::EImageUsage::DepthStencilAttachment,
+            .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite),
+    });
+    const std::array depth{0.125F, 0.25F, 0.5F, 1.0F};
+    const std::span<const std::byte> bytes = std::as_bytes(std::span{depth});
+    const NGraphics::ImageUpload upload{
+            .Destination = image,
+            .Bytes = bytes,
+            .Region = {.Aspect = NGraphics::EImageAspect::Depth, .Width = 2, .Height = 2},
+            .FinalUsage = NGraphics::EImageUploadUsage::DEPTH_ATTACHMENT,
+    };
+    (void)m_graphics->UploadImages({&upload, 1});
+    const NGraphics::ReadbackOperation read = m_graphics->ReadImage(image, {});
+    WaitThrough(context.Submissions);
+    m_graphics->PollReadbacks();
+    EXPECT_EQ(read.GetStatus(), NGraphics::EReadbackStatus::READY);
+    EXPECT_TRUE(std::ranges::equal(read.GetBytes(), bytes));
+    m_graphics->DestroyImage(image);
+    m_graphics->PollUploads();
+}
+
+TEST_F(VulkanPresentationReadback, UploadsCompressedEdgeBlocksWhenSupported) {
+    const NVulkan::VulkanPresentationContext context = NVulkan::VulkanPresentationAccess::GetContext(*m_graphics);
+    NGraphics::ImageHandle image;
+    try {
+        image = m_graphics->CreateImage(
+                {.Extent = {.Width = 7, .Height = 5},
+                 .Format = NGraphics::EImageFormat::BC1_RGBA_UNORM,
+                 .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::Sampled,
+                 .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite)});
+    } catch (const NCommon::Exception& error) {
+        ASSERT_EQ(error.code(), NCommon::EError::UNSUPPORTED) << error.what();
+        GTEST_SKIP() << error.what();
+    }
+    const std::array<std::byte, 48> blocks{};
+    const NGraphics::ImageUpload upload{
+            .Destination = image,
+            .Bytes = blocks,
+            .Region = {.Width = 7, .Height = 5, .SourceOffsetBytes = 8, .RowPitchBytes = 24},
+    };
+    const NGraphics::CompletionPoint completion = m_graphics->UploadImages({&upload, 1});
+    context.Submissions.Wait({.Value = completion.GetValue()}, WAIT_TIMEOUT_NS);
+    EXPECT_TRUE(m_graphics->IsCompleted(completion));
+    m_graphics->DestroyImage(image, completion);
+    m_graphics->PollUploads();
+}
+
 TEST_F(VulkanPresentationReadback, GraphicsCopiesBufferAndMipAndRetainsRecycledSources) {
     using NVulkan::VulkanPresentationAccess;
     const NVulkan::VulkanPresentationContext context = VulkanPresentationAccess::GetContext(*m_graphics);

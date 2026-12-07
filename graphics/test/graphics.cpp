@@ -1,6 +1,9 @@
+#include <array>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -12,6 +15,7 @@
 #include <graphics/graphics.h>
 #include <graphics/material.h>
 #include <graphics/pipeline_key.h>
+#include <graphics/upload.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 #include <resources/resource_manager.h>
@@ -52,6 +56,7 @@ struct FakeGraphicsState {
     std::uint64_t NextSampler = 1;
     std::uint64_t NextCompletion = 1;
     std::uint64_t CompletedValue = 0;
+    unsigned UploadCalls = 0;
 };
 
 thread_local FakeGraphicsState* g_fakeGraphicsState = nullptr;
@@ -82,6 +87,11 @@ public:
                       [&](const auto& entry) { return entry.first <= m_state.CompletedValue; });
 
         return completionValue <= m_state.CompletedValue;
+    }
+
+    [[nodiscard]] std::uint64_t UploadImages(std::span<const NGraphics::NBackend::ImageUploadCopy>) override {
+        ++m_state.UploadCalls;
+        return m_state.NextCompletion++;
     }
 
     [[nodiscard]] std::uint64_t CreateBuffer(const NGraphics::BufferDescriptor& descriptor) override {
@@ -555,6 +565,96 @@ TEST_F(GraphicsTest, DestroysBufferAfterCompletionPoint) {
     EXPECT_EQ(*m_state.DestroyedBuffers[0].second, completion.GetValue());
 }
 
+TEST_F(GraphicsTest, UploadRejectsMalformedSubresourcesBeforeBackendAdmission) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    const NGraphics::ImageDescriptor descriptor{
+            .Extent = {.Width = 8, .Height = 6},
+            .MipLevels = 3,
+            .ArrayLayers = 16,
+            .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::Sampled,
+            .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite),
+    };
+    const NGraphics::ImageHandle image = graphics.CreateImage(descriptor);
+    const std::array<std::byte, 128> bytes{};
+    const NGraphics::ImageUpload upload{
+            .Destination = image,
+            .Bytes = bytes,
+            .Region = {.MipLevel = 1,
+                       .ArrayLayer = 15,
+                       .Width = 2,
+                       .Height = 3,
+                       .SourceOffsetBytes = 4,
+                       .RowPitchBytes = 12},
+    };
+    EXPECT_TRUE(graphics.UploadImages({&upload, 1}).IsValid());
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({}); });
+
+    const std::array invalidRegions{
+            NGraphics::ImageUploadRegion{.MipLevel = 3, .Width = 1, .Height = 1},
+            NGraphics::ImageUploadRegion{.ArrayLayer = 16, .Width = 1, .Height = 1},
+            NGraphics::ImageUploadRegion{.Aspect = NGraphics::EImageAspect::Depth, .Width = 1, .Height = 1},
+            NGraphics::ImageUploadRegion{.MipLevel = 1, .OffsetX = 3, .Width = 2, .Height = 1},
+            NGraphics::ImageUploadRegion{.Width = 0, .Height = 1},
+            NGraphics::ImageUploadRegion{.Width = 1, .Height = 1, .SourceOffsetBytes = 2},
+            NGraphics::ImageUploadRegion{.Width = 1, .Height = 1, .SourceOffsetBytes = bytes.size()},
+            NGraphics::ImageUploadRegion{.Width = 2, .Height = 2, .RowPitchBytes = 4},
+            NGraphics::ImageUploadRegion{.Width = 2, .Height = 2, .RowPitchBytes = 13},
+            NGraphics::ImageUploadRegion{.Width = 1, .Height = 2, .RowPitchBytes = bytes.size()},
+    };
+    for (const NGraphics::ImageUploadRegion& region: invalidRegions) {
+        NGraphics::ImageUpload invalid = upload;
+        invalid.Region = region;
+        ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&invalid, 1}); });
+    }
+
+    std::array copies{upload, upload};
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages(copies); });
+    copies[1].Region.OffsetX = 2;
+    EXPECT_TRUE(graphics.UploadImages(copies).IsValid());
+    copies[1].FinalUsage = NGraphics::EImageUploadUsage::TRANSFER_DESTINATION;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages(copies); });
+    copies[1].FinalUsage = NGraphics::EImageUploadUsage::UNDEFINED;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages(copies); });
+
+    NGraphics::ImageDescriptor unsupported = descriptor;
+    unsupported.Format = static_cast<NGraphics::EImageFormat>(99);
+    NGraphics::ImageUpload invalid = upload;
+    invalid.Destination = graphics.CreateImage(unsupported);
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.UploadImages({&invalid, 1}); });
+    ++m_state.Capabilities.DeviceEpoch;
+    ExpectError(NCommon::EError::INVALID_STATE, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    --m_state.Capabilities.DeviceEpoch;
+    graphics.DestroyImage(image);
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    EXPECT_EQ(m_state.UploadCalls, 2U);
+}
+
+TEST_F(GraphicsTest, UploadValidatesCompressedBlockEdgesAndPitch) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    const NGraphics::ImageHandle image = graphics.CreateImage({
+            .Extent = {.Width = 7, .Height = 5},
+            .Format = NGraphics::EImageFormat::BC1_RGBA_UNORM,
+            .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::Sampled,
+            .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite),
+    });
+    const std::array<std::byte, 40> bytes{};
+    NGraphics::ImageUpload upload{
+            .Destination = image,
+            .Bytes = bytes,
+            .Region = {.OffsetX = 4, .Width = 3, .Height = 5, .SourceOffsetBytes = 8, .RowPitchBytes = 24},
+    };
+    EXPECT_TRUE(graphics.UploadImages({&upload, 1}).IsValid());
+    upload.Region.OffsetX = 3;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    upload.Region.OffsetX = 4;
+    upload.Region.Height = 3;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    upload.Region.Height = 5;
+    upload.Region.RowPitchBytes = 12;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    EXPECT_EQ(m_state.UploadCalls, 1U);
+}
+
 TEST(GraphicsReadback, StandaloneGraphicsReportsStructuredUnsupported) {
     NGraphics::Graphics graphics{NGraphics::GraphicsConfig{.RequiredCapabilities = {.Presentation = false}}};
     ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.ReadBuffer({}, {.SizeBytes = 1}); });
@@ -799,6 +899,7 @@ TEST_F(GraphicsTest, RejectsInvalidImageDescriptors) {
                 .ArrayLayers = 2,
                 .Usage = NGraphics::ImageUsage(NGraphics::EImageUsage::Sampled),
                 .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuRead),
+                .CubeCompatible = true,
         });
     });
 

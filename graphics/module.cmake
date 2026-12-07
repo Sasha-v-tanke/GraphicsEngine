@@ -15,6 +15,7 @@ API(
     material.h
     presentation.h
     readback.h
+    upload.h
 )
 
 SOURCES(
