@@ -235,13 +235,16 @@ void PublishPalette() {
 
 `IsOperationCurrent` проверяет поколение попытки, `GetCancellationToken` возвращает его токен или пустой токен для просроченной попытки. Эти проверки не удерживают состояние от дальнейшего изменения. `TryFail(operation, error)` и `TryCancel(operation)` возвращают `false`, если указанную попытку уже нельзя завершить. `TryCancelLoading(handle)` отменяет текущую загрузку и возвращает её операцию, если отмена состоялась. `IsCancellationRequested(operation)` проверяет, совпадает ли переданная попытка с отмеченным отменённым поколением на ещё зарегистрированном handle.
 
-Пример вручную публикует результат по этапам без backend. При конкурентной отмене или выгрузке очередной переход возвращает `false`.
+Пример публикует результат по этапам без backend. При конкурентной отмене или выгрузке очередной переход возвращает `false`. Диагностика выделяется до допуска, чтобы обработчик отказа мог передать её без копирования строки. Если публикация бросает исключение, `TryFail` завершает только указанную попытку и сохраняет её ошибку, а исключение передаётся вызывающему коду. При превышении бюджета код `OUT_OF_MEMORY` доступен через `GetFailure(handle)`, пока ресурс в `FAILED`. Когда бюджет позволяет, повторите вызов с тем же handle. Если другая попытка уже началась, `TryFail` со старой операцией вернёт `false` и сохранит состояние новой.
 
 ```cpp
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <utility>
 
+#include <GraphicsEngine/lib/common/error/error.h>
+#include <GraphicsEngine/lib/common/error/exception.h>
 #include <GraphicsEngine/resources/resource_handle.h>
 #include <GraphicsEngine/resources/resource_manager.h>
 #include <GraphicsEngine/resources/resource_state.h>
@@ -250,16 +253,29 @@ bool PublishCpuVersion(NResources::ResourceManager& resources, NResources::Resou
     using NResources::EResourceState;
 
     const std::shared_ptr<const int> payload = std::make_shared<const int>(42);
+    NCommon::ErrorInfo failure{.Code = NCommon::EError::UNKNOWN, .Message = "CPU version publication failed"};
     const std::optional<NResources::ResourceOperation<int>> operation = resources.TryQueueLoading(handle);
-    if (!operation || !resources.TryAdvance(*operation, EResourceState::QUEUED, EResourceState::LOADING)) {
+    if (!operation) {
         return false;
     }
-    const std::stop_token stop = resources.GetCancellationToken(*operation);
-    if (stop.stop_requested()) {
-        return false;
+    try {
+        if (!resources.TryAdvance(*operation, EResourceState::QUEUED, EResourceState::LOADING)) {
+            return false;
+        }
+        const std::stop_token stop = resources.GetCancellationToken(*operation);
+        if (stop.stop_requested()) {
+            return false;
+        }
+        return resources.TryAdvance(*operation, EResourceState::LOADING, EResourceState::CPU_READY, payload) &&
+               resources.TryAdvance(*operation, EResourceState::CPU_READY, EResourceState::READY);
+    } catch (const NCommon::Exception& error) {
+        failure.Code = error.code();
+        resources.TryFail(*operation, std::move(failure));
+        throw;
+    } catch (...) {
+        resources.TryFail(*operation, std::move(failure));
+        throw;
     }
-    return resources.TryAdvance(*operation, EResourceState::LOADING, EResourceState::CPU_READY, payload) &&
-           resources.TryAdvance(*operation, EResourceState::CPU_READY, EResourceState::READY);
 }
 ```
 
