@@ -11,13 +11,20 @@ Renderer готовит CPU-данные для рисования из неиз
    Опубликуйте готовые ресурсы или дождитесь их готовности средствами загрузчика.
 2. Добавьте камеру с `TransformComponent` и `CameraComponent`. Положительный FOV задаёт перспективную
    проекцию, нулевой FOV даёт единичную view-projection для координат clip space.
-3. В Game mode используйте привязку камеры к виду приложения через `BindCamera`. Кадровый runtime
-   извлекает снимок и передаёт его на рисование. Для самостоятельной подготовки используйте
-   `Renderer::Prepare` или `Renderer::PrepareStandard` с уже извлечённым снимком и памятью кадра.
-   [Компоненты](../../renderer/render_components.h) · [Привязка камеры в Application](application.md#доступ-к-scene-и-сервисам)
+3. Для рисования сцены подготовьте команды из извлечённого снимка через `Renderer::Prepare`
+   или `Renderer::PrepareStandard` с памятью кадра. Передайте результат в оконный путь
+   `GraphPresentation`, как описано в разделе [выбора пути отображения](#выбор-пути-отображения).
+   [Компоненты](../../renderer/render_components.h)
+
+Встроенный `Application` в Game mode извлекает `RenderWorld` и готовит `RenderPlan`.
+При отправке кадра он передаёт `std::nullopt` вместо камеры в `BuildStandardGraph`, поэтому
+результат — очистка кадра даже при сохранённой через `BindCamera` привязке.
+[Game mode в Application](application.md#доступ-к-scene-и-сервисам) ·
+[Контракт BuildStandardGraph](../../renderer/standard_graph.h)
 
 [Triangle (sample 5)](../../samples/sample_5_triangle/scenario.h) создаёт сетку и камеру в clip space,
 готовит ресурсы через `GraphPresentation::Prepare*` и копирует команды в цветовой проход.
+[Textured (sample 6)](../../samples/sample_6_textured/scenario.h) добавляет текстуру и sampler.
 [Model (sample 7)](../../samples/sample_7_model/scenario.h) загружает OBJ и PNG, добавляет перспективную
 камеру и вращает модель. Он использует тот же пользовательский цветовой проход и отсекает обратные
 грани конвейером. Стандартный проход с глубиной показан в
@@ -69,9 +76,24 @@ Renderer готовит CPU-данные для рисования из неиз
 недействительная камера даёт очистку и `CAMERA_UNAVAILABLE`. Неготовая подготовка отдельного
 объекта даёт диагностику пропуска в `GraphRenderResult::Diagnostics`.
 
-Для своих цветовых проходов начните с sample 5. Sample 6 добавляет
-[текстуру и sampler](../../samples/sample_6_textured/scenario.h), сохраняя ту же схему кадра.
+Для своих цветовых проходов используйте явную подготовку ресурсов, как в samples 5–7.
 Для запуска соберите цели `GraphicsEngineSampleTriangle`, `GraphicsEngineSampleTextured`
 или `GraphicsEngineSampleModel` с тем же пресетом, что и ClearFrame.
 [Публичный интерфейс GraphPresentation](../../renderer/presentation/presentation.h) ·
 [Первое приложение и сборка samples](../how_to/first_application.md)
+
+### Явная подготовка текстур и материалов
+
+1. Только на старте, до цикла кадров, вызовите `PrepareImage` для готовых неизменяемых RGBA8-изображений
+   и `PrepareSampler` для готовых sampler descriptors. Оба вызова выполняются на потоке
+   владельца `GraphPresentation`. `PrepareImage` ждёт завершения загрузки на GPU перед
+   публикацией подготовленной версии, поэтому ожидание вынесено из `Render`.
+2. Вызовите `PrepareMaterial` после явной подготовки всех изображений и samplers из его
+   привязок. Метод использует конкретные подготовленные версии зависимостей.
+
+`GraphPresentation` удерживает явно подготовленные версии до своего уничтожения. Подготовка
+новой версии изображения оставляет привязку уже подготовленного материала на исходной версии.
+Повторный вызов `PrepareMaterial` для той же версии материала с тем же конвейером сохраняет
+существующую привязку.
+[Подготовка ресурсов в Textured](../../samples/sample_6_textured/scenario.h) ·
+[Публичный контракт PrepareImage и PrepareSampler](../../renderer/presentation/presentation.h)
