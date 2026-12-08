@@ -139,7 +139,12 @@ private:
     GraphicsCapabilities m_capabilities;
     const std::uint64_t m_ownerId;
     const std::thread::id m_ownerThread = std::this_thread::get_id();
+#if defined(__cpp_lib_atomic_shared_ptr)
     std::atomic<std::shared_ptr<const MemoryBudgetSnapshot>> m_memoryBudget;
+#else
+    // Some C++23 libraries only provide the shared_ptr atomic free functions.
+    std::shared_ptr<const MemoryBudgetSnapshot> m_memoryBudget;
+#endif
     bool m_refreshingMemoryBudget = false;
     std::uint64_t m_nextBufferGeneration = 1;
     std::uint64_t m_nextGraphicsPipelineGeneration = 1;

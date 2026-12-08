@@ -175,11 +175,21 @@ void Graphics::RefreshMemoryBudget() {
     UpdateHighWater(sample.RetiredAwaitingCompletion, history.RetiredAwaitingCompletion);
     UpdateHighWater(sample.Transient, history.Transient);
     UpdateHighWater(sample.Persistent, history.Persistent);
-    m_memoryBudget.store(std::make_shared<const MemoryBudgetSnapshot>(std::move(sample)), std::memory_order_release);
+    std::shared_ptr<const MemoryBudgetSnapshot> snapshot =
+            std::make_shared<const MemoryBudgetSnapshot>(std::move(sample));
+#if defined(__cpp_lib_atomic_shared_ptr)
+    m_memoryBudget.store(std::move(snapshot), std::memory_order_release);
+#else
+    std::atomic_store_explicit(&m_memoryBudget, std::move(snapshot), std::memory_order_release);
+#endif
 }
 
 std::shared_ptr<const MemoryBudgetSnapshot> Graphics::GetMemoryBudgetSnapshot() const noexcept {
+#if defined(__cpp_lib_atomic_shared_ptr)
     return m_memoryBudget.load(std::memory_order_acquire);
+#else
+    return std::atomic_load_explicit(&m_memoryBudget, std::memory_order_acquire);
+#endif
 }
 
 CompletionPoint Graphics::SubmitFrame(FrameSubmission submission) {
