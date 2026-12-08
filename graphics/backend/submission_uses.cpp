@@ -117,6 +117,17 @@ SubmissionRetirementQueue::RetiredUses SubmissionRetirementQueue::TakeAfterShutd
     return retired;
 }
 
+std::vector<std::weak_ptr<const void>> SubmissionRetirementQueue::CopyPendingOwners() const {
+    std::vector<std::weak_ptr<const void>> owners;
+    owners.reserve(GetPendingUseCount());
+    for (const Entry& entry: m_entries) {
+        if (entry.Accepted) {
+            owners.insert(owners.end(), entry.Uses.begin(), entry.Uses.end());
+        }
+    }
+    return owners;
+}
+
 std::size_t SubmissionRetirementQueue::GetPendingSubmissionCount() const noexcept {
     return m_entries.size();
 }

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include <vulkan.h>
@@ -67,6 +68,11 @@ public:
     void DestroyImageView(VkImageView imageView) const noexcept;
     [[nodiscard]] VkSampler CreateSampler(const NGraphics::SamplerDescriptor& descriptor) const;
     void DestroySampler(VkSampler sampler) const noexcept;
+
+private:
+    friend class VulkanSubmissionManager;
+
+    [[nodiscard]] std::optional<VulkanLockedQueue> TryLockGraphicsQueue() const;
 
 private:
     class Impl;

@@ -12,6 +12,7 @@
 #include <graphics/graphics_capabilities.h>
 #include <graphics/graphics_pipeline.h>
 #include <graphics/image.h>
+#include <graphics/memory_budget.h>
 #include <graphics/readback.h>
 #include <lib/common/resource_use_record.h>
 #include <lib/common/wrapper/non_transferable.h>
@@ -40,6 +41,11 @@ public:
     virtual ~IGraphicsBackend() = default;
 
     [[nodiscard]] virtual const GraphicsCapabilities& GetCapabilities() const noexcept = 0;
+    // Called on the Graphics owner thread. Return current counters without progressing GPU work.
+    [[nodiscard]] virtual MemoryBudgetSnapshot SampleMemoryBudget() const {
+        return {};
+    }
+
     [[nodiscard]] virtual std::uint64_t SubmitFrame(FrameSubmission submission) = 0;
     [[nodiscard]] virtual BackendFrameResult TrySubmitFrame(FrameSubmission submission) {
         return {.Status = EFrameSubmissionStatus::PRESENTED, .CompletionValue = SubmitFrame(std::move(submission))};

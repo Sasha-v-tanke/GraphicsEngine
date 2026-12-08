@@ -1,11 +1,14 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
 #include <limits>
+#include <list>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -15,6 +18,7 @@
 #include <graphics/backend/completion_access.h>
 #include <graphics/backend/factory.h>
 #include <graphics/backend/readback_access.h>
+#include <graphics/memory_budget.h>
 #include <graphics/presentation.h>
 #include <graphics/vulkan/clear_present_path.h>
 #include <graphics/vulkan/glfw_surface.h>
@@ -29,6 +33,22 @@
 namespace NGraphics {
 namespace {
 
+thread_local bool inValidationHandler = false;
+
+class ValidationHandlerScope {
+public:
+    ValidationHandlerScope()
+        : m_previous(std::exchange(inValidationHandler, true)) {
+    }
+
+    ~ValidationHandlerScope() {
+        inValidationHandler = m_previous;
+    }
+
+private:
+    const bool m_previous;
+};
+
 NVulkan::VulkanInstanceConfig MakeInstanceConfig(const PresentationConfig& config) {
     return {
             .RequiredExtensions = NVulkan::NGlfw::GetRequiredInstanceExtensions(),
@@ -39,6 +59,7 @@ NVulkan::VulkanInstanceConfig MakeInstanceConfig(const PresentationConfig& confi
             .DebugMessageHandler =
                     [handler = config.ValidationErrorHandler](const NVulkan::VulkanDebugMessage& message) {
                         if (handler && (message.Severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
+                            const ValidationHandlerScope scope;
                             handler(message.Message);
                         }
                     },
@@ -50,17 +71,24 @@ NVulkan::VulkanInstanceConfig MakeInstanceConfig(const PresentationConfig& confi
 template<typename Allocation>
 class NativeSlots {
 public:
-    std::uint64_t Insert(Allocation allocation) {
-        if (m_free == 0) {
-            m_slots.push_back({.Object = std::move(allocation)});
-            return m_slots.size();
-        }
+    std::uint64_t Insert(Allocation allocation, bool isTransient) {
+        // Prepare the node while failure is still allowed. Destroy can detach it
+        // without allocating even when the native slot is immediately reused.
+        AllocationRecords prepared;
+        prepared.push_back({.Owner = allocation.GetRetentionToken(), .Bytes = allocation.GetAllocationSizeBytes()});
 
-        const std::uint64_t id = m_free;
+        std::uint64_t id = m_free;
+        if (id == 0) {
+            m_slots.emplace_back();
+            id = m_slots.size();
+        }
         Slot& slot = m_slots[id - 1];
         m_free = slot.NextFree;
         slot.Object = std::move(allocation);
+        slot.Record = prepared.begin();
+        slot.IsTransient = isTransient;
         slot.NextFree = 0;
+        m_live.splice(m_live.end(), prepared);
         return id;
     }
 
@@ -82,14 +110,47 @@ public:
     }
 
     void Collect(const NVulkan::VulkanSubmissionManager& submissions) {
-        if (m_pending == 0) {
-            return;
-        }
-        for (std::size_t index = 0; index < m_slots.size(); ++index) {
+        PruneDetachedAllocations();
+        for (std::size_t index = 0; m_pending != 0 && index < m_slots.size(); ++index) {
             const std::optional<std::uint64_t> after = m_slots[index].RetireAfter;
             if (after && submissions.GetCompletionStatus({.Value = *after}) != ECompletionStatus::PENDING) {
                 Recycle(index + 1);
                 --m_pending;
+            }
+        }
+    }
+
+    void PruneDetachedAllocations() {
+        m_detached.remove_if([](const AllocationRecord& record) { return record.Owner.expired(); });
+    }
+
+    [[nodiscard]] bool HasDetachedAllocations() const noexcept {
+        return !m_detached.empty();
+    }
+
+    void CountBytes(std::span<const std::weak_ptr<const void>> pendingOwners,
+                    std::uint64_t& transient,
+                    std::uint64_t& persistent,
+                    std::uint64_t& retired) const {
+        for (const Slot& slot: m_slots) {
+            if (!slot.Object.IsValid()) {
+                continue;
+            }
+            const std::uint64_t bytes = slot.Record->Bytes;
+            if (slot.IsTransient) {
+                transient += bytes;
+            } else {
+                persistent += bytes;
+            }
+            if (slot.RetireAfter) {
+                retired += bytes;
+            }
+        }
+        for (const AllocationRecord& record: m_detached) {
+            // Each record represents one native allocation, even when several
+            // submissions or aliased leases hold the same shared owner.
+            if (std::ranges::binary_search(pendingOwners, record.Owner, std::owner_less<>{})) {
+                retired += record.Bytes;
             }
         }
     }
@@ -107,17 +168,33 @@ private:
         Slot& slot = m_slots[id - 1];
         slot.Object = {};
         slot.RetireAfter.reset();
+        if (slot.Record->Owner.expired()) {
+            m_live.erase(slot.Record);
+        } else {
+            m_detached.splice(m_detached.end(), m_live, slot.Record);
+        }
+        slot.Record = {};
         slot.NextFree = m_free;
         m_free = id;
     }
 
 private:
+    struct AllocationRecord {
+        std::weak_ptr<const void> Owner;
+        std::uint64_t Bytes = 0;
+    };
+    using AllocationRecords = std::list<AllocationRecord>;
+
     struct Slot {
         Allocation Object;
+        AllocationRecords::iterator Record;
+        bool IsTransient = false;
         std::optional<std::uint64_t> RetireAfter = {};
         std::uint64_t NextFree = 0;
     };
 
+    AllocationRecords m_live;
+    AllocationRecords m_detached;
     std::deque<Slot> m_slots;
     std::uint64_t m_free = 0;
     std::size_t m_pending = 0;
@@ -146,6 +223,41 @@ public:
 
     [[nodiscard]] const GraphicsCapabilities& GetCapabilities() const noexcept override {
         return m_capabilities;
+    }
+
+    [[nodiscard]] MemoryBudgetSnapshot SampleMemoryBudget() const override {
+        CheckResourceOwner();
+        if (inValidationHandler) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot sample memory from a validation callback");
+        }
+        if (m_path.m_submissions.IsDeviceLost()) {
+            return {};
+        }
+
+        std::vector<std::weak_ptr<const void>> pendingOwners;
+        if (m_buffers.HasDetachedAllocations() || m_images.HasDetachedAllocations()) {
+            pendingOwners = m_path.m_submissions.CopyPendingResourceOwners();
+            std::ranges::sort(pendingOwners, std::owner_less<>{});
+        }
+        if (m_path.m_submissions.IsDeviceLost()) {
+            return {};
+        }
+        const std::vector<std::string>& extensions = m_physicalDevice.Capabilities.Extensions;
+        const bool hasDriverBudget =
+                std::ranges::find(extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) != extensions.end();
+        MemoryBudgetSnapshot sample;
+        sample.Heaps = m_allocator.SampleHeapBudgets(hasDriverBudget);
+        sample.StagingPending.CurrentBytes = m_uploads.GetStatistics().PendingBytes + m_readbacks.GetPendingBytes();
+
+        std::uint64_t transient = 0;
+        std::uint64_t persistent = 0;
+        std::uint64_t retired = 0;
+        m_buffers.CountBytes(pendingOwners, transient, persistent, retired);
+        m_images.CountBytes(pendingOwners, transient, persistent, retired);
+        sample.Transient.CurrentBytes = transient;
+        sample.Persistent.CurrentBytes = persistent;
+        sample.RetiredAwaitingCompletion.CurrentBytes = retired;
+        return sample;
     }
 
     std::uint64_t SubmitFrame(FrameSubmission) override {
@@ -232,7 +344,9 @@ public:
                     .IsLastInSubresource = copy.IsLastInSubresource,
             });
         }
-        return m_uploads.UploadSubresources(nativeCopies).Value;
+        const NVulkan::VulkanQueueCompletion completion = m_uploads.UploadSubresources(nativeCopies);
+        PruneDetachedAllocations();
+        return completion.Value;
     }
 
     void PollUploads() override {
@@ -251,7 +365,8 @@ public:
         if (descriptor.SizeBytes > m_readbacks.GetMaxBufferBytes()) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan buffer size exceeds the device limit");
         }
-        return m_buffers.Insert(NVulkan::CreateVulkanBuffer(m_allocator, descriptor));
+        return m_buffers.Insert(NVulkan::CreateVulkanBuffer(m_allocator, descriptor),
+                                descriptor.Lifetime == EBufferLifetime::FrameLocal);
     }
     void DestroyBuffer(std::uint64_t id, std::optional<std::uint64_t> after) noexcept override {
         m_buffers.Retire(id, after);
@@ -261,14 +376,18 @@ public:
                                  BufferHandle buffer,
                                  BufferReadbackRange range,
                                  NCommon::ResourceUseRecord&& resourceUse) override {
-        return m_readbacks.ReadBuffer(graphics, buffer, range, std::move(resourceUse));
+        ReadbackOperation operation = m_readbacks.ReadBuffer(graphics, buffer, range, std::move(resourceUse));
+        PruneDetachedAllocations();
+        return operation;
     }
 
     ReadbackOperation ReadImage(const Graphics& graphics,
                                 ImageHandle image,
                                 ImageReadbackSubresource subresource,
                                 NCommon::ResourceUseRecord&& resourceUse) override {
-        return m_readbacks.ReadImage(graphics, image, subresource, std::move(resourceUse));
+        ReadbackOperation operation = m_readbacks.ReadImage(graphics, image, subresource, std::move(resourceUse));
+        PruneDetachedAllocations();
+        return operation;
     }
 
     void PollReadbacks() override {
@@ -314,7 +433,8 @@ public:
             descriptor.ArrayLayers > properties.maxArrayLayers) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan image dimensions exceed device limits");
         }
-        return m_images.Insert(NVulkan::CreateVulkanImage(m_allocator, descriptor));
+        return m_images.Insert(NVulkan::CreateVulkanImage(m_allocator, descriptor),
+                               descriptor.Lifetime == EImageLifetime::FrameLocal);
     }
     void DestroyImage(std::uint64_t id, std::optional<std::uint64_t> after) noexcept override {
         m_images.Retire(id, after);
@@ -338,6 +458,11 @@ private:
             CompletionAccess::GetQueueEpoch(point) != GetGraphicsQueueEpoch()) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Foreign or stale Vulkan graphics queue");
         }
+    }
+
+    void PruneDetachedAllocations() {
+        m_buffers.PruneDetachedAllocations();
+        m_images.PruneDetachedAllocations();
     }
 
     void CollectRetired() {
