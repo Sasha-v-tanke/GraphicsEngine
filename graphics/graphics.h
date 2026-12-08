@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <thread>
 #include <unordered_map>
 
 #include <GraphicsEngine/graphics/buffer.h>
@@ -13,6 +15,7 @@
 #include <GraphicsEngine/graphics/graphics_config.h>
 #include <GraphicsEngine/graphics/graphics_pipeline.h>
 #include <GraphicsEngine/graphics/image.h>
+#include <GraphicsEngine/graphics/memory_budget.h>
 #include <GraphicsEngine/graphics/readback.h>
 #include <GraphicsEngine/graphics/upload.h>
 #include <GraphicsEngine/lib/common/resource_use_record.h>
@@ -37,6 +40,13 @@ public:
     ~Graphics();
 
     [[nodiscard]] const GraphicsCapabilities& GetCapabilities() const noexcept;
+
+    // Owner thread only. Samples without progressing or waiting for submitted work.
+    // Failure leaves the previous snapshot published.
+    void RefreshMemoryBudget();
+    // Concurrent observers get an immutable sample that can outlive Graphics.
+    // Returns nullptr until the first successful refresh.
+    [[nodiscard]] std::shared_ptr<const MemoryBudgetSnapshot> GetMemoryBudgetSnapshot() const noexcept;
 
     [[nodiscard]] CompletionPoint SubmitFrame(FrameSubmission submission);
     // Nonblocking acquire; retries retain the same frame identity. Inspect Completion before Failure.
@@ -127,7 +137,10 @@ private:
 private:
     std::unique_ptr<NBackend::IGraphicsBackend> m_backend;
     GraphicsCapabilities m_capabilities;
-    std::uint64_t m_ownerId = 0;
+    const std::uint64_t m_ownerId;
+    const std::thread::id m_ownerThread = std::this_thread::get_id();
+    std::atomic<std::shared_ptr<const MemoryBudgetSnapshot>> m_memoryBudget;
+    bool m_refreshingMemoryBudget = false;
     std::uint64_t m_nextBufferGeneration = 1;
     std::uint64_t m_nextGraphicsPipelineGeneration = 1;
     std::unordered_map<std::uint64_t, GraphicsPipelineRecord> m_graphicsPipelines;

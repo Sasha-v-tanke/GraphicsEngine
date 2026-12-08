@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -52,7 +53,7 @@ public:
 
     [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(VulkanQueueCompletion completion) const;
 
-    [[nodiscard]] bool IsDeviceLost() const;
+    [[nodiscard]] bool IsDeviceLost() const noexcept;
 
     // Host observation only; completion polling/waiting never runs representation deleters.
     void Wait(VulkanQueueCompletion completion, std::uint64_t timeoutNanoseconds) const;
@@ -74,7 +75,7 @@ private:
     const std::uint64_t m_queueEpoch;
     std::uint64_t m_nextGraphicsValue = 1;
     std::unique_ptr<NGraphics::NBackend::SubmissionRetirementQueue> m_retirements;
-    mutable bool m_deviceLost = false;
+    mutable std::atomic<bool> m_deviceLost = false;
     bool m_shutdown = false;
     bool m_drained = false;
 };

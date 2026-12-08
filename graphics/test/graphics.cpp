@@ -1,10 +1,16 @@
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <latch>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -14,6 +20,7 @@
 #include <graphics/backend/readback_access.h>
 #include <graphics/graphics.h>
 #include <graphics/material.h>
+#include <graphics/memory_budget.h>
 #include <graphics/pipeline_key.h>
 #include <graphics/upload.h>
 #include <gtest/gtest.h>
@@ -57,6 +64,8 @@ struct FakeGraphicsState {
     std::uint64_t NextCompletion = 1;
     std::uint64_t CompletedValue = 0;
     unsigned UploadCalls = 0;
+    std::uint64_t QueueEpoch = 1;
+    std::function<NGraphics::MemoryBudgetSnapshot()> SampleMemory;
 };
 
 thread_local FakeGraphicsState* g_fakeGraphicsState = nullptr;
@@ -74,6 +83,17 @@ public:
 
     [[nodiscard]] const NGraphics::GraphicsCapabilities& GetCapabilities() const noexcept override {
         return m_state.Capabilities;
+    }
+
+    [[nodiscard]] NGraphics::MemoryBudgetSnapshot SampleMemoryBudget() const override {
+        if (m_state.SampleMemory) {
+            return m_state.SampleMemory();
+        }
+        return {};
+    }
+
+    [[nodiscard]] std::uint64_t GetGraphicsQueueEpoch() const noexcept override {
+        return m_state.QueueEpoch;
     }
 
     [[nodiscard]] std::uint64_t SubmitFrame(NGraphics::FrameSubmission submission) override {
@@ -260,6 +280,123 @@ TEST_F(GraphicsTest, CreatesBackendAndPublishesImmutableCapabilities) {
     }
 
     EXPECT_EQ(m_state.DestroyedCount, 1);
+}
+
+TEST_F(GraphicsTest, PublishesMemoryPressureAndTracksHighWaterWithinEpoch) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), nullptr);
+    std::optional<std::uint64_t> used = 0;
+    m_state.SampleMemory = [&used] {
+        NGraphics::MemoryBudgetSnapshot sample;
+        sample.Heaps = {{.DeviceLocal = true, .BudgetBytes = 100, .Used = {.CurrentBytes = used}}};
+        return sample;
+    };
+
+    for (const std::uint64_t pressure: {0U, 80U, 100U}) {
+        used = pressure;
+        graphics.RefreshMemoryBudget();
+        const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> snapshot = graphics.GetMemoryBudgetSnapshot();
+        ASSERT_NE(snapshot, nullptr);
+        ASSERT_EQ(snapshot->Heaps.size(), 1U);
+        const NGraphics::MemoryHeapBudget& heap = snapshot->Heaps.front();
+        EXPECT_EQ(heap.BudgetBytes, 100U);
+        EXPECT_EQ(heap.Used.CurrentBytes, pressure);
+        EXPECT_EQ(heap.Used.HighWaterBytes, pressure);
+        EXPECT_EQ(heap.Reserved.CurrentBytes, std::nullopt);
+        EXPECT_EQ(snapshot->StagingPending.CurrentBytes, std::nullopt);
+    }
+
+    const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> full = graphics.GetMemoryBudgetSnapshot();
+    used.reset();
+    graphics.RefreshMemoryBudget();
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.CurrentBytes, std::nullopt);
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.HighWaterBytes, 100U);
+
+    ++m_state.QueueEpoch;
+    used = 80;
+    graphics.RefreshMemoryBudget();
+    const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> afterReset = graphics.GetMemoryBudgetSnapshot();
+    EXPECT_NE(full->OwnerId, 0U);
+    EXPECT_EQ(afterReset->OwnerId, full->OwnerId);
+    EXPECT_EQ(afterReset->QueueEpoch, m_state.QueueEpoch);
+    EXPECT_EQ(afterReset->Heaps.front().Used.HighWaterBytes, 80U);
+    EXPECT_EQ(full->Heaps.front().Used.CurrentBytes, 100U);
+}
+
+TEST_F(GraphicsTest, FailedOrReentrantMemoryRefreshKeepsThePriorSnapshot) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    m_state.SampleMemory = []() -> NGraphics::MemoryBudgetSnapshot { throw std::bad_alloc{}; };
+    EXPECT_THROW(graphics.RefreshMemoryBudget(), std::bad_alloc);
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), nullptr);
+
+    m_state.SampleMemory = {};
+    graphics.RefreshMemoryBudget();
+    const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> previous = graphics.GetMemoryBudgetSnapshot();
+    m_state.SampleMemory = [&] {
+        EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), previous);
+        ExpectError(NCommon::EError::INVALID_STATE, [&graphics] { graphics.RefreshMemoryBudget(); });
+        ++m_state.QueueEpoch;
+        NGraphics::MemoryBudgetSnapshot sample;
+        sample.Persistent.CurrentBytes = 123;
+        return sample;
+    };
+    ExpectError(NCommon::EError::INVALID_STATE, [&graphics] { graphics.RefreshMemoryBudget(); });
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), previous);
+
+    m_state.SampleMemory = {};
+    graphics.RefreshMemoryBudget();
+    EXPECT_NE(graphics.GetMemoryBudgetSnapshot(), previous);
+}
+
+TEST_F(GraphicsTest, WorkersReadCoherentMemorySnapshotsWhileOwnerPublishes) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    std::uint64_t current = 0;
+    m_state.SampleMemory = [&current] {
+        NGraphics::MemoryBudgetSnapshot sample;
+        sample.Transient.CurrentBytes = current;
+        sample.Persistent.CurrentBytes = 1'000 - current;
+        return sample;
+    };
+    graphics.RefreshMemoryBudget();
+
+    std::latch started{1};
+    std::atomic<bool> coherent = true;
+    std::jthread worker([&](const std::stop_token& stop) {
+        ExpectError(NCommon::EError::INVALID_STATE, [&graphics] { graphics.RefreshMemoryBudget(); });
+        do {
+            const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> snapshot = graphics.GetMemoryBudgetSnapshot();
+            if (!snapshot || !snapshot->Transient.CurrentBytes || !snapshot->Persistent.CurrentBytes ||
+                *snapshot->Transient.CurrentBytes + *snapshot->Persistent.CurrentBytes != 1'000) {
+                coherent = false;
+            }
+            if (!started.try_wait()) {
+                started.count_down();
+            }
+        } while (!stop.stop_requested());
+    });
+    started.wait();
+    for (current = 1; current <= 1'000; ++current) {
+        graphics.RefreshMemoryBudget();
+    }
+    worker.request_stop();
+    worker.join();
+    EXPECT_TRUE(coherent.load());
+}
+
+TEST(GraphicsMemoryBudget, CpuFallbackReportsUnavailableCounters) {
+    std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> snapshot;
+    {
+        NGraphics::Graphics graphics;
+        graphics.RefreshMemoryBudget();
+        snapshot = graphics.GetMemoryBudgetSnapshot();
+    }
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_NE(snapshot->OwnerId, 0U);
+    EXPECT_TRUE(snapshot->Heaps.empty());
+    EXPECT_EQ(snapshot->StagingPending.CurrentBytes, std::nullopt);
+    EXPECT_EQ(snapshot->RetiredAwaitingCompletion.CurrentBytes, std::nullopt);
+    EXPECT_EQ(snapshot->Transient.CurrentBytes, std::nullopt);
+    EXPECT_EQ(snapshot->Persistent.CurrentBytes, std::nullopt);
 }
 
 TEST(GraphicsCapabilities, NegotiatesProfilesAndConcreteRequirements) {

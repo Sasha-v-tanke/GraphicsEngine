@@ -15,6 +15,7 @@
 #include <vulkan.h>
 
 #include <graphics/backend/factory.h>
+#include <graphics/memory_budget.h>
 #include <graphics/presentation.h>
 #include <graphics/vulkan/frame_context.h>
 #include <graphics/vulkan/instance.h>
@@ -961,6 +962,126 @@ TEST_F(VulkanPresentationReadback, UploadsBatchAcrossMipsCubeFacesAndArrayLayers
         EXPECT_TRUE(std::ranges::all_of(result, [marker](std::byte value) { return value == marker; }))
                 << "copy " << index;
     }
+}
+
+TEST_F(VulkanPresentationReadback, MemoryBudgetReportsCommittedWorkUntilExactRetirement) {
+    const NVulkan::VulkanPresentationContext context = NVulkan::VulkanPresentationAccess::GetContext(*m_graphics);
+    const auto gate = std::make_shared<TimelineGate>(context.Device.GetHandle());
+    const GateRelease releaseGate{*gate};
+    NVulkan::VulkanQueueSubmitInfo gatedSubmit{};
+    gatedSubmit.ResourceUses = {gate};
+    gatedSubmit.WaitSemaphores = {gate->WaitInfo(1)};
+    const NVulkan::VulkanQueueCompletion earlier = context.Submissions.SubmitGraphics(gatedSubmit);
+    gatedSubmit.WaitSemaphores = {gate->WaitInfo(2)};
+    (void)context.Submissions.SubmitGraphics(gatedSubmit);
+
+    m_graphics->RefreshMemoryBudget();
+    const auto baseline = m_graphics->GetMemoryBudgetSnapshot();
+    ASSERT_NE(baseline, nullptr);
+    ASSERT_FALSE(baseline->Heaps.empty());
+    VmaAllocatorInfo allocatorInfo{};
+    vmaGetAllocatorInfo(context.Allocator.GetHandle(), &allocatorInfo);
+    std::uint32_t extensionCount = 0;
+    ASSERT_EQ(vkEnumerateDeviceExtensionProperties(allocatorInfo.physicalDevice, nullptr, &extensionCount, nullptr),
+              VK_SUCCESS);
+    std::vector<VkExtensionProperties> extensions(extensionCount);
+    ASSERT_EQ(vkEnumerateDeviceExtensionProperties(allocatorInfo.physicalDevice,
+                                                   nullptr,
+                                                   &extensionCount,
+                                                   extensions.data()),
+              VK_SUCCESS);
+    const bool hasDriverBudget = std::ranges::any_of(extensions, [](const VkExtensionProperties& extension) {
+        return std::string_view{extension.extensionName} == VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+    });
+    const std::vector<NGraphics::MemoryHeapBudget> withoutDriverBudget = context.Allocator.SampleHeapBudgets(false);
+    ASSERT_EQ(withoutDriverBudget.size(), baseline->Heaps.size());
+    for (std::size_t index = 0; index < baseline->Heaps.size(); ++index) {
+        const NGraphics::MemoryHeapBudget& heap = baseline->Heaps[index];
+        EXPECT_TRUE(heap.Reserved.CurrentBytes.has_value());
+        EXPECT_EQ(heap.BudgetBytes.has_value(), hasDriverBudget);
+        EXPECT_EQ(heap.Used.CurrentBytes.has_value(), hasDriverBudget);
+        if (heap.BudgetBytes) {
+            EXPECT_GT(*heap.BudgetBytes, 0U);
+        }
+        EXPECT_EQ(withoutDriverBudget[index].BudgetBytes, std::nullopt);
+        EXPECT_EQ(withoutDriverBudget[index].Used.CurrentBytes, std::nullopt);
+        EXPECT_EQ(withoutDriverBudget[index].Reserved.CurrentBytes, heap.Reserved.CurrentBytes);
+    }
+    EXPECT_EQ(baseline->StagingPending.CurrentBytes, 0U);
+    EXPECT_EQ(baseline->RetiredAwaitingCompletion.CurrentBytes, 0U);
+
+    const NGraphics::ImageHandle image = m_graphics->CreateImage({
+            .Extent = {.Width = 2, .Height = 2},
+            .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::TransferSource,
+            .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite),
+    });
+    const NVulkan::VulkanImageAllocation& allocation = NVulkan::VulkanPresentationAccess::GetImage(*m_graphics, image);
+    const std::weak_ptr<void> lifetime = allocation.GetRetentionToken();
+    const std::uint64_t imageBytes = allocation.GetAllocationSizeBytes();
+    const NGraphics::BufferHandle scratch = m_graphics->CreateBuffer({
+            .SizeBytes = PATTERN.size(),
+            .Usage = NGraphics::BufferUsage(NGraphics::EBufferUsage::TransferSource),
+            .Access = NGraphics::BufferAccess(NGraphics::EBufferAccess::CpuWrite),
+            .Lifetime = NGraphics::EBufferLifetime::FrameLocal,
+    });
+    const std::uint64_t scratchBytes =
+            NVulkan::VulkanPresentationAccess::GetBuffer(*m_graphics, scratch).GetAllocationSizeBytes();
+
+    const NGraphics::ImageUpload upload{
+            .Destination = image,
+            .Bytes = PATTERN,
+            .Region = {.Width = 2, .Height = 2},
+            .FinalUsage = NGraphics::EImageUploadUsage::TRANSFER_SOURCE,
+    };
+    {
+        const ScopedReadbackFaults faults;
+        ScopedReadbackFaults::SubmitResult = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        EXPECT_THROW((void)m_graphics->UploadImages({&upload, 1}), NCommon::Exception);
+        EXPECT_EQ(m_graphics->GetMemoryBudgetSnapshot(), baseline);
+        ScopedReadbackFaults::CounterResult = VK_ERROR_UNKNOWN;
+        EXPECT_NO_THROW(m_graphics->RefreshMemoryBudget());
+        const auto afterFailure = m_graphics->GetMemoryBudgetSnapshot();
+        EXPECT_EQ(afterFailure->StagingPending.CurrentBytes, 0U);
+        EXPECT_EQ(afterFailure->Persistent.CurrentBytes, imageBytes);
+        EXPECT_EQ(afterFailure->Transient.CurrentBytes, scratchBytes);
+    }
+
+    const NGraphics::CompletionPoint completion = m_graphics->UploadImages({&upload, 1});
+    const NGraphics::ReadbackOperation readback = m_graphics->ReadImage(image, {});
+    m_graphics->DestroyImage(image, completion);
+    m_graphics->DestroyBuffer(scratch);
+    m_graphics->RefreshMemoryBudget();
+    const auto pending = m_graphics->GetMemoryBudgetSnapshot();
+    EXPECT_EQ(pending->StagingPending.CurrentBytes, 2 * PATTERN.size());
+    EXPECT_EQ(pending->RetiredAwaitingCompletion.CurrentBytes, imageBytes);
+    EXPECT_EQ(pending->Persistent.CurrentBytes, imageBytes);
+    EXPECT_EQ(pending->Transient.CurrentBytes, 0U);
+    EXPECT_EQ(pending->Transient.HighWaterBytes, scratchBytes);
+
+    gate->Signal(1);
+    context.Submissions.Wait(earlier, WAIT_TIMEOUT_NS);
+    m_graphics->PollUploads();
+    m_graphics->PollReadbacks();
+    m_graphics->RefreshMemoryBudget();
+    const auto held = m_graphics->GetMemoryBudgetSnapshot();
+    EXPECT_FALSE(lifetime.expired());
+    EXPECT_EQ(held->StagingPending.CurrentBytes, pending->StagingPending.CurrentBytes);
+    EXPECT_EQ(held->RetiredAwaitingCompletion.CurrentBytes, imageBytes);
+
+    gate->Signal(2);
+    WaitThrough(context.Submissions);
+    m_graphics->PollUploads();
+    m_graphics->PollReadbacks();
+    m_graphics->RefreshMemoryBudget();
+    const auto reclaimed = m_graphics->GetMemoryBudgetSnapshot();
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_EQ(reclaimed->StagingPending.CurrentBytes, 0U);
+    EXPECT_EQ(reclaimed->RetiredAwaitingCompletion.CurrentBytes, 0U);
+    EXPECT_EQ(reclaimed->Persistent.CurrentBytes, 0U);
+    EXPECT_EQ(reclaimed->StagingPending.HighWaterBytes, 2 * PATTERN.size());
+    EXPECT_EQ(reclaimed->RetiredAwaitingCompletion.HighWaterBytes, imageBytes);
+    EXPECT_EQ(pending->Persistent.CurrentBytes, imageBytes);
+    EXPECT_TRUE(std::ranges::equal(readback.GetBytes(), PATTERN));
 }
 
 TEST_F(VulkanPresentationReadback, UploadRetiresStagingAndDestinationAtExactCompletion) {

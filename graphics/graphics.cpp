@@ -1,10 +1,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -14,6 +17,7 @@
 #include <graphics/backend/image_upload_layout.h>
 #include <graphics/backend/readback_access.h>
 #include <graphics/graphics.h>
+#include <graphics/memory_budget.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 
@@ -76,6 +80,10 @@ constexpr ImageAspectFlags KNOWN_IMAGE_ASPECT_MASK =
     return levels;
 }
 
+void UpdateHighWater(MemoryByteCounter& counter, const MemoryByteCounter& previous = {}) {
+    counter.HighWaterBytes = std::max(std::max(counter.CurrentBytes, counter.HighWaterBytes), previous.HighWaterBytes);
+}
+
 class BackendObjectCreationGuard final {
 public:
     using DestroyFunction = void (NBackend::IGraphicsBackend::*)(std::uint64_t, std::optional<std::uint64_t>) noexcept;
@@ -129,6 +137,49 @@ Graphics::~Graphics() = default;
 
 const GraphicsCapabilities& Graphics::GetCapabilities() const noexcept {
     return m_capabilities;
+}
+
+void Graphics::RefreshMemoryBudget() {
+    if (std::this_thread::get_id() != m_ownerThread || m_refreshingMemoryBudget) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
+                              "Memory budget refresh requires the Graphics owner thread and cannot be reentered");
+    }
+    struct RefreshScope {
+        bool& Refreshing;
+
+        ~RefreshScope() {
+            Refreshing = false;
+        }
+    };
+    m_refreshingMemoryBudget = true;
+    const RefreshScope scope{m_refreshingMemoryBudget};
+
+    const std::uint64_t epoch = m_backend->GetGraphicsQueueEpoch();
+    MemoryBudgetSnapshot sample = m_backend->SampleMemoryBudget();
+    if (epoch != m_backend->GetGraphicsQueueEpoch()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Graphics epoch changed during memory budget refresh");
+    }
+    sample.OwnerId = m_ownerId;
+    sample.QueueEpoch = epoch;
+
+    const std::shared_ptr<const MemoryBudgetSnapshot> previous = GetMemoryBudgetSnapshot();
+    const MemoryBudgetSnapshot empty;
+    const MemoryBudgetSnapshot& history = previous && previous->QueueEpoch == epoch ? *previous : empty;
+    for (std::size_t index = 0; index < sample.Heaps.size(); ++index) {
+        MemoryHeapBudget& heap = sample.Heaps[index];
+        const MemoryHeapBudget prior = index < history.Heaps.size() ? history.Heaps[index] : MemoryHeapBudget{};
+        UpdateHighWater(heap.Used, prior.Used);
+        UpdateHighWater(heap.Reserved, prior.Reserved);
+    }
+    UpdateHighWater(sample.StagingPending, history.StagingPending);
+    UpdateHighWater(sample.RetiredAwaitingCompletion, history.RetiredAwaitingCompletion);
+    UpdateHighWater(sample.Transient, history.Transient);
+    UpdateHighWater(sample.Persistent, history.Persistent);
+    m_memoryBudget.store(std::make_shared<const MemoryBudgetSnapshot>(std::move(sample)), std::memory_order_release);
+}
+
+std::shared_ptr<const MemoryBudgetSnapshot> Graphics::GetMemoryBudgetSnapshot() const noexcept {
+    return m_memoryBudget.load(std::memory_order_acquire);
 }
 
 CompletionPoint Graphics::SubmitFrame(FrameSubmission submission) {

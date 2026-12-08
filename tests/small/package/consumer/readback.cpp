@@ -1,9 +1,11 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
+#include <memory>
 #include <span>
 
 #include <GraphicsEngine/graphics/graphics.h>
+#include <GraphicsEngine/graphics/memory_budget.h>
 #include <GraphicsEngine/graphics/readback.h>
 #include <GraphicsEngine/graphics/upload.h>
 #include <GraphicsEngine/lib/common/error/error.h>
@@ -39,5 +41,11 @@ int main() {
         rejectsEmptyUpload = error.code() == NCommon::EError::INVALID_ARGUMENT;
     }
     const bool uploadProgress = ReportsUnsupported([&] { graphics.PollUploads(); });
-    return buffer && image && progress && rejectsEmptyUpload && uploadProgress ? EXIT_SUCCESS : EXIT_FAILURE;
+    static_assert(std::same_as<decltype(graphics.GetMemoryBudgetSnapshot()),
+                               std::shared_ptr<const NGraphics::MemoryBudgetSnapshot>>);
+    graphics.RefreshMemoryBudget();
+    const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> memory = graphics.GetMemoryBudgetSnapshot();
+    const bool unavailable = memory && memory->Heaps.empty() && !memory->StagingPending.CurrentBytes;
+    return buffer && image && progress && rejectsEmptyUpload && uploadProgress && unavailable ? EXIT_SUCCESS
+                                                                                              : EXIT_FAILURE;
 }

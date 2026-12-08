@@ -13,6 +13,7 @@ API(
     shader.h
     image.h
     material.h
+    memory_budget.h
     presentation.h
     readback.h
     upload.h

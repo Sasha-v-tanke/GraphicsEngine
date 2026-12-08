@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -6,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -15,6 +17,7 @@
 #include <graphics/backend/completion_access.h>
 #include <graphics/backend/factory.h>
 #include <graphics/backend/readback_access.h>
+#include <graphics/memory_budget.h>
 #include <graphics/presentation.h>
 #include <graphics/vulkan/clear_present_path.h>
 #include <graphics/vulkan/glfw_surface.h>
@@ -29,6 +32,22 @@
 namespace NGraphics {
 namespace {
 
+thread_local bool inValidationHandler = false;
+
+class ValidationHandlerScope {
+public:
+    ValidationHandlerScope()
+        : m_previous(std::exchange(inValidationHandler, true)) {
+    }
+
+    ~ValidationHandlerScope() {
+        inValidationHandler = m_previous;
+    }
+
+private:
+    const bool m_previous;
+};
+
 NVulkan::VulkanInstanceConfig MakeInstanceConfig(const PresentationConfig& config) {
     return {
             .RequiredExtensions = NVulkan::NGlfw::GetRequiredInstanceExtensions(),
@@ -39,6 +58,7 @@ NVulkan::VulkanInstanceConfig MakeInstanceConfig(const PresentationConfig& confi
             .DebugMessageHandler =
                     [handler = config.ValidationErrorHandler](const NVulkan::VulkanDebugMessage& message) {
                         if (handler && (message.Severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
+                            const ValidationHandlerScope scope;
                             handler(message.Message);
                         }
                     },
@@ -50,9 +70,10 @@ NVulkan::VulkanInstanceConfig MakeInstanceConfig(const PresentationConfig& confi
 template<typename Allocation>
 class NativeSlots {
 public:
-    std::uint64_t Insert(Allocation allocation) {
+    std::uint64_t Insert(Allocation allocation, bool isTransient) {
+        const std::uint64_t bytes = allocation.GetAllocationSizeBytes();
         if (m_free == 0) {
-            m_slots.push_back({.Object = std::move(allocation)});
+            m_slots.push_back({.Object = std::move(allocation), .Bytes = bytes, .IsTransient = isTransient});
             return m_slots.size();
         }
 
@@ -60,6 +81,8 @@ public:
         Slot& slot = m_slots[id - 1];
         m_free = slot.NextFree;
         slot.Object = std::move(allocation);
+        slot.Bytes = bytes;
+        slot.IsTransient = isTransient;
         slot.NextFree = 0;
         return id;
     }
@@ -94,6 +117,19 @@ public:
         }
     }
 
+    void CountBytes(std::uint64_t& transient, std::uint64_t& persistent, std::uint64_t& retired) const {
+        for (const Slot& slot: m_slots) {
+            if (slot.IsTransient) {
+                transient += slot.Bytes;
+            } else {
+                persistent += slot.Bytes;
+            }
+            if (slot.RetireAfter) {
+                retired += slot.Bytes;
+            }
+        }
+    }
+
 private:
     [[nodiscard]] std::size_t FindLiveSlot(std::uint64_t id) const {
         if (id == 0 || id > m_slots.size() || !m_slots[id - 1].Object.IsValid() ||
@@ -107,6 +143,7 @@ private:
         Slot& slot = m_slots[id - 1];
         slot.Object = {};
         slot.RetireAfter.reset();
+        slot.Bytes = 0;
         slot.NextFree = m_free;
         m_free = id;
     }
@@ -114,6 +151,8 @@ private:
 private:
     struct Slot {
         Allocation Object;
+        std::uint64_t Bytes = 0;
+        bool IsTransient = false;
         std::optional<std::uint64_t> RetireAfter = {};
         std::uint64_t NextFree = 0;
     };
@@ -146,6 +185,33 @@ public:
 
     [[nodiscard]] const GraphicsCapabilities& GetCapabilities() const noexcept override {
         return m_capabilities;
+    }
+
+    [[nodiscard]] MemoryBudgetSnapshot SampleMemoryBudget() const override {
+        CheckResourceOwner();
+        if (inValidationHandler) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot sample memory from a validation callback");
+        }
+        if (m_path.m_submissions.IsDeviceLost()) {
+            return {};
+        }
+
+        const std::vector<std::string>& extensions = m_physicalDevice.Capabilities.Extensions;
+        const bool hasDriverBudget =
+                std::ranges::find(extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) != extensions.end();
+        MemoryBudgetSnapshot sample;
+        sample.Heaps = m_allocator.SampleHeapBudgets(hasDriverBudget);
+        sample.StagingPending.CurrentBytes = m_uploads.GetStatistics().PendingBytes + m_readbacks.GetPendingBytes();
+
+        std::uint64_t transient = 0;
+        std::uint64_t persistent = 0;
+        std::uint64_t retired = 0;
+        m_buffers.CountBytes(transient, persistent, retired);
+        m_images.CountBytes(transient, persistent, retired);
+        sample.Transient.CurrentBytes = transient;
+        sample.Persistent.CurrentBytes = persistent;
+        sample.RetiredAwaitingCompletion.CurrentBytes = retired;
+        return sample;
     }
 
     std::uint64_t SubmitFrame(FrameSubmission) override {
@@ -251,7 +317,8 @@ public:
         if (descriptor.SizeBytes > m_readbacks.GetMaxBufferBytes()) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan buffer size exceeds the device limit");
         }
-        return m_buffers.Insert(NVulkan::CreateVulkanBuffer(m_allocator, descriptor));
+        return m_buffers.Insert(NVulkan::CreateVulkanBuffer(m_allocator, descriptor),
+                                descriptor.Lifetime == EBufferLifetime::FrameLocal);
     }
     void DestroyBuffer(std::uint64_t id, std::optional<std::uint64_t> after) noexcept override {
         m_buffers.Retire(id, after);
@@ -314,7 +381,8 @@ public:
             descriptor.ArrayLayers > properties.maxArrayLayers) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan image dimensions exceed device limits");
         }
-        return m_images.Insert(NVulkan::CreateVulkanImage(m_allocator, descriptor));
+        return m_images.Insert(NVulkan::CreateVulkanImage(m_allocator, descriptor),
+                               descriptor.Lifetime == EImageLifetime::FrameLocal);
     }
     void DestroyImage(std::uint64_t id, std::optional<std::uint64_t> after) noexcept override {
         m_images.Retire(id, after);

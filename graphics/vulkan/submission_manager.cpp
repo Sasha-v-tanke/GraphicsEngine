@@ -169,9 +169,8 @@ NGraphics::ECompletionStatus VulkanSubmissionManager::GetCompletionStatus(Vulkan
     }
 }
 
-bool VulkanSubmissionManager::IsDeviceLost() const {
-    const VulkanLockedQueue queue = m_device.LockGraphicsQueue();
-    return m_deviceLost;
+bool VulkanSubmissionManager::IsDeviceLost() const noexcept {
+    return m_deviceLost.load(std::memory_order_relaxed);
 }
 
 std::uint64_t VulkanSubmissionManager::GetCompletedValueLocked() const {
