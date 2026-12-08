@@ -1,6 +1,7 @@
 #include <array>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <graphics/backend/submission_uses.h>
 #include <gtest/gtest.h>
@@ -71,17 +72,22 @@ TEST(SubmissionUses, RejectedNativeSubmitRollsBackOnlyItsReservationAndCanRetryV
     {
         auto unaccepted = queue.Prepare(2, uses);
         EXPECT_EQ(queue.GetPendingSubmissionCount(), 2U);
+        EXPECT_EQ(queue.CopyPendingOwners().size(), 1U);
         queue.TakeCompleted(1).clear();
         EXPECT_EQ(queue.GetPendingSubmissionCount(), 1U);
+        EXPECT_TRUE(queue.CopyPendingOwners().empty());
     }
     EXPECT_EQ(queue.GetPendingSubmissionCount(), 0U);
     queue.Prepare(2, uses).Commit();
+    const std::vector<std::weak_ptr<const void>> observedOwners = queue.CopyPendingOwners();
+    ASSERT_EQ(observedOwners.size(), 1U);
     gpu.reset();
     uses.clear();
     queue.TakeCompleted(1).clear();
     EXPECT_EQ(destroyed, 0);
     queue.TakeCompleted(2).clear();
     EXPECT_EQ(destroyed, 1);
+    EXPECT_TRUE(observedOwners.front().expired());
 }
 
 TEST(SubmissionUses, IndependentCompletionOwnersDoNotReleaseEachOthersConsumers) {

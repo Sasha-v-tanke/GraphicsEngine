@@ -64,6 +64,8 @@ public:
     [[nodiscard]] RetiredUses TakeCompleted(std::span<const CompletionPoint> observed) noexcept;
     // Only after successful native idle/drain, or confirmed device loss with admission stopped.
     [[nodiscard]] RetiredUses TakeAfterShutdown() noexcept;
+    // A non-owning view of accepted work, copied under the caller's existing serialization.
+    [[nodiscard]] std::vector<std::weak_ptr<const void>> CopyPendingOwners() const;
     [[nodiscard]] std::size_t GetPendingSubmissionCount() const noexcept;
     [[nodiscard]] std::size_t GetPendingUseCount() const noexcept;
 

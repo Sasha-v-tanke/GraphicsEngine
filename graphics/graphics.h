@@ -145,6 +145,7 @@ private:
     // Some C++23 libraries only provide the shared_ptr atomic free functions.
     std::shared_ptr<const MemoryBudgetSnapshot> m_memoryBudget;
 #endif
+    std::shared_ptr<const MemoryBudgetSnapshot> m_lastMemoryBudgetWithHeaps;
     bool m_refreshingMemoryBudget = false;
     std::uint64_t m_nextBufferGeneration = 1;
     std::uint64_t m_nextGraphicsPipelineGeneration = 1;

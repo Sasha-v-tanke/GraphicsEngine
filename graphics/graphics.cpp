@@ -165,9 +165,13 @@ void Graphics::RefreshMemoryBudget() {
     const std::shared_ptr<const MemoryBudgetSnapshot> previous = GetMemoryBudgetSnapshot();
     const MemoryBudgetSnapshot empty;
     const MemoryBudgetSnapshot& history = previous && previous->QueueEpoch == epoch ? *previous : empty;
+    const MemoryBudgetSnapshot& heapHistory =
+            m_lastMemoryBudgetWithHeaps && m_lastMemoryBudgetWithHeaps->QueueEpoch == epoch
+                    ? *m_lastMemoryBudgetWithHeaps
+                    : empty;
     for (std::size_t index = 0; index < sample.Heaps.size(); ++index) {
         MemoryHeapBudget& heap = sample.Heaps[index];
-        const MemoryHeapBudget prior = index < history.Heaps.size() ? history.Heaps[index] : MemoryHeapBudget{};
+        const MemoryHeapBudget prior = index < heapHistory.Heaps.size() ? heapHistory.Heaps[index] : MemoryHeapBudget{};
         UpdateHighWater(heap.Used, prior.Used);
         UpdateHighWater(heap.Reserved, prior.Reserved);
     }
@@ -177,6 +181,11 @@ void Graphics::RefreshMemoryBudget() {
     UpdateHighWater(sample.Persistent, history.Persistent);
     std::shared_ptr<const MemoryBudgetSnapshot> snapshot =
             std::make_shared<const MemoryBudgetSnapshot>(std::move(sample));
+    if (!snapshot->Heaps.empty()) {
+        m_lastMemoryBudgetWithHeaps = snapshot;
+    } else if (m_lastMemoryBudgetWithHeaps && m_lastMemoryBudgetWithHeaps->QueueEpoch != epoch) {
+        m_lastMemoryBudgetWithHeaps.reset();
+    }
 #if defined(__cpp_lib_atomic_shared_ptr)
     m_memoryBudget.store(std::move(snapshot), std::memory_order_release);
 #else

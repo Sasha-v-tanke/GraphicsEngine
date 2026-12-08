@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -255,6 +256,14 @@ public:
 
     [[nodiscard]] VulkanLockedQueue LockGraphicsQueue() const {
         return VulkanLockedQueue{std::unique_lock{m_queueMutex}, m_graphicsQueue, m_graphicsQueueFamilyIndex};
+    }
+
+    [[nodiscard]] std::optional<VulkanLockedQueue> TryLockGraphicsQueue() const {
+        std::unique_lock<std::mutex> lock{m_queueMutex, std::try_to_lock};
+        if (!lock.owns_lock()) {
+            return std::nullopt;
+        }
+        return VulkanLockedQueue{std::move(lock), m_graphicsQueue, m_graphicsQueueFamilyIndex};
     }
 
     [[nodiscard]] VulkanLockedQueue LockPresentQueue() const {
@@ -520,6 +529,10 @@ const VulkanDescriptorLimits& VulkanDevice::GetDescriptorLimits() const noexcept
 
 VulkanLockedQueue VulkanDevice::LockGraphicsQueue() const {
     return m_impl->LockGraphicsQueue();
+}
+
+std::optional<VulkanLockedQueue> VulkanDevice::TryLockGraphicsQueue() const {
+    return m_impl->TryLockGraphicsQueue();
 }
 
 VulkanLockedQueue VulkanDevice::LockPresentQueue() const {

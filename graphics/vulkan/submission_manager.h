@@ -55,6 +55,9 @@ public:
 
     [[nodiscard]] bool IsDeviceLost() const noexcept;
 
+    // Observes accepted retention without polling the GPU or waiting for the queue lock.
+    [[nodiscard]] std::vector<std::weak_ptr<const void>> CopyPendingResourceOwners() const;
+
     // Host observation only; completion polling/waiting never runs representation deleters.
     void Wait(VulkanQueueCompletion completion, std::uint64_t timeoutNanoseconds) const;
     // Nonblocking collection on the resource-owner lane, serialized with recording/tracker writes.

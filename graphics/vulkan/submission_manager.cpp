@@ -2,6 +2,7 @@
 
 #include <exception>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 #include <graphics/backend/completion_access.h>
@@ -171,6 +172,14 @@ NGraphics::ECompletionStatus VulkanSubmissionManager::GetCompletionStatus(Vulkan
 
 bool VulkanSubmissionManager::IsDeviceLost() const noexcept {
     return m_deviceLost.load(std::memory_order_relaxed);
+}
+
+std::vector<std::weak_ptr<const void>> VulkanSubmissionManager::CopyPendingResourceOwners() const {
+    const std::optional<VulkanLockedQueue> queue = m_device.TryLockGraphicsQueue();
+    if (!queue) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::NOT_READY, "Cannot sample retirement while the Vulkan queue is busy");
+    }
+    return m_retirements->CopyPendingOwners();
 }
 
 std::uint64_t VulkanSubmissionManager::GetCompletedValueLocked() const {

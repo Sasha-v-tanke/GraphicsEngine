@@ -286,9 +286,12 @@ TEST_F(GraphicsTest, PublishesMemoryPressureAndTracksHighWaterWithinEpoch) {
     NGraphics::Graphics graphics = CreateGraphics();
     EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), nullptr);
     std::optional<std::uint64_t> used = 0;
-    m_state.SampleMemory = [&used] {
+    bool hasHeaps = true;
+    m_state.SampleMemory = [&used, &hasHeaps] {
         NGraphics::MemoryBudgetSnapshot sample;
-        sample.Heaps = {{.DeviceLocal = true, .BudgetBytes = 100, .Used = {.CurrentBytes = used}}};
+        if (hasHeaps) {
+            sample.Heaps = {{.DeviceLocal = true, .BudgetBytes = 100, .Used = {.CurrentBytes = used}}};
+        }
         return sample;
     };
 
@@ -310,6 +313,15 @@ TEST_F(GraphicsTest, PublishesMemoryPressureAndTracksHighWaterWithinEpoch) {
     used.reset();
     graphics.RefreshMemoryBudget();
     EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.CurrentBytes, std::nullopt);
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.HighWaterBytes, 100U);
+
+    hasHeaps = false;
+    graphics.RefreshMemoryBudget();
+    EXPECT_TRUE(graphics.GetMemoryBudgetSnapshot()->Heaps.empty());
+    hasHeaps = true;
+    used = 60;
+    graphics.RefreshMemoryBudget();
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.CurrentBytes, 60U);
     EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.HighWaterBytes, 100U);
 
     ++m_state.QueueEpoch;
@@ -386,7 +398,7 @@ TEST_F(GraphicsTest, WorkersReadCoherentMemorySnapshotsWhileOwnerPublishes) {
 TEST(GraphicsMemoryBudget, CpuFallbackReportsUnavailableCounters) {
     std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> snapshot;
     {
-        NGraphics::Graphics graphics;
+        NGraphics::Graphics graphics{NGraphics::GraphicsConfig{.RequiredCapabilities = {.Presentation = false}}};
         graphics.RefreshMemoryBudget();
         snapshot = graphics.GetMemoryBudgetSnapshot();
     }
