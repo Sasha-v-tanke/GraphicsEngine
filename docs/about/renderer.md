@@ -97,3 +97,5 @@ Renderer готовит CPU-данные для рисования из неиз
 существующую привязку.
 [Подготовка ресурсов в Textured](../../samples/sample_6_textured/scenario.h) ·
 [Публичный контракт PrepareImage и PrepareSampler](../../renderer/presentation/presentation.h)
+
+[Создать собственный проход RenderGraph](../how_to/custom_render_pass.md)
