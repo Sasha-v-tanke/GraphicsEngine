@@ -75,7 +75,8 @@ GPU handle — идентификатор владельца и поколени
 `GetValue()`. Точка из `GraphPresentation::Render` опрашивается через этот же
 `GraphPresentation::IsCompleted`. При потере устройства прекратите обычную отправку и перейдите
 к аварийному завершению владельца ресурсов. [Типы отправки](../../graphics/frame_submission.h) ·
-[CompletionSet](../../graphics/completion_set.h)
+[CompletionSet](../../graphics/completion_set.h) ·
+[Создать собственный проход RenderGraph](../how_to/custom_render_pass.md)
 
 ## Асинхронное чтение
 

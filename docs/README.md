@@ -8,6 +8,7 @@
 
 - [Установить GraphicsEngine и запустить первое приложение](how_to/first_application.md).
 - [Открыть окно, обработать события и завершить приложение](how_to/window_and_lifecycle.md).
+- [Создать собственный проход RenderGraph](how_to/custom_render_pass.md).
 
 **Запланированные сценарии** (пока не опубликованы):
 
