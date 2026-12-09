@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 from pathlib import Path
 from uuid import UUID
 
@@ -24,18 +25,24 @@ _ACTIVE = ("preparing", "building", "running")
 
 
 def _open_host_lock() -> int:
-    directory = Path("/tmp") / f"graphicsengine-performance-hub-{os.getuid()}"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    path = Path("/tmp/graphicsengine-performance-hub-runner.lock")
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        metadata = os.fstat(dir_fd)
-        if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
-            raise PermissionError("Unsafe Performance Hub lock directory")
-        return os.open(
-            "runner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, mode=0o600, dir_fd=dir_fd
-        )
-    finally:
-        os.close(dir_fd)
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o444)
+    except FileExistsError:
+        # Open without O_CREAT so users can share the lock in a sticky directory.
+        fd = os.open(path, flags | os.O_RDONLY)
+    else:
+        # A restrictive umask must not make the newly created lock account-local.
+        try:
+            os.fchmod(fd, 0o444)
+        except OSError:
+            os.close(fd)
+            raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise PermissionError("Performance Hub host lock must be a regular file")
+    return fd
 
 
 class JobRunner(JobsService):

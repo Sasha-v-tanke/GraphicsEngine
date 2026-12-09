@@ -153,8 +153,8 @@ repository's ready benchmark binary. For a missing or stale binary, a preset wit
 `build_if_needed` authorizes configure and build of the benchmark target. The
 result must still match the stored fingerprint for the requested revision.
 
-The runner processes one job at a time, with a host lock shared by backend
-instances under the same OS account. `PERFORMANCE_HUB_JOB_TIMEOUT_SECONDS` applies
+The runner processes one job at a time, with a lock shared by local backend
+instances on the host. `PERFORMANCE_HUB_JOB_TIMEOUT_SECONDS` applies
 to each managed command, including configure, build, and measurement. An active
 cancel request returns the current job state while the process group stops.
 During atomic import, cancellation returns `409 job_importing`. After restart,

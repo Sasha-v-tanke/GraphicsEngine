@@ -287,6 +287,20 @@ asyncio.run(main())
         assert not _running_process(child)
 
 
+def test_backend_instances_share_the_host_lock(runner_settings: Settings) -> None:
+    other = runner_settings.model_copy(
+        update={"data_root": runner_settings.data_root.with_name("other-data")}
+    )
+    with TestClient(create_app(runner_settings), base_url="http://localhost"):
+        with (
+            pytest.raises(RuntimeError, match="Another local Performance Hub runner"),
+            TestClient(create_app(other), base_url="http://localhost"),
+        ):
+            pytest.fail("A second runner acquired the host lock")
+    with TestClient(create_app(other), base_url="http://localhost") as client:
+        assert client.get("/api/v1/jobs").json()["available"]
+
+
 @pytest.mark.parametrize("mode", ["success", "cancel", "configure_error", "changed_fingerprint"])
 def test_build_requires_opt_in_and_preserves_fingerprint(
     runner_settings: Settings, monkeypatch: pytest.MonkeyPatch, mode: str
