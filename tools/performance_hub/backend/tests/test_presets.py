@@ -2,6 +2,7 @@ import json
 import shutil
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from uuid import UUID
 
@@ -16,7 +17,7 @@ from performance_hub.main import create_app
 
 
 @pytest.fixture
-def preset_client(settings: Settings, tmp_path: Path):
+def preset_app(settings: Settings, tmp_path: Path):
     repository = tmp_path / "source"
     catalog = repository / "tools/performance_hub/benchmark_catalog.py"
     catalog.parent.mkdir(parents=True)
@@ -53,6 +54,12 @@ def preset_client(settings: Settings, tmp_path: Path):
             }
         )
     )
+    return app, binary
+
+
+@pytest.fixture
+def preset_client(preset_app):
+    app, binary = preset_app
     with TestClient(app, base_url="http://localhost") as client:
         yield client, binary
 
@@ -208,14 +215,45 @@ def test_current_revision_at_sqlite_limit_cannot_be_incremented(preset_client):
         )
 
 
-def test_unsupported_schema_rejects_startup(preset_client):
-    client, _ = preset_client
-    path = client.app.state.presets._database
-    with sqlite3.connect(path) as db:
+def test_unsupported_schema_rejects_startup_and_preserves_v1_data(preset_app):
+    app, _ = preset_app
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/v1/presets", json=preset_payload())
+        assert created.status_code == 201
+        preset = created.json()
+        assert preset["revision"] == 1
+        preset_uri = f"/api/v1/presets/{preset['preset_id']}"
+        resolve_uri = f"{preset_uri}/revisions/{preset['revision']}/resolve"
+        resolved = client.get(resolve_uri)
+        assert resolved.status_code == 200
+        run_config = resolved.json()
+        assert run_config["schema_version"] == 1
+        assert run_config["revision"] == preset["revision"]
+        path = client.app.state.presets._database
+
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT version FROM preset_schema").fetchall() == [(1,)]
+        rows = db.execute("SELECT * FROM presets").fetchall()
+        assert len(rows) == 1
         db.execute("UPDATE preset_schema SET version=999")
+
     with pytest.raises(RuntimeError, match="Unsupported preset database schema"):
-        with TestClient(client.app, base_url="http://localhost"):
+        with TestClient(create_app(app.state.settings), base_url="http://localhost"):
             pass
+
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT version FROM preset_schema").fetchall() == [(999,)]
+        assert db.execute("SELECT * FROM presets").fetchall() == rows
+        # Restore the v1 marker after injecting the unsupported version above.
+        db.execute("UPDATE preset_schema SET version=1")
+
+    with TestClient(create_app(app.state.settings), base_url="http://localhost") as restarted:
+        current = restarted.get(preset_uri)
+        assert current.status_code == 200
+        assert current.json() == preset
+        resolved = restarted.get(resolve_uri)
+        assert resolved.status_code == 200
+        assert resolved.json() == run_config
 
 
 def test_concurrent_updates_only_publish_one_revision(preset_client):
