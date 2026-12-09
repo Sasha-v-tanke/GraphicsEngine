@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     repository_root: Path
     data_root: Path
     storage_probe: Path | None = None
+    native_import: Path | None = None
+    job_timeout_seconds: float = Field(default=900, gt=0, le=86400)
 
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
     allowed_origins: tuple[str, ...] = ()
@@ -38,7 +40,7 @@ class Settings(BaseSettings):
             raise ValueError("host must be an IPv4 loopback address")
         return value
 
-    @field_validator("repository_root", "data_root", "storage_probe")
+    @field_validator("repository_root", "data_root", "storage_probe", "native_import")
     @classmethod
     def normalize_path(cls, value: Path | None) -> Path | None:
         return value.expanduser().resolve() if value is not None else None

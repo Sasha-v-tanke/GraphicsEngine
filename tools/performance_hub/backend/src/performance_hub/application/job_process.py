@@ -1,0 +1,108 @@
+"""Supervise a POSIX command even when the backend exits without shutdown."""
+
+import asyncio
+import os
+import selectors
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from time import monotonic
+
+_TIMED_OUT = 124
+_STOPPED = 125
+
+
+def supported() -> bool:
+    return os.name == "posix" and hasattr(os, "waitid")
+
+
+def _signal_group(pid: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _supervise(command: list[str], timeout: float) -> int:
+    # A session keeps the supervisor outside the benchmark's process group.
+    with selectors.DefaultSelector() as selector:
+        selector.register(sys.stdin, selectors.EVENT_READ)
+        if selector.select(0):
+            return _STOPPED
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = monotonic() + timeout
+        try:
+            while True:
+                remaining = deadline - monotonic()
+                if selector.select(max(0, min(remaining, 0.05))):
+                    outcome = _STOPPED
+                    break
+                # Keep the leader's PID reserved until group cleanup is complete.
+                if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    _signal_group(child.pid, signal.SIGKILL)
+                    return 0 if child.wait() == 0 else 1
+                if remaining <= 0:
+                    outcome = _TIMED_OUT
+                    break
+            _signal_group(child.pid, signal.SIGTERM)
+            # Descendants may still be alive even if the group leader exits.
+            selector.unregister(sys.stdin)
+            selector.select(0.5)
+            return outcome
+        finally:
+            if child.returncode is None:
+                _signal_group(child.pid, signal.SIGKILL)
+                child.wait()
+
+
+async def run_command(
+    command: list[str],
+    directory: Path,
+    logs: Path,
+    label: str,
+    timeout: float,
+    stop: asyncio.Event,
+    lock_fd: int,
+) -> Path:
+    """Run argv directly with separate on-disk stdout and stderr."""
+    output = logs / f"{label}.stdout.log"
+    with output.open("xb") as stdout, (logs / f"{label}.stderr.log").open("xb") as stderr:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            __name__,
+            str(timeout),
+            *command,
+            cwd=directory,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+            # The supervisor keeps the machine lock until the group is cleaned up.
+            pass_fds=(lock_fd,),
+        )
+    assert process.stdin is not None
+    finished = asyncio.create_task(process.wait())
+    stopping = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait((finished, stopping), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        process.stdin.close()
+        stopping.cancel()
+        await finished
+    if stop.is_set():
+        raise JobStopped
+    if process.returncode == _TIMED_OUT:
+        raise TimeoutError(f"{label} timed out")
+    if process.returncode != 0:
+        raise RuntimeError(f"{label} failed; see {label}.stderr.log")
+    return output
+
+
+class JobStopped(Exception):
+    pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(_supervise(sys.argv[2:], float(sys.argv[1])))

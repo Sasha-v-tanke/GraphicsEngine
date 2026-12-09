@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 from performance_hub.application.benchmark_report import (
     MetricDescriptor,
@@ -32,6 +33,12 @@ class ImportServiceError(RuntimeError):
 class ImportOutcome:
     run_id: str
     already_imported: bool
+
+
+@dataclass(frozen=True)
+class JobImport:
+    job_id: UUID
+    snapshot: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -125,7 +132,7 @@ def read_import_snapshot(
         raise ImportServiceError("storage_unavailable", str(error)) from error
 
 
-def _wire(report: ParsedReport, digest: str) -> bytes:
+def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes:
     context = report.context
     values = [
         json.dumps(
@@ -133,6 +140,7 @@ def _wire(report: ParsedReport, digest: str) -> bytes:
                 "version": 1,
                 "origin": "google-benchmark-json",
                 "context": context,
+                **({"runner_snapshot": job.snapshot} if job is not None else {}),
                 "metric_snapshot": {
                     "version": 1,
                     "descriptors": {
@@ -154,7 +162,7 @@ def _wire(report: ParsedReport, digest: str) -> bytes:
             },
             separators=(",", ":"),
         ),
-        digest,
+        import_key,
         str(context.get("git_commit", context.get("git", ""))),
         json.dumps(
             {key: context[key] for key in ("host_name", "os", "architecture") if key in context},
@@ -199,7 +207,7 @@ def _wire(report: ParsedReport, digest: str) -> bytes:
     return ("\0".join(values) + "\0").encode("utf-8")
 
 
-def _existing(root: Path, digest: str) -> str | None:
+def _existing(root: Path, import_key: str, digest: str) -> str | None:
     database = root / "performance-hub.sqlite3"
     if not database.exists():
         return None
@@ -212,7 +220,7 @@ def _existing(root: Path, digest: str) -> str | None:
             row = connection.execute(
                 "SELECT run_id FROM runs WHERE source='import' AND job_id=? "
                 "AND status='completed' LIMIT 1",
-                (digest,),
+                (import_key,),
             ).fetchone()
     except sqlite3.Error as error:
         raise ImportServiceError("storage_unavailable", str(error)) from error
@@ -227,11 +235,14 @@ def _existing(root: Path, digest: str) -> str | None:
     return run_id
 
 
-def import_report(path: Path, root: Path, native_import: Path) -> ImportOutcome:
-    """Import exactly one immutable Run; repeated bytes return its original RunId."""
+def import_report(
+    path: Path, root: Path, native_import: Path, *, job: JobImport | None = None
+) -> ImportOutcome:
+    """Import an immutable Run by JobId, or by report digest for offline imports."""
     report = parse_file(path)
     digest = hashlib.sha256(report.raw).hexdigest()
-    payload = _wire(report, digest)
+    import_key = str(job.job_id) if job is not None else digest
+    payload = _wire(report, import_key, job)
     root = _storage_root(root)
     if not native_import.is_file():
         raise ImportServiceError("storage_unavailable", "Native import executable unavailable")
@@ -240,7 +251,7 @@ def import_report(path: Path, root: Path, native_import: Path) -> ImportOutcome:
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        existing = _existing(root, digest)
+        existing = _existing(root, import_key, digest)
         if existing is not None:
             return ImportOutcome(existing, True)
         with tempfile.NamedTemporaryFile(dir=root, suffix=".json", delete=False) as snapshot:
@@ -260,7 +271,9 @@ def import_report(path: Path, root: Path, native_import: Path) -> ImportOutcome:
             snapshot_path.unlink(missing_ok=True)
         if process.returncode != 0:
             raise ImportServiceError(
-                "import_failed", process.stderr.decode("utf-8", errors="replace").strip()
+                "import_failed",
+                process.stderr.decode("utf-8", errors="replace").strip()
+                or f"Native importer exited with code {process.returncode}",
             )
         run_id = process.stdout.decode("ascii", errors="strict").strip()
         if not run_id:

@@ -229,6 +229,9 @@ def build_catalog(repo: Path, build_preset: str, timeout_seconds: float = 10.0) 
     if binary is None:
         base["status"] = asdict(CatalogStatus("unsupported", Diagnostic("configure_preset_unresolvable", profile["configurePreset"])))
         return _version(base)
+    if not binary.resolve().is_relative_to(repo) or binary.is_symlink():
+        base["status"] = asdict(CatalogStatus("unsupported", Diagnostic("benchmark_binary_outside_profile", str(binary))))
+        return _version(base)
     if not binary.is_file():
         base["status"] = asdict(CatalogStatus("not_built", Diagnostic("benchmark_binary_missing", str(binary))))
         return _version(base)
