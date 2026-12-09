@@ -231,7 +231,7 @@ TEST(TypedSystems, ReservedCreatesPublishAfterUpdateAndExhaustionRollsBack) {
     }
 }
 
-TEST(TypedSystems, ParallelSystemCreatesHaveStableIdentitiesAcrossRegistrationOrder) {
+TEST(TypedSystems, SystemCreatesHaveStableIdentitiesAcrossRegistrationOrder) {
     std::optional<std::pair<NEcs::Entity, NEcs::Entity>> baseline;
     for (unsigned workers: {1U, 2U, 8U}) {
         for (bool reverse: {false, true}) {
@@ -261,16 +261,18 @@ TEST(TypedSystems, ParallelSystemCreatesHaveStableIdentitiesAcrossRegistrationOr
 
 class ProducerOrder {
 public:
-    void Mark(bool early, unsigned& marker) {
-        if (early) {
-            Wait(m_lateQueued);
-            marker = 1;
-            m_earlyMarked.set_value();
+    void BeforeCreate(bool first) {
+        if (first) {
+            Wait(m_secondEntered);
         } else {
-            // Both producers have enqueued their creates before either records its marker.
-            m_lateQueued.set_value();
-            Wait(m_earlyMarked);
-            marker = 2;
+            m_secondEntered.set_value();
+            Wait(m_firstQueued);
+        }
+    }
+
+    void AfterCreate(bool first) {
+        if (first) {
+            m_firstQueued.set_value();
         }
     }
 
@@ -281,13 +283,8 @@ private:
         }
     }
 
-    std::promise<void> m_lateQueued;
-    std::promise<void> m_earlyMarked;
-};
-
-struct ProducerResult {
-    NEcs::EntityReference Created;
-    unsigned Marker = 0;
+    std::promise<void> m_secondEntered;
+    std::promise<void> m_firstQueued;
 };
 
 template<typename TComponent>
@@ -296,57 +293,56 @@ public:
     using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<TComponent>>;
     static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
 
-    IndependentProducer(ProducerOrder& order, ProducerResult& result, bool early, double value)
+    IndependentProducer(ProducerOrder& order, NEcs::EntityReference& created, bool first, double value)
         : m_order(order)
-        , m_result(result)
-        , m_early(early)
+        , m_created(created)
+        , m_first(first)
         , m_value(value) {
     }
 
     void Update(NEcs::NSystem::SystemContext<Access>& context) {
-        m_result.Created = context.CreateEntity().template AddComponent<TComponent>(m_value).GetReference();
-        m_order.Mark(m_early, m_result.Marker);
+        // The first create runs only after the other producer has entered Update.
+        m_order.BeforeCreate(m_first);
+        m_created = context.CreateEntity().template AddComponent<TComponent>(m_value).GetReference();
+        m_order.AfterCreate(m_first);
     }
 
 private:
     ProducerOrder& m_order;
-    ProducerResult& m_result;
-    bool m_early;
+    NEcs::EntityReference& m_created;
+    bool m_first;
     double m_value;
 };
 
-TEST(TypedSystems, IndependentOverlappingProducersKeepIdentitiesAcrossOppositeMarkerOrders) {
+TEST(TypedSystems, OverlappingProducersKeepIdentitiesAcrossOppositeCreateOrders) {
     std::optional<std::pair<NEcs::Entity, NEcs::Entity>> baseline;
     for (unsigned workers: {2U, 8U}) {
         for (bool positionFirst: {true, false}) {
             SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", positionFirst=" << positionFirst);
             ProducerOrder order;
-            ProducerResult position;
-            ProducerResult velocity;
+            NEcs::EntityReference position;
+            NEcs::EntityReference velocity;
             NScene::Scene scene;
             scene.AddSystem<IndependentProducer<Position>>(order, position, positionFirst, 12.0);
             scene.AddSystem<IndependentProducer<Velocity>>(order, velocity, !positionFirst, 8.0);
             NCommon::TaskSystem tasks{workers};
             scene.GetWorld().RunSystems(tasks);
-            // Markers are inside Update; they do not measure worker or task retirement.
-            EXPECT_EQ(position.Marker, positionFirst ? 1U : 2U);
-            EXPECT_EQ(velocity.Marker, positionFirst ? 2U : 1U);
-            const auto entities = std::pair{position.Created.Identity, velocity.Created.Identity};
+            const auto entities = std::pair{position.Identity, velocity.Identity};
             EXPECT_NE(entities.first, entities.second);
             if (baseline) {
                 EXPECT_EQ(entities, *baseline);
             } else {
                 baseline = entities;
             }
-            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(position.Created).GetComponent<Position>().Value, 12.0);
-            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(velocity.Created).GetComponent<Velocity>().Value, 8.0);
+            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(position).GetComponent<Position>().Value, 12.0);
+            EXPECT_DOUBLE_EQ(scene.GetWorld().GetEntityRef(velocity).GetComponent<Velocity>().Value, 8.0);
         }
     }
 }
 
 struct GatedCreateSystem {
     using Access = CreateAccess;
-    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 2;
 
     GatedCreateSystem(std::promise<void>& queued, std::shared_future<void> release, NEcs::EntityReference& created)
         : Queued(queued)
@@ -379,6 +375,8 @@ TEST(TypedSystems, ActiveCancellationAfterEnqueueDiscardsAndReleasesReservations
         NEcs::EntityReference created;
         auto scene = std::make_shared<NScene::Scene>();
         auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+        const NEcs::Entity recyclable = world->CreateEntity();
+        world->DestroyEntity(recyclable);
         scene->AddSystem<GatedCreateSystem>(queued, releaseFuture, created);
         NCommon::TaskSystem tasks{workers};
         // The completion callback may run while TaskSystem drains after a test timeout.
@@ -398,7 +396,14 @@ TEST(TypedSystems, ActiveCancellationAfterEnqueueDiscardsAndReleasesReservations
         ASSERT_EQ(finishedFuture.wait_for(std::chrono::seconds{5}), std::future_status::ready);
         EXPECT_EQ(finishedFuture.get().Status, NEcs::NInternal::ESystemRunStatus::CANCELLED);
         EXPECT_EQ(world->GetAliveEntityCount(), 0U);
-        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { static_cast<void>(world->GetEntityRef(created)); });
+        const NEcs::EntityReference cancelled = created;
+        EXPECT_EQ(cancelled.Identity.Index, recyclable.Index);
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { static_cast<void>(world->GetEntityRef(cancelled)); });
+        // Immediate creation rejects any outstanding deferred reservations.
+        const NEcs::Entity reused = world->CreateEntity();
+        EXPECT_EQ(reused.Index, cancelled.Identity.Index);
+        EXPECT_NE(reused.Generation, cancelled.Identity.Generation);
+        world->DestroyEntity(reused);
         world->RunSystems(tasks);
         EXPECT_EQ(world->GetAliveEntityCount(), 1U);
         EXPECT_DOUBLE_EQ(world->GetEntityRef(created).GetComponent<Position>().Value, 12.0);

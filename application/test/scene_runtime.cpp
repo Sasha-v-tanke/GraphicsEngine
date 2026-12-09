@@ -1,18 +1,23 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <semaphore>
+#include <stdexcept>
 #include <stop_token>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <application/runtime/scene_runtime.h>
-#include <ecs/internal/system_run.h>
 #include <ecs/system_context.h>
 #include <engine/controller/frame_scheduler.h>
+#include <engine/runtime/update_completion.h>
+#include <engine/runtime/world_update.h>
 #include <graphics/material.h>
 #include <gtest/gtest.h>
 #include <renderer/extraction.h>
@@ -116,8 +121,9 @@ struct SpawnCameraSystem {
 };
 
 TEST(SceneRuntime, InitialAndSystemCreatesAreCommittedBeforeExtraction) {
-    for (std::size_t workers: {1U, 2U, 8U}) {
-        for (std::size_t slots: {1U, 2U, 3U}) {
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {1U, 2U, 3U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
             NResources::ResourceManager resources;
             NScene::SceneManager scenes;
             const auto scene = scenes.CreateScene("pending");
@@ -151,73 +157,76 @@ TEST(SceneRuntime, InitialAndSystemCreatesAreCommittedBeforeExtraction) {
     }
 }
 
-struct GatedSpawnCameraSystem {
+class GatedSpawnCameraSystem {
+public:
     using Access = SpawnCameraSystem::Access;
     static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
 
-    GatedSpawnCameraSystem(std::promise<void>& queued, std::shared_future<void> release, NEcs::EntityReference& created)
-        : Queued(queued)
-        , Release(std::move(release))
-        , Created(created) {
+    GatedSpawnCameraSystem(std::promise<void>& queued, std::shared_future<void> release)
+        : m_queued(queued)
+        , m_release(std::move(release)) {
     }
 
     void Update(NEcs::NSystem::SystemContext<Access>& context) {
-        Created = context.CreateEntity()
-                          .AddComponent<NRenderer::TransformComponent>()
-                          .AddComponent<NRenderer::CameraComponent>()
-                          .GetReference();
-        Queued.set_value();
-        if (Release.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+        context.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
+        m_queued.set_value();
+        if (m_release.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
             throw std::runtime_error{"cancelled camera producer was not released"};
         }
     }
 
-    std::promise<void>& Queued;
-    std::shared_future<void> Release;
-    NEcs::EntityReference& Created;
+private:
+    std::promise<void>& m_queued;
+    std::shared_future<void> m_release;
 };
 
 TEST(SceneRuntime, CancelledSystemCreateIsAbsentFromExtraction) {
-    for (std::size_t workers: {1U, 2U, 8U}) {
-        NResources::ResourceManager resources;
-        std::promise<void> queued;
-        auto queuedFuture = queued.get_future();
-        std::promise<void> release;
-        NEcs::EntityReference created;
-        auto scene = std::make_shared<NScene::Scene>();
-        auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
-        scene->AddSystem<GatedSpawnCameraSystem>(queued, release.get_future().share(), created);
-        NCommon::TaskSystem tasks{workers};
-        // The completion callback may run while TaskSystem drains after a test timeout.
-        auto finished = std::make_shared<std::promise<NEcs::NInternal::SystemRunOutcome>>();
-        auto finishedFuture = finished->get_future();
-        auto prepared = NEcs::NInternal::PrepareSystems(world, tasks, [finished](const auto& outcome) {
-            finished->set_value(outcome);
-        });
-        auto handle = prepared.GetHandle();
-        prepared.Start();
-        const bool enqueued = queuedFuture.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
-        if (enqueued) {
-            handle.RequestCancel();
-        }
-        release.set_value();
-        ASSERT_TRUE(enqueued);
-        ASSERT_EQ(finishedFuture.wait_for(std::chrono::seconds{5}), std::future_status::ready);
-        EXPECT_EQ(finishedFuture.get().Status, NEcs::NInternal::ESystemRunStatus::CANCELLED);
-        EXPECT_EQ(world->GetAliveEntityCount(), 0U);
-        for (std::size_t slots: {1U, 2U, 3U}) {
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {1U, 2U, 3U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
+            NResources::ResourceManager resources;
+            std::promise<void> queued;
+            std::future<void> queuedFuture = queued.get_future();
+            std::promise<void> release;
+            const auto scene = std::make_shared<NScene::Scene>();
+            const auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+            const NEcs::Entity initial = scene->CreateEntity()
+                                                 .AddComponent<NRenderer::TransformComponent>()
+                                                 .AddComponent<NRenderer::CameraComponent>()
+                                                 .GetReference()
+                                                 .Identity;
+            scene->AddSystem<GatedSpawnCameraSystem>(queued, release.get_future().share());
+            NCommon::TaskSystem tasks{workers};
+            // The completion callback may run while TaskSystem drains after a test timeout.
+            auto finished = std::make_shared<std::promise<NEngine::NRuntime::UpdateOutcome>>();
+            std::future<NEngine::NRuntime::UpdateOutcome> finishedFuture = finished->get_future();
+            const auto completion = std::make_shared<NEngine::NRuntime::UpdateCompletion>(
+                    [finished](NEngine::NRuntime::UpdateOutcome outcome) { finished->set_value(std::move(outcome)); });
+            NEngine::NRuntime::ScheduleWorldUpdate(world, tasks, completion);
+            const bool enqueued = queuedFuture.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
+            if (enqueued) {
+                completion->RequestStop();
+            }
+            release.set_value();
+            ASSERT_TRUE(enqueued);
+            ASSERT_EQ(finishedFuture.wait_for(std::chrono::seconds{5}), std::future_status::ready);
+            EXPECT_EQ(finishedFuture.get().Status, NEngine::NRuntime::EUpdateStatus::CANCELLED);
+            EXPECT_EQ(world->GetAliveEntityCount(), 1U);
             NEngine::NController::FrameScheduler scheduler{NEngine::EngineConfig{.MaxActiveFrames = slots}};
-            const auto frame = *scheduler.TryAcquireFrame();
-            scheduler.ArmFrame(frame);
-            scheduler.BeginUpdate(frame);
-            scheduler.EndUpdate(frame);
-            scheduler.SignalDraw(frame);
-            scheduler.BeginFinalize(frame);
-            const auto& snapshot =
-                    NRenderer::NInternal::ExtractRenderWorld(*world, resources, scheduler.GetFrameStorage(frame));
-            EXPECT_TRUE(snapshot.GetViews().empty());
-            scheduler.CompleteFrame(frame);
-            scheduler.RecycleFrame(frame);
+            const std::optional<NEngine::NController::FrameHandle> frame = scheduler.TryAcquireFrame();
+            ASSERT_TRUE(frame);
+            scheduler.ArmFrame(*frame);
+            scheduler.BeginUpdate(*frame);
+            scheduler.EndUpdate(*frame);
+            scheduler.SignalDraw(*frame);
+            scheduler.BeginFinalize(*frame);
+            const NRenderer::RenderWorld& snapshot =
+                    NRenderer::NInternal::ExtractRenderWorld(*world, resources, scheduler.GetFrameStorage(*frame));
+            ASSERT_EQ(snapshot.GetViews().size(), 1U);
+            EXPECT_EQ(snapshot.GetViews().front().Id.Index, initial.Index);
+            EXPECT_EQ(snapshot.GetViews().front().Id.Generation, initial.Generation);
+            scheduler.CompleteFrame(*frame);
+            scheduler.RecycleFrame(*frame);
         }
     }
 }
