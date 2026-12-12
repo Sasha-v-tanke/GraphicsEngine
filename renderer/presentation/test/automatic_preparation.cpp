@@ -613,7 +613,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
             return result;
         };
 
-        const auto missing = submit(shared.World);
+        const auto missing = submit(shared.World.GetWorld());
         ASSERT_EQ(missing.Diagnostics.size(), 1U);
         EXPECT_EQ(missing.Diagnostics.front().Status, EStatus::DEPENDENCY_UNAVAILABLE);
         EXPECT_EQ(missing.Diagnostics.front().Dependency.Identity, imageIdentity);
@@ -622,7 +622,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
 
         shared.Image = resources.Request<NResources::ImageData>(imageIdentity);
         resources.Fail(resources.BeginLoading(shared.Image), {NCommon::EError::IO_ERROR, "delayed image"});
-        const auto failed = submit(shared.World);
+        const auto failed = submit(shared.World.GetWorld());
         ASSERT_EQ(failed.Diagnostics.size(), 1U);
         EXPECT_EQ(failed.Diagnostics.front().Dependency.State, EResourceState::FAILED);
         ASSERT_TRUE(failed.Diagnostics.front().Dependency.Failure);
@@ -638,7 +638,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
         };
         publishImage(255);
         probe.DelayUploads = true;
-        const auto delayed = submit(shared.World);
+        const auto delayed = submit(shared.World.GetWorld());
         ASSERT_EQ(delayed.Diagnostics.size(), 1U);
         EXPECT_EQ(delayed.Diagnostics.front().Status, EStatus::UPLOAD_PENDING);
         EXPECT_TRUE(probe.Sets.empty());
@@ -650,7 +650,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
         probe.WaitIdle();
         probe.DelayUploads = false;
 
-        const auto first = submit(shared.World);
+        const auto first = submit(shared.World.GetWorld());
         ASSERT_TRUE(first.Diagnostics.empty());
         ASSERT_EQ(probe.Sets.size(), 1U);
         VkDescriptorSet original = probe.Sets.back();
@@ -693,7 +693,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
         Unload(resources, shared.Sampler);
         resources.PublishReady(resources.BeginLoading(shared.Sampler),
                                std::make_shared<NGraphics::SamplerDescriptor>(changedSampler));
-        const auto withSampler = submit(shared.World);
+        const auto withSampler = submit(shared.World.GetWorld());
         ASSERT_TRUE(withSampler.Diagnostics.empty());
         EXPECT_NE(probe.Sets.back(), imageSet);
         EXPECT_TRUE(oldImage.expired());
@@ -703,7 +703,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
         probe.FrameLimit = replacementPending.Submission.Completion.GetValue();
 
         scene.ReplaceDuringDescribe = true;
-        const auto changedShader = submit(shared.World);
+        const auto changedShader = submit(shared.World.GetWorld());
         ASSERT_EQ(changedShader.Diagnostics.size(), 1U);
         EXPECT_EQ(changedShader.Diagnostics.front().Status, EStatus::DEPENDENCY_CHANGED);
         EXPECT_EQ(probe.Sets.back(), samplerSet);
@@ -711,7 +711,7 @@ TEST(GraphPresentation, AutomaticPreparationPinsVersionedDependenciesAcrossFrame
         probe.FrameLimit = replacement.Submission.Completion.GetValue();
 
         const std::size_t drawsBefore = probe.Sets.size();
-        const auto variants = submit(shared.World, true);
+        const auto variants = submit(shared.World.GetWorld(), true);
         ASSERT_TRUE(variants.Diagnostics.empty());
         ASSERT_EQ(probe.Sets.size(), drawsBefore + 2);
         EXPECT_NE(probe.Sets.back(), samplerSet);
@@ -1173,7 +1173,7 @@ TEST(GraphPresentation, AutomaticPreparationUsesExtractedMeshAndMaterialAfterRep
                                                                    std::vector<std::uint8_t>{0, 0, 255, 255}));
     presentation.PrepareImage(resources, nextImage);
     ASSERT_EQ(probe.ImageViews.size(), 2U);
-    const auto& oldFrame = frames.Capture(shared.World, resources);
+    const auto& oldFrame = frames.Capture(shared.World.GetWorld(), resources);
     ASSERT_EQ(oldFrame.GetObjects().size(), 1U);
     const std::uint64_t meshVersion = oldFrame.GetObjects()[0].Mesh.GetVersion();
     const std::uint64_t materialVersion = oldFrame.GetObjects()[0].Material.GetVersion();
@@ -1207,7 +1207,7 @@ TEST(GraphPresentation, AutomaticPreparationUsesExtractedMeshAndMaterialAfterRep
     // The old draw is still queued behind a real timeline wait while the
     // new snapshot evicts its allocations from the preparation cache.
     EXPECT_TRUE(probe.IsFramePending());
-    const auto& newFrame = frames.Capture(shared.World, resources);
+    const auto& newFrame = frames.Capture(shared.World.GetWorld(), resources);
     ASSERT_EQ(newFrame.GetObjects().size(), 1U);
     EXPECT_GT(newFrame.GetObjects()[0].Mesh.GetVersion(), meshVersion);
     EXPECT_GT(newFrame.GetObjects()[0].Material.GetVersion(), materialVersion);
@@ -1233,7 +1233,7 @@ TEST(GraphPresentation, AutomaticPreparationUsesExtractedMeshAndMaterialAfterRep
     probe.FrameLimit = oldSubmit.Submission.Completion.GetValue();
     EXPECT_TRUE(presentation.IsCompleted(oldSubmit.Submission.Completion));
     EXPECT_FALSE(presentation.IsCompleted(newSubmit.Submission.Completion));
-    EXPECT_TRUE(Submit(presentation, frames.Capture(shared.World, resources), scene).Diagnostics.empty());
+    EXPECT_TRUE(Submit(presentation, frames.Capture(shared.World.GetWorld(), resources), scene).Diagnostics.empty());
     frames.Release();
     EXPECT_TRUE(oldMesh.expired());
     EXPECT_TRUE(oldMaterial.expired());
@@ -1376,7 +1376,7 @@ TEST(GraphPresentation, AutomaticAndExplicitPreparationShareStagingAndDrainAnUnf
     publishLarge(shared.Image);
     publishLarge(explicitImage);
     probe.DelayUploads = true;
-    const auto pending = Submit(*presentation, frames.Capture(shared.World, resources), scene);
+    const auto pending = Submit(*presentation, frames.Capture(shared.World.GetWorld(), resources), scene);
     ASSERT_EQ(pending.Diagnostics.size(), 1U);
     EXPECT_EQ(pending.Diagnostics.front().Status, EStatus::UPLOAD_PENDING);
     frames.Release();
@@ -1398,7 +1398,7 @@ TEST(GraphPresentation, AutomaticAndExplicitPreparationShareStagingAndDrainAnUnf
     presentation->PrepareSampler(resources, shared.Sampler);
     presentation->PrepareMaterial(std::move(*resources.TryAcquire(shared.Material)),
                                   scene.GetExplicitPipeline(presentation->GetColorFormat()));
-    const auto& explicitFrame = frames.Capture(shared.World, resources);
+    const auto& explicitFrame = frames.Capture(shared.World.GetWorld(), resources);
     const auto explicitSubmit = presentation->Render(explicitFrame.GetFrame(), [&](const auto& target) {
         return BuildColor(explicitFrame, target, false);
     });
@@ -1410,7 +1410,7 @@ TEST(GraphPresentation, AutomaticAndExplicitPreparationShareStagingAndDrainAnUnf
     std::weak_ptr<const NGraphics::Material> materialUse = resources.GetCpuResource(shared.Material);
     std::weak_ptr<const NResources::ImageData> imageUse = resources.GetCpuResource(shared.Image);
     probe.GateNextFrame();
-    const auto last = Submit(*presentation, frames.Capture(shared.World, resources), scene);
+    const auto last = Submit(*presentation, frames.Capture(shared.World.GetWorld(), resources), scene);
     ASSERT_TRUE(last.Diagnostics.empty());
     ASSERT_EQ(probe.Sets.size(), 2U);
     EXPECT_NE(probe.Sets[0], probe.Sets[1]);
