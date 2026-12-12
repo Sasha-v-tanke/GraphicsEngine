@@ -1,0 +1,63 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import fixtures from '../../../backend/contracts/fixtures.json'
+import { jobsEventsUrl, performanceApi } from '../api/performance'
+
+afterEach(() => vi.restoreAllMocks())
+
+it('uses the documented versioned preset routes and revision preconditions', async () => {
+  const id = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
+  const input = fixtures.preset_create
+  const revision = { preset_id: id, revision: 4 }
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, options) =>
+    options?.method === 'DELETE' ? new Response(null, { status: 204 }) : new Response('{}'))
+
+  await performanceApi.listPresets(20)
+  await performanceApi.getPreset(id)
+  await performanceApi.validatePreset(input)
+  await performanceApi.createPreset(input)
+  await performanceApi.updatePreset(revision, input)
+  await performanceApi.clonePreset(id)
+  await performanceApi.resolvePreset(revision)
+  await expect(performanceApi.deletePreset(revision)).resolves.toBeUndefined()
+  expect(fetcher.mock.calls.map(([url, options]) => [options?.method ?? 'GET', url])).toEqual([
+    ['GET', '/api/v1/presets?offset=20&limit=20'],
+    ['GET', `/api/v1/presets/${id}`],
+    ['POST', '/api/v1/presets/validate'],
+    ['POST', '/api/v1/presets'],
+    ['PUT', `/api/v1/presets/${id}`],
+    ['POST', `/api/v1/presets/${id}/clone`],
+    ['GET', `/api/v1/presets/${id}/revisions/4/resolve`],
+    ['DELETE', `/api/v1/presets/${id}`],
+  ])
+  for (const index of [2, 3, 4]) {
+    expect(JSON.parse(fetcher.mock.calls[index][1]?.body as string)).toEqual(input)
+  }
+  for (const index of [4, 7]) {
+    expect(new Headers(fetcher.mock.calls[index][1]?.headers).get('If-Match')).toBe('"4"')
+  }
+})
+
+it('scopes log subscriptions to the job and uses REST for exact revision, status and cancellation', async () => {
+  const id = fixtures.log.job_id
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}'))
+  await performanceApi.listJobs(0)
+  await performanceApi.getJob(id)
+  await performanceApi.startJob({ preset_id: id, revision: 4 })
+  await performanceApi.cancelJob(id)
+
+  expect(jobsEventsUrl(id)).toBe(`/api/v1/jobs/events?job_id=${id}`)
+  expect(fetcher.mock.calls.map(([url, options]) => [options?.method ?? 'GET', url])).toEqual([
+    ['GET', '/api/v1/jobs?offset=0&limit=20'],
+    ['GET', `/api/v1/jobs/${id}`],
+    ['POST', '/api/v1/jobs'],
+    ['POST', `/api/v1/jobs/${id}/cancel`],
+  ])
+  expect(JSON.parse(fetcher.mock.calls[2][1]?.body as string)).toEqual({ preset_id: id, revision: 4 })
+})
+
+it('retains typed API error context', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(fixtures.revision_conflict), { status: 409 }))
+  await expect(performanceApi.deletePreset({ preset_id: fixtures.log.job_id, revision: 1 })).rejects.toMatchObject({
+    code: 'revision_conflict', status: 409, message: 'Preset revision has changed',
+  })
+})

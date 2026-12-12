@@ -2,10 +2,11 @@ import { StrictMode, useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createApi, type PerformanceHubApi } from './api/client'
 import { useHealth } from './useHealth'
-import { DateRangePicker, Pagination } from './components/controls'
+import { DateRangePicker } from './components/controls'
 import { BenchmarkLauncher } from './components/BenchmarkLauncher'
-import { JobMonitor } from './components/JobMonitor'
-import { EmptyState, ErrorState, LoadingState, Notice } from './components/states'
+import { JobsPanel } from './components/JobsPanel'
+import { RunPresets } from './components/RunPresets'
+import { EmptyState, ErrorState, LoadingState } from './components/states'
 import { normalizeRoute, routes } from './routes'
 import './styles.css'
 
@@ -59,6 +60,12 @@ function App({ api }: { api?: PerformanceHubApi }) {
     replaceSearch(params)
   }, [replaceSearch])
 
+  const params = new URLSearchParams(urlSearch)
+  const selectJob = (id: string) => {
+    const next = new URLSearchParams(window.location.pathname === '/benchmarks' ? window.location.search : '')
+    next.set('job', id)
+    navigate(`/benchmarks?${next}`)
+  }
   const currentRoute = routes.find((item) => item.path === route)
   return <div className="app-shell">
     <a className="skip-link" href="#content">Skip to content</a>
@@ -72,29 +79,23 @@ function App({ api }: { api?: PerformanceHubApi }) {
     </aside>
     <main id="content">
       <header><p className="eyebrow">Performance measurements</p><h2>{currentRoute?.label}</h2></header>
-      {route === '/benchmarks' && <Benchmarks query={new URLSearchParams(urlSearch).get('q') ?? ''} onQueryChange={setBenchmarkQuery} />}
-      {route === '/run-presets' && <RunPresets />}
-      {route === '/runs' && <Runs range={new URLSearchParams(urlSearch).get('range') ?? '7d'} onRangeChange={setRunRange} />}
+      {route === '/benchmarks' && <>
+        <BenchmarkLauncher query={params.get('q') ?? ''} onQueryChange={setBenchmarkQuery}
+          catalog={{ state: 'unavailable', detail: 'The web API does not expose case discovery or manual build. Select a saved preset to run benchmarks.' }} />
+        <JobsPanel jobId={params.get('job') ?? ''} selectJob={selectJob} />
+      </>}
+      {route === '/run-presets' && <RunPresets onStarted={(id) => { if (window.location.pathname === '/run-presets') selectJob(id) }} />}
+      {route === '/runs' && <Runs range={params.get('range') ?? '7d'} onRangeChange={setRunRange} />}
       {route === '/status' && <section className="health"><h2>Backend health</h2>{loading && <LoadingState label="Checking /health…" />}{healthError && <ErrorState error={healthError} retry={loadHealth} />}{health && <p role="status"><strong>{health.status}</strong>{health.version ? ` · ${health.version}` : ''}{health.detail ? ` · ${health.detail}` : ''}</p>}</section>}
     </main>
   </div>
 }
 
-function Benchmarks({ query, onQueryChange }: { query: string; onQueryChange(query: string): void }) {
-  return <>
-    <BenchmarkLauncher query={query} onQueryChange={onQueryChange}
-      catalog={{ state: 'unavailable', detail: 'Connect a benchmark catalog to select registered cases.' }} />
-    <JobMonitor view={{ state: 'unavailable', detail: 'Job monitoring requires a configured benchmark runner.' }} />
-  </>
-}
-
-function RunPresets() { return <section><Notice>Preset editing is not available until the versioned Run Presets API is integrated.</Notice><EmptyState title="No presets yet" detail="Create presets after the backend contract is available." /></section> }
-
 function Runs({ range, onRangeChange }: { range: string; onRangeChange(range: string): void }) {
-  range = ['7d', '30d', 'all'].includes(range) ? range : '7d'
-  const [page, setPage] = useState(1)
-  const title = range === 'all' ? 'No recorded runs' : 'No runs in this range'
-  return <section><DateRangePicker value={range} onChange={onRangeChange} /><EmptyState title={title} detail="Completed benchmark runs will appear here." /><Pagination page={page} pageCount={1} onPage={setPage} /></section>
+  const validRange = ['7d', '30d', 'all'].includes(range) ? range : '7d'
+  return <section><DateRangePicker value={validRange} onChange={onRangeChange} />
+    <EmptyState title="Saved Runs unavailable" detail="The web API does not expose the Runs list or individual Run results." />
+  </section>
 }
 
 const rootElement = document.getElementById('root')
