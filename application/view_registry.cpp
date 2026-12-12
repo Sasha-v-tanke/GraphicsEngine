@@ -112,7 +112,10 @@ void ViewRegistry::UnbindCamera(ViewHandle view) {
 ViewRegistry::CapturedView ViewRegistry::Capture(ViewHandle view, const NScene::SceneManager& scenes) const {
     Validate(view);
     const Entry& entry = m_entries[view.m_slot];
-    CapturedView captured{.View = view, .Width = entry.Width, .Height = entry.Height};
+    CapturedView captured{};
+    captured.View = view;
+    captured.Width = entry.Width;
+    captured.Height = entry.Height;
     if (entry.Camera) {
         captured.Scene = entry.Camera->Scene;
         captured.Camera = entry.Camera->Camera;
