@@ -15,6 +15,7 @@
 #include <GraphicsEngine/resources/mesh_data.h>
 #include <GraphicsEngine/resources/resource_identity.h>
 #include <GraphicsEngine/resources/resource_manager.h>
+#include <GraphicsEngine/scene/scene.h>
 #include <engine/controller/frame_scheduler.h>
 #include <engine/runtime/frame_runtime.h>
 #include <gtest/gtest.h>
@@ -82,6 +83,80 @@ FrameHandle BeginExtractionFrame(FrameScheduler& scheduler) {
     scheduler.BeginFinalize(*frame);
 
     return *frame;
+}
+
+class MoveRenderableSystem {
+public:
+    using Access =
+            NEcs::NSystem::Access<NEcs::NSystem::Write<TransformComponent>, NEcs::NSystem::Read<RenderableComponent>>;
+
+    explicit MoveRenderableSystem(int& visited)
+        : m_visited(visited) {
+    }
+
+    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        for (auto [entity, transform, renderable]: context.Query<TransformComponent, RenderableComponent>()) {
+            (void)entity;
+            (void)renderable;
+            transform.Value.Translation.X += 2.0F;
+        }
+        context.ForEach<TransformComponent, RenderableComponent>(
+                [this](const NEcs::EntityRef&, TransformComponent&, const RenderableComponent&) { ++m_visited; });
+    }
+
+private:
+    int& m_visited;
+};
+
+TEST(RenderWorld, TypedSceneUpdateAndDeferredVisibilityAcrossExtraction) {
+    ResourceManager resources;
+    const auto mesh = MakeReadyMesh(resources, ResourceIdentity{"mesh", "typed-scene"});
+    const auto material = MakeReadyMaterial(resources, ResourceIdentity{"material", "typed-scene"});
+    NScene::Scene scene;
+    scene.CreateEntity().AddComponent<TransformComponent>().AddComponent<CameraComponent>();
+    auto object = scene.CreateEntity().AddComponent<TransformComponent>().AddComponent<RenderableComponent>(
+            RenderableComponent{mesh, material});
+    int visited = 0;
+    scene.AddSystem<MoveRenderableSystem>(visited);
+    EXPECT_TRUE(object.IsPending());
+    scene.CommitPending();
+    scene.GetWorld().RunSystems();
+    EXPECT_EQ(visited, 1);
+
+    FrameScheduler scheduler{EngineConfig{.MaxActiveFrames = 4}};
+    const FrameHandle firstFrame = BeginExtractionFrame(scheduler);
+    const auto firstStorage = scheduler.GetFrameStorage(firstFrame);
+    const RenderWorld& first = NRenderer::NInternal::ExtractRenderWorld(scene.GetWorld(), resources, firstStorage);
+    ASSERT_EQ(first.GetObjects().size(), 1U);
+    EXPECT_FLOAT_EQ(first.GetObjects()[0].WorldTransform.Translation.X, 2.0F);
+    EXPECT_EQ(Renderer::Prepare(first, firstStorage.GetMemoryResource()).GetDrawCommands().size(), 1U);
+
+    object.Disable();
+    EXPECT_TRUE(object.IsEnabled());
+    scene.CommitPending();
+    const FrameHandle secondFrame = BeginExtractionFrame(scheduler);
+    const auto secondStorage = scheduler.GetFrameStorage(secondFrame);
+    const RenderWorld& second = NRenderer::NInternal::ExtractRenderWorld(scene.GetWorld(), resources, secondStorage);
+    EXPECT_TRUE(second.GetObjects().empty());
+    EXPECT_TRUE(Renderer::Prepare(second, secondStorage.GetMemoryResource()).GetDrawCommands().empty());
+    EXPECT_EQ(first.GetObjects().size(), 1U);
+
+    object.Enable();
+    scene.CommitPending();
+    const FrameHandle thirdFrame = BeginExtractionFrame(scheduler);
+    const auto thirdStorage = scheduler.GetFrameStorage(thirdFrame);
+    const RenderWorld& third = NRenderer::NInternal::ExtractRenderWorld(scene.GetWorld(), resources, thirdStorage);
+    ASSERT_EQ(third.GetObjects().size(), 1U);
+
+    object.Destroy();
+    EXPECT_TRUE(object.IsAlive());
+    scene.CommitPending();
+    const FrameHandle fourthFrame = BeginExtractionFrame(scheduler);
+    const auto fourthStorage = scheduler.GetFrameStorage(fourthFrame);
+    const RenderWorld& fourth = NRenderer::NInternal::ExtractRenderWorld(scene.GetWorld(), resources, fourthStorage);
+    EXPECT_FALSE(object.IsAlive());
+    EXPECT_TRUE(fourth.GetObjects().empty());
+    EXPECT_EQ(third.GetObjects().size(), 1U);
 }
 
 TEST(RenderWorld, RequiresDrawCheckpointBeforeExtraction) {

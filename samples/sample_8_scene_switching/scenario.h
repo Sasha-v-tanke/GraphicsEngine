@@ -248,26 +248,24 @@ inline Result Run(std::size_t activeFrames,
     NScene::SceneManager scenes;
     const auto create = [&](const char* name, float angle) {
         const auto handle = scenes.CreateScene(name);
-        auto& world = scenes.Acquire(handle)->GetWorld();
-        const auto camera = world.CreateEntity();
-        world.AddComponent<NRenderer::TransformComponent>(
-                camera,
-                NRenderer::TransformComponent{.Value = {.Translation = {0, 0, 4}}});
-        world.AddComponent<NRenderer::CameraComponent>(
-                camera,
-                NRenderer::CameraComponent{.Projection = {1.04719755F, 4.0F / 3.0F, 0.1F, 100.0F}});
+        auto source = scenes.Acquire(handle);
+        source->CreateEntity()
+                .AddComponent<NRenderer::TransformComponent>(
+                        NRenderer::TransformComponent{.Value = {.Translation = {0, 0, 4}}})
+                .AddComponent<NRenderer::CameraComponent>(
+                        NRenderer::CameraComponent{.Projection = {1.04719755F, 4.0F / 3.0F, 0.1F, 100.0F}});
         float x = -0.8F;
         for (const auto mesh: {assets.Mesh, delayed}) {
-            const auto object = world.CreateEntity();
-            world.AddComponent<NRenderer::TransformComponent>(
-                    object,
-                    NRenderer::TransformComponent{.Value = {.Translation = {x, 0, 0},
-                                                            .Rotation = NMath::AngleAxis(angle, {0, 1, 0}),
-                                                            .Scale = {0.4F, 0.4F, 0.4F}}});
-            world.AddComponent<NRenderer::RenderableComponent>(object,
-                                                               NRenderer::RenderableComponent{mesh, assets.Material});
+            source->CreateEntity()
+                    .AddComponent<NRenderer::TransformComponent>(
+                            NRenderer::TransformComponent{.Value = {.Translation = {x, 0, 0},
+                                                                    .Rotation = NMath::AngleAxis(angle, {0, 1, 0}),
+                                                                    .Scale = {0.4F, 0.4F, 0.4F}}})
+                    .AddComponent<NRenderer::RenderableComponent>(
+                            NRenderer::RenderableComponent{mesh, assets.Material});
             x = 0.8F;
         }
+        source->CommitPending();
         return handle;
     };
     auto harbor = create("harbor", 0.5F);
