@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 _TIMED_OUT = 124
 _STOPPED = 125
@@ -40,31 +40,41 @@ def _signal_group(pid: int, sig: signal.Signals) -> None:
         pass
 
 
-def _supervise(command: list[str], timeout: float) -> int:
-    # A session keeps the supervisor outside the benchmark's process group.
+def _supervise(command: list[str], timeout: float, import_lock_fd: int | None = None) -> int:
     with selectors.DefaultSelector() as selector:
-        selector.register(sys.stdin, selectors.EVENT_READ)
-        if selector.select(0):
-            return _STOPPED
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+        if import_lock_fd is None:
+            selector.register(sys.stdin, selectors.EVENT_READ)
+            if selector.select(0):
+                return _STOPPED
+        # Import keeps reading its payload and retains the lock across exec. Its
+        # deadline stays with this supervisor if the backend exits mid-import.
+        child = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL if import_lock_fd is None else None,
+            pass_fds=() if import_lock_fd is None else (import_lock_fd,),
+            start_new_session=True,
+        )
         deadline = monotonic() + timeout
         try:
             while True:
                 remaining = deadline - monotonic()
-                if selector.select(max(0, min(remaining, 0.05))):
+                interval = max(0, min(remaining, 0.05))
+                if import_lock_fd is not None:
+                    sleep(interval)
+                elif selector.select(interval):
                     outcome = _STOPPED
                     break
                 # Keep the leader's PID reserved until group cleanup is complete.
                 if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
                     _signal_group(child.pid, signal.SIGKILL)
-                    return 0 if child.wait() == 0 else 1
+                    code = child.wait()
+                    return code if import_lock_fd is not None else int(code != 0)
                 if remaining <= 0:
                     outcome = _TIMED_OUT
                     break
             _signal_group(child.pid, signal.SIGTERM)
             # Descendants may still be alive even if the group leader exits.
-            selector.unregister(sys.stdin)
-            selector.select(0.5)
+            sleep(0.5)
             return outcome
         finally:
             if child.returncode is None:
@@ -121,4 +131,6 @@ class JobStopped(Exception):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--import":
+        raise SystemExit(_supervise(sys.argv[4:], float(sys.argv[2]), int(sys.argv[3])))
     raise SystemExit(_supervise(sys.argv[2:], float(sys.argv[1])))

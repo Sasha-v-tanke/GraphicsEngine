@@ -1,8 +1,10 @@
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -259,14 +261,19 @@ def test_service_emits_refresh_after_committed_state(runner_settings: Settings) 
 
 
 @contextmanager
-def _backend_until_crash(settings: Settings, preset_id: UUID, revision: int):
+def _backend_until_crash(
+    settings: Settings, preset_id: UUID, revision: int, *, import_timeout: float | None = None
+):
     program = """
 import asyncio, sys
 from pathlib import Path
 from uuid import UUID
+from performance_hub.application import import_service
 from performance_hub.config import Settings
 from performance_hub.main import create_app
 async def main():
+    if sys.argv[4]:
+        import_service._IMPORT_TIMEOUT_SECONDS = float(sys.argv[4])
     settings = Settings.model_validate_json(sys.argv[1])
     app = create_app(settings)
     async with app.router.lifespan_context(app):
@@ -276,7 +283,15 @@ async def main():
 asyncio.run(main())
 """
     with subprocess.Popen(
-        [sys.executable, "-c", program, settings.model_dump_json(), str(preset_id), str(revision)]
+        [
+            sys.executable,
+            "-c",
+            program,
+            settings.model_dump_json(),
+            str(preset_id),
+            str(revision),
+            "" if import_timeout is None else str(import_timeout),
+        ]
     ) as backend:
         try:
             yield backend
@@ -299,27 +314,23 @@ def test_backend_crash_terminates_process_group_before_restart(runner_settings: 
         assert not _running_process(child)
 
 
-@pytest.mark.parametrize("commit_before_crash", [False, True])
-def test_backend_crash_during_import_keeps_one_published_run(
-    runner_settings: Settings, monkeypatch: pytest.MonkeyPatch, commit_before_crash: bool
-) -> None:
-    settings = runner_settings
-    preset_id, revision = _preset(settings)
+def _install_crash_importer(settings: Settings, commit_before_crash: bool) -> None:
     root = settings.data_root
-    release = root / "release-importer"
     if commit_before_crash:
         (root / "commit-first").touch()
     assert settings.native_import is not None
     _script(
         settings.native_import,
         r"""
-import json, os, pathlib, shutil, sqlite3, sys, time, uuid
+import json, os, pathlib, shutil, signal, sqlite3, subprocess, sys, time, uuid
 from contextlib import closing
 
 root, snapshot = map(pathlib.Path, sys.argv[1:])
 job_id = sys.stdin.buffer.read().split(b"\0")[1].decode()
 run_id = str(uuid.uuid4())
-with (root / "import-attempts").open("a") as log:
+attempts = root / "import-attempts"
+first = not attempts.exists()
+with attempts.open("a") as log:
     log.write(json.dumps([os.getpid(), job_id, run_id]) + "\n")
 
 def publish():
@@ -330,15 +341,21 @@ def publish():
         db.execute("CREATE TABLE IF NOT EXISTS runs (run_id, job_id, source, status)")
         db.execute("INSERT INTO runs VALUES (?, ?, 'import', 'completed')", (run_id, job_id))
 
-commit_first = (root / "commit-first").exists()
+hang = first and (root / "hang-first").exists()
+commit_first = first and (root / "commit-first").exists()
 if commit_first:
     publish()
-(root / "import-ready").touch()
-deadline = time.monotonic() + 30
-while not (root / "release-importer").exists():
-    if time.monotonic() >= deadline:
-        raise SystemExit(3)
-    time.sleep(0.02)
+if hang:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    (root / "import-processes").write_text(json.dumps([os.getppid(), os.getpid(), child.pid]))
+if first:
+    (root / "import-ready").touch()
+    deadline = time.monotonic() + 30
+    while not (root / "release-importer").exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit(3)
+        time.sleep(0.02)
 if not commit_first:
     publish()
 try:
@@ -347,6 +364,17 @@ except BrokenPipeError:
     pass
 """,
     )
+
+
+@pytest.mark.parametrize("commit_before_crash", [False, True])
+def test_backend_crash_during_import_keeps_one_published_run(
+    runner_settings: Settings, monkeypatch: pytest.MonkeyPatch, commit_before_crash: bool
+) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    root = settings.data_root
+    release = root / "release-importer"
+    _install_crash_importer(settings, commit_before_crash)
     try:
         with _backend_until_crash(settings, preset_id, revision) as backend:
             _wait((root / "import-ready").is_file)
@@ -358,7 +386,7 @@ except BrokenPipeError:
         assert backend.poll() is not None and _running_process(pid)
         lock_path = root / ".benchmark-import.lock"
         with lock_path.open("rb") as lock, pytest.raises(BlockingIOError):
-            # After SIGKILL, the original importer is the only remaining lock owner.
+            # The original attempt still holds the lock after SIGKILL of the backend.
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         retry_waiting = threading.Event()
@@ -389,6 +417,77 @@ except BrokenPipeError:
         _wait(lambda: not _running_process(pid))
     finally:
         release.touch()
+
+
+@pytest.mark.parametrize("commit_before_crash", [False, True])
+def test_hung_import_cannot_block_queue_recovery(
+    runner_settings: Settings, commit_before_crash: bool
+) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    root = settings.data_root
+    (root / "hang-first").touch()
+    _install_crash_importer(settings, commit_before_crash)
+    processes = []
+
+    def cleanup() -> None:
+        (root / "release-importer").touch()
+        for pid in reversed(processes):
+            if _running_process(pid):
+                os.kill(pid, signal.SIGKILL)
+        processes.clear()
+
+    try:
+        with _backend_until_crash(settings, preset_id, revision, import_timeout=3):
+            _wait((root / "import-ready").is_file)
+            old_pid, job_id, old_run_id = json.loads((root / "import-attempts").read_text())
+            processes = json.loads((root / "import-processes").read_text())
+            assert _stored(settings, job_id)["status"] == "importing"
+        assert _running_process(old_pid)
+        recovery_deadline = time.monotonic() + 9
+        with TestClient(create_app(settings), base_url="http://localhost") as client:
+            try:
+                next_id = _create(client, preset_id, revision)
+                assert _status(client, job_id) == "importing"
+                assert _status(client, next_id) == "queued"
+                _wait(
+                    lambda: _status(client, next_id) == "completed",
+                    timeout=max(0, recovery_deadline - time.monotonic()),
+                )
+                recovered = _stored(settings, job_id)
+                following = _stored(settings, next_id)
+                assert recovered["status"] == "completed"
+                assert (recovered["run_id"] == old_run_id) == commit_before_crash
+                with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+                    assert sorted(db.execute("SELECT job_id, run_id, status FROM runs")) == sorted(
+                        [
+                            (job_id, recovered["run_id"], "completed"),
+                            (next_id, following["run_id"], "completed"),
+                        ]
+                    )
+                assert {path.name for path in (root / "runs").iterdir()} == {
+                    recovered["run_id"],
+                    following["run_id"],
+                }
+                attempts = [
+                    json.loads(line) for line in (root / "import-attempts").read_text().splitlines()
+                ]
+                assert [attempt[1] for attempt in attempts] == (
+                    [job_id, next_id] if commit_before_crash else [job_id, job_id, next_id]
+                )
+                assert recovered["run_id"] == attempts[0 if commit_before_crash else 1][2]
+                assert following["run_id"] == attempts[-1][2]
+                _wait(
+                    lambda: (
+                        not any(_running_process(pid) for pid in processes)
+                        and not any(_running_process(attempt[0]) for attempt in attempts)
+                    ),
+                    timeout=max(0, recovery_deadline - time.monotonic()),
+                )
+            finally:
+                cleanup()
+    finally:
+        cleanup()
 
 
 def test_backend_instances_share_the_host_lock(runner_settings: Settings) -> None:
@@ -692,6 +791,8 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
     directory = settings.data_root / "jobs" / job_id
     report = json.loads((directory / "report.json").read_bytes())
     assert {record["run_name"] for record in report["benchmarks"]} == set(cases)
+    assert report["context"]["performance_hub_job_id"] == job_id
+    assert sorted((directory / "selection.stdout.log").read_text().splitlines()) == sorted(cases)
     with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db:
         status, saved_job_id, run_config = db.execute(
             "SELECT status, job_id, run_config_json FROM runs WHERE run_id=?", (row["run_id"],)
@@ -708,4 +809,23 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
         _wait(lambda: _status(client, job_id) == "completed", timeout=30)
         assert _stored(settings, job_id)["run_id"] == row["run_id"]
     with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db:
-        assert db.execute("SELECT COUNT(*) FROM runs").fetchone() == (1,)
+        assert db.execute("SELECT job_id, run_id, status FROM runs").fetchall() == [
+            (job_id, row["run_id"], "completed")
+        ]
+        imported_cases = db.execute(
+            "SELECT case_key FROM run_cases WHERE run_id=?", (row["run_id"],)
+        ).fetchall()
+        assert sorted(json.loads(key)[0] for (key,) in imported_cases) == sorted(cases)
+    print(
+        json.dumps(
+            {
+                "cases": sorted({record["run_name"] for record in report["benchmarks"]}),
+                "job_id": job_id,
+                "run_id": row["run_id"],
+                "recovered_run_id": _stored(settings, job_id)["run_id"],
+                "report_sha256": hashlib.sha256(imported.read_bytes()).hexdigest(),
+                "published_runs": 1,
+            },
+            sort_keys=True,
+        )
+    )

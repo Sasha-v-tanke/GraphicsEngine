@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from contextlib import closing
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
+from performance_hub.application import job_process
 from performance_hub.application.benchmark_report import (
     MetricDescriptor,
     MetricValue,
@@ -21,6 +23,8 @@ from performance_hub.application.benchmark_report import (
     ReportError,
     parse_file,
 )
+
+_IMPORT_TIMEOUT_SECONDS = 60
 
 
 class ImportServiceError(RuntimeError):
@@ -258,13 +262,23 @@ def import_report(
             snapshot.write(report.raw)
             snapshot_path = Path(snapshot.name)
         try:
+            command = [str(native_import), str(root), str(snapshot_path)]
+            if job is not None:
+                command = [
+                    sys.executable,
+                    str(Path(job_process.__file__).resolve()),
+                    "--import",
+                    str(_IMPORT_TIMEOUT_SECONDS),
+                    str(lock_fd),
+                    *command,
+                ]
             process = subprocess.run(
-                [str(native_import), str(root), str(snapshot_path)],
+                command,
                 input=payload,
                 capture_output=True,
-                timeout=60,
+                timeout=_IMPORT_TIMEOUT_SECONDS if job is None else None,
                 check=False,
-                # The native attempt must retain ownership if the backend dies.
+                start_new_session=job is not None,
                 pass_fds=(lock_fd,),
             )
         except (OSError, subprocess.SubprocessError) as error:
@@ -272,6 +286,10 @@ def import_report(
         finally:
             snapshot_path.unlink(missing_ok=True)
         if process.returncode != 0:
+            if job is not None:
+                existing = _existing(root, import_key, digest)
+                if existing is not None:
+                    return ImportOutcome(existing, True)
             raise ImportServiceError(
                 "import_failed",
                 process.stderr.decode("utf-8", errors="replace").strip()
