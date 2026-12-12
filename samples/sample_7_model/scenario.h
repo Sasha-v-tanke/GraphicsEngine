@@ -2,10 +2,14 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 
 #include <ecs/entity_ref.h>
+#include <ecs/system_context.h>
+#include <math/transform.h>
+#include <renderer/render_components.h>
 #include <resources/image_loader.h>
 #include <resources/mesh_loader.h>
 #include <samples/sample_5_triangle/scenario.h>
@@ -13,6 +17,37 @@
 #include <scene/scene.h>
 
 namespace NModel {
+
+class RotateModelSystem {
+public:
+    using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<NRenderer::TransformComponent>,
+                                         NEcs::NSystem::Read<NRenderer::RenderableComponent>,
+                                         NEcs::NSystem::Write<NRenderer::CameraComponent>>;
+
+    RotateModelSystem(const std::atomic<std::uint64_t>& frame, const std::atomic<float>& aspectRatio)
+        : m_frame(frame)
+        , m_aspectRatio(aspectRatio) {
+    }
+
+    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        context.ForEach<NRenderer::TransformComponent, NRenderer::RenderableComponent>(
+                [this](const NEcs::EntityRef&,
+                       NRenderer::TransformComponent& transform,
+                       const NRenderer::RenderableComponent&) {
+                    transform.Value.Rotation =
+                            NMath::AngleAxis(0.5F + static_cast<float>(m_frame.load()) * 0.01F, {0, 1, 0}) *
+                            NMath::AngleAxis(-0.35F, {1, 0, 0});
+                });
+        context.ForEach<NRenderer::CameraComponent>([this](const NEcs::EntityRef&, NRenderer::CameraComponent& camera) {
+            camera.Projection.AspectRatio = m_aspectRatio.load();
+        });
+    }
+
+private:
+    const std::atomic<std::uint64_t>& m_frame;
+    const std::atomic<float>& m_aspectRatio;
+};
+
 struct Scene {
     NResources::ResourceManager Resources;
     NScene::Scene World;
@@ -24,6 +59,7 @@ struct Scene {
     NEcs::EntityRef Model;
     NEcs::EntityRef Camera;
     std::atomic<float> AspectRatio{4.0F / 3.0F};
+    std::atomic<std::uint64_t> Frame{0};
 
     explicit Scene(const std::filesystem::path& directory = std::filesystem::path{__FILE__}.parent_path() / "assets") {
         Mesh = NResources::LoadMesh(Resources, {"mesh", "cube"}, directory / "cube.obj");
@@ -64,6 +100,7 @@ struct Scene {
                         .AddComponent<NRenderer::TransformComponent>()
                         .AddComponent<NRenderer::RenderableComponent>(NRenderer::RenderableComponent{Mesh, Material});
         World.CommitPending();
+        World.AddSystem<RotateModelSystem>(Frame, AspectRatio);
         Update(0);
     }
 
@@ -75,10 +112,8 @@ struct Scene {
     }
 
     void Update(std::uint64_t frame) {
-        Model.GetComponent<NRenderer::TransformComponent>().Value.Rotation =
-                NMath::AngleAxis(0.5F + static_cast<float>(frame) * 0.01F, {0, 1, 0}) *
-                NMath::AngleAxis(-0.35F, {1, 0, 0});
-        Camera.GetComponent<NRenderer::CameraComponent>().Projection.AspectRatio = AspectRatio.load();
+        Frame.store(frame);
+        World.GetWorld().RunSystems();
     }
 
     NGraphics::GraphicsPipelineDescriptor Pipeline(NGraphics::EPixelFormat format) {

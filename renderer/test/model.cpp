@@ -2,6 +2,7 @@
 #include <limits>
 #include <memory_resource>
 
+#include <GraphicsEngine/lib/thread/task/task_system.h>
 #include <engine/controller/frame_scheduler.h>
 #include <gtest/gtest.h>
 #include <renderer/extraction.h>
@@ -34,7 +35,10 @@ TEST(FirstModel, LoadsObjTextureAndPublishesPerspectiveSnapshotBeforeWorldChange
     EXPECT_EQ((*image)->GetHeight(), 16U);
 
     scene.SetViewport(640, 400);
-    scene.Update(17);
+    NCommon::TaskSystem tasks{1};
+    const NCommon::TaskHandle update = tasks.Submit([&](NCommon::TaskContext&) { scene.Update(17); });
+    tasks.Wait(update);
+    ASSERT_EQ(tasks.GetStatus(update), NCommon::ETaskStatus::COMPLETED);
     const NMath::Transform model = scene.Model.GetComponent<NRenderer::TransformComponent>().Value;
     NEngine::NController::FrameScheduler scheduler{{.MaxActiveFrames = 1}};
     const auto frame = BeginFrame(scheduler);
