@@ -11,6 +11,22 @@ from time import monotonic
 
 _TIMED_OUT = 124
 _STOPPED = 125
+_COMMAND_ENV = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "CMAKE_PREFIX_PATH",
+    "CMAKE_BUILD_PARALLEL_LEVEL",
+    "SDKROOT",
+    "MACOSX_DEPLOYMENT_TARGET",
+)
 
 
 def supported() -> bool:
@@ -70,14 +86,14 @@ async def run_command(
     with output.open("xb") as stdout, (logs / f"{label}.stderr.log").open("xb") as stderr:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
-            "-m",
-            __name__,
+            str(Path(__file__).resolve()),
             str(timeout),
             *command,
             cwd=directory,
             stdin=asyncio.subprocess.PIPE,
             stdout=stdout,
             stderr=stderr,
+            env={key: os.environ[key] for key in _COMMAND_ENV if key in os.environ},
             start_new_session=True,
             # The supervisor keeps the machine lock until the group is cleaned up.
             pass_fds=(lock_fd,),

@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
@@ -59,6 +60,9 @@ class JobsService:
         return JobsSnapshot(items=(), total=0)
 
     async def get_job(self, job_id: UUID) -> JobRecord:
+        raise RunnerUnavailable
+
+    async def log_root(self, job_id: UUID) -> Path:
         raise RunnerUnavailable
 
     async def create_job(self, preset_id: UUID, revision: int) -> JobRecord:

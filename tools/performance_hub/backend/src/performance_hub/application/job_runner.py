@@ -129,6 +129,10 @@ class JobRunner(JobsService):
     async def get_job(self, job_id: UUID) -> JobRecord:
         return self._store.record(self._job(job_id))
 
+    async def log_root(self, job_id: UUID) -> Path:
+        self._job(job_id)
+        return self._settings.data_root
+
     async def create_job(self, preset_id: UUID, revision: int) -> JobRecord:
         snapshot = self._presets.resolve(preset_id, revision)
         record = self._store.create(snapshot)

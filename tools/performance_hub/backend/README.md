@@ -163,7 +163,14 @@ job already publishing its Run resumes the idempotent import.
 
 `jobs.sqlite3` stores states, errors, preset snapshots, and Run IDs. The raw
 report and command logs are under `jobs/<job-id>/` in the data directory. The
-current SSE contract sends refresh events. Log files are available on disk.
+event stream preserves refresh and heartbeat for clients without a selection.
+Pass `job_id` to receive `log_reset`, `log` and `log_end` for that job's
+configure, build and benchmark stdout/stderr. Each connection starts a new
+view with at most 64 KiB of recent bytes per file. `Last-Event-ID` has no cursor
+semantics. Apply offsets separately per source and stream. The projected text
+may differ in length from the raw byte range because of UTF-8 replacement and
+redaction. Incomplete lines wait for a newline or terminal drain, and overlong
+lines are marked as omitted. Get authoritative job status from REST.
 
 ## Verification
 

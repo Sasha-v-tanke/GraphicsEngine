@@ -2,22 +2,27 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
+from performance_hub.api.job_logs import CHUNK_BYTES, FRAME_BYTES, TAIL_BYTES
 from performance_hub.api.routes.jobs import event_stream
 from performance_hub.application.job_process import supported
 from performance_hub.application.presets import PresetInput, PresetsService
 from performance_hub.config import Settings
 from performance_hub.main import create_app
+from performance_hub.server import create_server
 
 pytestmark = pytest.mark.skipif(not supported(), reason="Runner needs POSIX process supervision")
 
@@ -299,6 +304,220 @@ def test_backend_instances_share_the_host_lock(runner_settings: Settings) -> Non
             pytest.fail("A second runner acquired the host lock")
     with TestClient(create_app(other), base_url="http://localhost") as client:
         assert client.get("/api/v1/jobs").json()["available"]
+
+
+@contextmanager
+def _live_http(settings: Settings):
+    server = create_server(settings)
+    server.config.log_config = None
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            _wait(lambda: server.started)
+            yield port, server
+        finally:
+            server.should_exit = True
+            thread.join(timeout=7)
+            assert not thread.is_alive()
+
+
+def _http(port: int, method: str, path: str, payload=None):
+    with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+        connection.request(
+            method,
+            path,
+            json.dumps(payload) if payload else None,
+            headers={"Content-Type": "application/json"} if payload else {},
+        )
+        with connection.getresponse() as response:
+            return response.status, json.loads(response.read())
+
+
+def _sse(response: HTTPResponse):
+    while first := response.readline():
+        if first.startswith(b":"):
+            assert response.readline() == b"\n"
+            yield "heartbeat", {}
+            continue
+        assert first.startswith(b"event: ")
+        second = response.readline()
+        assert second.startswith(b"data: ")
+        assert response.readline() == b"\n"
+        assert len(first) + len(second) + 1 <= FRAME_BYTES
+        name = first.removeprefix(b"event: ").decode().strip()
+        payload = json.loads(second.removeprefix(b"data: "))
+        assert name == payload["type"]
+        yield name, payload
+
+
+def test_live_http_logs_reconnect_overflow_and_terminal_drain(
+    runner_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = runner_settings.model_copy(
+        update={"job_timeout_seconds": 30, "max_event_clients": 1}
+    )
+    root = settings.repository_root
+    monkeypatch.setenv("SSE_TEST_SECRET", "opaque-test-canary")
+    gate_code = r"""
+import os
+print("café", flush=True)
+print("stderr-live", file=sys.stderr, flush=True)
+print("minimal=" + str("SSE_TEST_SECRET" not in os.environ), flush=True)
+print("Authorization: Bearer obscure-test-value", flush=True)
+print("opaque-test-canary", flush=True)
+print("local path " + str(root), flush=True)
+print("\x1b]0;osc-test-canary\x07", flush=True)
+print("begin café", end="", flush=True)
+(root / "awaiting-burst").touch()
+while not (root / "burst").exists():
+    time.sleep(0.02)
+print(" end", flush=True)
+print("X" * (72 * 1024), flush=True)
+print("tail-visible", flush=True)
+while not (root / "finish").exists():
+    time.sleep(0.02)
+os.write(sys.stdout.fileno(), b"final-partial-\xf0\x9f\x92\xa1")
+"""
+    # The injected code runs only for measurement, after the list-tests exit.
+    _script(
+        root / "build/GraphicsEngineBenchmarks",
+        FAKE.replace('if (root / "slow").exists():', gate_code + '\nif (root / "slow").exists():'),
+    )
+    preset_id, revision = _preset(settings)
+    body = {"preset_id": str(preset_id), "revision": revision}
+    with _live_http(settings) as (port, server):
+        status, job = _http(port, "POST", "/api/v1/jobs", body)
+        assert status == 202
+        job_id = job["id"]
+        endpoint = f"/api/v1/jobs/events?job_id={job_id}"
+        _wait((root / "awaiting-burst").is_file)
+        with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+            connection.request("GET", endpoint)
+            with connection.getresponse() as response:
+                assert response.status == 200
+                events = _sse(response)
+                assert next(events)[0] == "refresh"
+                assert next(events) == (
+                    "log_reset",
+                    {"type": "log_reset", "job_id": job_id, "reason": "reconnect"},
+                )
+                found = {}
+                while len(found) < 2:
+                    name, payload = next(events)
+                    if name == "log":
+                        found[payload["stream"]] = payload
+                assert found["stdout"]["text"] == "café\nminimal=True\n" + "[redacted]\n" * 4
+                assert found["stdout"]["next_offset"] > len(found["stdout"]["text"].encode())
+                assert found["stderr"]["text"] == "stderr-live\n"
+                assert {payload["offset"] for payload in found.values()} == {0}
+                assert {payload["source"] for payload in found.values()} == {"benchmark"}
+                assert _http(port, "GET", "/api/v1/jobs/events")[0] == 503
+                assert _http(port, "GET", f"/api/v1/jobs/{job_id}")[1]["status"] == "running"
+        _wait(lambda: server._app.state.jobs.active_clients == 0)
+
+        status, second = _http(port, "POST", "/api/v1/jobs", body)
+        assert status == 202 and second["id"] != job_id
+        second_id = second["id"]
+        assert _http(port, "POST", f"/api/v1/jobs/{second_id}/cancel")[1]["status"] == "cancelled"
+        with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+            connection.request("GET", f"/api/v1/jobs/events?job_id={second_id}")
+            with connection.getresponse() as response:
+                isolated = list(_sse(response))
+            assert [name for name, _ in isolated] == ["refresh", "log_reset", "log_end"]
+            assert isolated[-1][1] == {
+                "type": "log_end",
+                "job_id": second_id,
+                "status": "cancelled",
+                "skipped": False,
+            }
+
+        with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+            connection.request("GET", endpoint, headers={"Last-Event-ID": "benchmark:999999999"})
+            with connection.getresponse() as response:
+                events = _sse(response)
+                assert next(events)[0] == "refresh"
+                assert next(events)[1]["reason"] == "reconnect"
+                offsets = {}
+                saw_tail = False
+                saw_window = False
+                text = []
+                for name, payload in events:
+                    if name == "log_reset":
+                        key = payload["source"], payload["stream"]
+                        offsets[key] = payload["offset"]
+                        assert payload["reason"] == "window_exceeded"
+                        assert payload["offset"] > 0
+                        saw_window = True
+                    elif name == "log":
+                        assert payload["job_id"] == job_id
+                        key = payload["source"], payload["stream"]
+                        assert payload["offset"] == offsets.get(key, 0)
+                        assert 0 < payload["next_offset"] - payload["offset"] <= CHUNK_BYTES
+                        offsets[key] = payload["next_offset"]
+                        text.append(payload["text"])
+                        if "minimal=True" in payload["text"]:
+                            assert payload["offset"] == 0
+                            (root / "burst").touch()
+                        if "tail-visible" in payload["text"]:
+                            saw_tail = True
+                            (root / "finish").touch()
+                    elif name == "log_end":
+                        assert payload["job_id"] == job_id
+                        assert payload["status"] == "completed"
+                        assert payload["skipped"]
+                        break
+                assert saw_window and saw_tail
+                assert "final-partial-💡" in "".join(text)
+                assert "X" * 32 not in "".join(text)
+                assert response.read() == b""
+        _wait(lambda: server._app.state.jobs.active_clients == 0)
+        path = settings.data_root / "jobs" / job_id / "benchmark.stdout.log"
+        assert offsets["benchmark", "stdout"] == path.stat().st_size
+
+    # Restart the server and establish a fresh bounded view of the completed job.
+    with (
+        _live_http(settings) as (port, _),
+        closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection,
+    ):
+        connection.request("GET", endpoint, headers={"Last-Event-ID": "ignored"})
+        with connection.getresponse() as response:
+            events = list(_sse(response))
+        assert [name for name, _ in events[:2]] == ["refresh", "log_reset"]
+        assert events[2][1]["offset"] == path.stat().st_size - TAIL_BYTES
+        assert events[-1][1] == {
+            "type": "log_end",
+            "job_id": job_id,
+            "status": "completed",
+            "skipped": True,
+        }
+
+
+def test_live_selected_subscription_closes_on_shutdown(runner_settings: Settings) -> None:
+    settings = runner_settings.model_copy(update={"job_timeout_seconds": 30})
+    (settings.repository_root / "slow").touch()
+    preset_id, revision = _preset(settings)
+    with _live_http(settings) as (port, server):
+        status, job = _http(
+            port, "POST", "/api/v1/jobs", {"preset_id": str(preset_id), "revision": revision}
+        )
+        assert status == 202
+        job_id = job["id"]
+        marker = settings.repository_root / "benchmark-started"
+        _wait(marker.is_file)
+        with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+            connection.request("GET", f"/api/v1/jobs/events?job_id={job_id}")
+            with connection.getresponse() as response:
+                events = _sse(response)
+                assert next(events)[0] == "refresh"
+                assert next(events)[0] == "log_reset"
+                server.should_exit = True
+                assert all(name != "log_end" for name, _ in events)
+        _wait(lambda: server._app.state.jobs.active_clients == 0)
+    assert _stored(settings, job_id)["status"] == "interrupted"
+    assert not _running_process(int(marker.read_text()))
 
 
 @pytest.mark.parametrize("mode", ["success", "cancel", "configure_error", "changed_fingerprint"])
