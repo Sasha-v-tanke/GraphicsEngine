@@ -283,6 +283,7 @@ private:
         }
     }
 
+private:
     std::promise<void> m_secondEntered;
     std::promise<void> m_firstQueued;
 };
@@ -340,30 +341,32 @@ TEST(TypedSystems, OverlappingProducersKeepIdentitiesAcrossOppositeCreateOrders)
     }
 }
 
-struct GatedCreateSystem {
+class GatedCreateSystem {
+public:
     using Access = CreateAccess;
     static constexpr std::uint32_t MAX_ENTITY_CREATES = 2;
 
     GatedCreateSystem(std::promise<void>& queued, std::shared_future<void> release, NEcs::EntityReference& created)
-        : Queued(queued)
-        , Release(std::move(release))
-        , Created(created) {
+        : m_queued(queued)
+        , m_release(std::move(release))
+        , m_created(created) {
     }
 
     void Update(CreateContext& context) {
-        Created = context.CreateEntity().AddComponent<Position>(12.0).GetReference();
-        if (!HasQueued.exchange(true)) {
-            Queued.set_value();
+        m_created = context.CreateEntity().AddComponent<Position>(12.0).GetReference();
+        if (!m_hasQueued.exchange(true)) {
+            m_queued.set_value();
         }
-        if (Release.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+        if (m_release.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
             throw std::runtime_error{"cancelled producer was not released"};
         }
     }
 
-    std::promise<void>& Queued;
-    std::atomic_bool HasQueued = false;
-    std::shared_future<void> Release;
-    NEcs::EntityReference& Created;
+private:
+    std::promise<void>& m_queued;
+    std::atomic_bool m_hasQueued = false;
+    std::shared_future<void> m_release;
+    NEcs::EntityReference& m_created;
 };
 
 TEST(TypedSystems, ActiveCancellationAfterEnqueueDiscardsAndReleasesReservations) {
