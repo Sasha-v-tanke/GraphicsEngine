@@ -90,6 +90,18 @@ class BenchmarkCatalogTests(unittest.TestCase):
         self.assertNotEqual(first["catalogVersion"], second["catalogVersion"])
         self.assertNotEqual(first["binary"]["fingerprint"], second["binary"]["fingerprint"])
 
+    @unittest.skipUnless(os.name == "posix", "Requires executable symlinks")
+    @patch("tools.performance_hub.benchmark_catalog._list_cases")
+    def test_does_not_execute_a_symlinked_binary(self, list_cases):
+        with tempfile.TemporaryDirectory() as outside:
+            binary = Path(outside) / self.binary.name
+            binary.touch()
+            self.binary.symlink_to(binary)
+            catalog = build_catalog(self.repo, "benchmark")
+        self.assertEqual("unsupported", catalog["status"]["state"])
+        self.assertEqual("benchmark_binary_outside_profile", catalog["status"]["diagnostic"]["code"])
+        list_cases.assert_not_called()
+
     def test_selection_rejects_names_absent_from_the_catalog(self):
         self.write_fixture("echo 'BM_Only/1'")
         catalog = build_catalog(self.repo, "benchmark")

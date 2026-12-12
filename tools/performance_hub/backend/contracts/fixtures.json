@@ -27,6 +27,34 @@
     "timestamp": "2026-01-01T00:00:00Z",
     "available": false
   },
+  "log_reset": {
+    "type": "log_reset",
+    "job_id": "34bacf4e-6f26-4135-9d1d-ac4f4209812e",
+    "reason": "reconnect"
+  },
+  "log_window_exceeded": {
+    "type": "log_reset",
+    "job_id": "34bacf4e-6f26-4135-9d1d-ac4f4209812e",
+    "reason": "window_exceeded",
+    "source": "benchmark",
+    "stream": "stdout",
+    "offset": 65536
+  },
+  "log": {
+    "type": "log",
+    "job_id": "34bacf4e-6f26-4135-9d1d-ac4f4209812e",
+    "source": "benchmark",
+    "stream": "stdout",
+    "offset": 0,
+    "next_offset": 6,
+    "text": "café\n"
+  },
+  "log_end": {
+    "type": "log_end",
+    "job_id": "34bacf4e-6f26-4135-9d1d-ac4f4209812e",
+    "status": "completed",
+    "skipped": true
+  },
   "preset_create": {
     "name": "Standard",
     "description": "",

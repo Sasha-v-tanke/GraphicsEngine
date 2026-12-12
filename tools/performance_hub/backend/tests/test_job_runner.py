@@ -1,0 +1,831 @@
+import asyncio
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection, HTTPResponse
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
+
+from performance_hub.api.job_logs import CHUNK_BYTES, FRAME_BYTES, TAIL_BYTES
+from performance_hub.api.routes.jobs import event_stream
+from performance_hub.application.job_process import supported
+from performance_hub.application.presets import PresetInput, PresetsService
+from performance_hub.config import Settings
+from performance_hub.main import create_app
+from performance_hub.server import create_server
+
+pytestmark = pytest.mark.skipif(not supported(), reason="Runner needs POSIX process supervision")
+
+REPOSITORY = Path(__file__).resolve().parents[4]
+CASES = ["BM_Case[1]", "BM_Case[2]"]
+FAKE = """
+import json, pathlib, re, subprocess, sys, time
+root = pathlib.Path.cwd()
+options = dict(arg.split("=", 1) for arg in sys.argv[1:] if "=" in arg)
+names = ["BM_Case[1]", "BM_Case[2]", "BM_Case[10]"]
+selected = [name for name in names if re.search(options.get("--benchmark_filter", ".*"), name)]
+if "--benchmark_list_tests" in sys.argv:
+    print("\\n".join(selected))
+    raise SystemExit(0)
+if (root / "slow").exists():
+    child = subprocess.Popen([sys.executable, "-c",
+        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+    (root / "benchmark-started").write_text(str(child.pid))
+    time.sleep(60)
+if (root / "exit").exists():
+    raise SystemExit(7)
+if (root / "extra").exists():
+    selected.append(names[-1])
+print("measurement stdout", flush=True)
+print("measurement stderr", file=sys.stderr, flush=True)
+job = options["--benchmark_context"].split("=", 1)[1]
+pathlib.Path(options["--benchmark_out"]).write_text(json.dumps({
+    "context": {"performance_hub_job_id": job},
+    "benchmarks": [
+        {"name": name, "cpu_time": 2, "real_time": 3, "time_unit": "ns", "iterations": 1}
+        for name in selected
+    ],
+}))
+"""
+
+
+def _script(path: Path, content: str) -> None:
+    path.write_text(f"#!{sys.executable}\n{content}", encoding="utf-8")
+    path.chmod(0o700)
+
+
+@pytest.fixture
+def runner_settings(tmp_path: Path) -> Settings:
+    repository = tmp_path / "repository"
+    catalog = repository / "tools/performance_hub/benchmark_catalog.py"
+    catalog.parent.mkdir(parents=True)
+    shutil.copyfile(REPOSITORY / "tools/performance_hub/benchmark_catalog.py", catalog)
+    build = repository / "build"
+    build.mkdir()
+    (repository / "CMakePresets.json").write_text(
+        json.dumps(
+            {
+                "configurePresets": [
+                    {
+                        "name": "benchmark",
+                        "binaryDir": "${sourceDir}/build",
+                        "cacheVariables": {"GRAPHICS_ENGINE_BUILD_BENCHMARKS": "ON"},
+                    }
+                ],
+                "buildPresets": [{"name": "benchmark", "configurePreset": "benchmark"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _script(build / "GraphicsEngineBenchmarks", FAKE)
+    native = tmp_path / "native-import"
+    _script(
+        native,
+        "import pathlib,sys,uuid\n"
+        "sys.stdin.buffer.read()\n"
+        "if (pathlib.Path(sys.argv[1]) / 'fail-import').exists(): sys.exit(2)\n"
+        "print(uuid.uuid4())\n",
+    )
+    return Settings(
+        repository_root=repository,
+        data_root=tmp_path / "data",
+        native_import=native,
+        heartbeat_seconds=0.05,
+        job_timeout_seconds=8,
+    )
+
+
+def _preset(
+    settings: Settings, cases: list[str] = CASES, *, build: bool = False
+) -> tuple[UUID, int]:
+    settings.data_root.mkdir(exist_ok=True)
+    presets = PresetsService(settings.data_root, settings.repository_root)
+    presets.start()
+    preset = presets.create(
+        PresetInput(name="Tests", cases=cases, build_profile="benchmark", build_if_needed=build)
+    )
+    return preset.preset_id, preset.revision
+
+
+def _create(client: TestClient, preset_id: UUID, revision: int) -> str:
+    response = client.post("/api/v1/jobs", json={"preset_id": str(preset_id), "revision": revision})
+    assert response.status_code == 202
+    assert response.json()["status"] == "queued"
+    return response.json()["id"]
+
+
+def _wait(predicate, *, timeout: float = 10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.02)
+    pytest.fail("Timed out waiting for runner")
+
+
+def _status(client: TestClient, job_id: str) -> str:
+    return client.get(f"/api/v1/jobs/{job_id}").json()["status"]
+
+
+def _stored(settings: Settings, job_id: str) -> sqlite3.Row:
+    with closing(sqlite3.connect(settings.data_root / "jobs.sqlite3")) as db:
+        db.row_factory = sqlite3.Row
+        return db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+
+
+def _running_process(pid: int) -> bool:
+    try:
+        if sys.platform == "linux":
+            # A zombie has exited and can no longer run, even if PID 1 has not reaped it.
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        os.kill(pid, 0)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return True
+
+
+def test_exact_selection_snapshot_and_unique_artifacts(runner_settings: Settings) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings, build=True)
+    presets = PresetsService(settings.data_root, settings.repository_root)
+    presets.update(
+        preset_id,
+        revision,
+        PresetInput(name="Later revision", cases=["BM_Case[10]"], build_profile="benchmark"),
+    )
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        first = _create(client, preset_id, revision)
+        second = _create(client, preset_id, revision)
+        _wait(lambda: _status(client, second) == "completed")
+        assert _status(client, first) == "completed"
+        assert client.get("/api/v1/jobs").json()["total"] == 2
+    rows = [_stored(settings, job_id) for job_id in (first, second)]
+    assert rows[0]["run_id"] != rows[1]["run_id"]
+    for job_id, row in zip((first, second), rows, strict=True):
+        directory = settings.data_root / "jobs" / job_id
+        assert not (directory / "build.stdout.log").exists()
+        result = json.loads((directory / "report.json").read_bytes())
+        assert [record["name"] for record in result["benchmarks"]] == CASES
+        assert result["context"]["performance_hub_job_id"] == job_id
+        assert json.loads(row["snapshot"])["revision"] == revision
+        assert (directory / "benchmark.stdout.log").read_text() == "measurement stdout\n"
+        assert (directory / "benchmark.stderr.log").read_text() == "measurement stderr\n"
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        assert _status(client, first) == "completed"
+        assert _status(client, second) == "completed"
+
+
+@pytest.mark.parametrize(
+    ("failure", "step"), [("extra", "execution"), ("exit", "execution"), ("fail-import", "import")]
+)
+def test_failures_never_complete(runner_settings: Settings, failure: str, step: str) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    marker_root = settings.data_root if failure == "fail-import" else settings.repository_root
+    (marker_root / failure).touch()
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        job_id = _create(client, preset_id, revision)
+        _wait(lambda: _status(client, job_id) == "failed")
+        row = _stored(settings, job_id)
+        assert row["failure_step"] == step
+        assert row["failure_message"]
+        assert row["run_id"] is None
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_cleanup_releases_worker_and_serializes_jobs(
+    runner_settings: Settings, cancel: bool
+) -> None:
+    settings = (
+        runner_settings if cancel else runner_settings.model_copy(update={"job_timeout_seconds": 2})
+    )
+    preset_id, revision = _preset(settings)
+    root = settings.repository_root
+    (root / "slow").touch()
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        first = _create(client, preset_id, revision)
+        _wait((root / "benchmark-started").is_file)
+        child = int((root / "benchmark-started").read_text())
+        second = _create(client, preset_id, revision)
+        assert _status(client, first) == "running"
+        assert _status(client, second) == "queued"
+        (root / "slow").unlink()
+        if cancel:
+            assert client.post(f"/api/v1/jobs/{first}/cancel").status_code == 200
+        _wait(lambda: _status(client, second) == "completed")
+        assert _status(client, first) == ("cancelled" if cancel else "failed")
+        assert not _running_process(child)
+        if not cancel:
+            assert "timed out" in _stored(settings, first)["failure_message"]
+
+
+def test_service_emits_refresh_after_committed_state(runner_settings: Settings) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+
+    async def scenario() -> None:
+        app = create_app(settings)
+        async with app.router.lifespan_context(app):
+            runner = app.state.jobs
+            events = event_stream(runner)
+            try:
+                assert (await anext(events)).startswith("event: refresh\n")
+                queued = await runner.create_job(preset_id, revision)
+                assert (await asyncio.wait_for(anext(events), 2)).startswith("event: refresh\n")
+                assert (await runner.get_job(queued.id)).status != "completed"
+                while True:
+                    event = await asyncio.wait_for(anext(events), 3)
+                    if (
+                        event.startswith("event: refresh\n")
+                        and (await runner.get_job(queued.id)).status == "completed"
+                    ):
+                        break
+            finally:
+                await events.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@contextmanager
+def _backend_until_crash(
+    settings: Settings, preset_id: UUID, revision: int, *, import_timeout: float | None = None
+):
+    program = """
+import asyncio, sys
+from pathlib import Path
+from uuid import UUID
+from performance_hub.application import import_service
+from performance_hub.config import Settings
+from performance_hub.main import create_app
+async def main():
+    if sys.argv[4]:
+        import_service._IMPORT_TIMEOUT_SECONDS = float(sys.argv[4])
+    settings = Settings.model_validate_json(sys.argv[1])
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        record = await app.state.jobs.create_job(UUID(sys.argv[2]), int(sys.argv[3]))
+        (settings.repository_root / 'job-id').write_text(str(record.id))
+        await asyncio.Event().wait()
+asyncio.run(main())
+"""
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            program,
+            settings.model_dump_json(),
+            str(preset_id),
+            str(revision),
+            "" if import_timeout is None else str(import_timeout),
+        ]
+    ) as backend:
+        try:
+            yield backend
+        finally:
+            backend.kill()
+            backend.wait(timeout=5)
+
+
+def test_backend_crash_terminates_process_group_before_restart(runner_settings: Settings) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    root = settings.repository_root
+    (root / "slow").touch()
+    with _backend_until_crash(settings, preset_id, revision):
+        _wait((root / "benchmark-started").is_file)
+        child = int((root / "benchmark-started").read_text())
+        job_id = (root / "job-id").read_text()
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        assert _status(client, job_id) == "interrupted"
+        assert not _running_process(child)
+
+
+def _install_crash_importer(settings: Settings, commit_before_crash: bool) -> None:
+    root = settings.data_root
+    if commit_before_crash:
+        (root / "commit-first").touch()
+    assert settings.native_import is not None
+    _script(
+        settings.native_import,
+        r"""
+import json, os, pathlib, shutil, signal, sqlite3, subprocess, sys, time, uuid
+from contextlib import closing
+
+root, snapshot = map(pathlib.Path, sys.argv[1:])
+job_id = sys.stdin.buffer.read().split(b"\0")[1].decode()
+run_id = str(uuid.uuid4())
+attempts = root / "import-attempts"
+first = not attempts.exists()
+with attempts.open("a") as log:
+    log.write(json.dumps([os.getpid(), job_id, run_id]) + "\n")
+
+def publish():
+    report = root / "runs" / run_id / "reports" / "google-benchmark.json"
+    report.parent.mkdir(parents=True)
+    shutil.copyfile(snapshot, report)
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS runs (run_id, job_id, source, status)")
+        db.execute("INSERT INTO runs VALUES (?, ?, 'import', 'completed')", (run_id, job_id))
+
+hang = first and (root / "hang-first").exists()
+commit_first = first and (root / "commit-first").exists()
+if commit_first:
+    publish()
+if hang:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    (root / "import-processes").write_text(json.dumps([os.getppid(), os.getpid(), child.pid]))
+if first:
+    (root / "import-ready").touch()
+    deadline = time.monotonic() + 30
+    while not (root / "release-importer").exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit(3)
+        time.sleep(0.02)
+if not commit_first:
+    publish()
+try:
+    os.write(1, (run_id + "\n").encode())
+except BrokenPipeError:
+    pass
+""",
+    )
+
+
+@pytest.mark.parametrize("commit_before_crash", [False, True])
+def test_backend_crash_during_import_keeps_one_published_run(
+    runner_settings: Settings, monkeypatch: pytest.MonkeyPatch, commit_before_crash: bool
+) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    root = settings.data_root
+    release = root / "release-importer"
+    _install_crash_importer(settings, commit_before_crash)
+    try:
+        with _backend_until_crash(settings, preset_id, revision) as backend:
+            _wait((root / "import-ready").is_file)
+            pid, job_id, expected_run = json.loads((root / "import-attempts").read_text())
+            assert (settings.repository_root / "job-id").read_text() == job_id
+            assert _stored(settings, job_id)["status"] == "importing"
+            assert (root / "runs" / expected_run).exists() == commit_before_crash
+
+        assert backend.poll() is not None and _running_process(pid)
+        lock_path = root / ".benchmark-import.lock"
+        with lock_path.open("rb") as lock, pytest.raises(BlockingIOError):
+            # The original attempt still holds the lock after SIGKILL of the backend.
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        retry_waiting = threading.Event()
+        real_flock = fcntl.flock
+
+        def observe_import_lock(fd: int, operation: int) -> None:
+            if operation == fcntl.LOCK_EX and os.path.samestat(os.fstat(fd), lock_path.stat()):
+                retry_waiting.set()
+            real_flock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", observe_import_lock)
+        with TestClient(create_app(settings), base_url="http://localhost") as client:
+            try:
+                assert retry_waiting.wait(timeout=5)
+                assert _status(client, job_id) == "importing"
+                assert _running_process(pid)
+                assert len((root / "import-attempts").read_text().splitlines()) == 1
+            finally:
+                release.touch()
+            _wait(lambda: _status(client, job_id) == "completed")
+            assert _stored(settings, job_id)["run_id"] == expected_run
+        with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+            assert db.execute("SELECT job_id, run_id, status FROM runs").fetchall() == [
+                (job_id, expected_run, "completed")
+            ]
+        assert [p.name for p in (root / "runs").iterdir()] == [expected_run]
+        assert len((root / "import-attempts").read_text().splitlines()) == 1
+        _wait(lambda: not _running_process(pid))
+    finally:
+        release.touch()
+
+
+@pytest.mark.parametrize("commit_before_crash", [False, True])
+def test_hung_import_cannot_block_queue_recovery(
+    runner_settings: Settings, commit_before_crash: bool
+) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    root = settings.data_root
+    (root / "hang-first").touch()
+    _install_crash_importer(settings, commit_before_crash)
+    processes = []
+
+    def cleanup() -> None:
+        (root / "release-importer").touch()
+        for pid in reversed(processes):
+            if _running_process(pid):
+                os.kill(pid, signal.SIGKILL)
+        processes.clear()
+
+    try:
+        with _backend_until_crash(settings, preset_id, revision, import_timeout=3):
+            _wait((root / "import-ready").is_file)
+            old_pid, job_id, old_run_id = json.loads((root / "import-attempts").read_text())
+            processes = json.loads((root / "import-processes").read_text())
+            assert _stored(settings, job_id)["status"] == "importing"
+        assert _running_process(old_pid)
+        recovery_deadline = time.monotonic() + 9
+        with TestClient(create_app(settings), base_url="http://localhost") as client:
+            try:
+                next_id = _create(client, preset_id, revision)
+                assert _status(client, job_id) == "importing"
+                assert _status(client, next_id) == "queued"
+                _wait(
+                    lambda: _status(client, next_id) == "completed",
+                    timeout=max(0, recovery_deadline - time.monotonic()),
+                )
+                recovered = _stored(settings, job_id)
+                following = _stored(settings, next_id)
+                assert recovered["status"] == "completed"
+                assert (recovered["run_id"] == old_run_id) == commit_before_crash
+                with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+                    assert sorted(db.execute("SELECT job_id, run_id, status FROM runs")) == sorted(
+                        [
+                            (job_id, recovered["run_id"], "completed"),
+                            (next_id, following["run_id"], "completed"),
+                        ]
+                    )
+                assert {path.name for path in (root / "runs").iterdir()} == {
+                    recovered["run_id"],
+                    following["run_id"],
+                }
+                attempts = [
+                    json.loads(line) for line in (root / "import-attempts").read_text().splitlines()
+                ]
+                assert [attempt[1] for attempt in attempts] == (
+                    [job_id, next_id] if commit_before_crash else [job_id, job_id, next_id]
+                )
+                assert recovered["run_id"] == attempts[0 if commit_before_crash else 1][2]
+                assert following["run_id"] == attempts[-1][2]
+                _wait(
+                    lambda: (
+                        not any(_running_process(pid) for pid in processes)
+                        and not any(_running_process(attempt[0]) for attempt in attempts)
+                    ),
+                    timeout=max(0, recovery_deadline - time.monotonic()),
+                )
+            finally:
+                cleanup()
+    finally:
+        cleanup()
+
+
+def test_backend_instances_share_the_host_lock(runner_settings: Settings) -> None:
+    other = runner_settings.model_copy(
+        update={"data_root": runner_settings.data_root.with_name("other-data")}
+    )
+    with TestClient(create_app(runner_settings), base_url="http://localhost"):
+        with (
+            pytest.raises(RuntimeError, match="Another local Performance Hub runner"),
+            TestClient(create_app(other), base_url="http://localhost"),
+        ):
+            pytest.fail("A second runner acquired the host lock")
+    with TestClient(create_app(other), base_url="http://localhost") as client:
+        assert client.get("/api/v1/jobs").json()["available"]
+
+
+@contextmanager
+def _live_http(settings: Settings):
+    server = create_server(settings)
+    server.config.log_config = None
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            _wait(lambda: server.started)
+            yield port, server
+        finally:
+            server.should_exit = True
+            thread.join(timeout=7)
+            assert not thread.is_alive()
+
+
+def _http(port: int, method: str, path: str, payload=None):
+    with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+        connection.request(
+            method,
+            path,
+            json.dumps(payload) if payload else None,
+            headers={"Content-Type": "application/json"} if payload else {},
+        )
+        with connection.getresponse() as response:
+            return response.status, json.loads(response.read())
+
+
+def _sse(response: HTTPResponse):
+    while first := response.readline():
+        if first.startswith(b":"):
+            assert response.readline() == b"\n"
+            yield "heartbeat", {}
+            continue
+        assert first.startswith(b"event: ")
+        second = response.readline()
+        assert second.startswith(b"data: ")
+        assert response.readline() == b"\n"
+        assert len(first) + len(second) + 1 <= FRAME_BYTES
+        name = first.removeprefix(b"event: ").decode().strip()
+        payload = json.loads(second.removeprefix(b"data: "))
+        assert name == payload["type"]
+        yield name, payload
+
+
+def test_live_http_logs_reconnect_overflow_and_terminal_drain(
+    runner_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = runner_settings.model_copy(
+        update={"job_timeout_seconds": 30, "max_event_clients": 1}
+    )
+    root = settings.repository_root
+    monkeypatch.setenv("SSE_TEST_SECRET", "opaque-test-canary")
+    gate_code = r"""
+import os
+print("café", flush=True)
+print("stderr-live", file=sys.stderr, flush=True)
+print("minimal=" + str("SSE_TEST_SECRET" not in os.environ), flush=True)
+print("Authorization: Bearer obscure-test-value", flush=True)
+print("opaque-test-canary", flush=True)
+print("local path " + str(root), flush=True)
+print("\x1b]0;osc-test-canary\x07", flush=True)
+print("begin café", end="", flush=True)
+(root / "awaiting-burst").touch()
+while not (root / "burst").exists():
+    time.sleep(0.02)
+print(" end", flush=True)
+print("X" * (72 * 1024), flush=True)
+print("tail-visible", flush=True)
+while not (root / "finish").exists():
+    time.sleep(0.02)
+os.write(sys.stdout.fileno(), b"final-partial-\xf0\x9f\x92\xa1")
+"""
+    # The injected code runs only for measurement, after the list-tests exit.
+    _script(
+        root / "build/GraphicsEngineBenchmarks",
+        FAKE.replace('if (root / "slow").exists():', gate_code + '\nif (root / "slow").exists():'),
+    )
+    preset_id, revision = _preset(settings)
+    body = {"preset_id": str(preset_id), "revision": revision}
+    with _live_http(settings) as (port, server):
+        status, job = _http(port, "POST", "/api/v1/jobs", body)
+        assert status == 202
+        job_id = job["id"]
+        endpoint = f"/api/v1/jobs/events?job_id={job_id}"
+        _wait((root / "awaiting-burst").is_file)
+        with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+            connection.request("GET", endpoint)
+            with connection.getresponse() as response:
+                assert response.status == 200
+                events = _sse(response)
+                assert next(events)[0] == "refresh"
+                assert next(events) == (
+                    "log_reset",
+                    {"type": "log_reset", "job_id": job_id, "reason": "reconnect"},
+                )
+                found = {}
+                while len(found) < 2:
+                    name, payload = next(events)
+                    if name == "log":
+                        found[payload["stream"]] = payload
+                assert found["stdout"]["text"] == "café\nminimal=True\n" + "[redacted]\n" * 4
+                assert found["stdout"]["next_offset"] > len(found["stdout"]["text"].encode())
+                assert found["stderr"]["text"] == "stderr-live\n"
+                assert {payload["offset"] for payload in found.values()} == {0}
+                assert {payload["source"] for payload in found.values()} == {"benchmark"}
+                assert _http(port, "GET", "/api/v1/jobs/events")[0] == 503
+                assert _http(port, "GET", f"/api/v1/jobs/{job_id}")[1]["status"] == "running"
+        _wait(lambda: server._app.state.jobs.active_clients == 0)
+
+        status, second = _http(port, "POST", "/api/v1/jobs", body)
+        assert status == 202 and second["id"] != job_id
+        second_id = second["id"]
+        assert _http(port, "POST", f"/api/v1/jobs/{second_id}/cancel")[1]["status"] == "cancelled"
+        with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+            connection.request("GET", f"/api/v1/jobs/events?job_id={second_id}")
+            with connection.getresponse() as response:
+                isolated = list(_sse(response))
+            assert [name for name, _ in isolated] == ["refresh", "log_reset", "log_end"]
+            assert isolated[-1][1] == {
+                "type": "log_end",
+                "job_id": second_id,
+                "status": "cancelled",
+                "skipped": False,
+            }
+
+        with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+            connection.request("GET", endpoint, headers={"Last-Event-ID": "benchmark:999999999"})
+            with connection.getresponse() as response:
+                events = _sse(response)
+                assert next(events)[0] == "refresh"
+                assert next(events)[1]["reason"] == "reconnect"
+                offsets = {}
+                saw_tail = False
+                saw_window = False
+                text = []
+                for name, payload in events:
+                    if name == "log_reset":
+                        key = payload["source"], payload["stream"]
+                        offsets[key] = payload["offset"]
+                        assert payload["reason"] == "window_exceeded"
+                        assert payload["offset"] > 0
+                        saw_window = True
+                    elif name == "log":
+                        assert payload["job_id"] == job_id
+                        key = payload["source"], payload["stream"]
+                        assert payload["offset"] == offsets.get(key, 0)
+                        assert 0 < payload["next_offset"] - payload["offset"] <= CHUNK_BYTES
+                        offsets[key] = payload["next_offset"]
+                        text.append(payload["text"])
+                        if "minimal=True" in payload["text"]:
+                            assert payload["offset"] == 0
+                            (root / "burst").touch()
+                        if "tail-visible" in payload["text"]:
+                            saw_tail = True
+                            (root / "finish").touch()
+                    elif name == "log_end":
+                        assert payload["job_id"] == job_id
+                        assert payload["status"] == "completed"
+                        assert payload["skipped"]
+                        break
+                assert saw_window and saw_tail
+                assert "final-partial-💡" in "".join(text)
+                assert "X" * 32 not in "".join(text)
+                assert response.read() == b""
+        _wait(lambda: server._app.state.jobs.active_clients == 0)
+        path = settings.data_root / "jobs" / job_id / "benchmark.stdout.log"
+        assert offsets["benchmark", "stdout"] == path.stat().st_size
+
+    # Restart the server and establish a fresh bounded view of the completed job.
+    with (
+        _live_http(settings) as (port, _),
+        closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection,
+    ):
+        connection.request("GET", endpoint, headers={"Last-Event-ID": "ignored"})
+        with connection.getresponse() as response:
+            events = list(_sse(response))
+        assert [name for name, _ in events[:2]] == ["refresh", "log_reset"]
+        assert events[2][1]["offset"] == path.stat().st_size - TAIL_BYTES
+        assert events[-1][1] == {
+            "type": "log_end",
+            "job_id": job_id,
+            "status": "completed",
+            "skipped": True,
+        }
+
+
+def test_live_selected_subscription_closes_on_shutdown(runner_settings: Settings) -> None:
+    settings = runner_settings.model_copy(update={"job_timeout_seconds": 30})
+    (settings.repository_root / "slow").touch()
+    preset_id, revision = _preset(settings)
+    with _live_http(settings) as (port, server):
+        status, job = _http(
+            port, "POST", "/api/v1/jobs", {"preset_id": str(preset_id), "revision": revision}
+        )
+        assert status == 202
+        job_id = job["id"]
+        marker = settings.repository_root / "benchmark-started"
+        _wait(marker.is_file)
+        with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+            connection.request("GET", f"/api/v1/jobs/events?job_id={job_id}")
+            with connection.getresponse() as response:
+                events = _sse(response)
+                assert next(events)[0] == "refresh"
+                assert next(events)[0] == "log_reset"
+                server.should_exit = True
+                assert all(name != "log_end" for name, _ in events)
+        _wait(lambda: server._app.state.jobs.active_clients == 0)
+    assert _stored(settings, job_id)["status"] == "interrupted"
+    assert not _running_process(int(marker.read_text()))
+
+
+@pytest.mark.parametrize("mode", ["success", "cancel", "configure_error", "changed_fingerprint"])
+def test_build_requires_opt_in_and_preserves_fingerprint(
+    runner_settings: Settings, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    settings = runner_settings
+    root = settings.repository_root
+    preset_id, revision = _preset(settings, build=True)
+    ready_id, ready_revision = _preset(settings)
+    binary = root / "build/GraphicsEngineBenchmarks"
+    binary.rename(root / "cached-binary")
+    (root / mode).touch()
+    _script(
+        root / "cmake",
+        """
+import os, pathlib, shutil, subprocess, sys, time
+root = pathlib.Path.cwd()
+if sys.argv[1:] == ["--preset=benchmark"]:
+    if (root / "configure_error").exists():
+        raise SystemExit(1)
+elif sys.argv[1:] == ["--build", "--preset=benchmark", "--target", "GraphicsEngineBenchmarks"]:
+    if (root / "cancel").exists():
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        (root / "build-child").write_text(str(child.pid))
+        time.sleep(60)
+    restored = root / "build/GraphicsEngineBenchmarks"
+    shutil.copy(root / "cached-binary", restored)
+    if (root / "changed_fingerprint").exists():
+        with restored.open("a") as file:
+            file.write("# different binary")
+else:
+    raise SystemExit(2)
+""",
+    )
+    monkeypatch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        no_build = _create(client, ready_id, ready_revision)
+        _wait(lambda: _status(client, no_build) == "unsupported")
+        assert not (settings.data_root / "jobs" / no_build / "configure.stdout.log").exists()
+        job_id = _create(client, preset_id, revision)
+        if mode == "cancel":
+            _wait((root / "build-child").is_file)
+            child = int((root / "build-child").read_text())
+            assert _status(client, job_id) == "building"
+            assert client.post(f"/api/v1/jobs/{job_id}/cancel").status_code == 200
+            _wait(lambda: _status(client, job_id) == "cancelled")
+            assert not _running_process(child)
+        elif mode == "success":
+            _wait(lambda: _status(client, job_id) == "completed")
+        else:
+            _wait(lambda: _status(client, job_id) == "failed")
+            expected_step = "configure" if mode == "configure_error" else "build"
+            assert _stored(settings, job_id)["failure_step"] == expected_step
+
+
+@pytest.mark.skipif(
+    not os.environ.get("HUB_TEST_RUNNER_IMPORT"), reason="Set HUB_TEST_RUNNER_IMPORT to native CLI"
+)
+def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
+    settings = Settings(
+        repository_root=REPOSITORY,
+        data_root=tmp_path / "data",
+        native_import=Path(os.environ["HUB_TEST_RUNNER_IMPORT"]),
+    )
+    cases = json.loads(os.environ["HUB_TEST_RUNNER_CASES"])
+    preset_id, revision = _preset(settings, cases)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        job_id = _create(client, preset_id, revision)
+        _wait(lambda: _status(client, job_id) in ("completed", "failed", "unsupported"), timeout=30)
+        row = _stored(settings, job_id)
+        assert row["status"] == "completed", row["failure_message"]
+    directory = settings.data_root / "jobs" / job_id
+    report = json.loads((directory / "report.json").read_bytes())
+    assert {record["run_name"] for record in report["benchmarks"]} == set(cases)
+    assert report["context"]["performance_hub_job_id"] == job_id
+    assert sorted((directory / "selection.stdout.log").read_text().splitlines()) == sorted(cases)
+    with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db:
+        status, saved_job_id, run_config = db.execute(
+            "SELECT status, job_id, run_config_json FROM runs WHERE run_id=?", (row["run_id"],)
+        ).fetchone()
+        assert (status, saved_job_id) == ("completed", job_id)
+        assert json.loads(run_config)["runner_snapshot"] == json.loads(row["snapshot"])
+    imported = settings.data_root / "runs" / row["run_id"] / "reports/google-benchmark.json"
+    assert imported.read_bytes() == (directory / "report.json").read_bytes()
+
+    # Model a backend exit after the native commit and before the job commit.
+    with closing(sqlite3.connect(settings.data_root / "jobs.sqlite3")) as db, db:
+        db.execute("UPDATE jobs SET status='importing', run_id=NULL WHERE id=?", (job_id,))
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        _wait(lambda: _status(client, job_id) == "completed", timeout=30)
+        assert _stored(settings, job_id)["run_id"] == row["run_id"]
+    with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db:
+        assert db.execute("SELECT job_id, run_id, status FROM runs").fetchall() == [
+            (job_id, row["run_id"], "completed")
+        ]
+        imported_cases = db.execute(
+            "SELECT case_key FROM run_cases WHERE run_id=?", (row["run_id"],)
+        ).fetchall()
+        assert sorted(json.loads(key)[0] for (key,) in imported_cases) == sorted(cases)
+    print(
+        json.dumps(
+            {
+                "cases": sorted({record["run_name"] for record in report["benchmarks"]}),
+                "job_id": job_id,
+                "run_id": row["run_id"],
+                "recovered_run_id": _stored(settings, job_id)["run_id"],
+                "report_sha256": hashlib.sha256(imported.read_bytes()).hexdigest(),
+                "published_runs": 1,
+            },
+            sort_keys=True,
+        )
+    )

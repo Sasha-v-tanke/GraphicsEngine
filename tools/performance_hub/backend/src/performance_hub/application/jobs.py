@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
@@ -53,11 +54,15 @@ class JobsService:
         self._max_clients = max_clients
         self._active = 0
         self._closed = asyncio.Event()
+        self._changed = asyncio.Event()
 
     async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
         return JobsSnapshot(items=(), total=0)
 
     async def get_job(self, job_id: UUID) -> JobRecord:
+        raise RunnerUnavailable
+
+    async def log_root(self, job_id: UUID) -> Path:
         raise RunnerUnavailable
 
     async def create_job(self, preset_id: UUID, revision: int) -> JobRecord:
@@ -80,14 +85,23 @@ class JobsService:
         self._active -= 1
 
     async def events(self) -> AsyncIterator[RefreshEvent | None]:
-        # Every connection requests a fresh authoritative snapshot, not historical
-        # replay. No unbounded queue or invented job progress is necessary.
+        changed = self._changed
         yield RefreshEvent(timestamp=datetime.now(UTC), available=self.available)
         while not self._closed.is_set():
             try:
-                await asyncio.wait_for(self._closed.wait(), timeout=self._heartbeat)
+                await asyncio.wait_for(changed.wait(), timeout=self._heartbeat)
             except TimeoutError:
                 yield None
+            else:
+                changed = self._changed
+                if not self._closed.is_set():
+                    yield RefreshEvent(timestamp=datetime.now(UTC), available=self.available)
+
+    def _refresh(self) -> None:
+        changed = self._changed
+        self._changed = asyncio.Event()
+        changed.set()
 
     def close(self) -> None:
         self._closed.set()
+        self._refresh()

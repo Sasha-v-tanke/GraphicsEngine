@@ -52,6 +52,37 @@ class JobEvent(BaseModel):
     available: bool
 
 
+LogSource = Literal["configure", "build", "benchmark"]
+LogStream = Literal["stdout", "stderr"]
+TerminalJobStatus = Literal["completed", "failed", "cancelled", "interrupted", "unsupported"]
+
+
+class JobLogReset(BaseModel):
+    type: Literal["log_reset"] = "log_reset"
+    job_id: UUID
+    reason: Literal["reconnect", "window_exceeded", "source_reset"]
+    source: LogSource | None = None
+    stream: LogStream | None = None
+    offset: int | None = Field(default=None, ge=0)
+
+
+class JobLog(BaseModel):
+    type: Literal["log"] = "log"
+    job_id: UUID
+    source: LogSource
+    stream: LogStream
+    offset: int = Field(ge=0)
+    next_offset: int = Field(ge=1)
+    text: str
+
+
+class JobLogEnd(BaseModel):
+    type: Literal["log_end"] = "log_end"
+    job_id: UUID
+    status: TerminalJobStatus
+    skipped: bool
+
+
 ERROR_RESPONSES = {
     code: {"model": ErrorResponse}
     for code in (400, 403, 404, 405, 408, 409, 413, 422, 428, 500, 503)
