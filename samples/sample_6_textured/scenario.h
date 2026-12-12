@@ -8,7 +8,7 @@
 namespace NTextured {
 struct Scene {
     NResources::ResourceManager Resources;
-    NEcs::World World;
+    NScene::Scene World;
     NResources::ResourceHandle<NResources::MeshData> Mesh;
     NResources::ResourceHandle<NGraphics::Material> Material;
     NResources::ResourceHandle<NResources::ImageData> Image;
@@ -66,12 +66,10 @@ struct Scene {
                                                 .Sampler = {},
                                                 .CombinedImageSampler = {Resources.GetIdentity(Image),
                                                                          Resources.GetIdentity(Sampler)}}}));
-        const auto camera = World.CreateEntity();
-        World.AddComponent<NRenderer::TransformComponent>(camera);
-        World.AddComponent<NRenderer::CameraComponent>(camera);
-        const auto triangle = World.CreateEntity();
-        World.AddComponent<NRenderer::TransformComponent>(triangle);
-        World.AddComponent<NRenderer::RenderableComponent>(triangle, NRenderer::RenderableComponent{Mesh, Material});
+        World.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
+        World.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::RenderableComponent>(
+                NRenderer::RenderableComponent{Mesh, Material});
+        World.CommitPending();
     }
 
     NGraphics::GraphicsPipelineDescriptor Pipeline(NGraphics::EPixelFormat format) {

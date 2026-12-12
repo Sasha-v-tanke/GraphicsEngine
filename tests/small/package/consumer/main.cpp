@@ -16,6 +16,7 @@
 #include <GraphicsEngine/assets/asset_registry.h>
 #include <GraphicsEngine/ecs/entity_ref.h>
 #include <GraphicsEngine/ecs/name_component.h>
+#include <GraphicsEngine/ecs/system_context.h>
 #include <GraphicsEngine/ecs/world.h>
 #include <GraphicsEngine/graphics/buffer.h>
 #include <GraphicsEngine/graphics/graphics_capabilities.h>
@@ -68,11 +69,42 @@ static_assert(std::is_constructible_v<NVulkan::VulkanFrameContextRing,
 #include <GraphicsEngine/resources/resource_use_record.h>
 #include <GraphicsEngine/resources/shader_artifact_loader.h>
 #include <GraphicsEngine/scene/dynamic_aabb_tree.h>
+#include <GraphicsEngine/scene/scene.h>
 #include <GraphicsEngine/scene/scene_manager.h>
 #include <GraphicsEngine/scene/spatial_bounds.h>
 #include <GraphicsEngine/scene/static_bvh.h>
 #include <GraphicsEngine/window/window_runtime.h>
 #include <GraphicsEngine/window/window_type.h>
+
+struct InstalledPosition {
+    int Value = 0;
+};
+
+struct InstalledVelocity {
+    int Value = 0;
+};
+
+class InstalledMovementSystem {
+public:
+    using Access =
+            NEcs::NSystem::Access<NEcs::NSystem::Write<InstalledPosition>, NEcs::NSystem::Read<InstalledVelocity>>;
+
+    explicit InstalledMovementSystem(int& visited)
+        : m_visited(visited) {
+    }
+
+    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        for (auto [entity, position, velocity]: context.Query<InstalledPosition, InstalledVelocity>()) {
+            (void)entity;
+            position.Value += velocity.Value;
+        }
+        context.ForEach<InstalledPosition, InstalledVelocity>(
+                [this](const NEcs::EntityRef&, InstalledPosition&, const InstalledVelocity&) { ++m_visited; });
+    }
+
+private:
+    int& m_visited;
+};
 
 NRenderer::CompiledGraph BuildUserStandardGraph(const NRenderer::RenderPlan& plan,
                                                 const std::shared_ptr<const NRenderer::SwapchainGraphTarget>& target) {
@@ -299,6 +331,30 @@ int main() {
         userScene.CommitPending();
         if (entity.IsAlive()) {
             return 84;
+        }
+    }
+    {
+        NScene::Scene scene;
+        auto entity = scene.CreateEntity("installed movement")
+                              .AddComponent<InstalledPosition>(InstalledPosition{3})
+                              .AddComponent<InstalledVelocity>(InstalledVelocity{4});
+        int visited = 0;
+        scene.AddSystem<InstalledMovementSystem>(visited);
+        scene.CommitPending();
+        scene.GetWorld().RunSystems();
+        if (visited != 1 || entity.GetComponent<InstalledPosition>().Value != 7) {
+            return 98;
+        }
+        entity.Disable();
+        scene.CommitPending();
+        scene.GetWorld().RunSystems();
+        if (visited != 1 || entity.GetComponent<InstalledPosition>().Value != 7) {
+            return 99;
+        }
+        entity.Destroy();
+        scene.CommitPending();
+        if (entity.IsAlive()) {
+            return 100;
         }
     }
     {

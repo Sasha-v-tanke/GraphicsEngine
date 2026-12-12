@@ -35,15 +35,16 @@ TEST(FirstModel, LoadsObjTextureAndPublishesPerspectiveSnapshotBeforeWorldChange
 
     scene.SetViewport(640, 400);
     scene.Update(17);
-    const NMath::Transform model = scene.World.GetComponent<NRenderer::TransformComponent>(scene.Model).Value;
+    const NMath::Transform model = scene.Model.GetComponent<NRenderer::TransformComponent>().Value;
     NEngine::NController::FrameScheduler scheduler{{.MaxActiveFrames = 1}};
     const auto frame = BeginFrame(scheduler);
     const auto storage = scheduler.GetFrameStorage(frame);
-    const auto& snapshot = NRenderer::NInternal::ExtractRenderWorld(scene.World, scene.Resources, storage);
+    const auto& snapshot = NRenderer::NInternal::ExtractRenderWorld(scene.World.GetWorld(), scene.Resources, storage);
     // Preparation must depend exclusively on the snapshot, including camera values and pinned mesh/material.
     scene.Update(89);
-    scene.World.DestroyEntity(scene.Camera);
-    scene.World.DestroyEntity(scene.Model);
+    scene.Camera.Destroy();
+    scene.Model.Destroy();
+    scene.World.CommitPending();
     scene.Resources.RequestUnload(scene.Mesh);
     scene.Resources.CompleteUnload(scene.Mesh);
     const auto& plan = NRenderer::Renderer::Prepare(snapshot, storage.GetMemoryResource());
@@ -64,14 +65,14 @@ TEST(FirstModel, LoadsObjTextureAndPublishesPerspectiveSnapshotBeforeWorldChange
 
 TEST(FirstModel, CameraInverseIncludesRotationAndScale) {
     NModel::Scene scene;
-    auto& camera = scene.World.GetComponent<NRenderer::TransformComponent>(scene.Camera).Value;
+    auto& camera = scene.Camera.GetComponent<NRenderer::TransformComponent>().Value;
     camera.Rotation = NMath::AngleAxis(0.7F, {0, 1, 0});
     camera.Scale = {2, 3, 4};
-    const auto projection = scene.World.GetComponent<NRenderer::CameraComponent>(scene.Camera).Projection;
+    const auto projection = scene.Camera.GetComponent<NRenderer::CameraComponent>().Projection;
     NEngine::NController::FrameScheduler scheduler{{.MaxActiveFrames = 1}};
     const auto frame = BeginFrame(scheduler);
     const auto storage = scheduler.GetFrameStorage(frame);
-    const auto& snapshot = NRenderer::NInternal::ExtractRenderWorld(scene.World, scene.Resources, storage);
+    const auto& snapshot = NRenderer::NInternal::ExtractRenderWorld(scene.World.GetWorld(), scene.Resources, storage);
     const auto& plan = NRenderer::Renderer::Prepare(snapshot, storage.GetMemoryResource());
     const auto actual = plan.GetDrawCommands()[0].ViewProjection * NMath::ComposeTransform(camera);
     const auto expected = NMath::Perspective(projection);
@@ -83,12 +84,12 @@ TEST(FirstModel, CameraInverseIncludesRotationAndScale) {
 TEST(FirstModel, RejectsInvalidCameraAndMissingAssets) {
     EXPECT_THROW(NModel::Scene{"/graphicsengine-missing-model-assets"}, std::runtime_error);
     NModel::Scene scene;
-    scene.World.GetComponent<NRenderer::CameraComponent>(scene.Camera).Projection.AspectRatio =
+    scene.Camera.GetComponent<NRenderer::CameraComponent>().Projection.AspectRatio =
             std::numeric_limits<float>::quiet_NaN();
     NEngine::NController::FrameScheduler scheduler{{.MaxActiveFrames = 1}};
     const auto frame = BeginFrame(scheduler);
     const auto storage = scheduler.GetFrameStorage(frame);
-    const auto& snapshot = NRenderer::NInternal::ExtractRenderWorld(scene.World, scene.Resources, storage);
+    const auto& snapshot = NRenderer::NInternal::ExtractRenderWorld(scene.World.GetWorld(), scene.Resources, storage);
     NTest::ExpectError(NCommon::EError::INVALID_ARGUMENT,
                        [&] { (void)NRenderer::Renderer::Prepare(snapshot, storage.GetMemoryResource()); });
 }

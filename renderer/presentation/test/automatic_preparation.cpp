@@ -748,7 +748,7 @@ TEST(GraphPresentation, AutomaticPreparationPreservesIntentAcrossWsiRetryAndHand
         NVulkan::NTest::SwapchainResultOverride wsi;
         AutomaticScene scene;
         SceneFrames frames;
-        const auto& world = frames.Capture(scene.Shared.World, scene.Shared.Resources);
+        const auto& world = frames.Capture(scene.Shared.World.GetWorld(), scene.Shared.Resources);
         std::size_t buildCalls = 0;
         const auto attempt = [&](const NRenderer::RenderWorld& snapshot) {
             return presentation->Render(snapshot, scene.Shared.Resources, scene.GetProvider(), [&](const auto& target) {
@@ -814,19 +814,16 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
                 resources.Request<NResources::MeshData>({"mesh", "far"});
         resources.PublishReady(resources.BeginLoading(farMesh),
                                std::make_shared<NResources::MeshData>(*resources.GetCpuResource(scene.Mesh)));
-        const NEcs::Entity far = scene.World.CreateEntity();
-        scene.World.AddComponent<NRenderer::TransformComponent>(
-                far,
-                NRenderer::TransformComponent{.Value = {.Translation = {0.0F, 0.0F, 0.5F}}});
-        scene.World.AddComponent<NRenderer::RenderableComponent>(
-                far,
-                NRenderer::RenderableComponent{farMesh, scene.Material});
+        scene.World.CreateEntity()
+                .AddComponent<NRenderer::TransformComponent>(
+                        NRenderer::TransformComponent{.Value = {.Translation = {0.0F, 0.0F, 0.5F}}})
+                .AddComponent<NRenderer::RenderableComponent>(NRenderer::RenderableComponent{farMesh, scene.Material});
 
-        const NEcs::Entity badCamera = scene.World.CreateEntity();
-        scene.World.AddComponent<NRenderer::TransformComponent>(badCamera);
-        scene.World.AddComponent<NRenderer::CameraComponent>(
-                badCamera,
-                NRenderer::CameraComponent{.Projection = {-1.0F, 1.0F, 0.1F, 100.0F}});
+        scene.World.CreateEntity()
+                .AddComponent<NRenderer::TransformComponent>()
+                .AddComponent<NRenderer::CameraComponent>(
+                        NRenderer::CameraComponent{.Projection = {-1.0F, 1.0F, 0.1F, 100.0F}});
+        scene.World.CommitPending();
 
         std::size_t buildCalls = 0;
         bool hasDepth = false;
@@ -868,13 +865,13 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
             }
         };
         const auto submit = [&](std::optional<std::size_t> cameraIndex = 0U) {
-            const NRenderer::RenderWorld& world = frames.Capture(scene.World, resources);
+            const NRenderer::RenderWorld& world = frames.Capture(scene.World.GetWorld(), resources);
             std::pmr::monotonic_buffer_resource arena;
             const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(world, arena);
             return finish(world, plan, cameraIndex);
         };
 
-        const NRenderer::RenderWorld& first = frames.Capture(scene.World, resources);
+        const NRenderer::RenderWorld& first = frames.Capture(scene.World.GetWorld(), resources);
         std::pmr::monotonic_buffer_resource arena;
         const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(first, arena);
         NRenderer::RenderFrameIdentity stale = first.GetFrame();
@@ -927,7 +924,7 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
                 resources.BeginLoading(scene.Material),
                 std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "standard/opaque"}));
 
-        const NRenderer::RenderWorld& invalid = frames.Capture(scene.World, resources);
+        const NRenderer::RenderWorld& invalid = frames.Capture(scene.World.GetWorld(), resources);
         std::pmr::monotonic_buffer_resource invalidArena;
         ASSERT_EQ(invalid.GetObjects().size(), 2U);
         ASSERT_EQ(invalid.GetViews().size(), 2U);
@@ -962,7 +959,7 @@ TEST(GraphPresentation, StandardOpaqueDrawsUseDepthAndRespectFrameRetries) {
         const NRenderer::GraphRenderResult previous = submit();
         EXPECT_TRUE(probe.IsFramePending());
         EXPECT_FALSE(presentation.IsCompleted(previous.Submission.Completion));
-        const NRenderer::RenderWorld& pending = frames.Capture(scene.World, resources);
+        const NRenderer::RenderWorld& pending = frames.Capture(scene.World.GetWorld(), resources);
         std::pmr::monotonic_buffer_resource pendingArena;
         const NRenderer::RenderPlan& pendingPlan = NRenderer::Renderer::PrepareStandard(pending, pendingArena);
         presentation.SetPresentationSize(0, 0);
@@ -1015,7 +1012,7 @@ TEST(GraphPresentation, StandardTexturedDepthUsesVersionedBindingsAndAttachmentF
         const std::uint64_t materialVersion = resources.Observe(scene.Material).Lease->GetVersion();
         NRenderer::LoadStandardGraphShaders(resources);
         const auto submit = [&](bool formatVariant = false) {
-            const NRenderer::RenderWorld& world = frames.Capture(scene.World, resources);
+            const NRenderer::RenderWorld& world = frames.Capture(scene.World.GetWorld(), resources);
             std::pmr::monotonic_buffer_resource arena;
             const NRenderer::RenderPlan& plan = NRenderer::Renderer::PrepareStandard(world, arena);
             const NRenderer::ViewSelection view{world.GetFrame(), 800, 600, world.GetViews()[0]};
