@@ -19,9 +19,8 @@ public:
     virtual void SetPresentationSize(int width, int height) = 0;
     [[nodiscard]] virtual NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
                                                                         const NRenderer::RenderPlan& plan) = 0;
-    [[nodiscard]] virtual NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
-                                                                        const NRenderer::RenderPlan& plan,
-                                                                        const NRenderer::ViewSelection& view) {
+    [[nodiscard]] virtual NGraphics::FrameSubmissionSetResult
+    TrySubmit(const NRenderer::RenderWorld& world, const NRenderer::RenderPlan& plan, const NRenderer::ViewSelection&) {
         return TrySubmit(world, plan);
     }
     [[nodiscard]] virtual NGraphics::ECompletionStatus

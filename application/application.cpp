@@ -281,17 +281,17 @@ void Application::BindCamera(ViewHandle view, NScene::SceneHandle scene, NEcs::E
 
 void Application::RequestSceneActivation(NScene::SceneHandle scene) {
     std::lock_guard lock{m_sceneRequestMutex};
-    m_sceneRequests.push_back({SceneRequest::EAction::ACTIVATE, scene});
+    m_sceneRequests.push_back({SceneRequest::EAction::ACTIVATE, scene, {}, {}});
 }
 
 void Application::RequestSceneDeactivation() {
     std::lock_guard lock{m_sceneRequestMutex};
-    m_sceneRequests.push_back({SceneRequest::EAction::DEACTIVATE, {}});
+    m_sceneRequests.push_back({SceneRequest::EAction::DEACTIVATE, {}, {}, {}});
 }
 
 void Application::RequestSceneUnload(NScene::SceneHandle scene) {
     std::lock_guard lock{m_sceneRequestMutex};
-    m_sceneRequests.push_back({SceneRequest::EAction::UNLOAD, scene});
+    m_sceneRequests.push_back({SceneRequest::EAction::UNLOAD, scene, {}, {}});
 }
 
 void Application::RequestCameraBinding(ViewHandle view, NScene::SceneHandle scene, NEcs::EntityReference camera) {
