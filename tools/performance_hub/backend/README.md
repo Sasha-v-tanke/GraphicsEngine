@@ -1,7 +1,6 @@
 # Performance Hub local backend
 
-Local FastAPI host for the Performance Hub. It does not install or run the engine,
-Editor, GPU code, or benchmarks. Jobs are explicitly unavailable until FEATURE-0667.
+Local FastAPI host for the Performance Hub, with an optional CPU benchmark runner.
 
 ## Quick start
 
@@ -35,8 +34,8 @@ reads `tools/performance_hub/frontend/dist` under `PERFORMANCE_HUB_REPOSITORY_RO
 its `/`, `/status`, `/benchmarks`, `/run-presets` and `/runs` routes serve the
 SPA entry point and `/assets` serves the compiled files. Without a build these
 routes are unavailable while `/health` and `/api/v1` continue to work.
-The Jobs list exposes `available: false`; creation, lookup and cancellation return
-typed 503 responses until the runner is integrated.
+Without a configured runner, the Jobs list exposes `available: false` and creation,
+lookup and cancellation return typed 503 responses.
 
 For a separate frontend dev server, set
 `PERFORMANCE_HUB_ALLOWED_ORIGINS=["http://localhost:5173"]` explicitly.
@@ -103,13 +102,13 @@ as a separate artifact.
 Versioned routes use /api/v1. Jobs pages use zero-based offset, limit 1–100
 (default 50), and sort created_at or -created_at (default descending).
 Errors use a single ErrorResponse object with error.code and error.message.
-Timestamps are UTC; IDs are UUIDs. Job request fields are provisional until
-the runner and preset owners confirm their shared contract.
+Timestamps are UTC; IDs are UUIDs. Create a job with `preset_id` and `revision`.
 
 GET /api/v1/jobs/events uses SSE. Each new connection, including one carrying
 Last-Event-ID, receives a refresh event; the client then retrieves a fresh jobs
-snapshot. Heartbeat comments do not represent progress. No replay buffer or
-fake jobs are created. The number of simultaneous streams is bounded. The local launcher closes live
+snapshot. Committed job state changes also trigger a refresh. The server coalesces
+refreshes for slow clients. Heartbeat comments do not represent progress. The number
+of simultaneous streams is bounded. The local launcher closes live
 streams before Uvicorn drains requests during shutdown. Active HTTP requests
 are limited in ASGI middleware (typed 503); the body deadline is five seconds
 (typed 408), including chunked requests. Protocol-level server failures before
@@ -136,15 +135,42 @@ return an ETag. A stale revision yields typed 409, and a missing precondition yi
 selection and measurement snapshot persisted with that revision, including the
 exact filter, catalog version and benchmark binary fingerprint. Deleted presets
 disappear from the list, but old revision snapshots stay readable. This is a
-configuration snapshot; the future runner must verify the binary fingerprint
-when it starts and persist the actual used configuration in its Run record.
+configuration snapshot; the runner verifies the binary fingerprint before it
+executes the selected cases and saves the snapshot with the published Run.
 
 Cases must match an already built, ready benchmark catalog for the chosen CMake
 build preset. No extra Google Benchmark flags or workload references are accepted
-yet. The `build_if_needed` field records intent for the future runner but does not
-build anything in this service. Presets live in a separate versioned
+yet. The preset service records `build_if_needed` and the runner acts on it.
+Presets live in a separate versioned
 `presets.sqlite3` database under the configured data directory; the native Run
 storage schema remains owned by the C++ storage module.
+
+## Job Runner
+
+On a POSIX host with process-group supervision, set `PERFORMANCE_HUB_NATIVE_IMPORT`
+to the built `GraphicsEngineBenchmarkImport` executable. The runner uses the
+repository's ready benchmark binary. For a missing or stale binary, a preset with
+`build_if_needed` authorizes configure and build of the benchmark target. The
+result must still match the stored fingerprint for the requested revision.
+
+The runner processes one job at a time, with a lock shared by local backend
+instances on the host. `PERFORMANCE_HUB_JOB_TIMEOUT_SECONDS` applies
+to each managed command, including configure, build, and measurement. An active
+cancel request returns the current job state while the process group stops.
+During atomic import, cancellation returns `409 job_importing`. After restart,
+queued jobs remain queued, abandoned measurement work is interrupted, and a
+job already publishing its Run resumes the idempotent import.
+
+`jobs.sqlite3` stores states, errors, preset snapshots, and Run IDs. The raw
+report and command logs are under `jobs/<job-id>/` in the data directory. The
+event stream preserves refresh and heartbeat for clients without a selection.
+Pass `job_id` to receive `log_reset`, `log` and `log_end` for that job's
+configure, build and benchmark stdout/stderr. Each connection starts a new
+view with at most 64 KiB of recent bytes per file. `Last-Event-ID` has no cursor
+semantics. Apply offsets separately per source and stream. The projected text
+may differ in length from the raw byte range because of UTF-8 replacement and
+redaction. Incomplete lines wait for a newline or terminal drain, and overlong
+lines are marked as omitted. Get authoritative job status from REST.
 
 ## Verification
 
@@ -155,5 +181,8 @@ ruff format --check .
 ```
 
 Set HUB_TEST_STORAGE_PROBE to the built native executable to enable the real
-storage integration test. The backend CI workflow builds that probe and runs
-the tests and OpenAPI generation without compiling GraphicsEngine.
+storage integration test. Set HUB_TEST_BENCHMARK_IMPORT to the native import
+executable to enable the import integration tests. For the real runner test,
+build the repository's `benchmark` preset and set HUB_TEST_RUNNER_IMPORT to the
+native import executable and HUB_TEST_RUNNER_CASES to a JSON array of full case
+names listed by `GraphicsEngineBenchmarks --benchmark_list_tests`.

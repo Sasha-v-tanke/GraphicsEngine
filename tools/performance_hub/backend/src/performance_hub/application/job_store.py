@@ -1,0 +1,113 @@
+"""Versioned runner state in its own SQLite database."""
+
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from performance_hub.application.job_state import FailureStep, JobFailure, JobState
+from performance_hub.application.jobs import JobRecord, JobSort, JobsSnapshot
+from performance_hub.application.presets import RunConfig
+
+
+class JobStore:
+    def __init__(self, directory: Path) -> None:
+        path = directory / "jobs.sqlite3"
+        if path.is_symlink():
+            raise RuntimeError("Job database must not be a symlink")
+        self._db = sqlite3.connect(path, timeout=1)
+        self._db.row_factory = sqlite3.Row
+        try:
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                version = self._db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    self._db.execute(
+                        """
+                        CREATE TABLE jobs (
+                            id TEXT NOT NULL UNIQUE,
+                            created_at TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            snapshot TEXT NOT NULL,
+                            failure_step TEXT,
+                            failure_message TEXT,
+                            cancel_requested INTEGER NOT NULL DEFAULT 0,
+                            run_id TEXT,
+                            CHECK ((status = 'completed') = (run_id IS NOT NULL)),
+                            CHECK ((status = 'failed') = (failure_step IS NOT NULL))
+                        )
+                        """
+                    )
+                    self._db.execute("PRAGMA user_version = 1")
+                elif version != 1:
+                    raise RuntimeError("Unsupported job database schema")
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self._db.close()
+
+    @staticmethod
+    def record(row: sqlite3.Row) -> JobRecord:
+        return JobRecord(UUID(row["id"]), row["status"], datetime.fromisoformat(row["created_at"]))
+
+    @staticmethod
+    def state(row: sqlite3.Row) -> JobState:
+        step = row["failure_step"]
+        failure = JobFailure(FailureStep(step), row["failure_message"]) if step else None
+        return JobState(row["status"], failure)
+
+    def create(self, snapshot: RunConfig) -> JobRecord:
+        record = JobRecord(uuid4(), "queued", datetime.now(UTC))
+        with self._db:
+            self._db.execute(
+                "INSERT INTO jobs(id, created_at, status, snapshot) VALUES (?, ?, ?, ?)",
+                (
+                    str(record.id),
+                    record.created_at.isoformat(),
+                    record.status,
+                    snapshot.model_dump_json(),
+                ),
+            )
+        return record
+
+    def get(self, job_id: UUID) -> sqlite3.Row | None:
+        return self._db.execute("SELECT * FROM jobs WHERE id=?", (str(job_id),)).fetchone()
+
+    def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
+        order = "DESC" if sort == "-created_at" else "ASC"
+        total = self._db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        rows = self._db.execute(
+            f"SELECT * FROM jobs ORDER BY created_at {order}, rowid {order} LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+        return JobsSnapshot(tuple(self.record(row) for row in rows), total)
+
+    def next(self) -> sqlite3.Row | None:
+        return self._db.execute(
+            "SELECT * FROM jobs WHERE status IN ('queued', 'importing') ORDER BY rowid LIMIT 1"
+        ).fetchone()
+
+    def unfinished(self) -> list[sqlite3.Row]:
+        return self._db.execute(
+            "SELECT * FROM jobs WHERE status IN ('preparing', 'building', 'running')"
+        ).fetchall()
+
+    def update(self, job_id: UUID, state: JobState, run_id: str | None) -> None:
+        failure = state.failure
+        with self._db:
+            self._db.execute(
+                "UPDATE jobs SET status=?, failure_step=?, failure_message=?, run_id=? WHERE id=?",
+                (
+                    state.status,
+                    failure.step if failure else None,
+                    failure.message if failure else None,
+                    run_id,
+                    str(job_id),
+                ),
+            )
+
+    def request_cancel(self, job_id: UUID) -> None:
+        with self._db:
+            self._db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (str(job_id),))
