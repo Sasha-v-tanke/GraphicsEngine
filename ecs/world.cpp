@@ -123,6 +123,8 @@ struct World::SystemInvocation {
     std::uint64_t Id = 0;
     double DeltaTime = 0.0;
     std::vector<std::unique_ptr<IDeferredCommand>> Commands;
+    std::vector<DeferredEntityReservation> EntityReservations;
+    std::size_t NextEntityReservation = 0;
     std::vector<DeferredCommandBatch> WorkerBatches;
     std::exception_ptr Error;
     std::shared_ptr<NInternal::ResolvedBatch> Batch;
@@ -390,13 +392,14 @@ NInternal::WorldExecutionAccess::Prepare(std::shared_ptr<World> world,
         }
         owner->m_queryEpoch.fetch_add(1);
     }
+    std::shared_ptr<World::SystemRunState> state;
     try {
         if (owner->ExecutionPoisoned_) {
             GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
                                   "ECS execution requires recovery after cleanup failure");
         }
         owner->CommitUserInitialization();
-        auto state = std::make_shared<World::SystemRunState>();
+        state = std::make_shared<World::SystemRunState>();
         state->Lease = owner;
         state->Tasks = &tasks;
         state->OnFinished = std::move(onFinished);
@@ -412,6 +415,7 @@ NInternal::WorldExecutionAccess::Prepare(std::shared_ptr<World> world,
             invocation.Id = ++owner->NextSystemInvocationId_;
             invocation.DeltaTime = deltaTime;
         }
+        owner->ReserveSystemEntities(state->Invocations, state->Graph);
         owner->PrepareScopedInvocations(state->Invocations);
         if (std::ranges::any_of(owner->Systems_, [](const auto& system) { return system.Scoped != nullptr; })) {
             state->Coordinator = std::make_unique<NInternal::AccessCoordinator>(tasks);
@@ -443,6 +447,10 @@ NInternal::WorldExecutionAccess::Prepare(std::shared_ptr<World> world,
         owner->ActiveSystemRun_ = state;
         return NInternal::PreparedSystemRun{std::move(state)};
     } catch (...) {
+        if (state) {
+            owner->DiscardSystemCommands(state->Invocations);
+        }
+        owner->ActiveSystemRun_.reset();
         owner->IsRunningSystems_.store(false);
         throw;
     }
@@ -677,6 +685,44 @@ Entity World::ReserveDeferredEntityLocked(std::vector<std::unique_ptr<IDeferredC
         throw;
     }
     return reservation.Identity;
+}
+
+std::vector<std::unique_ptr<World::IDeferredCommand>>& World::GetCreateCommandsLocked() {
+    SystemInvocation* invocation = GetCurrentSystemInvocation();
+    return invocation != nullptr && invocation->Owner == this ? invocation->Commands : DeferredStructuralCommands_;
+}
+
+Entity World::ReserveSystemEntityLocked(SystemInvocation& invocation) {
+    if (invocation.NextEntityReservation == invocation.EntityReservations.size()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "System exceeded MAX_ENTITY_CREATES");
+    }
+    const DeferredEntityReservation& reservation = invocation.EntityReservations[invocation.NextEntityReservation];
+    invocation.Commands.push_back(
+            std::make_unique<DeferredCreateEntityCommand>(reservation.Identity, reservation.ReusesFreeSlot));
+    ++invocation.NextEntityReservation;
+    return reservation.Identity;
+}
+
+void World::ReleaseSystemReservations(SystemInvocation& invocation) {
+    ReleaseUnusedDeferredEntityReservationsLocked(invocation.EntityReservations, invocation.NextEntityReservation);
+    invocation.EntityReservations.clear();
+    invocation.NextEntityReservation = 0;
+}
+
+void World::ReserveSystemEntities(std::vector<SystemInvocation>& invocations, const SystemExecutionGraph& graph) {
+    std::scoped_lock lock{DeferredStructuralMutex_};
+    for (const std::size_t index: graph.Order) {
+        const RegisteredSystem& system = Systems_[index];
+        const std::uint32_t count = system.Schedule ? system.Schedule->MaxEntityCreates : 0;
+        if (count != 0 && !system.Typed) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Only typed systems declare MAX_ENTITY_CREATES");
+        }
+        SystemInvocation& invocation = invocations[index];
+        invocation.EntityReservations.reserve(count);
+        for (std::uint32_t created = 0; created < count; ++created) {
+            invocation.EntityReservations.push_back(ReserveDeferredEntityLocked());
+        }
+    }
 }
 
 World::DeferredEntityReservation World::ReserveDeferredEntityLocked() {
@@ -1320,6 +1366,8 @@ void World::DiscardSystemCommands(std::vector<SystemInvocation>& invocations) {
             RollbackDeferredStructuralCommands(batch.Commands);
         }
         invocation.WorkerBatches.clear();
+        std::scoped_lock lock{DeferredStructuralMutex_};
+        ReleaseSystemReservations(invocation);
     }
     std::scoped_lock lock{DeferredStructuralMutex_};
     for (auto iterator = PlannedDeferredEntityReservations_.begin();
@@ -1363,6 +1411,7 @@ void World::PublishSystemCommands(std::vector<SystemInvocation>& invocations) {
     }
     DeferredStructuralBatches_.reserve(batchCount);
     for (auto& invocation: invocations) {
+        ReleaseUnusedDeferredEntityReservationsLocked(invocation.EntityReservations, invocation.NextEntityReservation);
         if (!invocation.Commands.empty()) {
             AppendDeferredCommandBatch({
                     .Source = DeferredCommandBatch::ESource::SYSTEM,
@@ -1403,6 +1452,7 @@ void World::RunSystemsImpl(double deltaTime) {
             invocations[index].Id = ++NextSystemInvocationId_;
             invocations[index].DeltaTime = deltaTime;
         }
+        ReserveSystemEntities(invocations, graph);
         PrepareScopedInvocations(invocations);
         std::exception_ptr error;
         try {
@@ -1758,6 +1808,14 @@ void World::CommitPending() {
 }
 
 void World::ValidateUserCreateAllowed() const {
+    const SystemInvocation* invocation = GetCurrentSystemInvocation();
+    if (invocation != nullptr && invocation->Owner == this && Systems_[invocation->SystemIndex].Typed) {
+        if (ExecutionPoisoned_ || m_isCommitting ||
+            (ActiveSystemRun_ && (ActiveSystemRun_->Cancelled || ActiveSystemRun_->Failed))) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "ECS structural intake is closed");
+        }
+        return;
+    }
     ValidateStructuralWriteAllowed();
     if (NCommon::TaskSystem::IsCurrentThreadWorker()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Worker creates require a producer capability");
@@ -1770,8 +1828,10 @@ void World::ValidateUserCreateAllowed() const {
 EntityReference World::QueueCreateEntity() {
     std::scoped_lock lock{DeferredStructuralMutex_};
     ValidateUserCreateAllowed();
-    const Entity identity = ReserveDeferredEntityLocked(DeferredStructuralCommands_);
-    DeferredStructuralCommands_.back()->Description.Strict = true;
+    SystemInvocation* invocation = GetCurrentSystemInvocation();
+    const Entity identity = invocation ? ReserveSystemEntityLocked(*invocation)
+                                       : ReserveDeferredEntityLocked(DeferredStructuralCommands_);
+    GetCreateCommandsLocked().back()->Description.Strict = true;
     return GetEntityReference(identity);
 }
 
