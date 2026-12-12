@@ -372,17 +372,99 @@ readiness policy; builder дополнительно пропускает нез
 Для opaque draws создаётся transient D32 image того же размера и sample count,
 с semantic depth-stencil usage, clear depth 1 и discard после последнего использования.
 Color очищается и сохраняется; compiler создаёт terminal PRESENT transition.
-Depth test/pipeline и GPU uploads настраивает execution integration FEATURE-0096;
-этот builder не создаёт native pipelines и не исполняет кадр.
+Стандартный путь GraphPresentation применяет depth test `LESS` и пишет глубину.
+CPU builder только объявляет проход и attachment.
 
 Target должен быть live, ненулевого размера и оставаться живым до GPU completion.
 После resize/acquire generation WSI инвалидирует старый source и передаёт новый;
 каждый вызов получает отдельные graph-scoped IDs. CompiledGraph::ValidateResources
 отклоняет устаревший target/frame. Нулевой framebuffer означает suspended на уровне
-вызывающего кода. ViewSelection из FEATURE-0091 адаптируется через GetFrame(),
-GetCamera()->Id либо nullopt; plan должен быть подготовлен с тем же camera snapshot.
+вызывающего кода. `BuildStandardViewGraph(plan, selection, target, options)` принимает
+`ViewSelection` с тем же frame identity, выбирает команды только указанной камеры и
+вычисляет aspect ratio по фактическому acquired extent. Изменения касаются копий
+команд внутри графа. Пустая или невалидная камера даёт clear-only.
 
 Необязательный synchronous `options.Extend(builder, outputs)` добавляет semantic
 passes/dependencies до Compile. Он получает color, optional depth и opaque pass ID;
 не должен сохранять builder/IDs между вызовами. Resource leases принадлежат frame,
 WSI и GPU lifetime — прежним владельцам. Mutable global state не используется.
+
+## Стандартный 3D consumer (FEATURE-0096)
+
+Готовьте план через `Renderer::PrepareStandard(world, memory)` и передавайте его в
+`GraphPresentation::Render(world, plan, view, resources, options)` на потоке
+владельца окна. Стандартный путь вычисляет проекцию выбранной камеры после
+acquire. `Renderer::Prepare` и `Renderer::SchedulePrepare` вычисляют проекции
+при подготовке команд и сообщают об ошибках камеры вызывающему коду. У `RenderWorld`, `RenderPlan` и `ViewSelection` должна
+совпадать полная идентичность кадра, включая поколение слота. View публикует
+композиция кадра. Пустой, невалидный или отсутствующий в этом `RenderWorld` camera
+ID приводит к очистке и диагностике `CAMERA_UNAVAILABLE`. Граф и расширение
+`StandardGraphOptions::Extend` строятся только после успешного acquire. Расширение
+добавляет семантические проходы до Compile через уже существующий builder и
+получает graph-scoped IDs color/depth и opaque pass.
+
+`LoadStandardGraphShaders(resources)` публикует штатные SPIR-V artifacts через
+существующий ResourceManager. Вызов предназначен для старта, а типизированные
+версии шейдеров можно также загрузить или заменить штатными средствами Resources
+при сохранении ABI варианта.
+Исходники находятся в `presentation/shaders/`. Встроенные слова в
+`presentation/standard_shader_words.h` получены командой `glslangValidator -V`.
+
+| Material pipeline identity | Shader ResourceIdentity keys (class `shader`) | Material layout |
+| --- | --- | --- |
+| `pipeline:standard/opaque` | `standard/opaque.vert`, `standard/opaque.frag` | Пустой |
+| `pipeline:standard/opaque_textured` | `standard/opaque_textured.vert`, `standard/opaque_textured.frag` | `CombinedImageSampler`, fragment, binding 0 |
+
+Оба варианта используют `MeshVertex`, 64 байта transform push constants, opaque
+color и D32 depth. Форматы и samples приходят из фактических attachments pass.
+Неизвестная конфигурация, неготовые зависимости или несовместимый материал дают
+диагностику и `SKIP_OBJECT`. Повторная попытка подготовки выполняется на следующем
+кадре, а WSI retry без completion сохраняет прежнее намерение. Вызывающий код
+регистрирует свой GPU future до публикации кадра и использует возвращённый
+`CompletionPoint` до реального завершения. Renderer держит выбранные подготовленные
+записи через Graphics submission use records.
+
+Автоматическая публикация привязки камеры из Game Application относится к
+FEATURE-0095. Существующие color-only overloads и примеры с explicit `Prepare*`
+остаются доступны.
+
+## Автоматическая подготовка GPU-ресурсов (IMPROVE-0083)
+
+`GraphPresentation::Render(world, resources, provider, build)` принимает неизменяемый
+`RenderWorld` и намерение построить граф после acquire. Mesh и material берутся из
+снимка с исходными identity и leases. Код владельца проверяет handle и версию каждой
+draw-команды по этому снимку. Worker-подготовка кадра по-прежнему передаёт только
+данные. Разрешение зависимостей, выделение GPU-ресурсов и upload выполняются на потоке
+владельца без I/O, декодирования и ожидания GPU. При параллельной записи workers
+читают уже выбранные записи.
+
+`GraphPipelineProvider` разрешает logical pipeline identity в typed shader handles
+и строит descriptor для формата и числа samples attachment по переданному снимку
+shader leases. Presentation разрешает image/sampler через `Request<T>` и наблюдает
+все зависимости через `Observe`. Перед публикацией он проверяет, что descriptor
+содержит те же shader artifacts и что захваченные версии зависимостей ещё актуальны.
+Наблюдения отдельных ресурсов фиксируют конкретные версии и могут отражать разные
+моменты изменения ResourceManager. Для depth-проходов `DescribeDepth` получает
+также фактический depth format.
+
+Материал переиспользуется в пределах устройства по identity материала, handle
+(manager/slot/generation), версии, полному `PipelineKey` и снимку зависимостей с их
+стадиями и привязками. Форматы и samples входят в pipeline key. Смена сцены или
+размера окна сама по себе подготовку не инвалидирует. Изменение shader, image или
+sampler создаёт новый комплект даже при прежней версии материала. Повторно
+используемые mesh и физические pipeline могут обслуживать несколько комплектов.
+
+Готовая запись появляется после завершения image upload и подготовки всех
+привязок. Отсутствие готовой записи означает `SKIP_OBJECT` с диагностикой в
+`GraphRenderResult`. Следующие кадры заново наблюдают readiness и могут подготовить
+восстановившуюся зависимость. Диагностика CPU extraction остаётся в `RenderWorld`.
+`NOT_READY`, `SUSPENDED` и `OUT_OF_DATE` без completion сохраняют исходное
+намерение кадра и не вызывают построитель графа.
+
+Валидация, inline и secondary recording используют те же выбранные записи,
+которые передаются в submission use records. Вытеснение из кэша снимает только
+его собственную ссылку. GPU-использования удерживают mesh buffers, pipeline,
+descriptor set и захваченные payload до фактически наблюдаемого завершения.
+Неиспользуемые автоматические записи остаются доступными для коротких переключений
+сцен и удаляются после 120 кадров простоя. Explicit `Prepare*` сохраняет startup
+warmup и привязки до уничтожения presentation.

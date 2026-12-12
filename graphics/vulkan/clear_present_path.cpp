@@ -27,7 +27,8 @@ std::string_view GetVkResultName(VkResult result) {
 }
 
 VkSemaphore CreateSemaphore(VkDevice device) {
-    const VkSemaphoreCreateInfo createInfo{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphoreCreateInfo createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     VkSemaphore semaphore = VK_NULL_HANDLE;
     const VkResult result = vkCreateSemaphore(device, &createInfo, nullptr, &semaphore);
     if (result != VK_SUCCESS) {
@@ -39,12 +40,11 @@ VkSemaphore CreateSemaphore(VkDevice device) {
 }
 
 VkCommandBuffer AllocateCommandBuffer(VkDevice device, VkCommandPool commandPool) {
-    const VkCommandBufferAllocateInfo allocateInfo{
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = commandPool,
-            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1,
-    };
+    VkCommandBufferAllocateInfo allocateInfo{};
+    allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocateInfo.commandPool = commandPool;
+    allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocateInfo.commandBufferCount = 1;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
     const VkResult result = vkAllocateCommandBuffers(device, &allocateInfo, &commandBuffer);
     if (result != VK_SUCCESS) {
@@ -161,6 +161,16 @@ bool VulkanClearPresentPath::IsCompleted(VulkanQueueCompletion completion) const
     return m_submissions.IsCompleted(completion);
 }
 
+NGraphics::ECompletionStatus VulkanClearPresentPath::GetCompletionStatus(VulkanQueueCompletion completion) const {
+    return m_submissions.GetCompletionStatus(completion);
+}
+
+NGraphics::ESubmissionDrainStatus VulkanClearPresentPath::DrainSubmissions() {
+    return m_submissions.Shutdown() == EVulkanSubmissionShutdown::DEVICE_LOST
+                 ? NGraphics::ESubmissionDrainStatus::DEVICE_LOST
+                 : NGraphics::ESubmissionDrainStatus::DRAINED;
+}
+
 VulkanClearPresentResult VulkanClearPresentPath::Render(
         std::uint64_t frameIndex,
         VkClearColorValue clearColor,
@@ -175,19 +185,19 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
     if (m_framebufferSize.Width <= 0 || m_framebufferSize.Height <= 0) {
         m_swapchain.Recreate(m_framebufferSize);
         m_recreationRequested = true;
-        return {.Status = EVulkanClearPresentStatus::SUSPENDED};
+        return {.Status = EVulkanClearPresentStatus::SUSPENDED, .Completion = {}};
     }
     try {
         ReleaseRetiredIfCompleted();
         if (m_recreationRequested && !TryRecreateSwapchain()) {
-            return {.Status = EVulkanClearPresentStatus::NOT_READY};
+            return {.Status = EVulkanClearPresentStatus::NOT_READY, .Completion = {}};
         }
     } catch (...) {
         m_failed = true;
         throw;
     }
     if (m_swapchain.IsSuspended()) {
-        return {.Status = EVulkanClearPresentStatus::SUSPENDED};
+        return {.Status = EVulkanClearPresentStatus::SUSPENDED, .Completion = {}};
     }
 
     // The native ring checks the exact previous timeline value before resetting this slot's command pool.
@@ -199,10 +209,11 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
         return m_submissions.IsCompleted({.Value = value});
     });
     if (context == nullptr) {
-        return {.Status = EVulkanClearPresentStatus::NOT_READY};
+        return {.Status = EVulkanClearPresentStatus::NOT_READY, .Completion = {}};
     }
 
     bool submitted = false;
+    bool reservedEvent = false;
     try {
         FrameResources& resources = GetFrameResources(*context);
         const VulkanSwapchainAcquireResult acquired =
@@ -210,16 +221,16 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
         if (acquired.Status == EVulkanSwapchainAcquireStatus::OUT_OF_DATE) {
             m_recreationRequested = true;
             m_frames.ReleaseAcquired(acquire);
-            return {.Status = EVulkanClearPresentStatus::OUT_OF_DATE};
+            return {.Status = EVulkanClearPresentStatus::OUT_OF_DATE, .Completion = {}};
         }
         if (acquired.Status == EVulkanSwapchainAcquireStatus::SUSPENDED) {
             m_frames.ReleaseAcquired(acquire);
-            return {.Status = EVulkanClearPresentStatus::SUSPENDED};
+            return {.Status = EVulkanClearPresentStatus::SUSPENDED, .Completion = {}};
         }
         if (acquired.Status != EVulkanSwapchainAcquireStatus::ACQUIRED &&
             acquired.Status != EVulkanSwapchainAcquireStatus::SUBOPTIMAL) {
             m_frames.ReleaseAcquired(acquire);
-            return {.Status = EVulkanClearPresentStatus::NOT_READY};
+            return {.Status = EVulkanClearPresentStatus::NOT_READY, .Completion = {}};
         }
 
         // WSI wait semaphores belong to acquired images; GPU timeline completion alone cannot retire them.
@@ -241,20 +252,20 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
                         m_swapchain.GetImages()[acquired.ImageIndex].View,
                         clearColor);
         }
-        const VkSemaphoreSubmitInfo waitSemaphore{
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                .semaphore = resources.ImageAvailable,
-                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        };
-        const VkCommandBufferSubmitInfo commandBuffer{
-                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-                .commandBuffer = resources.CommandBuffer,
-        };
-        const VkSemaphoreSubmitInfo signalSemaphore{
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                .semaphore = presentResources->PresentReady,
-                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        };
+        VkSemaphoreSubmitInfo waitSemaphore{};
+        waitSemaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        waitSemaphore.semaphore = resources.ImageAvailable;
+        waitSemaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkCommandBufferSubmitInfo commandBuffer{};
+        commandBuffer.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        commandBuffer.commandBuffer = resources.CommandBuffer;
+        VkSemaphoreSubmitInfo signalSemaphore{};
+        signalSemaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        signalSemaphore.semaphore = presentResources->PresentReady;
+        signalSemaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        const std::vector<VkSemaphore> presentWaits{presentResources->PresentReady};
+        m_pendingCompletions.push_back({.FrameIndex = frameIndex, .Completion = {}});
+        reservedEvent = true;
         const VulkanQueueCompletion completion = m_submissions.SubmitGraphics({
                 .WaitSemaphores = {waitSemaphore},
                 .CommandBuffers = {commandBuffer},
@@ -263,6 +274,7 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
         });
         submitted = true;
         m_lastSubmission = completion;
+        m_pendingCompletions.back().Completion = completion;
         // Publish ownership before any fallible bookkeeping or presentation operation.
         if (onSubmitted) {
             onSubmitted(completion);
@@ -272,14 +284,10 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
             m_retirementCompletion = completion;
         }
         m_frames.MarkSubmitted(acquire, completion.Value);
-        m_pendingCompletions.push_back({
-                .FrameIndex = frameIndex,
-                .Completion = completion,
-        });
 
         const VulkanLockedQueue presentQueue = m_device.LockPresentQueue();
         const EVulkanSwapchainPresentStatus present =
-                m_swapchain.Present(presentQueue, acquired.ImageIndex, {presentResources->PresentReady});
+                m_swapchain.Present(presentQueue, acquired.ImageIndex, presentWaits);
         if (!m_firstPresentedImage.has_value() && (present == EVulkanSwapchainPresentStatus::PRESENTED ||
                                                    present == EVulkanSwapchainPresentStatus::SUBOPTIMAL)) {
             m_firstPresentedImage = acquired.ImageIndex;
@@ -296,6 +304,9 @@ VulkanClearPresentResult VulkanClearPresentPath::Render(
     } catch (...) {
         m_failed = true;
         if (!submitted) {
+            if (reservedEvent) {
+                m_pendingCompletions.pop_back();
+            }
             m_frames.ReleaseAcquired(acquire);
         }
         throw;
@@ -316,10 +327,11 @@ std::vector<VulkanFrameCompletionEvent> VulkanClearPresentPath::PollCompletedFra
 VulkanClearPresentPath::FrameResources& VulkanClearPresentPath::GetFrameResources(VulkanFrameContext& context) {
     std::unique_ptr<FrameResources>& resources = m_frameResources[context.GetFrameSlotIndex()];
     if (resources == nullptr) {
-        resources = std::make_unique<FrameResources>();
-        resources->Device = m_device.GetHandle();
-        resources->CommandBuffer = AllocateCommandBuffer(m_device.GetHandle(), context.GetCommandPool());
-        resources->ImageAvailable = CreateSemaphore(m_device.GetHandle());
+        auto created = std::make_unique<FrameResources>();
+        created->Device = m_device.GetHandle();
+        created->CommandBuffer = AllocateCommandBuffer(m_device.GetHandle(), context.GetCommandPool());
+        created->ImageAvailable = CreateSemaphore(m_device.GetHandle());
+        resources = std::move(created);
     }
     return *resources;
 }
@@ -328,10 +340,9 @@ void VulkanClearPresentPath::RecordClear(VkCommandBuffer commandBuffer,
                                          VkImage image,
                                          VkImageView view,
                                          VkClearColorValue clearColor) const {
-    const VkCommandBufferBeginInfo beginInfo{
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VkResult result = vkBeginCommandBuffer(commandBuffer, &beginInfo);
     if (result != VK_SUCCESS) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
@@ -350,7 +361,7 @@ void VulkanClearPresentPath::RecordClear(VkCommandBuffer commandBuffer,
     const VulkanColorAttachment attachment{.View = view, .Clear = clearColor};
     {
         const VulkanRenderingScope rendering{commandBuffer,
-                                             {.extent = m_swapchain.GetPlan().Extent},
+                                             {{0, 0}, m_swapchain.GetPlan().Extent},
                                              std::span{&attachment, 1}};
     }
 

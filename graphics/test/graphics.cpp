@@ -1,16 +1,28 @@
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <latch>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
+#include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <graphics/backend/backend.h>
 #include <graphics/backend/factory.h>
+#include <graphics/backend/readback_access.h>
 #include <graphics/graphics.h>
 #include <graphics/material.h>
+#include <graphics/memory_budget.h>
 #include <graphics/pipeline_key.h>
+#include <graphics/upload.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 #include <resources/resource_manager.h>
@@ -51,6 +63,9 @@ struct FakeGraphicsState {
     std::uint64_t NextSampler = 1;
     std::uint64_t NextCompletion = 1;
     std::uint64_t CompletedValue = 0;
+    unsigned UploadCalls = 0;
+    std::uint64_t QueueEpoch = 1;
+    std::function<NGraphics::MemoryBudgetSnapshot()> SampleMemory;
 };
 
 thread_local FakeGraphicsState* g_fakeGraphicsState = nullptr;
@@ -70,6 +85,17 @@ public:
         return m_state.Capabilities;
     }
 
+    [[nodiscard]] NGraphics::MemoryBudgetSnapshot SampleMemoryBudget() const override {
+        if (m_state.SampleMemory) {
+            return m_state.SampleMemory();
+        }
+        return {};
+    }
+
+    [[nodiscard]] std::uint64_t GetGraphicsQueueEpoch() const noexcept override {
+        return m_state.QueueEpoch;
+    }
+
     [[nodiscard]] std::uint64_t SubmitFrame(NGraphics::FrameSubmission submission) override {
         const std::uint64_t completion = m_state.NextCompletion++;
         m_state.InFlightSubmissions.emplace_back(completion, std::move(submission));
@@ -81,6 +107,11 @@ public:
                       [&](const auto& entry) { return entry.first <= m_state.CompletedValue; });
 
         return completionValue <= m_state.CompletedValue;
+    }
+
+    [[nodiscard]] std::uint64_t UploadImages(std::span<const NGraphics::NBackend::ImageUploadCopy>) override {
+        ++m_state.UploadCalls;
+        return m_state.NextCompletion++;
     }
 
     [[nodiscard]] std::uint64_t CreateBuffer(const NGraphics::BufferDescriptor& descriptor) override {
@@ -249,6 +280,135 @@ TEST_F(GraphicsTest, CreatesBackendAndPublishesImmutableCapabilities) {
     }
 
     EXPECT_EQ(m_state.DestroyedCount, 1);
+}
+
+TEST_F(GraphicsTest, PublishesMemoryPressureAndTracksHighWaterWithinEpoch) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), nullptr);
+    std::optional<std::uint64_t> used = 0;
+    bool hasHeaps = true;
+    m_state.SampleMemory = [&used, &hasHeaps] {
+        NGraphics::MemoryBudgetSnapshot sample;
+        if (hasHeaps) {
+            sample.Heaps = {{.DeviceLocal = true, .BudgetBytes = 100, .Used = {.CurrentBytes = used}}};
+        }
+        return sample;
+    };
+
+    for (const std::uint64_t pressure: {0U, 80U, 100U}) {
+        used = pressure;
+        graphics.RefreshMemoryBudget();
+        const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> snapshot = graphics.GetMemoryBudgetSnapshot();
+        ASSERT_NE(snapshot, nullptr);
+        ASSERT_EQ(snapshot->Heaps.size(), 1U);
+        const NGraphics::MemoryHeapBudget& heap = snapshot->Heaps.front();
+        EXPECT_EQ(heap.BudgetBytes, 100U);
+        EXPECT_EQ(heap.Used.CurrentBytes, pressure);
+        EXPECT_EQ(heap.Used.HighWaterBytes, pressure);
+        EXPECT_EQ(heap.Reserved.CurrentBytes, std::nullopt);
+        EXPECT_EQ(snapshot->StagingPending.CurrentBytes, std::nullopt);
+    }
+
+    const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> full = graphics.GetMemoryBudgetSnapshot();
+    used.reset();
+    graphics.RefreshMemoryBudget();
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.CurrentBytes, std::nullopt);
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.HighWaterBytes, 100U);
+
+    hasHeaps = false;
+    graphics.RefreshMemoryBudget();
+    EXPECT_TRUE(graphics.GetMemoryBudgetSnapshot()->Heaps.empty());
+    hasHeaps = true;
+    used = 60;
+    graphics.RefreshMemoryBudget();
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.CurrentBytes, 60U);
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot()->Heaps.front().Used.HighWaterBytes, 100U);
+
+    ++m_state.QueueEpoch;
+    used = 80;
+    graphics.RefreshMemoryBudget();
+    const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> afterReset = graphics.GetMemoryBudgetSnapshot();
+    EXPECT_NE(full->OwnerId, 0U);
+    EXPECT_EQ(afterReset->OwnerId, full->OwnerId);
+    EXPECT_EQ(afterReset->QueueEpoch, m_state.QueueEpoch);
+    EXPECT_EQ(afterReset->Heaps.front().Used.HighWaterBytes, 80U);
+    EXPECT_EQ(full->Heaps.front().Used.CurrentBytes, 100U);
+}
+
+TEST_F(GraphicsTest, FailedOrReentrantMemoryRefreshKeepsThePriorSnapshot) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    m_state.SampleMemory = []() -> NGraphics::MemoryBudgetSnapshot { throw std::bad_alloc{}; };
+    EXPECT_THROW(graphics.RefreshMemoryBudget(), std::bad_alloc);
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), nullptr);
+
+    m_state.SampleMemory = {};
+    graphics.RefreshMemoryBudget();
+    const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> previous = graphics.GetMemoryBudgetSnapshot();
+    m_state.SampleMemory = [&] {
+        EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), previous);
+        ExpectError(NCommon::EError::INVALID_STATE, [&graphics] { graphics.RefreshMemoryBudget(); });
+        ++m_state.QueueEpoch;
+        NGraphics::MemoryBudgetSnapshot sample;
+        sample.Persistent.CurrentBytes = 123;
+        return sample;
+    };
+    ExpectError(NCommon::EError::INVALID_STATE, [&graphics] { graphics.RefreshMemoryBudget(); });
+    EXPECT_EQ(graphics.GetMemoryBudgetSnapshot(), previous);
+
+    m_state.SampleMemory = {};
+    graphics.RefreshMemoryBudget();
+    EXPECT_NE(graphics.GetMemoryBudgetSnapshot(), previous);
+}
+
+TEST_F(GraphicsTest, WorkersReadCoherentMemorySnapshotsWhileOwnerPublishes) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    std::uint64_t current = 0;
+    m_state.SampleMemory = [&current] {
+        NGraphics::MemoryBudgetSnapshot sample;
+        sample.Transient.CurrentBytes = current;
+        sample.Persistent.CurrentBytes = 1'000 - current;
+        return sample;
+    };
+    graphics.RefreshMemoryBudget();
+
+    std::latch started{1};
+    std::atomic<bool> coherent = true;
+    std::jthread worker([&](const std::stop_token& stop) {
+        ExpectError(NCommon::EError::INVALID_STATE, [&graphics] { graphics.RefreshMemoryBudget(); });
+        do {
+            const std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> snapshot = graphics.GetMemoryBudgetSnapshot();
+            if (!snapshot || !snapshot->Transient.CurrentBytes || !snapshot->Persistent.CurrentBytes ||
+                *snapshot->Transient.CurrentBytes + *snapshot->Persistent.CurrentBytes != 1'000) {
+                coherent = false;
+            }
+            if (!started.try_wait()) {
+                started.count_down();
+            }
+        } while (!stop.stop_requested());
+    });
+    started.wait();
+    for (current = 1; current <= 1'000; ++current) {
+        graphics.RefreshMemoryBudget();
+    }
+    worker.request_stop();
+    worker.join();
+    EXPECT_TRUE(coherent.load());
+}
+
+TEST(GraphicsMemoryBudget, CpuFallbackReportsUnavailableCounters) {
+    std::shared_ptr<const NGraphics::MemoryBudgetSnapshot> snapshot;
+    {
+        NGraphics::Graphics graphics{NGraphics::GraphicsConfig{.RequiredCapabilities = {.Presentation = false}}};
+        graphics.RefreshMemoryBudget();
+        snapshot = graphics.GetMemoryBudgetSnapshot();
+    }
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_NE(snapshot->OwnerId, 0U);
+    EXPECT_TRUE(snapshot->Heaps.empty());
+    EXPECT_EQ(snapshot->StagingPending.CurrentBytes, std::nullopt);
+    EXPECT_EQ(snapshot->RetiredAwaitingCompletion.CurrentBytes, std::nullopt);
+    EXPECT_EQ(snapshot->Transient.CurrentBytes, std::nullopt);
+    EXPECT_EQ(snapshot->Persistent.CurrentBytes, std::nullopt);
 }
 
 TEST(GraphicsCapabilities, NegotiatesProfilesAndConcreteRequirements) {
@@ -508,6 +668,28 @@ TEST_F(GraphicsTest, RejectsInvalidBufferDescriptor) {
     });
 }
 
+TEST_F(GraphicsTest, ValidatesStorageBufferReadWriteAccess) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    const auto usage = NGraphics::EBufferUsage::StorageRead | NGraphics::EBufferUsage::StorageWrite;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        (void)graphics.CreateBuffer({.SizeBytes = 64,
+                                     .Usage = usage,
+                                     .Access = NGraphics::BufferAccess(NGraphics::EBufferAccess::GpuRead)});
+    });
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        (void)graphics.CreateBuffer({.SizeBytes = 64,
+                                     .Usage = usage,
+                                     .Access = NGraphics::BufferAccess(NGraphics::EBufferAccess::GpuWrite)});
+    });
+    const auto buffer = graphics.CreateBuffer({
+            .SizeBytes = 64,
+            .Usage = usage,
+            .Access = NGraphics::EBufferAccess::GpuRead | NGraphics::EBufferAccess::GpuWrite,
+    });
+    EXPECT_TRUE(buffer.IsValid());
+    ASSERT_EQ(m_state.CreatedBuffers.size(), 1U);
+}
+
 TEST_F(GraphicsTest, DestroysBufferAfterCompletionPoint) {
     NGraphics::Graphics graphics = CreateGraphics();
 
@@ -530,6 +712,137 @@ TEST_F(GraphicsTest, DestroysBufferAfterCompletionPoint) {
     EXPECT_EQ(m_state.DestroyedBuffers[0].first, buffer.GetValue());
     ASSERT_TRUE(m_state.DestroyedBuffers[0].second.has_value());
     EXPECT_EQ(*m_state.DestroyedBuffers[0].second, completion.GetValue());
+}
+
+TEST_F(GraphicsTest, UploadRejectsMalformedSubresourcesBeforeBackendAdmission) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    const NGraphics::ImageDescriptor descriptor{
+            .Extent = {.Width = 8, .Height = 6},
+            .MipLevels = 3,
+            .ArrayLayers = 16,
+            .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::Sampled,
+            .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite),
+    };
+    const NGraphics::ImageHandle image = graphics.CreateImage(descriptor);
+    const std::array<std::byte, 128> bytes{};
+    const NGraphics::ImageUpload upload{
+            .Destination = image,
+            .Bytes = bytes,
+            .Region = {.MipLevel = 1,
+                       .ArrayLayer = 15,
+                       .Width = 2,
+                       .Height = 3,
+                       .SourceOffsetBytes = 4,
+                       .RowPitchBytes = 12},
+    };
+    EXPECT_TRUE(graphics.UploadImages({&upload, 1}).IsValid());
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({}); });
+
+    const std::array invalidRegions{
+            NGraphics::ImageUploadRegion{.MipLevel = 3, .Width = 1, .Height = 1},
+            NGraphics::ImageUploadRegion{.ArrayLayer = 16, .Width = 1, .Height = 1},
+            NGraphics::ImageUploadRegion{.Aspect = NGraphics::EImageAspect::Depth, .Width = 1, .Height = 1},
+            NGraphics::ImageUploadRegion{.MipLevel = 1, .OffsetX = 3, .Width = 2, .Height = 1},
+            NGraphics::ImageUploadRegion{.Width = 0, .Height = 1},
+            NGraphics::ImageUploadRegion{.Width = 1, .Height = 1, .SourceOffsetBytes = 2},
+            NGraphics::ImageUploadRegion{.Width = 1, .Height = 1, .SourceOffsetBytes = bytes.size()},
+            NGraphics::ImageUploadRegion{.Width = 2, .Height = 2, .RowPitchBytes = 4},
+            NGraphics::ImageUploadRegion{.Width = 2, .Height = 2, .RowPitchBytes = 13},
+            NGraphics::ImageUploadRegion{.Width = 1, .Height = 2, .RowPitchBytes = bytes.size()},
+    };
+    for (const NGraphics::ImageUploadRegion& region: invalidRegions) {
+        NGraphics::ImageUpload invalid = upload;
+        invalid.Region = region;
+        ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&invalid, 1}); });
+    }
+
+    std::array copies{upload, upload};
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages(copies); });
+    copies[1].Region.OffsetX = 2;
+    EXPECT_TRUE(graphics.UploadImages(copies).IsValid());
+    copies[1].FinalUsage = NGraphics::EImageUploadUsage::TRANSFER_DESTINATION;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages(copies); });
+    copies[1].FinalUsage = NGraphics::EImageUploadUsage::UNDEFINED;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages(copies); });
+
+    NGraphics::ImageDescriptor unsupported = descriptor;
+    unsupported.Format = static_cast<NGraphics::EImageFormat>(99);
+    NGraphics::ImageUpload invalid = upload;
+    invalid.Destination = graphics.CreateImage(unsupported);
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.UploadImages({&invalid, 1}); });
+    ++m_state.Capabilities.DeviceEpoch;
+    ExpectError(NCommon::EError::INVALID_STATE, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    --m_state.Capabilities.DeviceEpoch;
+    graphics.DestroyImage(image);
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    EXPECT_EQ(m_state.UploadCalls, 2U);
+}
+
+TEST_F(GraphicsTest, UploadValidatesCompressedBlockEdgesAndPitch) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    const NGraphics::ImageHandle image = graphics.CreateImage({
+            .Extent = {.Width = 7, .Height = 5},
+            .Format = NGraphics::EImageFormat::BC1_RGBA_UNORM,
+            .Usage = NGraphics::EImageUsage::TransferDestination | NGraphics::EImageUsage::Sampled,
+            .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite),
+    });
+    const std::array<std::byte, 40> bytes{};
+    NGraphics::ImageUpload upload{
+            .Destination = image,
+            .Bytes = bytes,
+            .Region = {.OffsetX = 4, .Width = 3, .Height = 5, .SourceOffsetBytes = 8, .RowPitchBytes = 24},
+    };
+    EXPECT_TRUE(graphics.UploadImages({&upload, 1}).IsValid());
+    upload.Region.OffsetX = 3;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    upload.Region.OffsetX = 4;
+    upload.Region.Height = 3;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    upload.Region.Height = 5;
+    upload.Region.RowPitchBytes = 12;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] { (void)graphics.UploadImages({&upload, 1}); });
+    EXPECT_EQ(m_state.UploadCalls, 1U);
+}
+
+TEST(GraphicsReadback, StandaloneGraphicsReportsStructuredUnsupported) {
+    NGraphics::Graphics graphics{NGraphics::GraphicsConfig{.RequiredCapabilities = {.Presentation = false}}};
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.ReadBuffer({}, {.SizeBytes = 1}); });
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { (void)graphics.ReadImage({}, {}); });
+    ExpectError(NCommon::EError::UNSUPPORTED, [&] { graphics.PollReadbacks(); });
+}
+
+TEST_F(GraphicsTest, ReadbackResolutionUsesTheIssuingBackendAndCurrentGeneration) {
+    auto backend = std::make_unique<FakeGraphicsBackend>(m_state);
+    const FakeGraphicsBackend& owner = *backend;
+    NGraphics::Graphics graphics = NGraphics::NBackend::CreateGraphicsForBackend(std::move(backend), {});
+    const FakeGraphicsBackend foreign{m_state};
+    const NGraphics::BufferDescriptor bufferDescriptor{
+            .SizeBytes = 4,
+            .Usage = NGraphics::BufferUsage(NGraphics::EBufferUsage::TransferSource),
+            .Access = NGraphics::BufferAccess(NGraphics::EBufferAccess::GpuRead),
+    };
+    const NGraphics::ImageDescriptor imageDescriptor{
+            .Extent = {.Width = 1, .Height = 1},
+            .Usage = NGraphics::ImageUsage(NGraphics::EImageUsage::TransferSource),
+            .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuRead),
+    };
+    const NGraphics::BufferHandle oldBuffer = graphics.CreateBuffer(bufferDescriptor);
+    const NGraphics::ImageHandle oldImage = graphics.CreateImage(imageDescriptor);
+    graphics.DestroyBuffer(oldBuffer);
+    graphics.DestroyImage(oldImage);
+    m_state.NextBuffer = oldBuffer.GetValue();
+    m_state.NextImage = oldImage.GetValue();
+    const NGraphics::BufferHandle buffer = graphics.CreateBuffer(bufferDescriptor);
+    const NGraphics::ImageHandle image = graphics.CreateImage(imageDescriptor);
+    EXPECT_EQ(NGraphics::NBackend::ReadbackAccess::ResolveBuffer(graphics, owner, buffer), oldBuffer.GetValue());
+    EXPECT_EQ(NGraphics::NBackend::ReadbackAccess::ResolveImage(graphics, owner, image), oldImage.GetValue());
+    EXPECT_THROW((void)NGraphics::NBackend::ReadbackAccess::ResolveBuffer(graphics, owner, oldBuffer),
+                 NCommon::Exception);
+    EXPECT_THROW((void)NGraphics::NBackend::ReadbackAccess::ResolveImage(graphics, owner, oldImage),
+                 NCommon::Exception);
+    EXPECT_THROW((void)NGraphics::NBackend::ReadbackAccess::ResolveBuffer(graphics, foreign, buffer),
+                 NCommon::Exception);
+    EXPECT_THROW((void)NGraphics::NBackend::ReadbackAccess::ResolveImage(graphics, foreign, image), NCommon::Exception);
 }
 
 TEST_F(GraphicsTest, RejectsInvalidForeignAndStaleBufferHandles) {
@@ -735,6 +1048,7 @@ TEST_F(GraphicsTest, RejectsInvalidImageDescriptors) {
                 .ArrayLayers = 2,
                 .Usage = NGraphics::ImageUsage(NGraphics::EImageUsage::Sampled),
                 .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuRead),
+                .CubeCompatible = true,
         });
     });
 
@@ -762,6 +1076,28 @@ TEST_F(GraphicsTest, RejectsInvalidImageDescriptors) {
                 .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite),
         });
     });
+}
+
+TEST_F(GraphicsTest, ValidatesStorageImageReadWriteAccess) {
+    NGraphics::Graphics graphics = CreateGraphics();
+    const auto usage = NGraphics::EImageUsage::StorageRead | NGraphics::EImageUsage::StorageWrite;
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        (void)graphics.CreateImage({.Extent = {.Width = 4, .Height = 4, .Depth = 1},
+                                    .Usage = usage,
+                                    .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuRead)});
+    });
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        (void)graphics.CreateImage({.Extent = {.Width = 4, .Height = 4, .Depth = 1},
+                                    .Usage = usage,
+                                    .Access = NGraphics::ImageAccess(NGraphics::EImageAccess::GpuWrite)});
+    });
+    const auto image = graphics.CreateImage({
+            .Extent = {.Width = 4, .Height = 4, .Depth = 1},
+            .Usage = usage,
+            .Access = NGraphics::EImageAccess::GpuRead | NGraphics::EImageAccess::GpuWrite,
+    });
+    EXPECT_TRUE(image.IsValid());
+    ASSERT_EQ(m_state.CreatedImages.size(), 1U);
 }
 
 TEST_F(GraphicsTest, RejectsInvalidImageViewBindings) {

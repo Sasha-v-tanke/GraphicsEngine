@@ -80,6 +80,10 @@ class Renderer final {
 public:
     [[nodiscard]] static const RenderPlan& Prepare(const RenderWorld& world, std::pmr::memory_resource& memory);
 
+    // For BuildStandardViewGraph and the standard GraphPresentation overload. The acquired
+    // target and selected view determine the projection, replacing the identity in candidate commands.
+    [[nodiscard]] static const RenderPlan& PrepareStandard(const RenderWorld& world, std::pmr::memory_resource& memory);
+
     // Snapshot, arena and completion captures must outlive the returned join. All work is gated on task.GetTask().
     [[nodiscard]] static NCommon::TaskHandle SchedulePrepare(const RenderWorld& world,
                                                              std::pmr::memory_resource& memory,
@@ -88,6 +92,8 @@ public:
                                                              std::size_t chunkSize = 4096);
 
 private:
+    [[nodiscard]] static const RenderPlan&
+    PreparePlan(const RenderWorld& world, std::pmr::memory_resource& memory, bool resolveProjection);
     [[nodiscard]] static const RenderPlan& Publish(RenderFrameIdentity frame,
                                                    std::span<const DrawCommandData> sortedCommands,
                                                    std::pmr::memory_resource& memory);

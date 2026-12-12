@@ -6,20 +6,34 @@
 #include <thread>
 #include <utility>
 
+#include <graphics/backend/completion_access.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 
 namespace NApplication::NRuntime {
+namespace {
+
+std::exception_ptr MakeCompletionFailure() noexcept {
+    try {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "GPU frame completion failed");
+    } catch (...) {
+        return std::current_exception();
+    }
+}
+
+} // namespace
 
 PresentationRuntime::PresentationRuntime(std::unique_ptr<NGraphics::Graphics> graphics)
-    : m_graphics(std::move(graphics)) {
+    : m_graphics(std::move(graphics))
+    , m_completionFailure(MakeCompletionFailure()) {
     if (!m_graphics) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Presentation Graphics is null");
     }
 }
 
 PresentationRuntime::PresentationRuntime(std::unique_ptr<IGameOutput> output)
-    : m_gameOutput(std::move(output)) {
+    : m_gameOutput(std::move(output))
+    , m_completionFailure(MakeCompletionFailure()) {
     if (!m_gameOutput) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Game output is null");
     }
@@ -58,6 +72,9 @@ void PresentationRuntime::Enqueue(const NEngine::NRuntime::FrameContext& frame,
     pending->Submission.FrameSlotIndex = frame.GetFrame().GetSlotIndex();
     const auto future = pending->Promise.get_future().share();
     std::lock_guard lock{m_mutex};
+    if (m_stopping) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Presentation admission is closed");
+    }
     const auto [it, inserted] = m_queued.emplace(pending->Submission.FrameIndex, std::move(pending));
     if (!inserted) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Duplicate presentation frame");
@@ -71,26 +88,55 @@ void PresentationRuntime::Enqueue(const NEngine::NRuntime::FrameContext& frame,
     }
 }
 
-void PresentationRuntime::CompletePending() {
-    while (!m_submitted.empty()) {
-        PendingFrame& frame = *m_submitted.front();
-        if (!(m_gameOutput ? m_gameOutput->IsCompleted(frame.Completion) : m_graphics->IsCompleted(frame.Completion))) {
-            return;
-        }
-        if (frame.Failure) {
-            frame.Promise.set_exception(frame.Failure);
-        } else {
-            frame.Promise.set_value();
-        }
-        ++m_diagnostics.Completed;
-        m_submitted.pop_front();
+void PresentationRuntime::FinishSubmitted(PendingFrame& frame, const std::exception_ptr& completionFailure) {
+    if (frame.Failure || completionFailure) {
+        frame.Promise.set_exception(frame.Failure ? frame.Failure : completionFailure);
+    } else {
+        frame.Promise.set_value();
     }
+    if (!completionFailure) {
+        ++m_diagnostics.Completed;
+    }
+}
+
+NGraphics::ECompletionStatus PresentationRuntime::GetCompletionStatus(PendingFrame& frame) const {
+    try {
+        return m_gameOutput ? m_gameOutput->GetCompletionStatus(frame.Completion)
+                            : m_graphics->GetCompletionStatus(frame.Completion);
+    } catch (...) {
+        if (!frame.Failure) {
+            frame.Failure = std::current_exception();
+        }
+        throw;
+    }
+}
+
+std::exception_ptr PresentationRuntime::CompletePending() {
+    std::exception_ptr failure;
+    for (auto it = m_submitted.begin(); it != m_submitted.end();) {
+        PendingFrame& frame = **it;
+        const NGraphics::ECompletionStatus status = GetCompletionStatus(frame);
+        if (status == NGraphics::ECompletionStatus::PENDING) {
+            ++it;
+            continue;
+        }
+        const std::exception_ptr terminalFailure =
+                status == NGraphics::ECompletionStatus::FAILED ? m_completionFailure : nullptr;
+        FinishSubmitted(frame, terminalFailure);
+        it = m_submitted.erase(it);
+        if (!failure) {
+            failure = terminalFailure;
+        }
+    }
+    return failure;
 }
 
 void PresentationRuntime::Pump(int width, int height) {
     std::lock_guard lock{m_mutex};
     try {
-        CompletePending();
+        if (const std::exception_ptr failure = CompletePending()) {
+            std::rethrow_exception(failure);
+        }
         if (m_stopping) {
             return;
         }
@@ -105,22 +151,27 @@ void PresentationRuntime::Pump(int width, int height) {
         }
         // Reserve the destination before submit; no allocation is allowed to lose an accepted completion.
         m_submitted.push_back(nullptr);
-        NGraphics::FrameSubmissionResult result;
+        NGraphics::FrameSubmissionSetResult result;
         try {
             result = m_gameOutput ? m_gameOutput->TrySubmit(*it->second->World, *it->second->Plan)
-                                  : m_graphics->TrySubmitFrame(it->second->Submission);
+                                  : m_graphics->TrySubmitFrameSet(it->second->Submission);
         } catch (...) {
             m_submitted.pop_back();
+            it->second->Failure = std::current_exception();
             throw;
         }
-        if (!result.Completion.IsValid()) {
+        if (result.Status == NGraphics::EFrameSubmissionStatus::FAILED && !result.Failure) {
+            result.Failure = m_completionFailure;
+        }
+        if (result.Completion.GetPoints().empty()) {
             m_submitted.pop_back();
             if (result.Failure) {
-                std::rethrow_exception(result.Failure);
+                it->second->Failure = result.Failure;
+                std::rethrow_exception(it->second->Failure);
             }
             return;
         }
-        it->second->Completion = result.Completion;
+        it->second->Completion = std::move(result.Completion);
         it->second->Failure = result.Failure;
         m_submitted.back() = std::move(it->second);
         m_queued.erase(it);
@@ -131,7 +182,9 @@ void PresentationRuntime::Pump(int width, int height) {
         }
     } catch (...) {
         m_stopping = true;
-        m_failure = std::current_exception();
+        if (!m_failure) {
+            m_failure = std::current_exception();
+        }
         // Submitted promises remain pending until actual GPU completion (or fatal device failure in Drain).
         throw;
     }
@@ -142,41 +195,72 @@ FrameDiagnostics PresentationRuntime::GetDiagnostics() {
     return m_diagnostics;
 }
 
-void PresentationRuntime::FailAll(const std::exception_ptr& error) noexcept {
-    for (auto& [_, frame]: m_queued) {
-        frame->Promise.set_exception(error);
+void PresentationRuntime::DrainPending() {
+    for (auto it = m_submitted.begin(); it != m_submitted.end();) {
+        PendingFrame& frame = **it;
+        NGraphics::ESubmissionDrainStatus proof = NGraphics::ESubmissionDrainStatus::UNCONFIRMED;
+        try {
+            proof = m_gameOutput ? m_gameOutput->DrainSubmissions(frame.Completion)
+                                 : NGraphics::NBackend::CompletionAccess::Drain(*m_graphics, frame.Completion);
+        } catch (...) {
+            // Keep the frame and its uses when the owner cannot prove a safe drain.
+        }
+        if (proof == NGraphics::ESubmissionDrainStatus::UNCONFIRMED) {
+            ++it;
+            continue;
+        }
+
+        NGraphics::ECompletionStatus status = NGraphics::ECompletionStatus::FAILED;
+        if (proof == NGraphics::ESubmissionDrainStatus::DRAINED) {
+            try {
+                status = GetCompletionStatus(frame);
+            } catch (...) {
+                // The drain proved retirement safety even if the status cannot be read.
+            }
+        }
+        const std::exception_ptr failure =
+                status == NGraphics::ECompletionStatus::SUCCEEDED ? nullptr : m_completionFailure;
+        if (failure && !m_failure) {
+            m_failure = frame.Failure ? frame.Failure : failure;
+        }
+        FinishSubmitted(frame, failure);
+        it = m_submitted.erase(it);
     }
-    for (auto& frame: m_submitted) {
-        frame->Promise.set_exception(error);
-    }
-    m_queued.clear();
-    m_submitted.clear();
 }
 
 void PresentationRuntime::Drain() noexcept {
     std::lock_guard lock{m_mutex};
     m_stopping = true;
-    try {
-        // No native submit for queued intents after admission closes. Their CPU producers have joined.
-        for (auto& [_, frame]: m_queued) {
+    // CPU producers have joined. Only unaccepted intents may be canceled.
+    for (auto& [_, frame]: m_queued) {
+        if (frame->Failure) {
+            frame->Promise.set_exception(frame->Failure);
+        } else {
+            // Shutdown cancels this CPU-only intent. It is excluded from GPU recycle diagnostics.
             frame->Promise.set_value();
-            ++m_diagnostics.Abandoned;
         }
-        m_queued.clear();
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        while (!m_submitted.empty()) {
-            CompletePending();
-            if (std::chrono::steady_clock::now() >= deadline) {
-                GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Presentation GPU drain timed out");
-            }
-            if (!m_submitted.empty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{1});
-            }
-        }
-    } catch (...) {
-        m_failure = std::current_exception();
-        FailAll(m_failure);
+        ++m_diagnostics.Abandoned;
     }
+    m_queued.clear();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (!m_submitted.empty()) {
+        bool hasQueryFailure = false;
+        try {
+            if (const std::exception_ptr failure = CompletePending(); failure && !m_failure) {
+                m_failure = failure;
+            }
+        } catch (...) {
+            hasQueryFailure = true;
+        }
+        if (!m_submitted.empty() && (hasQueryFailure || std::chrono::steady_clock::now() >= deadline)) {
+            DrainPending();
+        }
+        if (!m_submitted.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+    }
+
     if (m_gameOutput) {
         m_gameOutput->Stop();
     }

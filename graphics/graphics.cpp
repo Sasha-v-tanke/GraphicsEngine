@@ -1,14 +1,23 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <span>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <graphics/backend/backend.h>
+#include <graphics/backend/completion_access.h>
 #include <graphics/backend/factory.h>
+#include <graphics/backend/image_upload_layout.h>
+#include <graphics/backend/readback_access.h>
 #include <graphics/graphics.h>
+#include <graphics/memory_budget.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 
@@ -19,7 +28,8 @@ namespace {
 constexpr BufferUsageFlags KNOWN_BUFFER_USAGE_MASK =
         BufferUsage(EBufferUsage::TransferSource) | BufferUsage(EBufferUsage::TransferDestination) |
         BufferUsage(EBufferUsage::Vertex) | BufferUsage(EBufferUsage::Index) | BufferUsage(EBufferUsage::Uniform) |
-        BufferUsage(EBufferUsage::Storage);
+        BufferUsage(EBufferUsage::Storage) | BufferUsage(EBufferUsage::StorageRead) |
+        BufferUsage(EBufferUsage::StorageWrite);
 
 constexpr BufferAccessFlags KNOWN_BUFFER_ACCESS_MASK =
         BufferAccess(EBufferAccess::CpuRead) | BufferAccess(EBufferAccess::CpuWrite) |
@@ -28,7 +38,8 @@ constexpr BufferAccessFlags KNOWN_BUFFER_ACCESS_MASK =
 constexpr ImageUsageFlags KNOWN_IMAGE_USAGE_MASK =
         ImageUsage(EImageUsage::TransferSource) | ImageUsage(EImageUsage::TransferDestination) |
         ImageUsage(EImageUsage::Sampled) | ImageUsage(EImageUsage::ColorAttachment) |
-        ImageUsage(EImageUsage::DepthStencilAttachment);
+        ImageUsage(EImageUsage::DepthStencilAttachment) | ImageUsage(EImageUsage::StorageRead) |
+        ImageUsage(EImageUsage::StorageWrite);
 
 constexpr ImageAccessFlags KNOWN_IMAGE_ACCESS_MASK =
         ImageAccess(EImageAccess::GpuRead) | ImageAccess(EImageAccess::GpuWrite);
@@ -67,6 +78,10 @@ constexpr ImageAspectFlags KNOWN_IMAGE_ASPECT_MASK =
     }
 
     return levels;
+}
+
+void UpdateHighWater(MemoryByteCounter& counter, const MemoryByteCounter& previous = {}) {
+    counter.HighWaterBytes = std::max(std::max(counter.CurrentBytes, counter.HighWaterBytes), previous.HighWaterBytes);
 }
 
 class BackendObjectCreationGuard final {
@@ -124,6 +139,68 @@ const GraphicsCapabilities& Graphics::GetCapabilities() const noexcept {
     return m_capabilities;
 }
 
+void Graphics::RefreshMemoryBudget() {
+    if (std::this_thread::get_id() != m_ownerThread || m_refreshingMemoryBudget) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
+                              "Memory budget refresh requires the Graphics owner thread and cannot be reentered");
+    }
+    struct RefreshScope {
+        bool& Refreshing;
+
+        ~RefreshScope() {
+            Refreshing = false;
+        }
+    };
+    m_refreshingMemoryBudget = true;
+    const RefreshScope scope{m_refreshingMemoryBudget};
+
+    const std::uint64_t epoch = m_backend->GetGraphicsQueueEpoch();
+    MemoryBudgetSnapshot sample = m_backend->SampleMemoryBudget();
+    if (epoch != m_backend->GetGraphicsQueueEpoch()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Graphics epoch changed during memory budget refresh");
+    }
+    sample.OwnerId = m_ownerId;
+    sample.QueueEpoch = epoch;
+
+    const std::shared_ptr<const MemoryBudgetSnapshot> previous = GetMemoryBudgetSnapshot();
+    const MemoryBudgetSnapshot empty;
+    const MemoryBudgetSnapshot& history = previous && previous->QueueEpoch == epoch ? *previous : empty;
+    const MemoryBudgetSnapshot& heapHistory =
+            m_lastMemoryBudgetWithHeaps && m_lastMemoryBudgetWithHeaps->QueueEpoch == epoch
+                    ? *m_lastMemoryBudgetWithHeaps
+                    : empty;
+    for (std::size_t index = 0; index < sample.Heaps.size(); ++index) {
+        MemoryHeapBudget& heap = sample.Heaps[index];
+        const MemoryHeapBudget prior = index < heapHistory.Heaps.size() ? heapHistory.Heaps[index] : MemoryHeapBudget{};
+        UpdateHighWater(heap.Used, prior.Used);
+        UpdateHighWater(heap.Reserved, prior.Reserved);
+    }
+    UpdateHighWater(sample.StagingPending, history.StagingPending);
+    UpdateHighWater(sample.RetiredAwaitingCompletion, history.RetiredAwaitingCompletion);
+    UpdateHighWater(sample.Transient, history.Transient);
+    UpdateHighWater(sample.Persistent, history.Persistent);
+    std::shared_ptr<const MemoryBudgetSnapshot> snapshot =
+            std::make_shared<const MemoryBudgetSnapshot>(std::move(sample));
+    if (!snapshot->Heaps.empty()) {
+        m_lastMemoryBudgetWithHeaps = snapshot;
+    } else if (m_lastMemoryBudgetWithHeaps && m_lastMemoryBudgetWithHeaps->QueueEpoch != epoch) {
+        m_lastMemoryBudgetWithHeaps.reset();
+    }
+#if defined(__cpp_lib_atomic_shared_ptr)
+    m_memoryBudget.store(std::move(snapshot), std::memory_order_release);
+#else
+    std::atomic_store_explicit(&m_memoryBudget, std::move(snapshot), std::memory_order_release);
+#endif
+}
+
+std::shared_ptr<const MemoryBudgetSnapshot> Graphics::GetMemoryBudgetSnapshot() const noexcept {
+#if defined(__cpp_lib_atomic_shared_ptr)
+    return m_memoryBudget.load(std::memory_order_acquire);
+#else
+    return std::atomic_load_explicit(&m_memoryBudget, std::memory_order_acquire);
+#endif
+}
+
 CompletionPoint Graphics::SubmitFrame(FrameSubmission submission) {
     if (submission.RequiresPresentation && !m_capabilities.Presentation) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Graphics backend does not support presentation");
@@ -142,7 +219,7 @@ CompletionPoint Graphics::SubmitFrame(FrameSubmission submission) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Graphics backend returned invalid completion value");
     }
 
-    return CompletionPoint{m_ownerId, value};
+    return NBackend::CompletionAccess::Make(m_ownerId, value, 1, m_backend->GetGraphicsQueueEpoch());
 }
 
 FrameSubmissionResult Graphics::TrySubmitFrame(FrameSubmission submission) {
@@ -153,10 +230,49 @@ FrameSubmissionResult Graphics::TrySubmitFrame(FrameSubmission submission) {
     const auto result = m_backend->TrySubmitFrame(std::move(submission));
     return {
             .Status = result.Status,
-            .Completion = result.CompletionValue == 0 ? CompletionPoint{}
-                                                      : CompletionPoint{m_ownerId, result.CompletionValue},
+            .Completion = result.CompletionValue == 0
+                                ? CompletionPoint{}
+                                : NBackend::CompletionAccess::Make(m_ownerId,
+                                                                   result.CompletionValue,
+                                                                   1,
+                                                                   m_backend->GetGraphicsQueueEpoch()),
             .Failure = result.Failure,
     };
+}
+
+FrameSubmissionSetResult Graphics::TrySubmitFrameSet(FrameSubmission submission) {
+    if (submission.FrameSlotIndex >= m_capabilities.MaxFramesInFlight ||
+        (submission.RequiresPresentation && !m_capabilities.Presentation)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid presentation frame submission");
+    }
+    return m_backend->TrySubmitFrameSet(std::move(submission), m_ownerId);
+}
+
+ECompletionStatus Graphics::GetCompletionStatus(const CompletionSet& completion) const {
+    return NBackend::CompletionAccess::GetStatus(completion, m_ownerId, [this](CompletionPoint point) {
+        return m_backend->GetCompletionStatus(point);
+    });
+}
+
+FrameSubmissionSetResult NBackend::IGraphicsBackend::TrySubmitFrameSet(FrameSubmission submission,
+                                                                       std::uint64_t owner) {
+    const BackendFrameResult result = TrySubmitFrame(std::move(submission));
+    return {
+            .Status = result.Status,
+            .Completion =
+                    CompletionSet{CompletionAccess::Make(owner, result.CompletionValue, 1, GetGraphicsQueueEpoch())},
+            .Failure = result.Failure,
+    };
+}
+
+ECompletionStatus NBackend::IGraphicsBackend::GetCompletionStatus(CompletionPoint point) const {
+    CompletionAccess::ValidateDefaultQueue(point);
+    return IsCompleted(point.GetValue()) ? ECompletionStatus::SUCCEEDED : ECompletionStatus::PENDING;
+}
+
+ESubmissionDrainStatus NBackend::CompletionAccess::Drain(Graphics& graphics, const CompletionSet& completion) {
+    ValidateOwner(completion, graphics.m_ownerId);
+    return graphics.m_backend->DrainSubmissions(completion);
 }
 
 void Graphics::SetPresentationSize(int width, int height) {
@@ -168,7 +284,86 @@ bool Graphics::IsCompleted(CompletionPoint completion) const {
     return m_backend->IsCompleted(completion.m_value);
 }
 
+ReadbackOperation
+Graphics::ReadBuffer(BufferHandle buffer, BufferReadbackRange range, NCommon::ResourceUseRecord resourceUse) {
+    return m_backend->ReadBuffer(*this, buffer, range, std::move(resourceUse));
+}
+
+ReadbackOperation
+Graphics::ReadImage(ImageHandle image, ImageReadbackSubresource subresource, NCommon::ResourceUseRecord resourceUse) {
+    return m_backend->ReadImage(*this, image, subresource, std::move(resourceUse));
+}
+
+void Graphics::PollReadbacks() {
+    m_backend->PollReadbacks();
+}
+
+ReadbackOperation NBackend::IGraphicsBackend::ReadBuffer(const Graphics&,
+                                                         BufferHandle,
+                                                         BufferReadbackRange,
+                                                         NCommon::ResourceUseRecord&&) {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Buffer readback is unavailable on this graphics backend");
+}
+
+ReadbackOperation NBackend::IGraphicsBackend::ReadImage(const Graphics&,
+                                                        ImageHandle,
+                                                        ImageReadbackSubresource,
+                                                        NCommon::ResourceUseRecord&&) {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Image readback is unavailable on this graphics backend");
+}
+
+void NBackend::IGraphicsBackend::PollReadbacks() {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "GPU readback is unavailable on this graphics backend");
+}
+
+CompletionPoint Graphics::UploadImages(std::span<const ImageUpload> uploads) {
+    m_backend->CheckResourceOwner();
+    if (uploads.empty() || uploads.size() > NBackend::MAX_IMAGE_UPLOADS_PER_BATCH) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Invalid image upload batch count");
+    }
+    if (m_backend->GetCapabilities().DeviceEpoch != m_capabilities.DeviceEpoch) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Image upload device epoch is stale");
+    }
+    const std::uint64_t queueEpoch = m_backend->GetGraphicsQueueEpoch();
+    std::vector<NBackend::ImageUploadCopy> copies;
+    copies.reserve(uploads.size());
+    for (const ImageUpload& upload: uploads) {
+        const ImageDescriptor& descriptor = ResolveImage(upload.Destination).Descriptor;
+        const NBackend::ImageUploadLayout layout =
+                NBackend::ValidateImageUploadLayout(descriptor, upload.Region, upload.Bytes.size());
+        NBackend::ValidateImageUploadUsage(descriptor, EImageUploadUsage::TRANSFER_DESTINATION, false);
+        NBackend::ValidateImageUploadUsage(descriptor, upload.InitialUsage, true);
+        NBackend::ValidateImageUploadUsage(descriptor, upload.FinalUsage, false);
+        NBackend::ImageUploadCopy copy{.Upload = &upload, .Layout = layout};
+        for (NBackend::ImageUploadCopy& previous: copies) {
+            if (previous.Upload->Destination == upload.Destination &&
+                NBackend::IsSameImageSubresource(previous.Upload->Region, upload.Region)) {
+                NBackend::ValidateImageUploadPair(*previous.Upload, upload);
+                previous.IsLastInSubresource = false;
+                copy.IsFirstInSubresource = false;
+            }
+        }
+        copies.push_back(copy);
+    }
+    const std::uint64_t value = m_backend->UploadImages(copies);
+    return NBackend::CompletionAccess::Make(m_ownerId, value, 1, queueEpoch);
+}
+
+void Graphics::PollUploads() {
+    m_backend->CheckResourceOwner();
+    m_backend->PollUploads();
+}
+
+std::uint64_t NBackend::IGraphicsBackend::UploadImages(std::span<const ImageUploadCopy>) {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Image upload is unavailable on this graphics backend");
+}
+
+void NBackend::IGraphicsBackend::PollUploads() {
+    GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Image upload is unavailable on this graphics backend");
+}
+
 BufferHandle Graphics::CreateBuffer(const BufferDescriptor& descriptor) {
+    m_backend->CheckResourceOwner();
     if (descriptor.SizeBytes == 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Buffer size must be greater than zero");
     }
@@ -187,6 +382,13 @@ BufferHandle Graphics::CreateBuffer(const BufferDescriptor& descriptor) {
 
     if ((descriptor.Access & ~KNOWN_BUFFER_ACCESS_MASK) != 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Buffer access contains unknown flags");
+    }
+
+    if (((descriptor.Usage & BufferUsage(EBufferUsage::StorageRead)) != 0 &&
+         (descriptor.Access & BufferAccess(EBufferAccess::GpuRead)) == 0) ||
+        ((descriptor.Usage & BufferUsage(EBufferUsage::StorageWrite)) != 0 &&
+         (descriptor.Access & BufferAccess(EBufferAccess::GpuWrite)) == 0)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Storage buffer usage requires matching GPU access");
     }
 
     if (m_nextBufferGeneration == std::numeric_limits<std::uint64_t>::max()) {
@@ -223,6 +425,7 @@ BufferHandle Graphics::CreateBuffer(const BufferDescriptor& descriptor) {
 }
 
 void Graphics::DestroyBuffer(BufferHandle buffer, CompletionPoint completedAfter) {
+    m_backend->CheckResourceOwner();
     const BufferRecord& record = ResolveBuffer(buffer);
     (void)record;
 
@@ -301,6 +504,7 @@ GraphicsPipelineDescriptor Graphics::GetGraphicsPipelineDescriptor(GraphicsPipel
 }
 
 ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
+    m_backend->CheckResourceOwner();
     if (descriptor.Extent.Width == 0 || descriptor.Extent.Height == 0 || descriptor.Extent.Depth == 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Image extent must be greater than zero");
     }
@@ -321,8 +525,9 @@ ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Image array layer count must be greater than zero");
     }
 
-    if (descriptor.ArrayLayers != 1) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Only single-layer 2D images are supported");
+    if (descriptor.CubeCompatible && (descriptor.Extent.Width != descriptor.Extent.Height ||
+                                      descriptor.ArrayLayers < 6 || descriptor.ArrayLayers % 6 != 0)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Cube images require square faces in groups of six");
     }
 
     if (descriptor.Usage == 0) {
@@ -348,6 +553,13 @@ ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
     if (!IsDepthFormat(descriptor.Format) &&
         (descriptor.Usage & ImageUsage(EImageUsage::DepthStencilAttachment)) != 0) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Color image cannot use depth attachment usage");
+    }
+
+    if (((descriptor.Usage & ImageUsage(EImageUsage::StorageRead)) != 0 &&
+         (descriptor.Access & ImageAccess(EImageAccess::GpuRead)) == 0) ||
+        ((descriptor.Usage & ImageUsage(EImageUsage::StorageWrite)) != 0 &&
+         (descriptor.Access & ImageAccess(EImageAccess::GpuWrite)) == 0)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Storage image usage requires matching GPU access");
     }
 
     if (m_nextImageGeneration == std::numeric_limits<std::uint64_t>::max()) {
@@ -384,6 +596,7 @@ ImageHandle Graphics::CreateImage(const ImageDescriptor& descriptor) {
 }
 
 void Graphics::DestroyImage(ImageHandle image, CompletionPoint completedAfter) {
+    m_backend->CheckResourceOwner();
     const ImageRecord& record = ResolveImage(image);
     (void)record;
 
@@ -552,6 +765,29 @@ SamplerDescriptor Graphics::GetSamplerDescriptor(SamplerHandle sampler) const {
     return ResolveSampler(sampler).Descriptor;
 }
 
+NBackend::IGraphicsBackend& NBackend::ReadbackAccess::GetBackend(Graphics& graphics) noexcept {
+    return *graphics.m_backend;
+}
+
+std::uint64_t NBackend::ReadbackAccess::ResolveBuffer(const Graphics& graphics,
+                                                      const IGraphicsBackend& backend,
+                                                      BufferHandle handle) {
+    if (graphics.m_backend.get() != &backend) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Buffer readback belongs to another Graphics backend");
+    }
+    (void)graphics.ResolveBuffer(handle);
+    return handle.GetValue();
+}
+
+std::uint64_t
+NBackend::ReadbackAccess::ResolveImage(const Graphics& graphics, const IGraphicsBackend& backend, ImageHandle handle) {
+    if (graphics.m_backend.get() != &backend) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Image readback belongs to another Graphics backend");
+    }
+    (void)graphics.ResolveImage(handle);
+    return handle.GetValue();
+}
+
 const Graphics::BufferRecord& Graphics::ResolveBuffer(BufferHandle buffer) const {
     if (!buffer.IsValid()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Buffer handle is invalid");
@@ -648,7 +884,8 @@ void Graphics::ValidateCompletionOwner(CompletionPoint completion) const {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Completion point is invalid");
     }
 
-    if (completion.m_ownerId != m_ownerId) {
+    if (completion.m_ownerId != m_ownerId || completion.m_queueId != 1 ||
+        completion.m_queueEpoch != m_backend->GetGraphicsQueueEpoch()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Completion point belongs to another Graphics");
     }
 }

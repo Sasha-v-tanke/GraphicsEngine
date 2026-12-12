@@ -12,7 +12,6 @@ SOURCES(
     frame_context.cpp
     instance.cpp
     physical_device.cpp
-    resource_state.cpp
     submission_manager.cpp
     swapchain.cpp
 )
@@ -32,3 +31,28 @@ TEST_LABELS(
     cpp
     vulkan
 )
+
+# Runs in PR CI: deterministic encoder tests plus real compute-to-graphics readback when Vulkan is available.
+TEST_MODULE(VulkanComputeExecution)
+
+PRIVATE_DEPENDS(
+    VulkanBackend
+    VulkanMemoryAllocator
+)
+
+SOURCES(
+    compute_execution.cpp
+    compute_scope.cpp
+    readback.cpp
+    resource_state.cpp
+)
+
+TEST_LABELS(
+    medium
+    cpp
+    vulkan
+)
+
+if (GRAPHICS_ENGINE_BUILD_GLFW)
+    target_compile_definitions(GraphicsEngineVulkanComputeExecutionTests PRIVATE GRAPHICS_ENGINE_TEST_PRESENTATION_READBACK)
+endif ()

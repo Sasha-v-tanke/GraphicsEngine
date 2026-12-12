@@ -70,6 +70,12 @@ std::span<const FieldMetadata> TypeDescriptor::GetFields() const noexcept {
     return m_fields;
 }
 
+const PropertyDescriptor* TypeDescriptor::FindProperty(PropertyId id) const noexcept {
+    const auto found =
+            std::ranges::lower_bound(m_fields, id.Value, {}, [](const FieldMetadata& field) { return field.Id.Value; });
+    return found != m_fields.end() && found->Id == id ? &*found : nullptr;
+}
+
 TypeValue::TypeValue(std::shared_ptr<const TypeDescriptor> descriptor, void* value)
     : m_descriptor(std::move(descriptor))
     , m_value(value) {
@@ -188,6 +194,15 @@ void TypeRegistry::RegisterDescriptor(TypeId id,
             field.CppType == typeid(void) || field.OwnerType != cppType) {
             GRAPHICS_ENGINE_THROW(EError::INVALID_ARGUMENT, "Invalid field declaration for type {}", name);
         }
+        if (field.Binding != nullptr) {
+            if (field.Binding->m_ownerType != cppType || field.Binding->m_fieldType != field.CppType) {
+                GRAPHICS_ENGINE_THROW(EError::INVALID_ARGUMENT,
+                                      "Mismatched binding for TypeId {}, PropertyId {}",
+                                      id.Value,
+                                      field.Id.Value);
+            }
+            field.Binding->ValidateDeclaration(id, field.Id);
+        }
         for (std::size_t previous = 0; previous < index; ++previous) {
             if (fields[previous].Id == field.Id || fields[previous].Name == field.Name) {
                 GRAPHICS_ENGINE_THROW(EError::ALREADY_EXISTS, "Duplicate property ID or name in type {}", name);
@@ -227,12 +242,22 @@ void TypeRegistry::Freeze() {
     ValidateOwner();
     if (!IsFrozen()) {
         std::ranges::sort(m_types, {}, [](const auto& descriptor) { return descriptor->GetId().Value; });
+        m_schemaFingerprint = BuildSchemaFingerprint();
         m_frozen.store(true, std::memory_order_release);
     }
 }
 
 bool TypeRegistry::IsFrozen() const noexcept {
     return m_frozen.load(std::memory_order_acquire);
+}
+
+std::uint64_t TypeRegistry::GetSchemaFingerprint() const {
+    ValidateFrozen();
+    if (!m_schemaFingerprint) {
+        GRAPHICS_ENGINE_THROW(EError::UNSUPPORTED,
+                              "Schema fingerprint requires a stable type for each declaration-only property");
+    }
+    return *m_schemaFingerprint;
 }
 
 std::shared_ptr<const TypeDescriptor> TypeRegistry::Find(TypeId id) const {

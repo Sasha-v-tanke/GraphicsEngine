@@ -1,8 +1,10 @@
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -11,6 +13,7 @@
 #include <GraphicsEngine/application/service_manager.h>
 #include <GraphicsEngine/application/view_registry.h>
 #include <GraphicsEngine/assets/asset_meta.h>
+#include <GraphicsEngine/assets/asset_registry.h>
 #include <GraphicsEngine/ecs/entity_ref.h>
 #include <GraphicsEngine/ecs/name_component.h>
 #include <GraphicsEngine/ecs/world.h>
@@ -22,6 +25,7 @@
 #include <GraphicsEngine/lib/common/change_tracker.h>
 #include <GraphicsEngine/lib/common/error/error.h>
 #include <GraphicsEngine/lib/common/resource_use_record.h>
+#include <GraphicsEngine/lib/common/schema_codec.h>
 #include <GraphicsEngine/lib/common/type_registry.h>
 #include <GraphicsEngine/lib/logging/logger.h>
 #include <GraphicsEngine/lib/thread/job.h>
@@ -100,6 +104,33 @@ private:
 
 int main() {
     {
+        NCommon::TypeRegistry metadata;
+        metadata.Freeze();
+        constexpr NCommon::CodecSchemaKey key{{101}, 1};
+        const auto catalog = NCommon::CodecCatalog::Create(metadata,
+                                                           {{key,
+                                                             {{.Id = {1},
+                                                               .Shape = {.Kind = NCommon::ECodecKind::BOOLEAN},
+                                                               .Presence = NCommon::ECodecPresence::REQUIRED}}}});
+        if (!catalog) {
+            return 118;
+        }
+        const auto writer = catalog->FindIdentity(key);
+        const NCommon::CodecRecord record{{{1}, {.Data = true}}};
+        if (!writer) {
+            return 119;
+        }
+        const auto encoded = catalog->Encode(*writer, record);
+        if (!encoded) {
+            return 120;
+        }
+        const auto decoded = catalog->Decode(*writer, *encoded);
+        if (!decoded || *decoded != record) {
+            return 121;
+        }
+    }
+
+    {
         const auto root = std::filesystem::current_path() / "asset-metadata-sdk-fixture";
         if (!std::filesystem::create_directory(root))
             return 1;
@@ -111,8 +142,25 @@ int main() {
         const auto created = NAssets::CreateMeta(root, "first", meta);
         const auto duplicate = NAssets::CreateMeta(root, "second", meta);
         const auto read = NAssets::ReadMeta(root / "first");
+        NAssets::AssetRegistry registry;
+        const auto refreshed = registry.Refresh(root, {{"first", "test"}});
+        const auto snapshot = registry.Snapshot();
+        const bool found = snapshot->Find(meta.Id) != nullptr && snapshot->Find("first") != nullptr &&
+                           snapshot->FindTyped(meta.Id, "test");
+        const std::array mounts{NAssets::AssetMount{"sdk", root}};
+        const auto locator = NAssets::MakeAssetLocator("sdk", "first");
+        const auto resolveType = [](std::string_view, const NAssets::AssetMeta&) { return "test"; };
+        const auto discovery = registry.RefreshDiscovered(mounts, resolveType);
+        const auto discovered = registry.Snapshot();
+        const std::filesystem::file_time_type writeTime = std::filesystem::last_write_time(root / "first");
+        std::ofstream(root / "first") << "edited";
+        std::filesystem::last_write_time(root / "first", writeTime);
+        const auto edited = registry.RefreshDiscovered(mounts, resolveType, {.MaxFileBytes = 6, .MaxTotalBytes = 6});
         std::filesystem::remove_all(root);
-        if (!created || duplicate || !read || *read != meta)
+        if (!created || duplicate || !read || *read != meta || !refreshed || !found || !locator ||
+            *locator != "sdk:first" || !discovery || discovery->Changes.size() != 1 ||
+            discovery->Changes.front().Kind != NAssets::EAssetChange::MOVED || discovered->Find(*locator) == nullptr ||
+            !edited || edited->Changes.size() != 1 || edited->Changes.front().Kind != NAssets::EAssetChange::MODIFIED)
             return 1;
     }
     {

@@ -8,10 +8,15 @@
 #include <optional>
 #include <vector>
 
+#include <GraphicsEngine/graphics/completion_set.h>
 #include <GraphicsEngine/graphics/vulkan/frame_context.h>
 #include <GraphicsEngine/graphics/vulkan/submission_manager.h>
 #include <GraphicsEngine/graphics/vulkan/swapchain.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
+
+namespace NGraphics::NBackend {
+class PresentationBackend;
+}
 
 namespace NVulkan {
 
@@ -68,6 +73,8 @@ public:
            const std::vector<std::shared_ptr<const void>>& resourceUses = {});
 
     [[nodiscard]] bool IsCompleted(VulkanQueueCompletion completion) const;
+    [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(VulkanQueueCompletion completion) const;
+    [[nodiscard]] NGraphics::ESubmissionDrainStatus DrainSubmissions();
 
     [[nodiscard]] std::vector<VulkanFrameCompletionEvent> PollCompletedFrames();
 
@@ -87,6 +94,8 @@ private:
     RecordClear(VkCommandBuffer commandBuffer, VkImage image, VkImageView view, VkClearColorValue clearColor) const;
 
 private:
+    friend class NGraphics::NBackend::PresentationBackend;
+
     const VulkanDevice& m_device;
     VulkanSwapchain& m_swapchain;
     VulkanSubmissionManager m_submissions;

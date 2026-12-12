@@ -1,6 +1,6 @@
 MODULE(GraphPresentation)
 API(presentation.h)
-SOURCES(presentation.cpp graph_state.h graph_state.cpp)
+SOURCES(completion_access.h presentation.cpp graph_state.h graph_state.cpp standard_pipeline.h standard_pipeline.cpp standard_shader_words.h)
 PUBLIC_DEPENDS(Renderer Window)
 PRIVATE_DEPENDS(VulkanBackend VulkanMemoryAllocator)
 RECURSE(test)

@@ -11,7 +11,9 @@ constexpr NGraphics::ImageUsageFlags KnownImageUsageMask =
         NGraphics::ImageUsage(NGraphics::EImageUsage::TransferDestination) |
         NGraphics::ImageUsage(NGraphics::EImageUsage::Sampled) |
         NGraphics::ImageUsage(NGraphics::EImageUsage::ColorAttachment) |
-        NGraphics::ImageUsage(NGraphics::EImageUsage::DepthStencilAttachment);
+        NGraphics::ImageUsage(NGraphics::EImageUsage::DepthStencilAttachment) |
+        NGraphics::ImageUsage(NGraphics::EImageUsage::StorageRead) |
+        NGraphics::ImageUsage(NGraphics::EImageUsage::StorageWrite);
 
 constexpr NGraphics::ImageAspectFlags KnownImageAspectMask =
         NGraphics::ImageAspect(NGraphics::EImageAspect::Color) | NGraphics::ImageAspect(NGraphics::EImageAspect::Depth);
@@ -22,7 +24,9 @@ constexpr NGraphics::BufferUsageFlags KnownBufferUsageMask =
         NGraphics::BufferUsage(NGraphics::EBufferUsage::Vertex) |
         NGraphics::BufferUsage(NGraphics::EBufferUsage::Index) |
         NGraphics::BufferUsage(NGraphics::EBufferUsage::Uniform) |
-        NGraphics::BufferUsage(NGraphics::EBufferUsage::Storage);
+        NGraphics::BufferUsage(NGraphics::EBufferUsage::Storage) |
+        NGraphics::BufferUsage(NGraphics::EBufferUsage::StorageRead) |
+        NGraphics::BufferUsage(NGraphics::EBufferUsage::StorageWrite);
 
 } // namespace
 
@@ -53,7 +57,9 @@ VkBufferUsageFlags ToVulkanBufferUsage(NGraphics::BufferUsageFlags usage) {
         result |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     }
 
-    if ((usage & NGraphics::BufferUsage(NGraphics::EBufferUsage::Storage)) != 0) {
+    if ((usage & (NGraphics::BufferUsage(NGraphics::EBufferUsage::Storage) |
+                  NGraphics::BufferUsage(NGraphics::EBufferUsage::StorageRead) |
+                  NGraphics::BufferUsage(NGraphics::EBufferUsage::StorageWrite))) != 0) {
         result |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     }
 
@@ -76,6 +82,8 @@ VkFormat ToVulkanFormat(NGraphics::EImageFormat format) {
         return VK_FORMAT_B8G8R8A8_UNORM;
     case NGraphics::EImageFormat::D32_FLOAT:
         return VK_FORMAT_D32_SFLOAT;
+    case NGraphics::EImageFormat::BC1_RGBA_UNORM:
+        return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     }
 
     GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Unsupported image format");
@@ -106,6 +114,11 @@ VkImageUsageFlags ToVulkanImageUsage(NGraphics::ImageUsageFlags usage) {
 
     if ((usage & NGraphics::ImageUsage(NGraphics::EImageUsage::DepthStencilAttachment)) != 0) {
         result |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    }
+
+    if ((usage & (NGraphics::ImageUsage(NGraphics::EImageUsage::StorageRead) |
+                  NGraphics::ImageUsage(NGraphics::EImageUsage::StorageWrite))) != 0) {
+        result |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
 
     if (result == 0) {

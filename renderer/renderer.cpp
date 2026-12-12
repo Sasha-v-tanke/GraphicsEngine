@@ -15,6 +15,7 @@
 
 #include <GraphicsEngine/lib/common/error/error.h>
 #include <GraphicsEngine/lib/common/error/exception.h>
+#include <renderer/view_projection.h>
 
 namespace NRenderer {
 
@@ -48,7 +49,9 @@ namespace {
     return views * objects;
 }
 
-[[nodiscard]] NMath::Mat4 ViewProjection(const RenderView& view) {
+} // namespace
+
+NMath::Mat4 NInternal::ViewProjection(const RenderView& view) {
     const NMath::PerspectiveProjection& projection = view.Projection;
     // A zero FOV preserves the original clip-space camera used by the R3/R4 samples.
     if (projection.VerticalFovRadians == 0.0F) {
@@ -118,7 +121,9 @@ namespace {
     return matrix;
 }
 
-[[nodiscard]] DrawCommandData PrepareItem(const RenderWorld& world, std::size_t index) {
+namespace {
+
+[[nodiscard]] DrawCommandData PrepareItem(const RenderWorld& world, std::size_t index, bool resolveProjection = true) {
     const auto& view = world.GetViews()[index / world.GetObjects().size()];
     const auto& object = world.GetObjects()[index % world.GetObjects().size()];
     return {view.Id,
@@ -128,7 +133,7 @@ namespace {
             object.Mesh.GetVersion(),
             object.Material.GetResource(),
             object.Material.GetVersion(),
-            ViewProjection(view),
+            resolveProjection ? NInternal::ViewProjection(view) : NMath::Mat4::Identity(),
             object.ResolvedWorldTransform};
 }
 
@@ -165,10 +170,19 @@ const RenderPlan& Renderer::Publish(RenderFrameIdentity frame,
 }
 
 const RenderPlan& Renderer::Prepare(const RenderWorld& world, std::pmr::memory_resource& memory) {
+    return PreparePlan(world, memory, true);
+}
+
+const RenderPlan& Renderer::PrepareStandard(const RenderWorld& world, std::pmr::memory_resource& memory) {
+    return PreparePlan(world, memory, false);
+}
+
+const RenderPlan&
+Renderer::PreparePlan(const RenderWorld& world, std::pmr::memory_resource& memory, bool resolveProjection) {
     const auto count = ItemCount(world);
     auto* commands = AllocateCommands(count, memory);
     for (std::size_t index = 0; index < count; ++index) {
-        std::construct_at(commands + index, PrepareItem(world, index));
+        std::construct_at(commands + index, PrepareItem(world, index, resolveProjection));
     }
     std::span items{commands, count};
     std::ranges::sort(items, LessCommand);

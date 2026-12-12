@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <GraphicsEngine/graphics/completion_point.h>
+#include <GraphicsEngine/graphics/completion_set.h>
 #include <GraphicsEngine/lib/common/resource_use_record.h>
 
 namespace NGraphics {
@@ -31,6 +32,13 @@ struct FrameSubmissionResult {
     EFrameSubmissionStatus Status = EFrameSubmissionStatus::NOT_READY;
     // Valid even when presentation fails after an accepted submit.
     CompletionPoint Completion;
+    std::exception_ptr Failure = {};
+};
+
+struct FrameSubmissionSetResult {
+    EFrameSubmissionStatus Status = EFrameSubmissionStatus::NOT_READY;
+    // Every accepted token, including on submission or presentation failure.
+    CompletionSet Completion;
     std::exception_ptr Failure = {};
 };
 

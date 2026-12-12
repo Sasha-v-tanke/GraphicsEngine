@@ -65,6 +65,35 @@ struct Artifact {
     std::string type;
     std::filesystem::path relative_path;
 };
+struct CaseInput {
+    std::string Key;
+    std::string Outcome;
+};
+struct MetricDescriptorInput {
+    std::string Id;
+    std::string GroupPath;
+    std::string Unit;
+    std::string Optimization;
+    std::string AllowedAggregates;
+};
+struct MetricSampleInput {
+    std::string CaseKey;
+    std::string MetricId;
+    int Repetition;
+    double Value;
+};
+struct MetricAggregateInput {
+    std::string CaseKey;
+    std::string MetricId;
+    std::string Name;
+    double Value;
+};
+struct MeasurementsInput {
+    std::vector<CaseInput> Cases;
+    std::vector<MetricDescriptorInput> Descriptors;
+    std::vector<MetricSampleInput> Samples;
+    std::vector<MetricAggregateInput> Aggregates;
+};
 struct RunPage {
     std::vector<Run> runs;
     std::optional<std::string> next_cursor;
@@ -81,6 +110,11 @@ public:
 
     Result<Run> CreateStage(const RunDraft& draft);
     Result<void> Complete(const std::string& run_id, const std::vector<ArtifactInput>& artifacts);
+    // Completes a staged run; artifacts, measurement rows and completed status become readable together.
+    // Reuses a metric ID only if its existing descriptor matches.
+    Result<void> CompleteImport(const std::string& runId,
+                                const std::vector<ArtifactInput>& artifacts,
+                                const MeasurementsInput& measurements);
     Result<void> Fail(const std::string& run_id, std::string_view reason);
     // Completed runs are returned only after all recorded files pass size/hash verification.
     Result<Run> Read(std::string_view run_id) const;

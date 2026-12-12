@@ -12,6 +12,12 @@ target_include_directories(GraphicsEnginePerformanceHubStorage PUBLIC "${PROJECT
 target_link_libraries(GraphicsEnginePerformanceHubStorage PRIVATE SQLite::SQLite3)
 _GRAPHICS_ENGINE_APPLY_PROJECT_OPTIONS(GraphicsEnginePerformanceHubStorage)
 
+add_executable(GraphicsEngineBenchmarkImport "${CMAKE_CURRENT_LIST_DIR}/import_cli.cpp")
+target_compile_features(GraphicsEngineBenchmarkImport PRIVATE cxx_std_23)
+target_include_directories(GraphicsEngineBenchmarkImport PRIVATE "${PROJECT_SOURCE_DIR}")
+target_link_libraries(GraphicsEngineBenchmarkImport PRIVATE GraphicsEnginePerformanceHubStorage)
+_GRAPHICS_ENGINE_APPLY_PROJECT_OPTIONS(GraphicsEngineBenchmarkImport)
+
 if (GRAPHICS_ENGINE_BUILD_TESTS)
     add_executable(GraphicsEnginePerformanceHubStorageTests
         "${CMAKE_CURRENT_LIST_DIR}/test/storage.cpp"

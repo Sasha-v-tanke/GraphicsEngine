@@ -130,6 +130,37 @@ class GeneratorTests(unittest.TestCase):
         self.assertNotEqual(compiled.returncode, 0)
         self.assertIn("metadata field type mismatch", compiled.stderr)
 
+    def test_property_flags_are_validated_and_canonicalized(self):
+        data = declaration()
+        field = data["types"][0]["fields"][0]
+        field["property_flags"] = ["READ_ONLY", "PERSISTENT"]
+        self.run_generator(data)
+        before = [path.read_bytes() for path in self.paths]
+        field["property_flags"].reverse()
+        self.run_generator(data)
+        self.assertEqual(before, [path.read_bytes() for path in self.paths])
+        compiled = self.compile(self.paths[1])
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        for invalid in (["READ_ONLY", "READ_ONLY"], ["TRANSIENT", "PERSISTENT"], ["UNKNOWN"], [True]):
+            with self.subTest(flags=invalid):
+                field["property_flags"] = invalid
+                self.run_generator(data, success=False)
+                self.assertEqual(before, [path.read_bytes() for path in self.paths])
+
+    def test_explicit_declaration_schema_type_id_is_canonical_and_compiles(self):
+        data = declaration()
+        field = data["types"][0]["fields"][0]
+        field["schema_type_id"] = "0x42"
+        self.run_generator(data)
+        before = [path.read_bytes() for path in self.paths]
+        field["schema_type_id"] = 66
+        self.run_generator(data)
+        self.assertEqual(before, [path.read_bytes() for path in self.paths])
+        compiled = self.compile(self.paths[1])
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        field["property_flags"] = []
+        self.run_generator(data, success=False)
+
     def test_static_members_are_not_instance_metadata(self):
         data = declaration()
         data["types"][0]["fields"][0]["member"] = "Static"

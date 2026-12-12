@@ -3,10 +3,12 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 #include <vulkan.h>
 
 #include <GraphicsEngine/graphics/buffer.h>
 #include <GraphicsEngine/graphics/image.h>
+#include <GraphicsEngine/graphics/memory_budget.h>
 #include <GraphicsEngine/graphics/vulkan/resource_state.h>
 #include <GraphicsEngine/lib/common/wrapper/non_copyable.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
@@ -33,11 +35,14 @@ public:
 
     ~VulkanMemoryAllocator();
 
+    [[nodiscard]] std::vector<NGraphics::MemoryHeapBudget> SampleHeapBudgets(bool hasDriverBudget) const;
     [[nodiscard]] VmaAllocator GetHandle() const noexcept;
+    [[nodiscard]] const VulkanDevice& GetDevice() const noexcept;
     [[nodiscard]] VulkanResourceStateTracker& GetResourceStates() const noexcept;
 
 private:
     VmaAllocator m_allocator = VK_NULL_HANDLE;
+    const VulkanDevice& m_device;
     VulkanResourceStateTracker& m_resourceStates;
 };
 
@@ -57,7 +62,9 @@ public:
     [[nodiscard]] VkBuffer GetBuffer() const noexcept;
     [[nodiscard]] std::uint64_t GetSizeBytes() const noexcept;
     [[nodiscard]] VkBufferUsageFlags GetUsage() const noexcept;
+    [[nodiscard]] std::uint64_t GetAllocationSizeBytes() const noexcept;
     [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool BelongsTo(const VulkanMemoryAllocator& allocator) const noexcept;
 
     [[nodiscard]] void* Map();
     void Flush(std::uint64_t offsetBytes, std::uint64_t sizeBytes);
@@ -97,7 +104,9 @@ public:
     [[nodiscard]] VkImage GetImage() const noexcept;
     [[nodiscard]] const NGraphics::ImageDescriptor& GetDescriptor() const noexcept;
     [[nodiscard]] VkImageUsageFlags GetUsage() const noexcept;
+    [[nodiscard]] std::uint64_t GetAllocationSizeBytes() const noexcept;
     [[nodiscard]] bool IsValid() const noexcept;
+    [[nodiscard]] bool BelongsTo(const VulkanMemoryAllocator& allocator) const noexcept;
 
     [[nodiscard]] std::shared_ptr<void> GetRetentionToken() const noexcept;
 

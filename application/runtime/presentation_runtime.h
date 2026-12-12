@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <future>
 #include <map>
 #include <memory>
@@ -34,7 +35,7 @@ private:
     struct PendingFrame {
         NGraphics::FrameSubmission Submission;
         std::promise<void> Promise;
-        NGraphics::CompletionPoint Completion;
+        NGraphics::CompletionSet Completion;
         std::exception_ptr Failure = {};
         const NRenderer::RenderWorld* World = nullptr;
         const NRenderer::RenderPlan* Plan = nullptr;
@@ -42,8 +43,10 @@ private:
     void Enqueue(const NEngine::NRuntime::FrameContext& frame,
                  const NRenderer::RenderWorld* world,
                  const NRenderer::RenderPlan* plan);
-    void CompletePending();
-    void FailAll(const std::exception_ptr& error) noexcept;
+    [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(PendingFrame& frame) const;
+    [[nodiscard]] std::exception_ptr CompletePending();
+    void DrainPending();
+    void FinishSubmitted(PendingFrame& frame, const std::exception_ptr& completionFailure);
 
     std::unique_ptr<NGraphics::Graphics> m_graphics;
     std::unique_ptr<IGameOutput> m_gameOutput;
@@ -53,6 +56,7 @@ private:
     std::uint64_t m_nextFrameIndex = 0;
     bool m_stopping = false;
     FrameDiagnostics m_diagnostics;
+    const std::exception_ptr m_completionFailure;
     std::exception_ptr m_failure;
 };
 } // namespace NApplication::NRuntime

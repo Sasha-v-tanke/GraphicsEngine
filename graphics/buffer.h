@@ -11,6 +11,8 @@ enum class EBufferUsage : std::uint32_t {
     Index = 1U << 3U,
     Uniform = 1U << 4U,
     Storage = 1U << 5U,
+    StorageRead = 1U << 6U,
+    StorageWrite = 1U << 7U,
 };
 
 enum class EBufferAccess : std::uint32_t {

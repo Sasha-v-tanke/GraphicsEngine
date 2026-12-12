@@ -29,6 +29,12 @@ through a remote proxy. No HTTP request can select an executable or filesystem p
 
 Open http://127.0.0.1:8000/docs. GET /health returns HTTP 200 with a typed
 `ok` or `degraded` state; the latter means the native storage is unavailable.
+To serve the optional web UI from the same origin, run `npm ci && npm run build`
+in `tools/performance_hub/frontend` before starting the backend. The backend
+reads `tools/performance_hub/frontend/dist` under `PERFORMANCE_HUB_REPOSITORY_ROOT`;
+its `/`, `/status`, `/benchmarks`, `/run-presets` and `/runs` routes serve the
+SPA entry point and `/assets` serves the compiled files. Without a build these
+routes are unavailable while `/health` and `/api/v1` continue to work.
 The Jobs list exposes `available: false`; creation, lookup and cancellation return
 typed 503 responses until the runner is integrated.
 
@@ -53,6 +59,44 @@ without a shell and closes it before accepting requests. If absent or failing,
 storage remains degraded. Python opens short-lived read-only connections to check
 the migrated schema version, schema snapshot, and run metadata readability.
 Python never creates or migrates native tables.
+
+## Google Benchmark JSON import
+
+Build `GraphicsEngineBenchmarkImport` with
+`GRAPHICS_ENGINE_BUILD_PERFORMANCE_HUB=ON`, then run from the backend directory:
+
+```sh
+python -m performance_hub.application.import_service report.json \
+  --storage-root /path/to/performance-hub-data \
+  --native-import /path/to/GraphicsEngineBenchmarkImport
+```
+
+This is an offline, CPU-only import, not an HTTP endpoint or a benchmark runner.
+It prints the immutable Run ID. Reimporting identical report bytes returns the
+same ID; a changed report creates another Run. The original JSON is kept as a
+Run artifact. The native storage layer publishes metadata, case outcomes,
+metric descriptors, samples, aggregates, and the artifact together on completion.
+Failed imports never publish a partially completed Run.
+
+The parser accepts Google Benchmark JSON schema v1 and explicit time units
+`ns`, `us`, `ms`, `s`. Time samples and time aggregates are normalized to `ns`.
+The `cv` percentage-display aggregate is stored separately as a unitless ratio,
+including for counters. The known throughput rates use `bytes/s` and `items/s`.
+Each iteration is a separate sample; `mean`/`median`/`stddev`/`cv` are aggregate
+rows, not extra samples. Known time metrics are minimized, throughput metrics
+maximized, and unknown numeric counters are neutral. Unknown JSON fields remain
+available in the raw artifact. Malformed JSON, unsupported units/schema,
+non-finite values, and inconsistent repetitions produce typed errors.
+
+For application code, `read_import_snapshot(root, run_id, case_key=...)` returns
+the descriptor catalog and normalized samples/aggregates for a completed
+Google Benchmark import, optionally filtered by case. Descriptors expose
+source and dimension; each observation exposes its original unit, even if
+different repetitions of the same metric use different units. The native v1
+catalog remains unchanged: import-specific metadata is versioned inside the
+immutable Run snapshot (`source='import'`, `origin='google-benchmark-json'`),
+not added to preset or runner configuration. The raw report remains available
+as a separate artifact.
 
 ## API boundary
 
@@ -82,6 +126,25 @@ npx --yes openapi-typescript@7.6.1 openapi.json -o api.generated.ts
 Frontend code can consume the generated paths using openapi-fetch. The frontend
 owner controls where the generated client is installed; this backend does not edit
 frontend files.
+
+## Run presets
+
+`/api/v1/presets` provides create, list, get, update, delete, clone and validation.
+Updates and deletes require `If-Match: "<revision>"`; successful reads and writes
+return an ETag. A stale revision yields typed 409, and a missing precondition yields
+428. `GET /api/v1/presets/{id}/revisions/{revision}/resolve` returns the immutable
+selection and measurement snapshot persisted with that revision, including the
+exact filter, catalog version and benchmark binary fingerprint. Deleted presets
+disappear from the list, but old revision snapshots stay readable. This is a
+configuration snapshot; the future runner must verify the binary fingerprint
+when it starts and persist the actual used configuration in its Run record.
+
+Cases must match an already built, ready benchmark catalog for the chosen CMake
+build preset. No extra Google Benchmark flags or workload references are accepted
+yet. The `build_if_needed` field records intent for the future runner but does not
+build anything in this service. Presets live in a separate versioned
+`presets.sqlite3` database under the configured data directory; the native Run
+storage schema remains owned by the C++ storage module.
 
 ## Verification
 

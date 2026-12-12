@@ -1,10 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
 #include <vulkan.h>
 
+#include <GraphicsEngine/graphics/completion_set.h>
 #include <GraphicsEngine/graphics/vulkan/device.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
@@ -40,8 +42,21 @@ public:
     ~VulkanSubmissionManager();
 
     [[nodiscard]] VulkanQueueCompletion SubmitGraphics(const VulkanQueueSubmitInfo& submitInfo);
+    [[nodiscard]] const VulkanDevice& GetDevice() const noexcept {
+        return m_device;
+    }
+
+    // Identifies this submission manager's graphics timeline, even if native handles recycle.
+    [[nodiscard]] std::uint64_t GetQueueEpoch() const noexcept;
 
     [[nodiscard]] bool IsCompleted(VulkanQueueCompletion completion) const;
+
+    [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(VulkanQueueCompletion completion) const;
+
+    [[nodiscard]] bool IsDeviceLost() const noexcept;
+
+    // Observes accepted retention without polling the GPU or waiting for the queue lock.
+    [[nodiscard]] std::vector<std::weak_ptr<const void>> CopyPendingResourceOwners() const;
 
     // Host observation only; completion polling/waiting never runs representation deleters.
     void Wait(VulkanQueueCompletion completion, std::uint64_t timeoutNanoseconds) const;
@@ -60,9 +75,10 @@ private:
     const VulkanDevice& m_device;
     VkDevice m_handle = VK_NULL_HANDLE;
     VkSemaphore m_graphicsTimeline = VK_NULL_HANDLE;
+    const std::uint64_t m_queueEpoch;
     std::uint64_t m_nextGraphicsValue = 1;
     std::unique_ptr<NGraphics::NBackend::SubmissionRetirementQueue> m_retirements;
-    mutable bool m_deviceLost = false;
+    mutable std::atomic<bool> m_deviceLost = false;
     bool m_shutdown = false;
     bool m_drained = false;
 };

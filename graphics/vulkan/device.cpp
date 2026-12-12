@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -140,7 +141,10 @@ NGraphics::GraphicsCapabilities MakeGraphicsCapabilities(const VulkanPhysicalDev
                               .MaxComputeWorkGroupInvocations = capabilities.MaxComputeWorkGroupInvocations,
                               .MaxComputeWorkGroupSizeX = capabilities.MaxComputeWorkGroupSize[0],
                               .MaxComputeWorkGroupSizeY = capabilities.MaxComputeWorkGroupSize[1],
-                              .MaxComputeWorkGroupSizeZ = capabilities.MaxComputeWorkGroupSize[2]},
+                              .MaxComputeWorkGroupSizeZ = capabilities.MaxComputeWorkGroupSize[2],
+                              .MaxComputeWorkGroupCountX = capabilities.MaxComputeWorkGroupCount[0],
+                              .MaxComputeWorkGroupCountY = capabilities.MaxComputeWorkGroupCount[1],
+                              .MaxComputeWorkGroupCountZ = capabilities.MaxComputeWorkGroupCount[2]},
             .DrawIndirect = {.DrawIndirect = capabilities.MaxDrawIndirectCount != 0,
                              .DrawIndirectCount = false,
                              .MaxDrawIndirectCount = capabilities.MaxDrawIndirectCount},
@@ -254,6 +258,14 @@ public:
         return VulkanLockedQueue{std::unique_lock{m_queueMutex}, m_graphicsQueue, m_graphicsQueueFamilyIndex};
     }
 
+    [[nodiscard]] std::optional<VulkanLockedQueue> TryLockGraphicsQueue() const {
+        std::unique_lock<std::mutex> lock{m_queueMutex, std::try_to_lock};
+        if (!lock.owns_lock()) {
+            return std::nullopt;
+        }
+        return VulkanLockedQueue{std::move(lock), m_graphicsQueue, m_graphicsQueueFamilyIndex};
+    }
+
     [[nodiscard]] VulkanLockedQueue LockPresentQueue() const {
         return VulkanLockedQueue{std::unique_lock{m_queueMutex}, m_presentQueue, m_presentQueueFamilyIndex};
     }
@@ -266,7 +278,7 @@ public:
         const VkImageCreateInfo createInfo{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                 .pNext = nullptr,
-                .flags = 0,
+                .flags = descriptor.CubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0U,
                 .imageType = VK_IMAGE_TYPE_2D,
                 .format = format,
                 .extent =
@@ -393,17 +405,20 @@ private:
         const std::vector<const char*> extensionNames = MakeNamePointers(m_plan.Extensions);
         const std::vector<VkDeviceQueueCreateInfo> queueCreateInfos = MakeQueueCreateInfos(m_plan.QueueFamilies);
 
-        VkPhysicalDeviceVulkan13Features features13{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                .pNext = nullptr,
-                .synchronization2 = m_plan.Features.Synchronization2 ? VK_TRUE : VK_FALSE,
-                .dynamicRendering = m_plan.Features.DynamicRendering ? VK_TRUE : VK_FALSE,
-        };
-        VkPhysicalDeviceVulkan12Features features12{
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-                .pNext = &features13,
-                .timelineSemaphore = m_plan.Features.TimelineSemaphore ? VK_TRUE : VK_FALSE,
-        };
+        VkPhysicalDeviceVulkan13Features features13{};
+        features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        features13.pNext = nullptr;
+        features13.synchronization2 = m_plan.Features.Synchronization2 ? VK_TRUE : VK_FALSE;
+        features13.dynamicRendering = m_plan.Features.DynamicRendering ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceVulkan12Features features12{};
+        features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        features12.pNext = &features13;
+        features12.timelineSemaphore = m_plan.Features.TimelineSemaphore ? VK_TRUE : VK_FALSE;
+
+        VkPhysicalDeviceFeatures available{};
+        vkGetPhysicalDeviceFeatures(m_physicalDevice, &available);
+        VkPhysicalDeviceFeatures enabled{};
+        enabled.textureCompressionBC = available.textureCompressionBC;
 
         const VkDeviceCreateInfo createInfo{
                 .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -415,7 +430,7 @@ private:
                 .ppEnabledLayerNames = nullptr,
                 .enabledExtensionCount = static_cast<std::uint32_t>(extensionNames.size()),
                 .ppEnabledExtensionNames = extensionNames.data(),
-                .pEnabledFeatures = nullptr,
+                .pEnabledFeatures = &enabled,
         };
 
         VkDevice device = VK_NULL_HANDLE;
@@ -449,7 +464,7 @@ private:
                 .type = VK_IMAGE_TYPE_2D,
                 .tiling = VK_IMAGE_TILING_OPTIMAL,
                 .usage = usage,
-                .flags = 0,
+                .flags = descriptor.CubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0U,
         };
 
         VkImageFormatProperties2 properties{
@@ -514,6 +529,10 @@ const VulkanDescriptorLimits& VulkanDevice::GetDescriptorLimits() const noexcept
 
 VulkanLockedQueue VulkanDevice::LockGraphicsQueue() const {
     return m_impl->LockGraphicsQueue();
+}
+
+std::optional<VulkanLockedQueue> VulkanDevice::TryLockGraphicsQueue() const {
+    return m_impl->TryLockGraphicsQueue();
 }
 
 VulkanLockedQueue VulkanDevice::LockPresentQueue() const {

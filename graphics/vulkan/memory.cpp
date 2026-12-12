@@ -1,11 +1,16 @@
-#include "device.h"
 #include "memory.h"
-#include "resource_conversion.h"
 
+#include <array>
+#include <cstdint>
 #include <cstring>
 #include <string_view>
 #include <utility>
+#include <vector>
+#include <vulkan.h>
 
+#include <graphics/memory_budget.h>
+#include <graphics/vulkan/device.h>
+#include <graphics/vulkan/resource_conversion.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 
@@ -109,7 +114,8 @@ VulkanMemoryAllocator::VulkanMemoryAllocator(VkInstance instance,
                                              VkPhysicalDevice physicalDevice,
                                              const VulkanDevice& device,
                                              VulkanResourceStateTracker& resourceStates)
-    : m_resourceStates(resourceStates) {
+    : m_device(device)
+    , m_resourceStates(resourceStates) {
     if (instance == VK_NULL_HANDLE) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan memory allocator requires an instance");
     }
@@ -122,10 +128,9 @@ VulkanMemoryAllocator::VulkanMemoryAllocator(VkInstance instance,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan memory allocator requires a device");
     }
 
-    const VmaVulkanFunctions functions{
-            .vkGetInstanceProcAddr = vkGetInstanceProcAddr,
-            .vkGetDeviceProcAddr = vkGetDeviceProcAddr,
-    };
+    VmaVulkanFunctions functions{};
+    functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+    functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
     const VmaAllocatorCreateInfo createInfo{
             .flags = 0,
             .physicalDevice = physicalDevice,
@@ -155,8 +160,44 @@ VulkanMemoryAllocator::~VulkanMemoryAllocator() {
     }
 }
 
+std::vector<NGraphics::MemoryHeapBudget> VulkanMemoryAllocator::SampleHeapBudgets(bool hasDriverBudget) const {
+    const VkPhysicalDeviceMemoryProperties* properties = nullptr;
+    vmaGetMemoryProperties(m_allocator, &properties);
+    std::vector<NGraphics::MemoryHeapBudget> heaps(properties->memoryHeapCount);
+
+    // Use only VMA's block accounting. Its fallback budget/usage are estimates derived from heap size and blocks.
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> allocatorBudgets{};
+    vmaGetHeapBudgets(m_allocator, allocatorBudgets.data());
+
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT driverBudget{};
+    if (hasDriverBudget) {
+        VmaAllocatorInfo allocatorInfo{};
+        vmaGetAllocatorInfo(m_allocator, &allocatorInfo);
+        driverBudget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2 memoryProperties{};
+        memoryProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        memoryProperties.pNext = &driverBudget;
+        vkGetPhysicalDeviceMemoryProperties2(allocatorInfo.physicalDevice, &memoryProperties);
+    }
+
+    for (std::uint32_t index = 0; index < properties->memoryHeapCount; ++index) {
+        NGraphics::MemoryHeapBudget& heap = heaps[index];
+        heap.DeviceLocal = (properties->memoryHeaps[index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        heap.Reserved.CurrentBytes = allocatorBudgets[index].statistics.blockBytes;
+        if (driverBudget.heapBudget[index] != 0) {
+            heap.BudgetBytes = driverBudget.heapBudget[index];
+            heap.Used.CurrentBytes = driverBudget.heapUsage[index];
+        }
+    }
+    return heaps;
+}
+
 VmaAllocator VulkanMemoryAllocator::GetHandle() const noexcept {
     return m_allocator;
+}
+
+const VulkanDevice& VulkanMemoryAllocator::GetDevice() const noexcept {
+    return m_device;
 }
 
 VulkanResourceStateTracker& VulkanMemoryAllocator::GetResourceStates() const noexcept {
@@ -244,6 +285,12 @@ VkBufferUsageFlags VulkanBufferAllocation::GetUsage() const noexcept {
     return m_usage;
 }
 
+std::uint64_t VulkanBufferAllocation::GetAllocationSizeBytes() const noexcept {
+    VmaAllocationInfo info{};
+    vmaGetAllocationInfo(m_allocator, m_allocation, &info);
+    return info.size;
+}
+
 bool VulkanBufferAllocation::IsValid() const noexcept {
     return m_allocator != VK_NULL_HANDLE && m_buffer != VK_NULL_HANDLE && m_allocation != VK_NULL_HANDLE;
 }
@@ -311,6 +358,10 @@ void VulkanBufferAllocation::Unmap() noexcept {
         vmaUnmapMemory(m_allocator, m_allocation);
         m_mapped = false;
     }
+}
+
+bool VulkanBufferAllocation::BelongsTo(const VulkanMemoryAllocator& allocator) const noexcept {
+    return IsValid() && m_allocator == allocator.GetHandle();
 }
 
 std::shared_ptr<void> VulkanBufferAllocation::GetRetentionToken() const noexcept {
@@ -407,8 +458,18 @@ VkImageUsageFlags VulkanImageAllocation::GetUsage() const noexcept {
     return m_usage;
 }
 
+std::uint64_t VulkanImageAllocation::GetAllocationSizeBytes() const noexcept {
+    VmaAllocationInfo info{};
+    vmaGetAllocationInfo(m_allocator, m_allocation, &info);
+    return info.size;
+}
+
 bool VulkanImageAllocation::IsValid() const noexcept {
     return m_allocator != VK_NULL_HANDLE && m_image != VK_NULL_HANDLE && m_allocation != VK_NULL_HANDLE;
+}
+
+bool VulkanImageAllocation::BelongsTo(const VulkanMemoryAllocator& allocator) const noexcept {
+    return IsValid() && m_allocator == allocator.GetHandle();
 }
 
 std::shared_ptr<void> VulkanImageAllocation::GetRetentionToken() const noexcept {
@@ -450,6 +511,7 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
             .pool = VK_NULL_HANDLE,
             .pUserData = nullptr,
             .priority = 0.0F,
+            .minAlignment = 0,
     };
 
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -497,7 +559,7 @@ VulkanImageAllocation CreateVulkanImage(VulkanMemoryAllocator& allocator,
     const VkImageCreateInfo imageInfo{
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext = nullptr,
-            .flags = 0,
+            .flags = descriptor.CubeCompatible ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0U,
             .imageType = VK_IMAGE_TYPE_2D,
             .format = format,
             .extent =
@@ -525,6 +587,7 @@ VulkanImageAllocation CreateVulkanImage(VulkanMemoryAllocator& allocator,
             .pool = VK_NULL_HANDLE,
             .pUserData = nullptr,
             .priority = 0.0F,
+            .minAlignment = 0,
     };
 
     VkImage image = VK_NULL_HANDLE;

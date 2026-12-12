@@ -1,5 +1,7 @@
+#include <array>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <graphics/backend/submission_uses.h>
 #include <gtest/gtest.h>
@@ -70,17 +72,22 @@ TEST(SubmissionUses, RejectedNativeSubmitRollsBackOnlyItsReservationAndCanRetryV
     {
         auto unaccepted = queue.Prepare(2, uses);
         EXPECT_EQ(queue.GetPendingSubmissionCount(), 2U);
+        EXPECT_EQ(queue.CopyPendingOwners().size(), 1U);
         queue.TakeCompleted(1).clear();
         EXPECT_EQ(queue.GetPendingSubmissionCount(), 1U);
+        EXPECT_TRUE(queue.CopyPendingOwners().empty());
     }
     EXPECT_EQ(queue.GetPendingSubmissionCount(), 0U);
     queue.Prepare(2, uses).Commit();
+    const std::vector<std::weak_ptr<const void>> observedOwners = queue.CopyPendingOwners();
+    ASSERT_EQ(observedOwners.size(), 1U);
     gpu.reset();
     uses.clear();
     queue.TakeCompleted(1).clear();
     EXPECT_EQ(destroyed, 0);
     queue.TakeCompleted(2).clear();
     EXPECT_EQ(destroyed, 1);
+    EXPECT_TRUE(observedOwners.front().expired());
 }
 
 TEST(SubmissionUses, IndependentCompletionOwnersDoNotReleaseEachOthersConsumers) {
@@ -96,6 +103,29 @@ TEST(SubmissionUses, IndependentCompletionOwnersDoNotReleaseEachOthersConsumers)
     second.TakeCompleted(0).clear();
     EXPECT_EQ(destroyed, 0);
     second.TakeCompleted(1).clear();
+    EXPECT_EQ(destroyed, 1);
+}
+
+TEST(SubmissionUses, RetirementRequiresAllQueueEpochsAndIgnoresDuplicatePoints) {
+    int destroyed = 0;
+    SubmissionRetirementQueue queue;
+    SubmissionRetirementQueue foreign;
+    const auto first = queue.MakePoint(7, 1, 2);
+    const auto second = queue.MakePoint(7, 2, 2);
+    const std::array points{first, first, second};
+    const NGraphics::CompletionSet completion{points};
+    ASSERT_EQ(completion.GetPoints().size(), 2U);
+    SubmissionUseSet uses{std::make_shared<GpuOwner>(destroyed)};
+    queue.Prepare(completion, uses).Commit();
+    uses.clear();
+    queue.TakeCompleted(std::array{second}).clear();
+    queue.TakeCompleted(std::array{second, queue.MakePoint(900, 1, 1)}).clear();
+    queue.TakeCompleted(std::array{second, foreign.MakePoint(900, 1, 2)}).clear();
+    EXPECT_EQ(destroyed, 0);
+    EXPECT_EQ(queue.GetPendingUseCount(), 1U);
+    queue.TakeCompleted(std::array{second, first}).clear();
+    queue.TakeCompleted(std::array{first, second}).clear();
+    queue.TakeAfterShutdown().clear();
     EXPECT_EQ(destroyed, 1);
 }
 

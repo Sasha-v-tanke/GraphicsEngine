@@ -10,6 +10,7 @@
 #include <GraphicsEngine/math/camera.h>
 #include <GraphicsEngine/math/transform.h>
 #include <GraphicsEngine/renderer/render_components.h>
+#include <GraphicsEngine/resources/resource_identity.h>
 #include <GraphicsEngine/resources/resource_lease.h>
 #include <GraphicsEngine/resources/resource_observation.h>
 
@@ -69,6 +70,8 @@ struct RenderObject {
     NResources::ResourceLease<NResources::MeshData> Mesh;
     NResources::ResourceLease<NGraphics::Material> Material;
     std::optional<NMath::Mat4> ResolvedWorldTransform = {};
+    NResources::ResourceIdentity MeshIdentity = {};
+    NResources::ResourceIdentity MaterialIdentity = {};
 };
 
 enum class ERenderResourceRole {

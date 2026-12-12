@@ -103,7 +103,13 @@ void AppendObject(RenderObjectId id,
                                std::move(captured.Material.Status)});
     }
     if (captured.Mesh.Lease && captured.Material.Lease) {
-        objects.push_back({id, transform, std::move(*captured.Mesh.Lease), std::move(*captured.Material.Lease)});
+        objects.push_back({id,
+                           transform,
+                           std::move(*captured.Mesh.Lease),
+                           std::move(*captured.Material.Lease),
+                           {},
+                           std::move(*captured.Mesh.Status.Identity),
+                           std::move(*captured.Material.Status.Identity)});
     }
 }
 
@@ -745,7 +751,9 @@ NCommon::TaskHandle IncrementalExtraction::Schedule(NEcs::World& world,
                                                  old->WorldTransform,
                                                  RenderWorldBuilder::Retain(old->Mesh),
                                                  RenderWorldBuilder::Retain(old->Material),
-                                                 matrix});
+                                                 matrix,
+                                                 old->MeshIdentity,
+                                                 old->MaterialIdentity});
                     } else {
                         AppendObject(id, input.Transform.Value, captured, data->Objects, data->Diagnostics);
                     }

@@ -3,6 +3,7 @@ TEST_SUITE(Graphics)
 TEST(Graphics)
 
 SOURCES(
+    readback.cpp
     submission_uses.cpp
     graphics.cpp
 )

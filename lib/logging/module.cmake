@@ -2,6 +2,7 @@ MODULE(Logging)
 
 API(
     logger.h
+    sinks.h
 )
 
 PUBLIC_DEPENDS(
@@ -10,6 +11,7 @@ PUBLIC_DEPENDS(
 
 SOURCES(
     logger.cpp
+    sinks.cpp
 )
 
 RECURSE(

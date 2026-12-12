@@ -308,6 +308,7 @@ VulkanSwapchainPlan MakeVulkanSwapchainPlan(const VulkanSwapchainSupport& suppor
     if (framebufferSize.Width <= 0 || framebufferSize.Height <= 0) {
         return {
                 .Suspended = true,
+                .QueueFamilyIndices = {},
         };
     }
 
@@ -317,6 +318,7 @@ VulkanSwapchainPlan MakeVulkanSwapchainPlan(const VulkanSwapchainSupport& suppor
     if (extent.width == 0 || extent.height == 0) {
         return {
                 .Suspended = true,
+                .QueueFamilyIndices = {},
         };
     }
 

@@ -148,6 +148,7 @@ NVulkan::VulkanPhysicalDeviceSelection MakeSelection() {
                     {
                             .Name = {},
                             .ApiVersion = VK_API_VERSION_1_3,
+                            .MaxComputeWorkGroupCount = {8, 4, 2},
                             .DescriptorLimits =
                                     {
                                             .MinUniformBufferOffsetAlignment = 16,
@@ -345,6 +346,9 @@ TEST(VulkanDevicePlan, MapsGraphicsCapabilities) {
     EXPECT_EQ(plan.GraphicsCapabilities.DeviceEpoch, 1U);
     EXPECT_TRUE(plan.GraphicsCapabilities.PresentationSupport.Presentation);
     EXPECT_TRUE(plan.GraphicsCapabilities.QueueTopology.Compute);
+    EXPECT_EQ(plan.GraphicsCapabilities.ShaderCompute.MaxComputeWorkGroupCountX, 8U);
+    EXPECT_EQ(plan.GraphicsCapabilities.ShaderCompute.MaxComputeWorkGroupCountY, 4U);
+    EXPECT_EQ(plan.GraphicsCapabilities.ShaderCompute.MaxComputeWorkGroupCountZ, 2U);
     EXPECT_FALSE(plan.GraphicsCapabilities.QueueTopology.DedicatedCompute);
     EXPECT_FALSE(plan.GraphicsCapabilities.DrawIndirect.DrawIndirectCount);
     EXPECT_FALSE(plan.GraphicsCapabilities.Bindings.DescriptorIndexing);
@@ -368,6 +372,14 @@ TEST(VulkanResourceConversion, MapsImageDescriptorsToVulkanEnums) {
     EXPECT_EQ(NVulkan::ToVulkanFilter(NGraphics::ESamplerFilter::Linear), VK_FILTER_LINEAR);
     EXPECT_EQ(NVulkan::ToVulkanAddressMode(NGraphics::ESamplerAddressMode::ClampToEdge),
               VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+}
+
+TEST(VulkanResourceConversion, MapsStorageReadWriteFlags) {
+    EXPECT_EQ(
+            NVulkan::ToVulkanBufferUsage(NGraphics::EBufferUsage::StorageRead | NGraphics::EBufferUsage::StorageWrite),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    EXPECT_EQ(NVulkan::ToVulkanImageUsage(NGraphics::EImageUsage::StorageRead | NGraphics::EImageUsage::StorageWrite),
+              VK_IMAGE_USAGE_STORAGE_BIT);
 }
 
 TEST(VulkanResourceConversion, RejectsUnsupportedImageAndSamplerValues) {

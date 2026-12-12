@@ -3,6 +3,7 @@
 #include <lib/common/error/exception.h>
 
 #if defined(GRAPHICS_ENGINE_HAS_PRESENTATION)
+    #include <renderer/presentation/completion_access.h>
     #include <renderer/presentation/presentation.h>
     #include <renderer/standard_graph.h>
 #endif
@@ -27,16 +28,25 @@ public:
     void SetPresentationSize(int width, int height) override {
         m_graphics->SetPresentationSize(width, height);
     }
-    NGraphics::FrameSubmissionResult TrySubmit(const NRenderer::RenderWorld&,
-                                               const NRenderer::RenderPlan& plan) override {
+    NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld&,
+                                                  const NRenderer::RenderPlan& plan) override {
         // F-0095 publishes the selected view; F-0096 adds prepared opaque/depth submission.
         // Until then this composition deliberately uses the builder's explicit no-camera clear path.
-        return m_graphics->Render(plan.GetFrame(), [&](const auto& target) {
-            return NRenderer::BuildStandardGraph(plan.GetFrame(), plan, std::nullopt, target);
-        });
+        return NRenderer::NInternal::GraphCompletionAccess::Render(
+                *m_graphics,
+                plan.GetFrame(),
+                [&](const auto& target) {
+                    return NRenderer::BuildStandardGraph(plan.GetFrame(), plan, std::nullopt, target);
+                });
     }
-    [[nodiscard]] bool IsCompleted(NGraphics::CompletionPoint completion) const override {
-        return m_graphics->IsCompleted(completion);
+    [[nodiscard]] NGraphics::ECompletionStatus
+    GetCompletionStatus(const NGraphics::CompletionSet& completion) const override {
+        return NRenderer::NInternal::GraphCompletionAccess::GetStatus(*m_graphics, completion);
+    }
+
+    [[nodiscard]] NGraphics::ESubmissionDrainStatus
+    DrainSubmissions(const NGraphics::CompletionSet& completion) override {
+        return NRenderer::NInternal::GraphCompletionAccess::Drain(*m_graphics, completion);
     }
     void Stop() noexcept override {
         m_graphics.reset();

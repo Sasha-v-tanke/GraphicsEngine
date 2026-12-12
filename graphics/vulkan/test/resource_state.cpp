@@ -611,4 +611,46 @@ TEST(VulkanResourceStateTracker, RejectsInvalidResourceStateRequests) {
                  NCommon::Exception);
 }
 
+TEST(VulkanResourceStateTracker, PreservesComputeWriteVisibilityAcrossIntermediateBufferRead) {
+    NVulkan::VulkanResourceStateTracker tracker;
+    tracker.ImportBuffer(BufferA(),
+                         0,
+                         64,
+                         NVulkan::MakeVulkanBufferState(NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE));
+    const auto computeRead =
+            tracker.TransitionBuffer({BufferA(), 0, 64, NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_READ});
+    ASSERT_TRUE(computeRead.has_value());
+    EXPECT_EQ(computeRead->srcAccessMask, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    const auto snapshot = tracker.GetBufferState(BufferA(), 0, 64);
+    ASSERT_TRUE(snapshot.has_value());
+    NVulkan::VulkanResourceStateTracker reader;
+    reader.ImportBuffer(BufferA(), 0, 64, *snapshot);
+    const auto graphicsRead =
+            reader.TransitionBuffer({BufferA(), 0, 64, NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ});
+    ASSERT_TRUE(graphicsRead.has_value());
+    EXPECT_NE(graphicsRead->srcAccessMask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U);
+    EXPECT_EQ(graphicsRead->dstAccessMask, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    EXPECT_EQ(graphicsRead->dstStageMask, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
+}
+
+TEST(VulkanResourceStateTracker, PreservesComputeWriteVisibilityAcrossIntermediateImageRead) {
+    NVulkan::VulkanResourceStateTracker tracker;
+    tracker.ImportImage(ImageA(),
+                        ColorRange(),
+                        NVulkan::MakeVulkanImageState(NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_WRITE));
+    const auto computeRead =
+            tracker.TransitionImage({ImageA(), NVulkan::EVulkanResourceUsage::COMPUTE_STORAGE_READ, ColorRange()});
+    ASSERT_TRUE(computeRead.has_value());
+    const auto snapshot = tracker.GetImageState(ImageA(), ColorRange());
+    ASSERT_TRUE(snapshot.has_value());
+    NVulkan::VulkanResourceStateTracker reader;
+    reader.ImportImage(ImageA(), ColorRange(), *snapshot);
+    const auto graphicsRead =
+            reader.TransitionImage({ImageA(), NVulkan::EVulkanResourceUsage::GRAPHICS_STORAGE_READ, ColorRange()});
+    ASSERT_TRUE(graphicsRead.has_value());
+    EXPECT_NE(graphicsRead->srcAccessMask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U);
+    EXPECT_EQ(graphicsRead->oldLayout, VK_IMAGE_LAYOUT_GENERAL);
+    EXPECT_EQ(graphicsRead->newLayout, VK_IMAGE_LAYOUT_GENERAL);
+}
+
 } // namespace

@@ -2,21 +2,29 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <span>
+#include <vector>
 
 #include <GraphicsEngine/graphics/frame_submission.h>
 #include <GraphicsEngine/graphics/image.h>
 #include <GraphicsEngine/graphics/material.h>
 #include <GraphicsEngine/graphics/presentation.h>
 #include <GraphicsEngine/renderer/render_graph.h>
+#include <GraphicsEngine/renderer/standard_graph.h>
 #include <GraphicsEngine/resources/image_data.h>
 #include <GraphicsEngine/resources/mesh_data.h>
 #include <GraphicsEngine/resources/resource_manager.h>
+#include <GraphicsEngine/resources/shader_artifact.h>
 
 namespace NCommon {
 class TaskSystem;
 }
 
 namespace NRenderer {
+namespace NInternal {
+class GraphCompletionAccess;
+}
 
 enum class EGraphRecordingMode {
     SERIAL,
@@ -29,9 +37,56 @@ struct GraphRecordingConfig {
     NCommon::TaskSystem* Executor = nullptr;
 };
 
-// Main-thread graph coordinator with optional worker secondary recording. Window outlives this object. Prepare
-// immutable asset versions before frames; their CPU/GPU representations stay pinned until shutdown. Available with
-// Vulkan+GLFW. No native handles cross this boundary.
+struct GraphShaderSnapshot {
+    NResources::ResourceIdentity Identity;
+    NResources::ResourceLease<NResources::ShaderArtifact> Lease;
+};
+
+struct GraphPipelineProvider {
+    // Owner-thread metadata lookup. nullopt means the logical pipeline is unavailable.
+    std::function<std::optional<std::vector<NResources::ResourceHandle<NResources::ShaderArtifact>>>(
+            const NResources::ResourceIdentity&)>
+            ResolveShaders;
+    // Construct shaders from the supplied versions. The executor verifies that the
+    // descriptor captured those exact artifacts and that the versions are still current.
+    std::function<std::optional<NGraphics::GraphicsPipelineDescriptor>(const NResources::ResourceIdentity&,
+                                                                       NGraphics::EPixelFormat,
+                                                                       NGraphics::ESampleCount,
+                                                                       std::span<const GraphShaderSnapshot>)>
+            Describe;
+    // Optional descriptor for a pass with a depth attachment. Legacy color providers
+    // retain the original callback and are usable by color-only graphs.
+    std::function<std::optional<NGraphics::GraphicsPipelineDescriptor>(const NResources::ResourceIdentity&,
+                                                                       NGraphics::EPixelFormat,
+                                                                       NGraphics::EPixelFormat,
+                                                                       NGraphics::ESampleCount,
+                                                                       std::span<const GraphShaderSnapshot>)>
+            DescribeDepth = {};
+};
+
+enum class EGraphPreparationStatus {
+    CAMERA_UNAVAILABLE,
+    PIPELINE_UNAVAILABLE,
+    DEPENDENCY_UNAVAILABLE,
+    DEPENDENCY_CHANGED,
+    UPLOAD_PENDING,
+    UNSUPPORTED,
+};
+
+struct GraphPreparationDiagnostic {
+    RenderObjectId Object;
+    EGraphPreparationStatus Status = EGraphPreparationStatus::UNSUPPORTED;
+    NResources::ResourceStatus Dependency = {};
+    EResourceReadinessPolicy Policy = EResourceReadinessPolicy::SKIP_OBJECT;
+};
+
+struct GraphRenderResult {
+    NGraphics::FrameSubmissionResult Submission;
+    std::vector<GraphPreparationDiagnostic> Diagnostics;
+};
+
+// Main-thread graph coordinator with optional worker secondary recording. Window outlives this object.
+// Available with Vulkan+GLFW. No native handles cross this boundary.
 class GraphPresentation final {
 public:
     GraphPresentation(NWindow::Window& window,
@@ -67,11 +122,39 @@ public:
     // Graph declarations are consumed synchronously; prepared assets survive GPU completion.
     using BuildGraph = std::function<CompiledGraph(const std::shared_ptr<const SwapchainGraphTarget>&)>;
     [[nodiscard]] NGraphics::FrameSubmissionResult Render(RenderFrameIdentity frame, const BuildGraph& build);
+    // Consumes the immutable world and graph intent on the owner thread after acquire.
+    // The provider is synchronous and metadata-only. Unready draws are skipped in
+    // this submission; WSI retries preserve the caller's frame and invoke no callbacks.
+    [[nodiscard]] GraphRenderResult Render(const RenderWorld& world,
+                                           NResources::ResourceManager& resources,
+                                           const GraphPipelineProvider& pipelines,
+                                           const BuildGraph& build);
+    // Standard 3D consumer. All three snapshots must identify the same frame.
+    // Completion is returned unchanged from the existing acquired-target submission path.
+    [[nodiscard]] GraphRenderResult Render(const RenderWorld& world,
+                                           const RenderPlan& plan,
+                                           const ViewSelection& view,
+                                           NResources::ResourceManager& resources,
+                                           const StandardGraphOptions& options = {});
     [[nodiscard]] bool IsCompleted(NGraphics::CompletionPoint completion) const;
 
 private:
+    [[nodiscard]] NGraphics::FrameSubmissionSetResult RenderWithCompletion(RenderFrameIdentity frame,
+                                                                           const BuildGraph& build);
+    [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(const NGraphics::CompletionSet& completion) const;
+    [[nodiscard]] NGraphics::ESubmissionDrainStatus DrainSubmissions(const NGraphics::CompletionSet& completion);
+
+    friend class NInternal::GraphCompletionAccess;
+
+    struct Preparation;
+    [[nodiscard]] NGraphics::FrameSubmissionResult
+    Render(RenderFrameIdentity frame, const BuildGraph& build, Preparation* preparation);
     class Impl;
     std::unique_ptr<Impl> m_impl;
     std::uint64_t m_owner;
 };
+// Install the built-in CPU shader artifacts in the existing ResourceManager.
+// Call at startup, before submitting standard opaque materials.
+void LoadStandardGraphShaders(NResources::ResourceManager& resources);
+
 } // namespace NRenderer

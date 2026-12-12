@@ -100,6 +100,8 @@ NGraphics::EPixelFormat PixelFormat(NGraphics::EImageFormat format) {
 
 GraphImageDescription DescribeImage(const NGraphics::ImageDescriptor& image) {
     Require(image.MipLevels == 1, "RenderGraph imports require a single mip until subresource tracking is supported");
+    Require(image.ArrayLayers == 1,
+            "RenderGraph imports require a single layer until subresource tracking is supported");
     return {image.Extent, PixelFormat(image.Format), NGraphics::ESampleCount::X1, image.Usage};
 }
 
