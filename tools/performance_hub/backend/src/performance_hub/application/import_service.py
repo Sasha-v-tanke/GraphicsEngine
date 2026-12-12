@@ -264,6 +264,8 @@ def import_report(
                 capture_output=True,
                 timeout=60,
                 check=False,
+                # The native attempt must retain ownership if the backend dies.
+                pass_fds=(lock_fd,),
             )
         except (OSError, subprocess.SubprocessError) as error:
             raise ImportServiceError("storage_unavailable", str(error)) from error
@@ -280,7 +282,7 @@ def import_report(
             raise ImportServiceError("import_failed", "Native importer did not return RunId")
         return ImportOutcome(run_id, False)
     finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        # Unlock by closing the last reference to the shared file description.
         os.close(lock_fd)
 
 

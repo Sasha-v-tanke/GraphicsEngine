@@ -1,4 +1,5 @@
 import asyncio
+import fcntl
 import json
 import os
 import shutil
@@ -257,10 +258,8 @@ def test_service_emits_refresh_after_committed_state(runner_settings: Settings) 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
-def test_backend_crash_terminates_process_group_before_restart(runner_settings: Settings) -> None:
-    settings = runner_settings
-    preset_id, revision = _preset(settings)
-    (settings.repository_root / "slow").touch()
+@contextmanager
+def _backend_until_crash(settings: Settings, preset_id: UUID, revision: int):
     program = """
 import asyncio, sys
 from pathlib import Path
@@ -280,16 +279,116 @@ asyncio.run(main())
         [sys.executable, "-c", program, settings.model_dump_json(), str(preset_id), str(revision)]
     ) as backend:
         try:
-            root = settings.repository_root
-            _wait((root / "benchmark-started").is_file)
-            child = int((root / "benchmark-started").read_text())
-            job_id = (root / "job-id").read_text()
+            yield backend
         finally:
             backend.kill()
             backend.wait(timeout=5)
+
+
+def test_backend_crash_terminates_process_group_before_restart(runner_settings: Settings) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    root = settings.repository_root
+    (root / "slow").touch()
+    with _backend_until_crash(settings, preset_id, revision):
+        _wait((root / "benchmark-started").is_file)
+        child = int((root / "benchmark-started").read_text())
+        job_id = (root / "job-id").read_text()
     with TestClient(create_app(settings), base_url="http://localhost") as client:
         assert _status(client, job_id) == "interrupted"
         assert not _running_process(child)
+
+
+@pytest.mark.parametrize("commit_before_crash", [False, True])
+def test_backend_crash_during_import_keeps_one_published_run(
+    runner_settings: Settings, monkeypatch: pytest.MonkeyPatch, commit_before_crash: bool
+) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    root = settings.data_root
+    release = root / "release-importer"
+    if commit_before_crash:
+        (root / "commit-first").touch()
+    assert settings.native_import is not None
+    _script(
+        settings.native_import,
+        r"""
+import json, os, pathlib, shutil, sqlite3, sys, time, uuid
+from contextlib import closing
+
+root, snapshot = map(pathlib.Path, sys.argv[1:])
+job_id = sys.stdin.buffer.read().split(b"\0")[1].decode()
+run_id = str(uuid.uuid4())
+with (root / "import-attempts").open("a") as log:
+    log.write(json.dumps([os.getpid(), job_id, run_id]) + "\n")
+
+def publish():
+    report = root / "runs" / run_id / "reports" / "google-benchmark.json"
+    report.parent.mkdir(parents=True)
+    shutil.copyfile(snapshot, report)
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS runs (run_id, job_id, source, status)")
+        db.execute("INSERT INTO runs VALUES (?, ?, 'import', 'completed')", (run_id, job_id))
+
+commit_first = (root / "commit-first").exists()
+if commit_first:
+    publish()
+(root / "import-ready").touch()
+deadline = time.monotonic() + 30
+while not (root / "release-importer").exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(3)
+    time.sleep(0.02)
+if not commit_first:
+    publish()
+try:
+    os.write(1, (run_id + "\n").encode())
+except BrokenPipeError:
+    pass
+""",
+    )
+    try:
+        with _backend_until_crash(settings, preset_id, revision) as backend:
+            _wait((root / "import-ready").is_file)
+            pid, job_id, expected_run = json.loads((root / "import-attempts").read_text())
+            assert (settings.repository_root / "job-id").read_text() == job_id
+            assert _stored(settings, job_id)["status"] == "importing"
+            assert (root / "runs" / expected_run).exists() == commit_before_crash
+
+        assert backend.poll() is not None and _running_process(pid)
+        lock_path = root / ".benchmark-import.lock"
+        with lock_path.open("rb") as lock, pytest.raises(BlockingIOError):
+            # After SIGKILL, the original importer is the only remaining lock owner.
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        retry_waiting = threading.Event()
+        real_flock = fcntl.flock
+
+        def observe_import_lock(fd: int, operation: int) -> None:
+            if operation == fcntl.LOCK_EX and os.path.samestat(os.fstat(fd), lock_path.stat()):
+                retry_waiting.set()
+            real_flock(fd, operation)
+
+        monkeypatch.setattr(fcntl, "flock", observe_import_lock)
+        with TestClient(create_app(settings), base_url="http://localhost") as client:
+            try:
+                assert retry_waiting.wait(timeout=5)
+                assert _status(client, job_id) == "importing"
+                assert _running_process(pid)
+                assert len((root / "import-attempts").read_text().splitlines()) == 1
+            finally:
+                release.touch()
+            _wait(lambda: _status(client, job_id) == "completed")
+            assert _stored(settings, job_id)["run_id"] == expected_run
+        with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+            assert db.execute("SELECT job_id, run_id, status FROM runs").fetchall() == [
+                (job_id, expected_run, "completed")
+            ]
+        assert [p.name for p in (root / "runs").iterdir()] == [expected_run]
+        assert len((root / "import-attempts").read_text().splitlines()) == 1
+        _wait(lambda: not _running_process(pid))
+    finally:
+        release.touch()
 
 
 def test_backend_instances_share_the_host_lock(runner_settings: Settings) -> None:
