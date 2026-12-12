@@ -93,7 +93,8 @@ void ViewRegistry::BindCamera(ViewHandle view,
     Validate(view);
     const auto source = scenes.Acquire(scene);
     const auto& world = source->GetWorld();
-    if (world.GetEntityReference(camera.Identity) != camera || !world.IsAlive(camera.Identity)) {
+    const NEcs::World::EStructuralState state = world.GetStructuralState(camera);
+    if (state != NEcs::World::EStructuralState::ALIVE && state != NEcs::World::EStructuralState::PENDING_CREATE) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::NOT_FOUND, "Camera identity is stale or belongs to another Scene");
     }
     m_entries[view.m_slot].Camera = Binding{scene, camera};

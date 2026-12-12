@@ -123,7 +123,7 @@ Application::Application(const ApplicationConfig& config)
                     config,
                     GetScenes(),
                     GetResources(),
-                    NRuntime::CreateGameOutput(*m_window, presentation),
+                    NRuntime::CreateGameOutput(*m_window, presentation, GetResources()),
                     [this](NScene::SceneManager& scenes) { PublishSceneRequests(scenes); },
                     [this](const NScene::SceneManager& scenes) {
                         ViewRegistry& views = m_services->Get<ViewRegistry>();
@@ -305,10 +305,15 @@ void Application::RequestCameraUnbinding(ViewHandle view) {
 }
 
 void Application::PublishSceneRequests(NScene::SceneManager& scenes) {
-    std::lock_guard lock{m_sceneRequestMutex};
+    std::deque<SceneRequest> pending;
+    {
+        std::lock_guard lock{m_sceneRequestMutex};
+        pending.swap(m_sceneRequests);
+    }
     ViewRegistry& views = m_services->Get<ViewRegistry>();
-    while (!m_sceneRequests.empty()) {
-        const SceneRequest& request = m_sceneRequests.front();
+    while (!pending.empty()) {
+        const SceneRequest request = pending.front();
+        pending.pop_front();
         switch (request.Action) {
         case SceneRequest::EAction::ACTIVATE:
             scenes.Activate(request.Scene);
@@ -326,7 +331,6 @@ void Application::PublishSceneRequests(NScene::SceneManager& scenes) {
             views.UnbindCamera(request.View);
             break;
         }
-        m_sceneRequests.pop_front();
     }
 }
 

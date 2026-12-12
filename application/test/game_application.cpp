@@ -38,6 +38,7 @@ struct State {
     int NotReady = 0;
     std::size_t ConfigFrames = 0;
     std::vector<NRenderer::RenderFrameIdentity> Frames;
+    std::vector<std::uint64_t> WorldIds;
     std::vector<std::size_t> Views;
     std::vector<std::optional<NRenderer::RenderView>> Selected;
     std::function<void()> Events;
@@ -136,6 +137,7 @@ public:
             }
         }
         m_state.Frames.push_back(plan.GetFrame());
+        m_state.WorldIds.push_back(world.GetDelta().WorldId);
         m_state.Views.push_back(world.GetViews().size());
         return {.Status = NGraphics::EFrameSubmissionStatus::PRESENTED,
                 .Completion = NGraphics::CompletionSet{NGraphics::NBackend::CompletionAccess::Make(1, ++m_next)}};
@@ -388,6 +390,74 @@ TEST_F(GameApplication, NonOwnerCanQueueActivationBeforeFirstFrame) {
     ASSERT_FALSE(Output.Selected.empty());
     EXPECT_TRUE(Output.Selected.front());
     EXPECT_EQ(app.GetScenes().GetActiveHandle(), scene);
+}
+
+TEST_F(GameApplication, PendingTypedCameraBindsBeforeInitialCommit) {
+    Output.CheckMotion = false;
+    NApplication::Application app{Config(1, 1)};
+    const NScene::SceneHandle scene = app.GetScenes().CreateScene("pending-camera");
+    auto source = app.GetScenes().Acquire(scene);
+    NEcs::EntityRef camera = source->CreateEntity();
+    camera.AddComponent<NRenderer::TransformComponent>();
+    camera.AddComponent<NRenderer::CameraComponent>();
+    ASSERT_TRUE(camera.IsPending());
+    app.BindCamera(app.GetMainWindowView(), scene, camera.GetReference());
+    app.GetScenes().Activate(scene);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    Output.Events = [&] {
+        if (!Output.Selected.empty() && Output.Selected.back()) {
+            app.RequestShutdown();
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error{"pending camera timeout"};
+        }
+    };
+    app.Run();
+    ASSERT_FALSE(Output.Selected.empty());
+    EXPECT_TRUE(Output.Selected.front());
+    EXPECT_FALSE(camera.IsPending());
+}
+
+class ReentrantUnloadScene final: public NScene::Scene {
+public:
+    ReentrantUnloadScene(NApplication::Application& application, NScene::SceneHandle next)
+        : m_application(application)
+        , m_next(next) {
+    }
+    ~ReentrantUnloadScene() override {
+        m_application.RequestSceneActivation(m_next);
+    }
+
+private:
+    NApplication::Application& m_application;
+    NScene::SceneHandle m_next;
+};
+
+TEST_F(GameApplication, ReentrantUnloadRequestWaitsForNextFrame) {
+    Output.CheckMotion = false;
+    NApplication::Application app{Config(1, 2)};
+    const NScene::SceneHandle next = app.GetScenes().CreateScene("next");
+    auto& nextEcs = app.GetScenes().Acquire(next)->GetWorld();
+    const std::uint64_t nextWorld = nextEcs.GetEntityReference(nextEcs.CreateEntity()).WorldId;
+    const NScene::SceneHandle retiring =
+            app.GetScenes().RegisterScene(std::make_unique<ReentrantUnloadScene>(app, next));
+    app.RequestSceneActivation(retiring);
+    app.RequestSceneUnload(retiring);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    Output.Events = [&] {
+        if (Output.Frames.size() >= 2) {
+            app.RequestShutdown();
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error{"reentrant scene request deadlocked"};
+        }
+    };
+    app.Run();
+    ASSERT_GE(Output.WorldIds.size(), 2U);
+    EXPECT_NE(Output.WorldIds[0], nextWorld);
+    EXPECT_EQ(Output.WorldIds[1], nextWorld);
+    EXPECT_EQ(app.GetScenes().GetActiveHandle(), next);
+    EXPECT_FALSE(app.GetScenes().IsRegistered(retiring));
 }
 
 TEST_F(GameApplication, MatrixUsesOneFrameBoundAndJoinsSceneWorkersBeforeOwnerOutput) {

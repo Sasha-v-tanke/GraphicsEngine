@@ -20,7 +20,8 @@ OnUpdate, асинхронный ScheduleWorldUpdate, OnPostUpdate, commit и im
 phase graph. PresentationRuntime заимствует только immutable RenderWorld/RenderPlan текущего frame slot;
 перед публикацией intent регистрируется GPU future. Owner-thread output использует GraphPresentation и стандартный
 builder с per-frame `ViewSelection`: без камеры отображается clear-only graph, без неявного выбора первой камеры.
-Automatic GPU preparation/opaque rendering принадлежат FEATURE-0096 и IMPROVE-0083.
+Production submission проходит через `GraphPresentation::Render(world, plan, view, resources)` с существующей
+GPU preparation и возвращает тот же completion token; новый uploader или граф не создаётся.
 
 NOT_READY/SUSPENDED/OUT_OF_DATE сохраняют один intent, не повторяя callbacks. Stop закрывает MainExecutor,
 присоединяет CPU phases, дренирует output по exact GPU completions, освобождает native presentation, затем
@@ -387,13 +388,16 @@ Aspect ratio вычисляется из framebuffer size только в коп
 В игровом режиме `Application::RequestSceneActivation`, `RequestSceneDeactivation`,
 `RequestSceneUnload`, `RequestCameraBinding` и `RequestCameraUnbinding` принимают команды из любого
 потока. Владелец применяет их в порядке поступления только после успешного `TryBeginFrame`.
-При backpressure команды остаются в очереди. Прямой `SceneManager::Activate` до `Run`
+При backpressure команды остаются в очереди. После reservation очередь извлекается под mutex,
+а Scene операции и деструкторы выполняются без него. Реентрантный запрос попадает в следующий кадр.
+Прямой `SceneManager::Activate` до `Run`
 допустим на потоке владельца; во время `Run` прямые `Activate/Deactivate/Unload`
 отклоняются. Неверный handle при применении сообщает ошибку `Run`.
 
 После применения запросов владелец фиксирует идентичности Scene/камеры и размер framebuffer
 для данного слота. Публикация камеры после extraction использует только эти значения и
 immutable `RenderWorld`, без чтения изменяемого ECS с основного потока. Существующий ECS
+`BindCamera` до `Run` принимает pending identity, сохраняя проверку Scene/World и поколения;
 `CommitUserInitialization` выполняется перед первым системным Update; отдельного commit
 или пути обновления в Application нет. Отсутствующая, stale или disabled камера даёт
 пустой `ViewSelection` и clear-only кадр; снимок предыдущего кадра не меняется после

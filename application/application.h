@@ -159,7 +159,7 @@ private:
             DEACTIVATE,
             UNLOAD,
             BIND_CAMERA,
-            UNBIND_CAMERA
+            UNBIND_CAMERA,
         } Action = EAction::DEACTIVATE;
         NScene::SceneHandle Scene;
         ViewHandle View;

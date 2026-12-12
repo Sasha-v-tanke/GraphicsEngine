@@ -7,6 +7,7 @@
 #include <renderer/render_world.h>
 #include <renderer/renderer.h>
 #include <renderer/view_selection.h>
+#include <resources/resource_manager.h>
 
 namespace NApplication::NRuntime {
 
@@ -35,6 +36,7 @@ using GameOutputFactory = std::unique_ptr<IGameOutput> (*)(NWindow::Window&, con
 // Owner-thread-only seam, matching Window's internal test factory. Not installed as public API.
 void SetGameOutputFactoryForTests(GameOutputFactory factory) noexcept;
 [[nodiscard]] std::unique_ptr<IGameOutput> CreateGameOutput(NWindow::Window& window,
-                                                            const NGraphics::PresentationConfig& config);
+                                                            const NGraphics::PresentationConfig& config,
+                                                            NResources::ResourceManager& resources);
 
 } // namespace NApplication::NRuntime
