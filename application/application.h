@@ -160,7 +160,7 @@ private:
             UNLOAD,
             BIND_CAMERA,
             UNBIND_CAMERA
-        } Action;
+        } Action = EAction::DEACTIVATE;
         NScene::SceneHandle Scene;
         ViewHandle View;
         NEcs::EntityReference Camera;
