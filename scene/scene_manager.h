@@ -8,6 +8,13 @@
 #include <thread>
 #include <vector>
 
+namespace NApplication {
+class Application;
+namespace NRuntime {
+class SceneRuntime;
+}
+} // namespace NApplication
+
 namespace NScene {
 
 // Registry/publication operations belong to the creating thread. Acquired scenes may be retained by World jobs.
@@ -35,6 +42,10 @@ private:
 
     static std::uint64_t AcquireOwnerId();
     void ValidateThread() const;
+    void ValidatePublication() const;
+    void SetRuntimeControlled(bool controlled);
+    void BeginPublication();
+    void EndPublication() noexcept;
     void ValidateHandle(SceneHandle handle) const;
     [[nodiscard]] bool Contains(SceneHandle handle) const noexcept;
 
@@ -43,6 +54,10 @@ private:
     std::vector<Entry> m_entries;
     std::vector<std::size_t> m_freeSlots;
     std::optional<SceneHandle> m_active;
+    bool m_runtimeControlled = false;
+    bool m_publicationOpen = false;
+    friend class NApplication::Application;
+    friend class NApplication::NRuntime::SceneRuntime;
 };
 
 } // namespace NScene

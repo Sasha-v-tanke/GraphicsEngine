@@ -6,6 +6,7 @@
 #include <graphics/presentation.h>
 #include <renderer/render_world.h>
 #include <renderer/renderer.h>
+#include <renderer/view_selection.h>
 
 namespace NApplication::NRuntime {
 
@@ -18,6 +19,11 @@ public:
     virtual void SetPresentationSize(int width, int height) = 0;
     [[nodiscard]] virtual NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
                                                                         const NRenderer::RenderPlan& plan) = 0;
+    [[nodiscard]] virtual NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
+                                                                        const NRenderer::RenderPlan& plan,
+                                                                        const NRenderer::ViewSelection& view) {
+        return TrySubmit(world, plan);
+    }
     [[nodiscard]] virtual NGraphics::ECompletionStatus
     GetCompletionStatus(const NGraphics::CompletionSet& completion) const = 0;
     // A definitive result proves the accepted work of this output is safe to retire.

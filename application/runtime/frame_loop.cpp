@@ -58,7 +58,9 @@ FrameLoop::FrameLoop(const ApplicationConfig& config, std::unique_ptr<NGraphics:
 FrameLoop::FrameLoop(const ApplicationConfig& config,
                      NScene::SceneManager& scenes,
                      NResources::ResourceManager& resources,
-                     std::unique_ptr<IGameOutput> output)
+                     std::unique_ptr<IGameOutput> output,
+                     std::function<void(NScene::SceneManager&)> publish,
+                     std::function<ViewRegistry::CapturedView(const NScene::SceneManager&)> captureView)
     : m_gamePresentation(std::make_unique<PresentationRuntime>(std::move(output))) {
     auto* presentation = m_gamePresentation.get();
     m_engineFactory = std::make_unique<GameFrameBridge>(
@@ -67,8 +69,12 @@ FrameLoop::FrameLoop(const ApplicationConfig& config,
             [presentation](const auto& frame, const auto&, const auto& world, const auto& plan) {
                 presentation->Consume(frame, world, plan);
             },
-            GameFrameBridge::Publication{},
-            [presentation] { presentation->Drain(); });
+            std::move(publish),
+            [presentation] { presentation->Drain(); },
+            std::move(captureView),
+            [presentation](const auto& frame, const auto&, const auto& world, const auto& plan, const auto& view) {
+                presentation->Consume(frame, world, plan, view);
+            });
     m_engine = CreateEngine(*m_engineFactory,
                             {.MaxActiveFrames = config.MaxActiveFrames, .WorkerCount = config.WorkerCount});
     m_presentation = presentation;

@@ -99,9 +99,65 @@ void ViewRegistry::BindCamera(ViewHandle view,
     m_entries[view.m_slot].Camera = Binding{scene, camera};
 }
 
+void ViewRegistry::SetCameraBinding(ViewHandle view, NScene::SceneHandle scene, NEcs::EntityReference camera) {
+    Validate(view);
+    m_entries[view.m_slot].Camera = Binding{scene, camera};
+}
+
 void ViewRegistry::UnbindCamera(ViewHandle view) {
     Validate(view);
     m_entries[view.m_slot].Camera.reset();
+}
+
+ViewRegistry::CapturedView ViewRegistry::Capture(ViewHandle view, const NScene::SceneManager& scenes) const {
+    Validate(view);
+    const Entry& entry = m_entries[view.m_slot];
+    CapturedView captured{.View = view, .Width = entry.Width, .Height = entry.Height};
+    if (entry.Camera) {
+        captured.Scene = entry.Camera->Scene;
+        captured.Camera = entry.Camera->Camera;
+    }
+    if (entry.Width == 0 || entry.Height == 0) {
+        captured.Diagnostic = EViewDiagnostic::ZERO_EXTENT;
+    } else if (entry.Camera && !scenes.IsRegistered(entry.Camera->Scene)) {
+        captured.Diagnostic = EViewDiagnostic::STALE_SCENE;
+    } else if (!scenes.GetActiveHandle()) {
+        captured.Diagnostic = EViewDiagnostic::NO_ACTIVE_SCENE;
+    } else if (!entry.Camera) {
+        captured.Diagnostic = EViewDiagnostic::UNBOUND;
+    } else if (scenes.GetActiveHandle() != entry.Camera->Scene) {
+        captured.Diagnostic = EViewDiagnostic::INACTIVE_SCENE;
+    } else {
+        captured.Diagnostic = EViewDiagnostic::CAMERA_UNAVAILABLE;
+    }
+    return captured;
+}
+
+ViewSnapshot ViewRegistry::PublishCaptured(const CapturedView& captured, const NRenderer::RenderWorld& world) {
+    ViewSnapshot result;
+    result.m_view = captured.View;
+    result.m_scene = captured.Scene;
+    result.m_identity = captured.Camera;
+    result.m_diagnostic = captured.Diagnostic;
+    std::optional<NRenderer::RenderView> selected;
+    if (captured.Diagnostic == EViewDiagnostic::CAMERA_UNAVAILABLE && captured.Camera) {
+        if (world.GetDelta().WorldId != captured.Camera->WorldId) {
+            result.m_diagnostic = EViewDiagnostic::SOURCE_MISMATCH;
+        } else {
+            for (const NRenderer::RenderView& camera: world.GetViews()) {
+                if (camera.Id.Index == captured.Camera->Identity.Index &&
+                    camera.Id.Generation == captured.Camera->Identity.Generation) {
+                    selected = camera;
+                    selected->Projection.AspectRatio =
+                            static_cast<float>(captured.Width) / static_cast<float>(captured.Height);
+                    result.m_diagnostic = EViewDiagnostic::NONE;
+                    break;
+                }
+            }
+        }
+    }
+    result.m_selection = {world.GetFrame(), captured.Width, captured.Height, selected};
+    return result;
 }
 
 ViewSnapshot

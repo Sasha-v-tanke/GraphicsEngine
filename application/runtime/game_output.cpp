@@ -39,6 +39,17 @@ public:
                     return NRenderer::BuildStandardGraph(plan.GetFrame(), plan, std::nullopt, target);
                 });
     }
+    NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
+                                                  const NRenderer::RenderPlan& plan,
+                                                  const NRenderer::ViewSelection& view) override {
+        if (world.GetFrame() != plan.GetFrame() || world.GetFrame() != view.GetFrame()) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Game view frame mismatch");
+        }
+        return NRenderer::NInternal::GraphCompletionAccess::Render(
+                *m_graphics,
+                plan.GetFrame(),
+                [&](const auto& target) { return NRenderer::BuildStandardViewGraph(plan, view, target).Graph; });
+    }
     [[nodiscard]] NGraphics::ECompletionStatus
     GetCompletionStatus(const NGraphics::CompletionSet& completion) const override {
         return NRenderer::NInternal::GraphCompletionAccess::GetStatus(*m_graphics, completion);

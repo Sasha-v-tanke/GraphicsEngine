@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include <application/view_registry.h>
 #include <engine/runtime/frame_runtime.h>
 #include <renderer/extraction.h>
 #include <renderer/renderer.h>
@@ -30,8 +31,18 @@ public:
                                         const ScenePublication&,
                                         const NRenderer::RenderWorld&,
                                         const NRenderer::RenderPlan&)>;
+    using ViewConsumer = std::function<void(const NEngine::NRuntime::FrameContext&,
+                                            const ScenePublication&,
+                                            const NRenderer::RenderWorld&,
+                                            const NRenderer::RenderPlan&,
+                                            const ViewSnapshot&)>;
+    using CaptureView = std::function<ViewRegistry::CapturedView(const NScene::SceneManager&)>;
 
-    SceneRuntime(NResources::ResourceManager& resources, Consumer consumer, std::function<void()> drain = {});
+    SceneRuntime(NResources::ResourceManager& resources,
+                 Consumer consumer,
+                 std::function<void()> drain = {},
+                 CaptureView captureView = {},
+                 ViewConsumer viewConsumer = {});
 
     // Owner thread only. Publish executes after successful reservation, before any worker sees this frame.
     // Backpressure does not invoke publish. On success the caller completes user Update and requests Draw.
@@ -63,6 +74,8 @@ private:
 
     NResources::ResourceManager& m_resources;
     Consumer m_consumer;
+    CaptureView m_captureView;
+    ViewConsumer m_viewConsumer;
     std::function<void()> m_drain;
     const std::thread::id m_owner = std::this_thread::get_id();
     NEngine::Engine* m_engine = nullptr;
