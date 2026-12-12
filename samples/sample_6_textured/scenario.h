@@ -4,6 +4,7 @@
 
 #include <samples/sample_5_triangle/scenario.h>
 #include <samples/sample_6_textured/shaders.h>
+#include <scene/scene.h>
 
 namespace NTextured {
 struct Scene {

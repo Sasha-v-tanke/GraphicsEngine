@@ -5,10 +5,12 @@
 #include <filesystem>
 #include <stdexcept>
 
+#include <ecs/entity_ref.h>
 #include <resources/image_loader.h>
 #include <resources/mesh_loader.h>
 #include <samples/sample_5_triangle/scenario.h>
 #include <samples/sample_6_textured/shaders.h>
+#include <scene/scene.h>
 
 namespace NModel {
 struct Scene {
