@@ -172,6 +172,7 @@ void Application::Run() {
     if (std::this_thread::get_id() != m_applicationThread || m_running) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Run requires an idle Application owner thread");
     }
+    m_frameLoop->CheckRestart();
     m_running = true;
     try {
         if (m_gameMode && m_hasCompletedRun) {

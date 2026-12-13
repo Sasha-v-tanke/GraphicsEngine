@@ -124,6 +124,12 @@ void FrameLoop::SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobCo
     m_engine->SubmitUserJob(job);
 }
 
+void FrameLoop::CheckRestart() {
+    if (m_presentation) {
+        m_presentation->CheckRestart();
+    }
+}
+
 void FrameLoop::Stop() noexcept {
     m_mainExecutor.Stop();
     if (m_engine != nullptr) {

@@ -60,6 +60,7 @@ public:
     }
 
     void Stop() noexcept;
+    void CheckRestart();
     void SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job);
     void CheckError() const;
 

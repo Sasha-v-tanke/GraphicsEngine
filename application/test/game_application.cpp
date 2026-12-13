@@ -27,6 +27,9 @@ struct State {
     bool OutputActive = false;
     bool Suspended = false;
     bool FailServiceStart = false;
+    bool FailSubmit = false;
+    bool StopInUpdate = false;
+    bool StopInPostUpdate = false;
     bool CheckMotion = true;
     NWindow::WindowSize Size{160, 120};
     int WindowDestroyed = 0;
@@ -131,6 +134,9 @@ public:
             --m_state.NotReady;
             return {.Status = NGraphics::EFrameSubmissionStatus::NOT_READY, .Completion = {}};
         }
+        if (m_state.FailSubmit) {
+            throw std::runtime_error{"graph submit failed"};
+        }
         if (m_state.CheckMotion) {
             for (const auto& view: world.GetViews()) {
                 EXPECT_FLOAT_EQ(view.WorldTransform.Translation.X, static_cast<float>(m_next + 2));
@@ -207,7 +213,8 @@ struct ProbeService {
 class GameApp final: public NApplication::Application {
 public:
     GameApp(const NApplication::ApplicationConfig& config, State& state, bool camera = false)
-        : Application(config) {
+        : Application(config)
+        , m_state(state) {
         Probe = &GetServices().Register<ProbeService, NScene::SceneManager>(state);
         EXPECT_FALSE(GetScenes().GetActiveHandle());
         if (camera) {
@@ -231,12 +238,17 @@ public:
     int Closes = 0;
 
 private:
+    State& m_state;
+
     void OnClose() override {
         ++Closes;
     }
     void OnUpdate() override {
         EXPECT_TRUE(NCommon::TaskSystem::IsCurrentThreadWorker());
         const int update = ++Updates;
+        if (m_state.StopInUpdate) {
+            RequestShutdown();
+        }
         if (Source) {
             Source->GetWorld().GetComponent<NRenderer::TransformComponent>(Camera).Value.Translation.X =
                     static_cast<float>(update);
@@ -244,6 +256,9 @@ private:
     }
     void OnPostUpdate() override {
         EXPECT_TRUE(NCommon::TaskSystem::IsCurrentThreadWorker());
+        if (m_state.StopInPostUpdate) {
+            RequestShutdown();
+        }
         if (Source) {
             Source->GetWorld().GetComponent<NRenderer::TransformComponent>(Camera).Value.Translation.X += 1;
         }
@@ -560,6 +575,69 @@ TEST_F(GameApplication, OutputStartupFailureRollsBackServicesAndAllowsRetry) {
     EXPECT_EQ(app.Probe->Starts, 2);
     EXPECT_EQ(app.Probe->Stops, 2);
     NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { app.GetServices().Register<int>(); });
+}
+
+TEST_F(GameApplication, WorkerCallbackStopClosesAdmissionBeforeOutputAndServicesStop) {
+    for (const bool stopInPostUpdate: {false, true}) {
+        for (const std::size_t workers: {1U, 2U, 8U}) {
+            for (const std::size_t slots: {1U, 2U, 3U}) {
+                SCOPED_TRACE(testing::Message()
+                             << workers << " workers / " << slots << " slots / post " << stopInPostUpdate);
+                Output.Close = false;
+                Output.Starts = 0;
+                Output.Stops = 0;
+                Output.Frames.clear();
+                Output.WorldIds.clear();
+                Output.Views.clear();
+                Output.Selected.clear();
+                Output.StopInUpdate = !stopInPostUpdate;
+                Output.StopInPostUpdate = stopInPostUpdate;
+                GameApp app{Config(workers, slots), Output};
+                app.Run();
+                EXPECT_TRUE(Output.Close);
+                EXPECT_EQ(app.Updates.load(), 1);
+                EXPECT_LE(app.Posts.load(), 1);
+                EXPECT_EQ(Output.Starts, 1);
+                EXPECT_EQ(Output.Stops, 1);
+                EXPECT_EQ(app.Probe->Starts, 1);
+                EXPECT_EQ(app.Probe->Stops, 1);
+                EXPECT_EQ(app.GetFrameDiagnostics().Submitted, app.GetFrameDiagnostics().Recycled);
+            }
+        }
+    }
+}
+
+TEST_F(GameApplication, FatalSubmitErrorRefusesRestartAndKeepsOriginalFailure) {
+    GameApp app{Config(), Output};
+    Output.FailSubmit = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    Output.Events = [&] {
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error{"submit failure timeout"};
+        }
+    };
+    try {
+        app.Run();
+        FAIL() << "expected graph submission failure";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "graph submit failed");
+    }
+    const int updates = app.Updates.load();
+    const int serviceStarts = app.Probe->Starts;
+    const int outputStarts = Output.Starts;
+    EXPECT_EQ(Output.Stops, 1);
+    EXPECT_EQ(app.Probe->Stops, 1);
+    Output.FailSubmit = false;
+    try {
+        app.Run();
+        FAIL() << "fatal presentation restart was accepted";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "graph submit failed");
+    }
+    EXPECT_EQ(app.Updates.load(), updates);
+    EXPECT_EQ(app.Probe->Starts, serviceStarts);
+    EXPECT_EQ(Output.Starts, outputStarts);
+    EXPECT_EQ(Output.Stops, 1);
 }
 
 TEST_F(GameApplication, ServiceStartupFailureClosesOutputAndAllowsRetry) {
