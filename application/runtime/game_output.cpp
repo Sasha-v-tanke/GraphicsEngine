@@ -75,7 +75,7 @@ void SetGameOutputFactoryForTests(GameOutputFactory factory) noexcept {
 
 std::unique_ptr<IGameOutput> CreateGameOutput(NWindow::Window& window,
                                               const NGraphics::PresentationConfig& config,
-                                              NResources::ResourceManager& resources) {
+                                              [[maybe_unused]] NResources::ResourceManager& resources) {
     if (g_factory) {
         auto output = g_factory(window, config);
         if (!output) {
@@ -88,7 +88,6 @@ std::unique_ptr<IGameOutput> CreateGameOutput(NWindow::Window& window,
 #else
     (void)window;
     (void)config;
-    (void)resources;
     GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Standard 3D Game requires Vulkan and GLFW");
 #endif
 }
