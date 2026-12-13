@@ -193,4 +193,34 @@ TEST_F(ViewRegistryTest, RejectsCallsFromNonOwnerThread) {
     result.get();
 }
 
+TEST_F(ViewRegistryTest, CapturedBindingSurvivesSceneSwitchAndResizeWithoutLiveEcsRead) {
+    const NApplication::ViewRegistry::CapturedView captured = Views.Capture(Views.GetMainView(), Scenes);
+    const NRenderer::RenderWorld& world = Extract(Scene);
+    const NApplication::ViewSnapshot first = NApplication::ViewRegistry::PublishCaptured(captured, world);
+    ASSERT_TRUE(first.GetCamera());
+    Views.SetFramebufferSize(Views.GetMainView(), 320, 160);
+    Scenes.Unload(Scene);
+    const NApplication::ViewSnapshot retained = NApplication::ViewRegistry::PublishCaptured(captured, world);
+    ASSERT_TRUE(retained.GetCamera());
+    EXPECT_EQ(retained.GetFrame(), first.GetFrame());
+    EXPECT_FLOAT_EQ(retained.GetCamera()->Projection.AspectRatio, 2.0F);
+    EXPECT_EQ(Views.Capture(Views.GetMainView(), Scenes).Diagnostic, NApplication::EViewDiagnostic::STALE_SCENE);
+}
+
+TEST_F(ViewRegistryTest, CapturedBindingRejectsDisabledAndStaleCameraFromExtractedFrame) {
+    const NApplication::ViewRegistry::CapturedView captured = Views.Capture(Views.GetMainView(), Scenes);
+    auto& ecs = Scenes.Acquire(Scene)->GetWorld();
+    ecs.QueueSetEnabled(Camera, false);
+    ecs.CommitPending();
+    const NRenderer::RenderWorld& disabled = Extract(Scene);
+    const NApplication::ViewSnapshot unavailable = NApplication::ViewRegistry::PublishCaptured(captured, disabled);
+    EXPECT_FALSE(unavailable.GetCamera());
+    EXPECT_EQ(unavailable.GetDiagnostic(), NApplication::EViewDiagnostic::CAMERA_UNAVAILABLE);
+    ecs.DestroyEntity(Camera.Identity);
+    const NRenderer::RenderWorld& stale = Extract(Scene);
+    const NApplication::ViewSnapshot missing = NApplication::ViewRegistry::PublishCaptured(captured, stale);
+    EXPECT_FALSE(missing.GetCamera());
+    EXPECT_EQ(missing.GetDiagnostic(), NApplication::EViewDiagnostic::CAMERA_UNAVAILABLE);
+}
+
 } // namespace

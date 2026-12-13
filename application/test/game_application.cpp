@@ -2,6 +2,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -26,6 +27,7 @@ struct State {
     bool OutputActive = false;
     bool Suspended = false;
     bool FailServiceStart = false;
+    bool CheckMotion = true;
     NWindow::WindowSize Size{160, 120};
     int WindowDestroyed = 0;
     int Created = 0;
@@ -36,7 +38,9 @@ struct State {
     int NotReady = 0;
     std::size_t ConfigFrames = 0;
     std::vector<NRenderer::RenderFrameIdentity> Frames;
+    std::vector<std::uint64_t> WorldIds;
     std::vector<std::size_t> Views;
+    std::vector<std::optional<NRenderer::RenderView>> Selected;
     std::function<void()> Events;
 };
 thread_local State* g_state = nullptr;
@@ -127,13 +131,23 @@ public:
             --m_state.NotReady;
             return {.Status = NGraphics::EFrameSubmissionStatus::NOT_READY, .Completion = {}};
         }
-        for (const auto& view: world.GetViews()) {
-            EXPECT_FLOAT_EQ(view.WorldTransform.Translation.X, static_cast<float>(m_next + 2));
+        if (m_state.CheckMotion) {
+            for (const auto& view: world.GetViews()) {
+                EXPECT_FLOAT_EQ(view.WorldTransform.Translation.X, static_cast<float>(m_next + 2));
+            }
         }
         m_state.Frames.push_back(plan.GetFrame());
+        m_state.WorldIds.push_back(world.GetDelta().WorldId);
         m_state.Views.push_back(world.GetViews().size());
         return {.Status = NGraphics::EFrameSubmissionStatus::PRESENTED,
                 .Completion = NGraphics::CompletionSet{NGraphics::NBackend::CompletionAccess::Make(1, ++m_next)}};
+    }
+    NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
+                                                  const NRenderer::RenderPlan& plan,
+                                                  const NRenderer::ViewSelection& view) override {
+        EXPECT_EQ(view.GetFrame(), world.GetFrame());
+        m_state.Selected.push_back(view.GetCamera());
+        return TrySubmit(world, plan);
     }
     [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(const NGraphics::CompletionSet&) const override {
         EXPECT_EQ(std::this_thread::get_id(), m_state.Owner);
@@ -285,6 +299,165 @@ TEST_F(GameApplication, EmptyAndInactiveScenesDoNotCreateOrActivateImplicitScene
     EXPECT_EQ(app.Probe->Starts, 1);
     EXPECT_EQ(app.Probe->Stops, 1);
     EXPECT_EQ(app.GetServices().GetState(), NApplication::EServiceState::STOPPED);
+}
+
+TEST_F(GameApplication, RequestedSceneAndCameraSwitchPublishesImmutableFrames) {
+    Output.CheckMotion = false;
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {1U, 2U, 3U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
+            Output.Frames.clear();
+            Output.Selected.clear();
+            Output.Views.clear();
+            Output.Close = false;
+            NApplication::Application app{Config(workers, slots)};
+            const NScene::SceneHandle first = app.GetScenes().CreateScene("first");
+            const NScene::SceneHandle second = app.GetScenes().CreateScene("second");
+            const auto addCamera = [&](NScene::SceneHandle scene, float x) {
+                auto source = app.GetScenes().Acquire(scene);
+                auto& world = source->GetWorld();
+                const NEcs::Entity entity = world.CreateEntity();
+                world.AddComponent<NRenderer::TransformComponent>(entity).Value.Translation.X = x;
+                world.AddComponent<NRenderer::CameraComponent>(entity).Projection.AspectRatio = 7.0F;
+                return world.GetEntityReference(entity);
+            };
+            const NEcs::EntityReference firstCamera = addCamera(first, 10.0F);
+            const NEcs::EntityReference secondCamera = addCamera(second, 20.0F);
+            const NApplication::ViewHandle view = app.GetMainWindowView();
+            app.GetScenes().Activate(first);
+            app.BindCamera(view, first, firstCamera);
+            std::weak_ptr<NScene::Scene> retired = app.GetScenes().Acquire(second);
+            int stage = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            Output.Events = [&] {
+                if (stage == 0 && !Output.Selected.empty() && Output.Selected.back()) {
+                    EXPECT_THROW(app.GetScenes().Deactivate(), NCommon::Exception);
+                    app.RequestSceneActivation(second);
+                    app.RequestCameraBinding(view, second, secondCamera);
+                    stage = 1;
+                } else if (stage == 1 && !Output.Selected.empty() && Output.Selected.back() &&
+                           Output.Selected.back()->WorldTransform.Translation.X == 20.0F) {
+                    app.RequestSceneUnload(second);
+                    stage = 2;
+                } else if (stage == 2 && !Output.Selected.empty() && !Output.Selected.back()) {
+                    app.RequestShutdown();
+                    stage = 3;
+                }
+                if (std::chrono::steady_clock::now() > deadline) {
+                    throw std::runtime_error{"scene publication timeout"};
+                }
+            };
+            app.Run();
+            ASSERT_EQ(stage, 3);
+            ASSERT_FALSE(Output.Selected.empty());
+            EXPECT_FLOAT_EQ(Output.Selected.front()->WorldTransform.Translation.X, 10.0F);
+            EXPECT_FLOAT_EQ(Output.Selected.front()->Projection.AspectRatio, 160.0F / 120.0F);
+            EXPECT_TRUE(retired.expired());
+            EXPECT_FALSE(app.GetScenes().GetActiveHandle());
+            EXPECT_GE(app.GetFrameDiagnostics().ClearOnly, 1U);
+            EXPECT_EQ(app.GetFrameDiagnostics().LastViewDiagnostic, NApplication::EViewDiagnostic::STALE_SCENE);
+        }
+    }
+}
+
+TEST_F(GameApplication, NonOwnerCanQueueActivationBeforeFirstFrame) {
+    Output.CheckMotion = false;
+    NApplication::Application app{Config(1, 1)};
+    const NScene::SceneHandle scene = app.GetScenes().CreateScene("queued");
+    auto source = app.GetScenes().Acquire(scene);
+    auto& world = source->GetWorld();
+    const NEcs::Entity camera = world.CreateEntity();
+    world.AddComponent<NRenderer::TransformComponent>(camera);
+    world.AddComponent<NRenderer::CameraComponent>(camera);
+    const NEcs::EntityReference identity = world.GetEntityReference(camera);
+    const NApplication::ViewHandle view = app.GetMainWindowView();
+    std::thread requester{[&] {
+        app.RequestSceneActivation(scene);
+        app.RequestCameraBinding(view, scene, identity);
+    }};
+    requester.join();
+    EXPECT_FALSE(app.GetScenes().GetActiveHandle());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    Output.Events = [&] {
+        if (!Output.Selected.empty() && Output.Selected.back()) {
+            app.RequestShutdown();
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error{"queued activation timeout"};
+        }
+    };
+    app.Run();
+    ASSERT_FALSE(Output.Selected.empty());
+    EXPECT_TRUE(Output.Selected.front());
+    EXPECT_EQ(app.GetScenes().GetActiveHandle(), scene);
+}
+
+TEST_F(GameApplication, PendingTypedCameraBindsBeforeInitialCommit) {
+    Output.CheckMotion = false;
+    NApplication::Application app{Config(1, 1)};
+    const NScene::SceneHandle scene = app.GetScenes().CreateScene("pending-camera");
+    auto source = app.GetScenes().Acquire(scene);
+    NEcs::EntityRef camera = source->CreateEntity();
+    camera.AddComponent<NRenderer::TransformComponent>();
+    camera.AddComponent<NRenderer::CameraComponent>();
+    ASSERT_TRUE(camera.IsPending());
+    app.BindCamera(app.GetMainWindowView(), scene, camera.GetReference());
+    app.GetScenes().Activate(scene);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    Output.Events = [&] {
+        if (!Output.Selected.empty() && Output.Selected.back()) {
+            app.RequestShutdown();
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error{"pending camera timeout"};
+        }
+    };
+    app.Run();
+    ASSERT_FALSE(Output.Selected.empty());
+    EXPECT_TRUE(Output.Selected.front());
+    EXPECT_FALSE(camera.IsPending());
+}
+
+class ReentrantUnloadScene final: public NScene::Scene {
+public:
+    ReentrantUnloadScene(NApplication::Application& application, NScene::SceneHandle next)
+        : m_application(application)
+        , m_next(next) {
+    }
+    ~ReentrantUnloadScene() override {
+        m_application.RequestSceneActivation(m_next);
+    }
+
+private:
+    NApplication::Application& m_application;
+    NScene::SceneHandle m_next;
+};
+
+TEST_F(GameApplication, ReentrantUnloadRequestWaitsForNextFrame) {
+    Output.CheckMotion = false;
+    NApplication::Application app{Config(1, 2)};
+    const NScene::SceneHandle next = app.GetScenes().CreateScene("next");
+    auto& nextEcs = app.GetScenes().Acquire(next)->GetWorld();
+    const std::uint64_t nextWorld = nextEcs.GetEntityReference(nextEcs.CreateEntity()).WorldId;
+    const NScene::SceneHandle retiring =
+            app.GetScenes().RegisterScene(std::make_unique<ReentrantUnloadScene>(app, next));
+    app.RequestSceneActivation(retiring);
+    app.RequestSceneUnload(retiring);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    Output.Events = [&] {
+        if (Output.Frames.size() >= 2) {
+            app.RequestShutdown();
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error{"reentrant scene request deadlocked"};
+        }
+    };
+    app.Run();
+    ASSERT_GE(Output.WorldIds.size(), 2U);
+    EXPECT_NE(Output.WorldIds[0], nextWorld);
+    EXPECT_EQ(Output.WorldIds[1], nextWorld);
+    EXPECT_EQ(app.GetScenes().GetActiveHandle(), next);
+    EXPECT_FALSE(app.GetScenes().IsRegistered(retiring));
 }
 
 TEST_F(GameApplication, MatrixUsesOneFrameBoundAndJoinsSceneWorkersBeforeOwnerOutput) {

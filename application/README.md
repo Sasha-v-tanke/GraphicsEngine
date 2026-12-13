@@ -12,16 +12,16 @@ Application владеет ServiceManager весь lifetime. В нём зара�
 и ViewRegistry (в таком dependency order); пользователь добавляет свои сервисы в конструкторе до первого Run.
 Scene никогда не создаётся и не активируется автоматически. Public `GetServices/GetScenes/GetResources` возвращают
 заимствованные ссылки; их per-service affinity сохраняется. `GetMainWindowView/BindCamera` используют ViewRegistry;
-BindCamera разрешён на owner thread до Run. Безопасные runtime scene/view requests и initial commit добавляет
-FEATURE-0095, основанная на FEATURE-0087.
+BindCamera разрешён на owner thread до Run. Runtime scene/view requests описаны ниже;
+initial commit выполняет существующий ECS FEATURE-0087.
 
 Внутренняя factory создаёт GameFrameBridge с единственным Engine-owned SceneRuntime. Publication, worker
 OnUpdate, асинхронный ScheduleWorldUpdate, OnPostUpdate, commit и immutable extraction идут через существующий
 phase graph. PresentationRuntime заимствует только immutable RenderWorld/RenderPlan текущего frame slot;
 перед публикацией intent регистрируется GPU future. Owner-thread output использует GraphPresentation и стандартный
-builder с явным `nullopt` camera: на этом этапе отображается clear-only graph, без неявного выбора первой камеры
-или неподготовленных Mesh/Material. Selected view и automatic GPU preparation/opaque rendering принадлежат
-FEATURE-0095/0096 и IMPROVE-0083; данный PR их не имитирует.
+builder с per-frame `ViewSelection`: без камеры отображается clear-only graph, без неявного выбора первой камеры.
+Production submission проходит через `GraphPresentation::Render(world, plan, view, resources)` с существующей
+GPU preparation и возвращает тот же completion token; новый uploader или граф не создаётся.
 
 NOT_READY/SUSPENDED/OUT_OF_DATE сохраняют один intent, не повторяя callbacks. Stop закрывает MainExecutor,
 присоединяет CPU phases, дренирует output по exact GPU completions, освобождает native presentation, затем
@@ -146,7 +146,7 @@ Scene binding с полным совпадением `FrameKey`. Stale/submitted
 освобождается без ожидания следующего кадра или Stop, вне metadata lock. `OnUpdate` выполняется на worker, затем
 `ScheduleWorldUpdate` передаёт семантическое завершение через `UpdateCompletion` без worker wait. После ECS join
 Engine вызывает worker `OnPostUpdate`, а `SceneRuntime::FinalizePostUpdate` применяет deferred structural commands
-перед extraction. Автоматический начальный commit/scene systems из FEATURE-0087/0095 этим мостом не вводится.
+перед extraction. Начальный commit выполняет существующий ECS перед первым системным Update.
 
 Extraction удерживает Scene/World до quiescence, затем освобождает Scene lease. `Renderer::Prepare` и consumer читают
 только immutable `RenderWorld` и `RenderPlan` текущего слота. Consumer регистрирует GPU completion в `FrameContext`
@@ -383,5 +383,27 @@ Aspect ratio вычисляется из framebuffer size только в коп
 `NRenderer::ViewSelection` содержит только frame identity, размеры и optional `RenderView`.
 Построитель проверяет совпадение frame identity с `RenderWorld`; отсутствие камеры означает
 кадр только с очисткой, нулевой размер — приостановленную поверхность. Renderer не зависит
-от Application или Scene. Подключение к FrameLoop/SceneRuntime и автоматическая публикация
-из Application относятся к FEATURE-0095/0094; текущий registry не меняет эти пути.
+от Application или Scene.
+
+В игровом режиме `Application::RequestSceneActivation`, `RequestSceneDeactivation`,
+`RequestSceneUnload`, `RequestCameraBinding` и `RequestCameraUnbinding` принимают команды из любого
+потока. Владелец применяет их в порядке поступления только после успешного `TryBeginFrame`.
+При backpressure команды остаются в очереди. После reservation очередь извлекается под mutex,
+а Scene операции и деструкторы выполняются без него. Реентрантный запрос попадает в следующий кадр.
+Прямой `SceneManager::Activate` до `Run`
+допустим на потоке владельца; во время `Run` прямые `Activate/Deactivate/Unload`
+отклоняются. Неверный handle при применении сообщает ошибку `Run`.
+
+После применения запросов владелец фиксирует идентичности Scene/камеры и размер framebuffer
+для данного слота. Публикация камеры после extraction использует только эти значения и
+immutable `RenderWorld`, без чтения изменяемого ECS с основного потока. Существующий ECS
+`BindCamera` до `Run` принимает pending identity, сохраняя проверку Scene/World и поколения;
+`CommitUserInitialization` выполняется перед первым системным Update; отдельного commit
+или пути обновления в Application нет. Отсутствующая, stale или disabled камера даёт
+пустой `ViewSelection` и clear-only кадр; снимок предыдущего кадра не меняется после
+переключения, выгрузки или resize. `SceneRuntime` удерживает Scene/World до завершения
+update/extraction, а слот со снимком и leases остаётся занятым до GPU completion.
+Общие `ServiceManager` и `ResourceManager` живут до остановки Engine и не заменяются
+при переключении Scene.
+`GetFrameDiagnostics()` сообщает число clear-only публикаций и причину последней
+публикации по номеру кадра через `LastViewDiagnostic`.
