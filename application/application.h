@@ -3,8 +3,10 @@
 #include <atomic>
 #include <concepts>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -70,6 +72,12 @@ public:
     [[nodiscard]] ViewHandle GetMainWindowView() const;
     // Owner-thread, before Run. Runtime scene/view publication is a separate phase-owned integration.
     void BindCamera(ViewHandle view, NScene::SceneHandle scene, NEcs::EntityReference camera);
+    // Thread-safe requests are published on the owner only after a frame slot is reserved.
+    void RequestSceneActivation(NScene::SceneHandle scene);
+    void RequestSceneDeactivation();
+    void RequestSceneUnload(NScene::SceneHandle scene);
+    void RequestCameraBinding(ViewHandle view, NScene::SceneHandle scene, NEcs::EntityReference camera);
+    void RequestCameraUnbinding(ViewHandle view);
 
 protected:
     // Synchronously invokes short void work on the application thread; nested main calls run directly.
@@ -143,6 +151,20 @@ private:
     void SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job);
 
     void RunOnMainThreadImpl(void* context, void (*invoke)(void*));
+    void PublishSceneRequests(NScene::SceneManager& scenes);
+
+    struct SceneRequest {
+        enum class EAction {
+            ACTIVATE,
+            DEACTIVATE,
+            UNLOAD,
+            BIND_CAMERA,
+            UNBIND_CAMERA,
+        } Action = EAction::DEACTIVATE;
+        NScene::SceneHandle Scene;
+        ViewHandle View;
+        NEcs::EntityReference Camera;
+    };
 
 private:
     const std::thread::id m_applicationThread = std::this_thread::get_id();
@@ -157,6 +179,8 @@ private:
     std::unique_ptr<NWindow::Window> m_window;
     std::unique_ptr<ServiceManager> m_services;
     std::unique_ptr<NRuntime::FrameLoop> m_frameLoop;
+    std::mutex m_sceneRequestMutex;
+    std::deque<SceneRequest> m_sceneRequests;
 };
 
 } // namespace NApplication

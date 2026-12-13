@@ -33,6 +33,33 @@ void SceneManager::ValidateThread() const {
     }
 }
 
+void SceneManager::ValidatePublication() const {
+    ValidateThread();
+    if (m_runtimeControlled && !m_publicationOpen) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Scene changes during Run require a frame request");
+    }
+}
+
+void SceneManager::SetRuntimeControlled(bool controlled) {
+    ValidateThread();
+    m_runtimeControlled = controlled;
+    if (!controlled) {
+        m_publicationOpen = false;
+    }
+}
+
+void SceneManager::BeginPublication() {
+    ValidateThread();
+    if (m_publicationOpen) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Nested scene publication");
+    }
+    m_publicationOpen = true;
+}
+
+void SceneManager::EndPublication() noexcept {
+    m_publicationOpen = false;
+}
+
 bool SceneManager::Contains(SceneHandle handle) const noexcept {
     return handle.m_ownerId == m_ownerId && handle.m_slotIndex < m_entries.size() &&
            m_entries[handle.m_slotIndex].Generation == handle.m_generation &&
@@ -78,18 +105,18 @@ std::shared_ptr<Scene> SceneManager::Acquire(SceneHandle handle) const {
 }
 
 void SceneManager::Activate(SceneHandle handle) {
-    ValidateThread();
+    ValidatePublication();
     ValidateHandle(handle);
     m_active = handle;
 }
 
 void SceneManager::Deactivate() {
-    ValidateThread();
+    ValidatePublication();
     m_active.reset();
 }
 
 void SceneManager::Unload(SceneHandle handle) {
-    ValidateThread();
+    ValidatePublication();
     ValidateHandle(handle);
     auto& entry = m_entries[handle.m_slotIndex];
     if (entry.Generation != std::numeric_limits<std::uint64_t>::max()) {

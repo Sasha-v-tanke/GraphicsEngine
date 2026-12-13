@@ -89,6 +89,15 @@ private:
 // Main framebuffer extent is supplied by Application after window event processing.
 class ViewRegistry final: private NCommon::NonTransferable {
 public:
+    struct CapturedView {
+        ViewHandle View;
+        std::uint32_t Width = 0;
+        std::uint32_t Height = 0;
+        std::optional<NScene::SceneHandle> Scene;
+        std::optional<NEcs::EntityReference> Camera;
+        EViewDiagnostic Diagnostic = EViewDiagnostic::UNBOUND;
+    };
+
     ViewRegistry();
     [[nodiscard]] ViewHandle GetMainView() const;
     [[nodiscard]] ViewHandle CreateView(); // Logical views only; does not create a window/output.
@@ -99,9 +108,15 @@ public:
                     const NScene::SceneManager& scenes,
                     NScene::SceneHandle scene,
                     NEcs::EntityReference camera);
+    // Admission-only binding; identity is validated against the extracted frame, without reading live ECS.
+    void SetCameraBinding(ViewHandle view, NScene::SceneHandle scene, NEcs::EntityReference camera);
     void UnbindCamera(ViewHandle view);
     [[nodiscard]] ViewSnapshot
     Publish(ViewHandle view, const NScene::SceneManager& scenes, const NRenderer::RenderWorld& world) const;
+    // Capture on the owner after frame reservation. PublishCaptured reads only immutable frame data on a worker.
+    [[nodiscard]] CapturedView Capture(ViewHandle view, const NScene::SceneManager& scenes) const;
+    [[nodiscard]] static ViewSnapshot PublishCaptured(const CapturedView& captured,
+                                                      const NRenderer::RenderWorld& world);
 
 private:
     struct Binding {

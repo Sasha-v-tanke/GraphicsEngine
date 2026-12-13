@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -8,6 +9,7 @@
 #include <application/frame_diagnostics.h>
 #include <application/runtime/engine_factory.h>
 #include <application/runtime/main_executor.h>
+#include <application/view_registry.h>
 #include <engine/engine.h>
 #include <graphics/graphics.h>
 #include <lib/thread/job_control.h>
@@ -44,7 +46,9 @@ public:
     FrameLoop(const ApplicationConfig& config,
               NScene::SceneManager& scenes,
               NResources::ResourceManager& resources,
-              std::unique_ptr<IGameOutput> output);
+              std::unique_ptr<IGameOutput> output,
+              std::function<void(NScene::SceneManager&)> publish = {},
+              std::function<ViewRegistry::CapturedView(const NScene::SceneManager&)> captureView = {});
     void PumpPresentation(int width, int height);
     [[nodiscard]] FrameDiagnostics GetDiagnostics() const;
 

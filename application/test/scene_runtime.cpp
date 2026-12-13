@@ -63,6 +63,7 @@ struct ReadGate {
 struct HeldFrame {
     NApplication::NRuntime::ScenePublication Publication;
     const NRenderer::RenderWorld* Snapshot = nullptr;
+    std::optional<NApplication::ViewSnapshot> View;
     std::size_t Commands = 0;
     std::promise<void> Gpu;
     bool Completed = false;
@@ -75,10 +76,14 @@ struct GpuConsumer {
     void Consume(const NEngine::NRuntime::FrameContext& frame,
                  const NApplication::NRuntime::ScenePublication& publication,
                  const NRenderer::RenderWorld& snapshot,
-                 const NRenderer::RenderPlan& plan) {
+                 const NRenderer::RenderPlan& plan,
+                 const NApplication::ViewSnapshot* view = nullptr) {
         auto held = std::make_shared<HeldFrame>();
         held->Publication = publication;
         held->Snapshot = &snapshot;
+        if (view != nullptr) {
+            held->View = *view;
+        }
         held->Commands = plan.GetDrawCommands().size();
         frame.RegisterGpuCompletion(held->Gpu.get_future().share());
         std::lock_guard lock{Mutex};
@@ -338,6 +343,110 @@ TEST_P(SceneSwitching, DelayedIoSwitchUnloadAndEmptyStateWithThreeActiveSlots) {
     EXPECT_FALSE(engine->GetLastError());
     EXPECT_EQ(engine->GetGpuRecycledFrameCount(), 25U);
     loader.Shutdown();
+}
+
+TEST(SceneRuntime, SelectedViewAndResourceLeasesSurviveSwitchUntilExactCompletion) {
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {2U, 3U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
+            NResources::ResourceManager resources;
+            const auto mesh = resources.Request<NResources::MeshData>({"mesh", "held"});
+            const std::string obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+            resources.PublishReady(resources.BeginLoading(mesh), NResources::DecodeMesh(std::as_bytes(std::span{obj})));
+            const auto material = resources.Request<NGraphics::Material>({"material", "held"});
+            resources.PublishReady(
+                    resources.BeginLoading(material),
+                    std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "held"}));
+            NScene::SceneManager scenes;
+            NApplication::ViewRegistry views;
+            const NApplication::ViewHandle main = views.GetMainView();
+            views.SetFramebufferSize(main, 800, 400);
+            const auto makeScene = [&](const char* name, float x) {
+                const NScene::SceneHandle scene = scenes.CreateScene(name);
+                auto& world = scenes.Acquire(scene)->GetWorld();
+                const NEcs::Entity camera = world.CreateEntity();
+                world.AddComponent<NRenderer::TransformComponent>(camera).Value.Translation.X = x;
+                world.AddComponent<NRenderer::CameraComponent>(camera);
+                const NEcs::Entity object = world.CreateEntity();
+                world.AddComponent<NRenderer::TransformComponent>(object);
+                world.AddComponent<NRenderer::RenderableComponent>(object,
+                                                                   NRenderer::RenderableComponent{mesh, material});
+                return std::pair{scene, world.GetEntityReference(camera)};
+            };
+            const auto [firstScene, firstCamera] = makeScene("first", 10.0F);
+            const auto [secondScene, secondCamera] = makeScene("second", 20.0F);
+            const std::weak_ptr<NScene::Scene> firstLifetime = scenes.Acquire(firstScene);
+            views.BindCamera(main, scenes, firstScene, firstCamera);
+            GpuConsumer gpu;
+            auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                    resources,
+                    [](const auto&, const auto&, const auto&, const auto&) {},
+                    [&] { gpu.Drain(); },
+                    [&](const NScene::SceneManager& registry) { return views.Capture(main, registry); },
+                    [&](const auto& frame,
+                        const auto& publication,
+                        const auto& world,
+                        const auto& plan,
+                        const NApplication::ViewSnapshot& view) {
+                        gpu.Consume(frame, publication, world, plan, &view);
+                    });
+            auto* host = runtime.get();
+            auto engine = NEngine::NRuntime::EngineFactory::Create({slots, workers}, std::move(runtime));
+            engine->Start();
+            const auto admit = [&](const auto& publish, std::size_t count) {
+                const auto frame = host->TryBeginFrame(*engine, scenes, publish);
+                EXPECT_TRUE(frame);
+                if (!frame) {
+                    return false;
+                }
+                EXPECT_TRUE(engine->CompleteUserUpdate(*frame));
+                EXPECT_TRUE(engine->Draw());
+                return Eventually([&] { return gpu.Count() == count || engine->GetLastError().has_value(); }) &&
+                       !engine->GetLastError();
+            };
+            ASSERT_TRUE(admit([&](auto& registry) { registry.Activate(firstScene); }, 1));
+            ASSERT_TRUE(admit(
+                    [&](auto& registry) {
+                        registry.Activate(secondScene);
+                        views.SetCameraBinding(main, secondScene, secondCamera);
+                        registry.Unload(firstScene);
+                    },
+                    2));
+            if (slots == 3) {
+                ASSERT_TRUE(admit([](auto&) {}, 3));
+            }
+            const std::shared_ptr<HeldFrame> first = gpu.Get(0);
+            const std::shared_ptr<HeldFrame> second = gpu.Get(1);
+            ASSERT_TRUE(first->View);
+            ASSERT_TRUE(second->View);
+            ASSERT_TRUE(first->View->GetCamera());
+            ASSERT_TRUE(second->View->GetCamera());
+            EXPECT_EQ(first->View->GetFrame(), first->Snapshot->GetFrame());
+            EXPECT_EQ(second->View->GetFrame(), second->Snapshot->GetFrame());
+            EXPECT_EQ(first->View->GetCameraIdentity(), firstCamera);
+            EXPECT_EQ(second->View->GetCameraIdentity(), secondCamera);
+            EXPECT_FLOAT_EQ(first->View->GetCamera()->WorldTransform.Translation.X, 10.0F);
+            EXPECT_FLOAT_EQ(second->View->GetCamera()->WorldTransform.Translation.X, 20.0F);
+            EXPECT_FLOAT_EQ(first->View->GetCamera()->Projection.AspectRatio, 2.0F);
+            ASSERT_EQ(first->Snapshot->GetObjects().size(), 1U);
+            EXPECT_TRUE(first->Snapshot->GetObjects()[0].Mesh.IsValid());
+            EXPECT_TRUE(first->Snapshot->GetObjects()[0].Material.IsValid());
+            EXPECT_TRUE(firstLifetime.expired());
+            EXPECT_EQ(engine->GetGpuRecycledFrameCount(), 0U);
+            EXPECT_FALSE(host->TryBeginFrame(*engine, scenes));
+            gpu.Complete(0);
+            std::optional<NEngine::FrameKey> released;
+            ASSERT_TRUE(Eventually([&] {
+                released = host->TryBeginFrame(*engine, scenes);
+                return released.has_value();
+            }));
+            EXPECT_EQ(engine->GetGpuRecycledFrameCount(), 1U);
+            ASSERT_TRUE(released);
+            EXPECT_TRUE(host->AbortFrame(*engine, *released));
+            engine->Stop();
+            EXPECT_FALSE(engine->GetLastError());
+        }
+    }
 }
 
 TEST(SceneRuntime, RejectsForeignThreadAndUnboundFrames) {
