@@ -257,15 +257,14 @@ TEST_P(SceneSwitching, DelayedIoSwitchUnloadAndEmptyStateWithThreeActiveSlots) {
     NScene::SceneManager scenes;
     const auto makeScene = [&](const char* name) {
         const auto handle = scenes.CreateScene(name);
-        auto& world = scenes.Acquire(handle)->GetWorld();
-        const auto camera = world.CreateEntity();
-        world.AddComponent<NRenderer::TransformComponent>(camera);
-        world.AddComponent<NRenderer::CameraComponent>(camera);
+        auto source = scenes.Acquire(handle);
+        source->CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
         for (const auto mesh: {shared, delayed}) {
-            const auto object = world.CreateEntity();
-            world.AddComponent<NRenderer::TransformComponent>(object);
-            world.AddComponent<NRenderer::RenderableComponent>(object, NRenderer::RenderableComponent{mesh, material});
+            source->CreateEntity()
+                    .AddComponent<NRenderer::TransformComponent>()
+                    .AddComponent<NRenderer::RenderableComponent>(NRenderer::RenderableComponent{mesh, material});
         }
+        source->CommitPending();
         return handle;
     };
     const auto firstScene = makeScene("first");
@@ -552,15 +551,14 @@ TEST(SceneRuntime, IncrementalExtractionRetiresBeforeNextUpdateWhileDrawAndStopO
             const auto scene = scenes.CreateScene("overlap");
             scenes.Activate(scene);
             auto source = scenes.Acquire(scene);
-            auto& world = source->GetWorld();
-            const auto camera = world.CreateEntity();
-            world.AddComponent<NRenderer::TransformComponent>(camera);
-            world.AddComponent<NRenderer::CameraComponent>(camera);
-            const auto object = world.CreateEntity();
-            world.AddComponent<NRenderer::TransformComponent>(object);
-            world.AddComponent<NRenderer::RenderableComponent>(
-                    object,
-                    NRenderer::RenderableComponent{.Mesh = mesh, .Material = material});
+            source->CreateEntity()
+                    .AddComponent<NRenderer::TransformComponent>()
+                    .AddComponent<NRenderer::CameraComponent>();
+            auto object = source->CreateEntity()
+                                  .AddComponent<NRenderer::TransformComponent>()
+                                  .AddComponent<NRenderer::RenderableComponent>(
+                                          NRenderer::RenderableComponent{.Mesh = mesh, .Material = material});
+            source->CommitPending();
             std::binary_semaphore releaseDraw{0};
             std::promise<void> firstEntered;
             std::promise<void> secondEntered;
@@ -597,7 +595,7 @@ TEST(SceneRuntime, IncrementalExtractionRetiresBeforeNextUpdateWhileDrawAndStopO
                 std::optional<NEngine::FrameKey> frame;
                 if (!Eventually([&] {
                         frame = host->TryBeginFrame(*engine, scenes, [&](auto&) {
-                            world.GetComponent<NRenderer::TransformComponent>(object).Value.Translation.X = x;
+                            object.GetComponent<NRenderer::TransformComponent>().Value.Translation.X = x;
                         });
                         return frame.has_value();
                     })) {
