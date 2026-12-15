@@ -334,9 +334,14 @@ void Application::RequestCameraUnbinding(ViewHandle view) {
 
 void Application::PublishSceneRequests(NScene::SceneManager& scenes) {
     std::deque<SceneRequest> pending;
+    bool admitted = false;
     {
         std::lock_guard lock{m_sceneRequestMutex};
         pending.swap(m_sceneRequests);
+        admitted = !m_shutdownRequested.load();
+    }
+    if (!admitted) {
+        return;
     }
     ViewRegistry& views = m_services->Get<ViewRegistry>();
     while (!pending.empty()) {

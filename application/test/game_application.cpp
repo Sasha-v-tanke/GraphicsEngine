@@ -12,8 +12,10 @@
 #include <vector>
 
 #include <application/application.h>
+#include <application/runtime/application_access.h>
 #include <application/runtime/frame_loop.h>
 #include <application/runtime/game_output.h>
+#include <application/runtime/scene_runtime.h>
 #include <graphics/backend/completion_access.h>
 #include <gtest/gtest.h>
 #include <renderer/render_components.h>
@@ -50,6 +52,8 @@ struct State {
     std::vector<std::size_t> Views;
     std::vector<std::optional<NRenderer::RenderView>> Selected;
     std::function<void()> Events;
+    std::function<void()> OnSubmit;
+    std::function<void()> OnCompletionQuery;
 };
 thread_local State* g_state = nullptr;
 
@@ -139,6 +143,9 @@ public:
             --m_state.NotReady;
             return {.Status = NGraphics::EFrameSubmissionStatus::NOT_READY, .Completion = {}};
         }
+        if (m_state.OnSubmit) {
+            m_state.OnSubmit();
+        }
         if (m_state.FailSubmit) {
             throw std::runtime_error{"graph submit failed"};
         }
@@ -162,6 +169,9 @@ public:
     }
     [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(const NGraphics::CompletionSet&) const override {
         EXPECT_EQ(std::this_thread::get_id(), m_state.Owner);
+        if (m_state.OnCompletionQuery) {
+            m_state.OnCompletionQuery();
+        }
         return m_state.Completed ? NGraphics::ECompletionStatus::SUCCEEDED : NGraphics::ECompletionStatus::PENDING;
     }
 
@@ -749,6 +759,80 @@ TEST_F(GameApplication, StopBetweenCheckpointAndReservationRejectsNewFrame) {
     EXPECT_EQ(observer->Admissions, 0);
     EXPECT_EQ(callbacks.Updates, 0);
     loop.Stop();
+}
+
+TEST_F(GameApplication, StopAfterReservationDiscardsPendingSceneBatch) {
+    GameApp app{Config(), Output};
+    auto& scenes = app.GetScenes();
+    const auto scene = scenes.CreateScene("pending-at-stop");
+    app.RequestSceneActivation(scene);
+    auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+            app.GetResources(),
+            [](const auto&, const auto&, const auto&, const auto&) {});
+    auto* host = runtime.get();
+    auto engine =
+            NEngine::NRuntime::EngineFactory::Create({.MaxActiveFrames = 1, .WorkerCount = 1}, std::move(runtime));
+    engine->Start();
+    bool reservedBeforeStop = false;
+    const auto frame = host->TryBeginFrame(
+            *engine,
+            scenes,
+            [&](auto& registry) { NApplication::NRuntime::ApplicationAccess::PublishSceneRequests(app, registry); },
+            [&](auto& owner) {
+                auto reserved = owner.TryBeginFrame();
+                if (reserved) {
+                    reservedBeforeStop = true;
+                    app.RequestShutdown();
+                }
+                return reserved;
+            });
+    ASSERT_TRUE(reservedBeforeStop);
+    ASSERT_TRUE(frame);
+    EXPECT_TRUE(app.IsShutdownRequested());
+    EXPECT_FALSE(scenes.GetActiveHandle());
+    EXPECT_TRUE(host->AbortFrame(*engine, *frame));
+    engine->Stop();
+    EXPECT_FALSE(engine->GetLastError());
+}
+
+TEST_F(GameApplication, ShutdownInsideRenderDrainsAcceptedFrame) {
+    GameApp app{Config(), Output};
+    Output.Completed = false;
+    int completionQueries = 0;
+    Output.OnCompletionQuery = [&] {
+        EXPECT_TRUE(Output.OutputActive);
+        EXPECT_TRUE(Output.WindowLive);
+        EXPECT_EQ(app.Probe->Stops, 0);
+        if (++completionQueries == 3) {
+            Output.Completed = true;
+        }
+    };
+    Output.OnSubmit = [&] {
+        EXPECT_FALSE(Output.Close);
+        app.RequestShutdown();
+        EXPECT_TRUE(Output.WindowLive);
+    };
+    app.Run();
+    ASSERT_EQ(Output.Frames.size(), 1U);
+    EXPECT_EQ(completionQueries, 3);
+    EXPECT_EQ(Output.Stops, 1);
+    EXPECT_EQ(app.Probe->Stops, 1);
+    EXPECT_EQ(app.GetFrameDiagnostics().Submitted, app.GetFrameDiagnostics().Recycled);
+}
+
+TEST_F(GameApplication, ShutdownInsideFailingRenderPreservesErrorAndDrains) {
+    GameApp app{Config(), Output};
+    Output.FailSubmit = true;
+    Output.OnSubmit = [&] { app.RequestShutdown(); };
+    try {
+        app.Run();
+        FAIL() << "expected render failure";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "graph submit failed");
+    }
+    EXPECT_TRUE(Output.Frames.empty());
+    EXPECT_EQ(Output.Stops, 1);
+    EXPECT_EQ(app.Probe->Stops, 1);
 }
 
 TEST_F(GameApplication, FatalSubmitErrorRefusesRestartAndKeepsOriginalFailure) {
