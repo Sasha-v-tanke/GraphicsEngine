@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -96,7 +95,8 @@ public:
         return {};
     }
 
-    // Register before Execute. Concurrent reads are safe only when no registration is in progress.
+    // Finish registration before Execute. Concurrent Execute calls require callbacks and all
+    // captured state to be thread-safe and alive until those calls complete.
     [[nodiscard]] std::expected<Result, Diagnostic> Execute(std::string_view extension,
                                                             std::span<const std::byte> source,
                                                             EOperation operation,
@@ -151,7 +151,7 @@ private:
                     return std::unexpected(Diagnostic{stage, cooked.error()});
                 }
                 return std::move(*cooked);
-            } catch (const std::exception&) {
+            } catch (...) {
                 return std::unexpected(Diagnostic{stage, "importer callback threw"});
             }
         }

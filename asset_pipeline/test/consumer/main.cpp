@@ -11,7 +11,12 @@ int main() {
     NAssetPipeline::Importer<std::string> importer;
     importer.Description.Name = "consumer";
     importer.Description.Extensions = {".fixture"};
-    importer.Import = [](std::span<const std::byte>) -> std::expected<std::string, std::string> { return "ok"; };
+    importer.Import = [](std::span<const std::byte> bytes) -> std::expected<std::string, std::string> {
+        if (bytes.empty()) {
+            return std::unexpected("empty source");
+        }
+        return "ok";
+    };
     NAssetPipeline::ImporterRegistry registry;
     if (!registry.Register(std::move(importer))) {
         return 1;

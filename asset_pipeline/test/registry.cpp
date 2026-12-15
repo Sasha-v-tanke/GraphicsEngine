@@ -1,16 +1,20 @@
-#include "GraphicsEngine/asset_pipeline/cli.h"
-
+#include <atomic>
+#include <barrier>
 #include <cstddef>
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <source_location>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#include <GraphicsEngine/asset_pipeline/cli.h>
 
 namespace {
 
@@ -21,9 +25,9 @@ using NAssetPipeline::ImporterRegistry;
 using NAssetPipeline::Selection;
 
 template<typename T>
-void Check(T&& value) {
+void Check(T&& value, std::source_location location = std::source_location::current()) {
     if (!static_cast<bool>(value)) {
-        throw std::runtime_error{"asset pipeline test failed"};
+        throw std::runtime_error{"asset pipeline test failed at line " + std::to_string(location.line())};
     }
 }
 
@@ -77,6 +81,62 @@ int main() {
     Check(registry.Execute(".one", {}, EOperation::IMPORT).error().Code == EDiagnosticCode::IMPORT_FAILED);
     Check(registry.Execute(".one", source, EOperation::COOK)->Bytes == source);
 
+    ImporterRegistry callbackErrors;
+    Importer<std::string> probeThrows = MakeImporter("probe", ".probe", 'P');
+    probeThrows.Description.Probe = [](std::span<const std::byte>) -> bool { throw 1; };
+    Check(callbackErrors.Register(std::move(probeThrows)));
+    Importer<std::string> importThrows = MakeImporter("import", ".import", 'I');
+    importThrows.Import = [](std::span<const std::byte>) -> std::expected<std::string, std::string> { throw 2; };
+    Check(callbackErrors.Register(std::move(importThrows)));
+    Importer<std::string> validateThrows = MakeImporter("validate", ".validate", 'V');
+    validateThrows.Validate = [](const std::string&) -> std::expected<void, std::string> { throw 3; };
+    Check(callbackErrors.Register(std::move(validateThrows)));
+    Importer<std::string> cookThrows = MakeImporter("cook", ".cook", 'C');
+    cookThrows.Cook = [](const std::string&) -> std::expected<std::vector<std::byte>, std::string> { throw 4; };
+    Check(callbackErrors.Register(std::move(cookThrows)));
+    Check(callbackErrors.Execute(".none", source, EOperation::IMPORT).error() ==
+          NAssetPipeline::Diagnostic{EDiagnosticCode::IMPORT_FAILED, "importer probe threw"});
+    Check(callbackErrors.Execute(".import", source, EOperation::IMPORT).error() ==
+          NAssetPipeline::Diagnostic{EDiagnosticCode::IMPORT_FAILED, "importer callback threw"});
+    Check(callbackErrors.Execute(".validate", source, EOperation::VALIDATE).error() ==
+          NAssetPipeline::Diagnostic{EDiagnosticCode::VALIDATION_FAILED, "importer callback threw"});
+    Check(callbackErrors.Execute(".cook", source, EOperation::COOK).error() ==
+          NAssetPipeline::Diagnostic{EDiagnosticCode::COOK_FAILED, "importer callback threw"});
+
+    std::atomic<int> probes{0};
+    std::atomic<int> cooks{0};
+    std::atomic_bool concurrentSuccess{true};
+    Importer<std::string> threadSafeImporter = MakeImporter("parallel", ".parallel", 'A');
+    threadSafeImporter.Description.Probe = [&probes](std::span<const std::byte>) {
+        probes.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+    threadSafeImporter.Cook = [&cooks](const std::string&) -> std::expected<std::vector<std::byte>, std::string> {
+        cooks.fetch_add(1, std::memory_order_relaxed);
+        return std::vector<std::byte>{std::byte{'A'}, std::byte{'B'}};
+    };
+    ImporterRegistry concurrentRegistry;
+    Check(concurrentRegistry.Register(std::move(threadSafeImporter)));
+    std::barrier start{5};
+    std::vector<std::jthread> workers;
+    for (int worker = 0; worker < 4; ++worker) {
+        workers.emplace_back([&] {
+            start.arrive_and_wait();
+            for (int iteration = 0; iteration < 50; ++iteration) {
+                const std::expected<NAssetPipeline::Result, NAssetPipeline::Diagnostic> result =
+                        concurrentRegistry.Execute(".unknown", source, EOperation::COOK);
+                if (!result || result->Bytes != source) {
+                    concurrentSuccess.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    start.arrive_and_wait();
+    workers.clear();
+    Check(concurrentSuccess.load(std::memory_order_relaxed));
+    Check(probes.load(std::memory_order_relaxed) == 200);
+    Check(cooks.load(std::memory_order_relaxed) == 200);
+
     ImporterRegistry failingRegistry;
     Importer<std::string> failingImporter = MakeImporter("failing", ".fail", 'F');
     failingImporter.Cook = [](const std::string&) -> std::expected<std::vector<std::byte>, std::string> {
@@ -98,6 +158,7 @@ int main() {
           EDiagnosticCode::AMBIGUOUS_FORMAT);
 
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "graphics-engine-pipeline-test";
+    std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
     const std::filesystem::path input = root / "input.one";
     const std::filesystem::path output = root / "result.bin";
@@ -119,8 +180,22 @@ int main() {
     const std::vector<std::string_view>
             badVersion{"cook", inputName, "--importer", "first", "--version", "9", "--output", outputName};
     Check(NAssetPipeline::RunCli(badVersion, registry, standardOutput, errors) == 3);
-    Check(std::filesystem::file_size(output) == 2);
-    const std::vector<std::string_view> badOutput{"cook", inputName, "--output", "/no-such-directory/result.bin"};
+    const std::filesystem::path failingInput = root / "input.fail";
+    std::ofstream(failingInput, std::ios::binary) << "AB";
+    const std::string failingName = failingInput.string();
+    const std::vector<std::string_view> failingCook{"cook", failingName, "--output", outputName};
+    Check(NAssetPipeline::RunCli(failingCook, failingRegistry, standardOutput, errors) == 3);
+    Check(errors.str().find("cook_failed:importer callback threw") != std::string::npos);
+    std::ifstream retained(output, std::ios::binary);
+    std::string retainedBytes(2, '\0');
+    retained.read(retainedBytes.data(), static_cast<std::streamsize>(retainedBytes.size()));
+    Check(retainedBytes == "AB");
+    Check(retained.peek() == std::char_traits<char>::eof());
+    for (const std::filesystem::directory_entry& entry: std::filesystem::directory_iterator(root)) {
+        Check(!entry.path().filename().string().starts_with("result.bin.tmp."));
+    }
+    const std::string missingOutput = (root / "missing" / "result.bin").string();
+    const std::vector<std::string_view> badOutput{"cook", inputName, "--output", missingOutput};
     Check(NAssetPipeline::RunCli(badOutput, registry, standardOutput, errors) == 4);
     const std::filesystem::path unknown = root / "input.unknown";
     std::ofstream(unknown, std::ios::binary) << "XY";
@@ -130,5 +205,17 @@ int main() {
     Check(errors.str().find("unknown_format:") != std::string::npos);
     const std::vector<std::string_view> badCommand{"invalid", inputName};
     Check(NAssetPipeline::RunCli(badCommand, registry, standardOutput, errors) == 2);
+    const auto expectUsage = [&](std::vector<std::string_view> arguments) {
+        Check(NAssetPipeline::RunCli(arguments, registry, standardOutput, errors) == 2);
+    };
+    expectUsage({"import", ""});
+    expectUsage({"import", inputName, "--importer", ""});
+    expectUsage({"import", inputName, "--importer", "", "--importer", "first"});
+    expectUsage({"import", inputName, "--importer", "first", "--importer", "second"});
+    expectUsage({"validate", inputName, "--version", ""});
+    expectUsage({"validate", inputName, "--importer", "first", "--version", "1", "--version", "1"});
+    expectUsage({"cook", inputName, "--output", ""});
+    expectUsage({"cook", inputName, "--output", "", "--output", outputName});
+    expectUsage({"cook", inputName, "--output", outputName, "--output", outputName});
     std::filesystem::remove_all(root);
 }

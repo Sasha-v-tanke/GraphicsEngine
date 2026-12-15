@@ -1,7 +1,6 @@
 #include "importer.h"
 
 #include <algorithm>
-#include <exception>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,63 +17,64 @@ std::expected<Result, Diagnostic> ImporterRegistry::Execute(std::string_view ext
     if (requested.Name.empty() && requested.Version != 0) {
         return std::unexpected(Diagnostic{EDiagnosticCode::INVALID_ARGUMENT, "version requires importer"});
     }
-    try {
-        const std::span<const std::byte> prefix = source.first(std::min(source.size(), MAX_PROBE_BYTES));
-        std::vector<const EntryBase*> extensionMatches;
-        std::vector<const EntryBase*> probeMatches;
-        bool hasNamedImporter = false;
-        bool hasNamedVersion = false;
-        for (const std::unique_ptr<EntryBase>& entry: m_entries) {
-            if (!requested.Name.empty()) {
-                if (entry->Description.Name != requested.Name) {
-                    continue;
-                }
-                hasNamedImporter = true;
-                if (requested.Version != 0 && entry->Description.Version != requested.Version) {
-                    continue;
-                }
-                hasNamedVersion = true;
+    const std::span<const std::byte> prefix = source.first(std::min(source.size(), MAX_PROBE_BYTES));
+    std::vector<const EntryBase*> candidates;
+    std::vector<const EntryBase*> extensionMatches;
+    bool hasNamedImporter = false;
+    bool hasNamedVersion = false;
+    for (const std::unique_ptr<EntryBase>& entry: m_entries) {
+        if (!requested.Name.empty()) {
+            if (entry->Description.Name != requested.Name) {
+                continue;
             }
-            if (std::ranges::find(entry->Description.Extensions, extension) != entry->Description.Extensions.end()) {
-                extensionMatches.push_back(entry.get());
+            hasNamedImporter = true;
+            if (requested.Version != 0 && entry->Description.Version != requested.Version) {
+                continue;
             }
-            if (entry->Description.Probe && entry->Description.Probe(prefix)) {
-                probeMatches.push_back(entry.get());
-            }
+            hasNamedVersion = true;
         }
-        if (!requested.Name.empty() && !hasNamedImporter) {
-            return std::unexpected(Diagnostic{EDiagnosticCode::UNSUPPORTED_IMPORTER, requested.Name});
+        candidates.push_back(entry.get());
+        if (std::ranges::find(entry->Description.Extensions, extension) != entry->Description.Extensions.end()) {
+            extensionMatches.push_back(entry.get());
         }
-        if (!requested.Name.empty() && !hasNamedVersion) {
-            return std::unexpected(Diagnostic{EDiagnosticCode::UNSUPPORTED_VERSION, requested.Name});
-        }
-        std::vector<const EntryBase*> matching = extensionMatches.empty() ? probeMatches : extensionMatches;
-        if (extensionMatches.size() > 1) {
-            std::vector<const EntryBase*> probedExtensions;
-            for (const EntryBase* entry: extensionMatches) {
-                if (std::ranges::find(probeMatches, entry) != probeMatches.end()) {
-                    probedExtensions.push_back(entry);
-                }
-            }
-            if (!probedExtensions.empty()) {
-                matching = std::move(probedExtensions);
-            }
-        }
-        if (matching.empty()) {
-            return std::unexpected(Diagnostic{EDiagnosticCode::UNKNOWN_FORMAT, std::string(extension)});
-        }
-        if (matching.size() != 1) {
-            return std::unexpected(Diagnostic{EDiagnosticCode::AMBIGUOUS_FORMAT, std::string(extension)});
-        }
-        const EntryBase& selected = *matching.front();
-        std::expected<std::vector<std::byte>, Diagnostic> bytes = selected.Run(source, operation);
-        if (!bytes) {
-            return std::unexpected(std::move(bytes.error()));
-        }
-        return Result{{selected.Description.Name, selected.Description.Version}, std::move(*bytes)};
-    } catch (const std::exception&) {
-        return std::unexpected(Diagnostic{EDiagnosticCode::IMPORT_FAILED, "importer probe threw"});
     }
+    if (!requested.Name.empty() && !hasNamedImporter) {
+        return std::unexpected(Diagnostic{EDiagnosticCode::UNSUPPORTED_IMPORTER, requested.Name});
+    }
+    if (!requested.Name.empty() && !hasNamedVersion) {
+        return std::unexpected(Diagnostic{EDiagnosticCode::UNSUPPORTED_VERSION, requested.Name});
+    }
+    std::vector<const EntryBase*> matching = extensionMatches;
+    if (extensionMatches.size() != 1) {
+        std::vector<const EntryBase*> probeMatches;
+        const std::vector<const EntryBase*>& probeCandidates = extensionMatches.empty() ? candidates : extensionMatches;
+        for (const EntryBase* entry: probeCandidates) {
+            if (entry->Description.Probe) {
+                try {
+                    if (entry->Description.Probe(prefix)) {
+                        probeMatches.push_back(entry);
+                    }
+                } catch (...) {
+                    return std::unexpected(Diagnostic{EDiagnosticCode::IMPORT_FAILED, "importer probe threw"});
+                }
+            }
+        }
+        if (extensionMatches.empty() || !probeMatches.empty()) {
+            matching = std::move(probeMatches);
+        }
+    }
+    if (matching.empty()) {
+        return std::unexpected(Diagnostic{EDiagnosticCode::UNKNOWN_FORMAT, std::string(extension)});
+    }
+    if (matching.size() != 1) {
+        return std::unexpected(Diagnostic{EDiagnosticCode::AMBIGUOUS_FORMAT, std::string(extension)});
+    }
+    const EntryBase& selected = *matching.front();
+    std::expected<std::vector<std::byte>, Diagnostic> bytes = selected.Run(source, operation);
+    if (!bytes) {
+        return std::unexpected(std::move(bytes.error()));
+    }
+    return Result{{selected.Description.Name, selected.Description.Version}, std::move(*bytes)};
 }
 
 std::string_view DiagnosticName(EDiagnosticCode code) noexcept {

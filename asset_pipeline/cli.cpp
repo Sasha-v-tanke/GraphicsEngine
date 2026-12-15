@@ -123,14 +123,23 @@ int RunCli(std::span<const std::string_view> arguments,
     const std::filesystem::path source{arguments[1]};
     Selection selection;
     std::filesystem::path destination;
+    bool hasImporter = false;
+    bool hasVersion = false;
+    bool hasOutput = false;
     for (std::size_t index = 2; index < arguments.size(); index += 2) {
         if (index + 1 >= arguments.size()) {
             WriteDiagnostic(errors, {EDiagnosticCode::INVALID_ARGUMENT, "option requires value"});
             return 2;
         }
-        if (arguments[index] == "--importer" && selection.Name.empty()) {
+        if (arguments[index + 1].empty()) {
+            WriteDiagnostic(errors, {EDiagnosticCode::INVALID_ARGUMENT, "option value is empty"});
+            return 2;
+        }
+        if (arguments[index] == "--importer" && !hasImporter) {
+            hasImporter = true;
             selection.Name = arguments[index + 1];
-        } else if (arguments[index] == "--version" && selection.Version == 0) {
+        } else if (arguments[index] == "--version" && !hasVersion) {
+            hasVersion = true;
             const std::string_view value = arguments[index + 1];
             const std::from_chars_result parsed =
                     std::from_chars(value.data(), value.data() + value.size(), selection.Version);
@@ -138,15 +147,15 @@ int RunCli(std::span<const std::string_view> arguments,
                 WriteDiagnostic(errors, {EDiagnosticCode::INVALID_ARGUMENT, "invalid version"});
                 return 2;
             }
-        } else if (arguments[index] == "--output" && destination.empty()) {
+        } else if (arguments[index] == "--output" && !hasOutput) {
+            hasOutput = true;
             destination = arguments[index + 1];
         } else {
             WriteDiagnostic(errors, {EDiagnosticCode::INVALID_ARGUMENT, "unknown or duplicate option"});
             return 2;
         }
     }
-    if (source.empty() || (selection.Name.empty() && selection.Version != 0) ||
-        (operation == EOperation::COOK) != !destination.empty()) {
+    if (source.empty() || (hasVersion && !hasImporter) || (operation == EOperation::COOK) != hasOutput) {
         WriteDiagnostic(errors, {EDiagnosticCode::INVALID_ARGUMENT, "invalid source, version or output"});
         return 2;
     }
