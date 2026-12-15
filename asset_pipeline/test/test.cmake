@@ -1,0 +1,5 @@
+add_executable(GraphicsEngineAssetPipelineTests "${CMAKE_CURRENT_LIST_DIR}/registry.cpp")
+target_compile_features(GraphicsEngineAssetPipelineTests PRIVATE cxx_std_23)
+target_link_libraries(GraphicsEngineAssetPipelineTests PRIVATE GraphicsEngineAssetPipeline)
+add_test(NAME GraphicsEngineAssetPipelineTests COMMAND GraphicsEngineAssetPipelineTests)
+set_tests_properties(GraphicsEngineAssetPipelineTests PROPERTIES LABELS "small;cpp;assets" TIMEOUT 30)

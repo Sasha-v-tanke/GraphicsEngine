@@ -1,0 +1,7 @@
+# Headless Asset Pipeline
+
+`GraphicsEngine::AssetPipeline` is a C++23 offline library. Register typed `Importer<T>` instances before running commands. A registration owns its callbacks and declares a name, version, lowercase extensions and/or a prefix probe. Calls to `Execute` may run concurrently after registration is complete. A matching extension or probe selects an importer; ambiguous matches fail. `--importer NAME --version N` selects a specific registered version. The probe sees at most 4096 bytes; the complete source is limited to 256 MiB.
+
+`graphics-engine-assets import SOURCE` parses a source. `validate SOURCE` also runs the registered validator. `cook SOURCE --output FILE` also runs the registered cooker and atomically replaces the destination only after all callbacks succeed. `--help` returns 0. Usage errors return 2, source/import/validation/cook errors return 3, and publication errors return 4. Diagnostics are one line: `code:detail` on stderr. This executable has no built-in format adapters; embedders call `RunCli` with a populated registry. The library produces opaque cooked bytes supplied by the registered callback; artifact envelopes, DDC and canonical IR are separate tasks.
+
+The library is CPU-only and independent of Engine Runtime, Renderer, Graphics, Vulkan and Editor. An installed consumer uses `find_package(GraphicsEngine REQUIRED CONFIG COMPONENTS AssetPipeline)` and links `GraphicsEngine::AssetPipeline`.
