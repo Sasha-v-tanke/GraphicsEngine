@@ -150,6 +150,7 @@ Application::Application(const ApplicationConfig& config)
         GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Presentation requires Vulkan and GLFW");
 #endif
     }()) {
+    m_frameLoop->SetAdmissionGate(m_sceneRequestMutex, m_shutdownRequested);
 }
 
 void Application::SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job) {
@@ -161,7 +162,11 @@ void Application::SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::Job
 }
 
 void Application::RunOnMainThreadImpl(void* context, void (*invoke)(void*)) {
-    m_frameLoop->GetMainExecutor().Invoke([context, invoke] { invoke(context); });
+    std::unique_lock lock{m_sceneRequestMutex};
+    if (m_shutdownRequested.load()) {
+        return;
+    }
+    m_frameLoop->GetMainExecutor().Invoke([context, invoke] { invoke(context); }, &lock);
 }
 
 Application::~Application() {
@@ -255,7 +260,7 @@ void Application::RequestShutdown() {
     if (std::this_thread::get_id() == m_applicationThread) {
         close();
     } else if (m_frameLoop->GetMainExecutor().GetGeneration() != 0) {
-        RunOnMainThread(close);
+        m_frameLoop->GetMainExecutor().Invoke(close);
     }
 }
 

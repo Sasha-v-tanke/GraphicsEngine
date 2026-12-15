@@ -1,7 +1,9 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <semaphore>
 #include <stdexcept>
@@ -10,6 +12,7 @@
 #include <vector>
 
 #include <application/application.h>
+#include <application/runtime/frame_loop.h>
 #include <application/runtime/game_output.h>
 #include <graphics/backend/completion_access.h>
 #include <gtest/gtest.h>
@@ -251,6 +254,10 @@ public:
         return Spawn(ReadyUserTask());
     }
 
+    void DispatchMain(std::function<void()> function) {
+        RunOnMainThread(std::move(function));
+    }
+
 private:
     void OnClose() override {
         ++Closes;
@@ -279,6 +286,51 @@ private:
 
 private:
     State& m_state;
+};
+
+class CountingEngineFactory final: public NApplication::NRuntime::IEngineFactory {
+public:
+    [[nodiscard]] std::unique_ptr<NEngine::Engine> Create(NEngine::EngineConfig config) override {
+        return std::make_unique<NEngine::Engine>(config);
+    }
+
+    [[nodiscard]] std::optional<NEngine::FrameKey> TryBeginFrame(NEngine::Engine& engine) override {
+        ++Admissions;
+        return engine.TryBeginFrame();
+    }
+
+    int Admissions = 0;
+};
+
+class StopAtFrameCheckpoint final: public NApplication::NRuntime::IFrameLoopCallbacks {
+public:
+    StopAtFrameCheckpoint(std::mutex& admissionMutex, std::atomic_bool& stopRequested)
+        : m_admissionMutex(admissionMutex)
+        , m_stopRequested(stopRequested) {
+    }
+
+    void OnUpdate() override {
+        ++Updates;
+    }
+
+    void OnPostUpdate() override {
+    }
+
+    [[nodiscard]] bool IsShutdownRequested() const override {
+        if (m_checks++ == 0) {
+            std::lock_guard lock{m_admissionMutex};
+            m_stopRequested.store(true);
+            return false;
+        }
+        return m_stopRequested.load();
+    }
+
+    int Updates = 0;
+
+private:
+    std::mutex& m_admissionMutex;
+    std::atomic_bool& m_stopRequested;
+    mutable int m_checks = 0;
 };
 
 NApplication::ApplicationConfig Config(std::size_t workers = 1, std::size_t slots = 2) {
@@ -629,6 +681,10 @@ TEST_F(GameApplication, ShutdownRejectsNewJobsAndDrainsAcceptedWorker) {
     std::atomic<int> completed{0};
     std::optional<NCommon::Job<int>> accepted;
     std::jthread requester;
+    std::jthread lateHandoff;
+    std::promise<void> handoffFinished;
+    std::future<void> handoffResult = handoffFinished.get_future();
+    std::atomic<int> mainCommands{0};
     Output.Events = [&] {
         accepted.emplace(app.StartUserJob([&] {
             started.release();
@@ -651,10 +707,21 @@ TEST_F(GameApplication, ShutdownRejectsNewJobsAndDrainsAcceptedWorker) {
                            [&] { [[maybe_unused]] NCommon::Job<int> rejected = app.StartUserJob([] { return 9; }); });
         NTest::ExpectError(NCommon::EError::INVALID_STATE,
                            [&] { [[maybe_unused]] NCommon::Job<int> rejected = app.StartUserTask(); });
+        app.DispatchMain([&] { ++mainCommands; });
+        lateHandoff = std::jthread([&] {
+            app.DispatchMain([&] { ++mainCommands; });
+            handoffFinished.set_value();
+        });
+        EXPECT_EQ(handoffResult.wait_for(std::chrono::seconds{1}), std::future_status::ready);
+        EXPECT_FALSE(Output.Close);
         release.release();
     };
     app.Run();
     requester.join();
+    lateHandoff.join();
+    EXPECT_EQ(mainCommands.load(), 0);
+    EXPECT_EQ(app.Updates.load(), 0);
+    EXPECT_TRUE(Output.Frames.empty());
     ASSERT_TRUE(accepted.has_value());
     EXPECT_EQ(completed.load(), 1);
     ASSERT_TRUE(accepted->IsReady());
@@ -667,6 +734,21 @@ TEST_F(GameApplication, ShutdownRejectsNewJobsAndDrainsAcceptedWorker) {
     }
     EXPECT_EQ(app.Probe->Stops, 1);
     EXPECT_EQ(Output.Stops, 1);
+}
+
+TEST_F(GameApplication, StopBetweenCheckpointAndReservationRejectsNewFrame) {
+    std::mutex admissionMutex;
+    std::atomic_bool stopRequested{false};
+    auto factory = std::make_unique<CountingEngineFactory>();
+    CountingEngineFactory* observer = factory.get();
+    NApplication::NRuntime::FrameLoop loop{Config(1, 1), std::move(factory)};
+    loop.SetAdmissionGate(admissionMutex, stopRequested);
+    StopAtFrameCheckpoint callbacks{admissionMutex, stopRequested};
+    loop.Start();
+    EXPECT_FALSE(loop.Step(callbacks));
+    EXPECT_EQ(observer->Admissions, 0);
+    EXPECT_EQ(callbacks.Updates, 0);
+    loop.Stop();
 }
 
 TEST_F(GameApplication, FatalSubmitErrorRefusesRestartAndKeepsOriginalFailure) {

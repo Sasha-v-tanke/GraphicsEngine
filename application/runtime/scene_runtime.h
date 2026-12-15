@@ -37,6 +37,7 @@ public:
                                             const NRenderer::RenderPlan&,
                                             const ViewSnapshot&)>;
     using CaptureView = std::function<ViewRegistry::CapturedView(const NScene::SceneManager&)>;
+    using ReserveFrame = std::function<std::optional<NEngine::FrameKey>(NEngine::Engine&)>;
 
     SceneRuntime(NResources::ResourceManager& resources,
                  Consumer consumer,
@@ -49,7 +50,8 @@ public:
     [[nodiscard]] std::optional<NEngine::FrameKey>
     TryBeginFrame(NEngine::Engine& engine,
                   NScene::SceneManager& scenes,
-                  const std::function<void(NScene::SceneManager&)>& publish = {});
+                  const std::function<void(NScene::SceneManager&)>& publish = {},
+                  const ReserveFrame& reserve = {});
 
     // Owner thread only. Successful abort releases only the exact, unsubmitted publication.
     [[nodiscard]] bool AbortFrame(NEngine::Engine& engine, NEngine::FrameKey frame);
