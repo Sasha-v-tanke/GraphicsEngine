@@ -62,7 +62,10 @@ private:
     }
 
     void OnClose() override {
-        m_application.m_shutdownRequested.store(true);
+        {
+            std::lock_guard lock{m_application.m_sceneRequestMutex};
+            m_application.m_shutdownRequested.store(true);
+        }
         if (m_application.m_frameLoop) {
             m_application.m_frameLoop->GetMainExecutor().Stop();
         }
@@ -150,6 +153,10 @@ Application::Application(const ApplicationConfig& config)
 }
 
 void Application::SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job) {
+    std::lock_guard lock{m_sceneRequestMutex};
+    if (m_shutdownRequested.load()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Application shutdown closed user job admission");
+    }
     m_frameLoop->SubmitUserJob(job);
 }
 
@@ -174,6 +181,10 @@ void Application::Run() {
     }
     m_frameLoop->CheckRestart();
     m_running = true;
+    {
+        std::lock_guard lock{m_sceneRequestMutex};
+        m_shutdownRequested.store(false);
+    }
     try {
         if (m_gameMode && m_hasCompletedRun) {
             NWindow::NInternal::ResetCloseRequest(*m_window);
@@ -182,11 +193,19 @@ void Application::Run() {
         if (m_gameMode) {
             GetScenes().SetRuntimeControlled(true);
         }
-        m_shutdownRequested.store(m_window->ShouldClose());
+        {
+            std::lock_guard lock{m_sceneRequestMutex};
+            if (m_window->ShouldClose()) {
+                m_shutdownRequested.store(true);
+            }
+        }
         m_frameLoop->Start(
                 {m_window.get(), [](void* window) noexcept {
                      NWindow::NInternal::GetWindowEngine(*static_cast<NWindow::Window*>(window)).WakeEventLoop();
                  }});
+        if (m_shutdownRequested.load() && !m_window->ShouldClose()) {
+            RequestShutdown();
+        }
         while (!m_window->ShouldClose()) {
             RunFrame();
         }
@@ -223,16 +242,19 @@ void Application::Run() {
 }
 
 void Application::RequestShutdown() {
+    {
+        std::lock_guard lock{m_sceneRequestMutex};
+        m_shutdownRequested.store(true);
+    }
     const auto close = [this] {
         m_window->RequestClose();
-        m_shutdownRequested.store(true);
         if (m_frameLoop) {
             m_frameLoop->GetMainExecutor().Stop();
         }
     };
     if (std::this_thread::get_id() == m_applicationThread) {
         close();
-    } else {
+    } else if (m_frameLoop->GetMainExecutor().GetGeneration() != 0) {
         RunOnMainThread(close);
     }
 }
@@ -362,6 +384,7 @@ void Application::RunFrame() {
     m_window->ProcessEvents();
 
     if (m_window->ShouldClose()) {
+        std::lock_guard lock{m_sceneRequestMutex};
         m_shutdownRequested.store(true);
         return;
     }

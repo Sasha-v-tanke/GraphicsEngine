@@ -3,8 +3,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <application/application.h>
@@ -210,6 +212,10 @@ struct ProbeService {
     int Stops = 0;
 };
 
+NCommon::UserTask<int> ReadyUserTask() {
+    co_return 7;
+}
+
 class GameApp final: public NApplication::Application {
 public:
     GameApp(const NApplication::ApplicationConfig& config, State& state, bool camera = false)
@@ -237,9 +243,15 @@ public:
     std::atomic<int> Systems = 0;
     int Closes = 0;
 
-private:
-    State& m_state;
+    [[nodiscard]] NCommon::Job<int> StartUserJob(std::function<int()> function) {
+        return RunAsync(std::move(function));
+    }
 
+    [[nodiscard]] NCommon::Job<int> StartUserTask() {
+        return Spawn(ReadyUserTask());
+    }
+
+private:
     void OnClose() override {
         ++Closes;
     }
@@ -264,6 +276,9 @@ private:
         }
         ++Posts;
     }
+
+private:
+    State& m_state;
 };
 
 NApplication::ApplicationConfig Config(std::size_t workers = 1, std::size_t slots = 2) {
@@ -605,6 +620,53 @@ TEST_F(GameApplication, WorkerCallbackStopClosesAdmissionBeforeOutputAndServices
             }
         }
     }
+}
+
+TEST_F(GameApplication, ShutdownRejectsNewJobsAndDrainsAcceptedWorker) {
+    GameApp app{Config(1, 3), Output};
+    std::binary_semaphore started{0};
+    std::binary_semaphore release{0};
+    std::atomic<int> completed{0};
+    std::optional<NCommon::Job<int>> accepted;
+    std::jthread requester;
+    Output.Events = [&] {
+        accepted.emplace(app.StartUserJob([&] {
+            started.release();
+            release.acquire();
+            ++completed;
+            return 7;
+        }));
+        started.acquire();
+        requester = std::jthread([&] { app.RequestShutdown(); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!app.IsShutdownRequested()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                release.release();
+                throw std::runtime_error{"shutdown request timeout"};
+            }
+            std::this_thread::yield();
+        }
+        EXPECT_FALSE(Output.Close);
+        NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                           [&] { [[maybe_unused]] NCommon::Job<int> rejected = app.StartUserJob([] { return 9; }); });
+        NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                           [&] { [[maybe_unused]] NCommon::Job<int> rejected = app.StartUserTask(); });
+        release.release();
+    };
+    app.Run();
+    requester.join();
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_EQ(completed.load(), 1);
+    ASSERT_TRUE(accepted->IsReady());
+    const auto result = accepted->TryTake();
+    ASSERT_TRUE(result.has_value());
+    if (result->has_value()) {
+        EXPECT_EQ(**result, 7);
+    } else {
+        EXPECT_EQ(result->error().Code, NCommon::EError::CANCELLED);
+    }
+    EXPECT_EQ(app.Probe->Stops, 1);
+    EXPECT_EQ(Output.Stops, 1);
 }
 
 TEST_F(GameApplication, FatalSubmitErrorRefusesRestartAndKeepsOriginalFailure) {
