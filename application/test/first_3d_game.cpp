@@ -7,11 +7,15 @@
 #include <thread>
 #include <vector>
 
+#include <gtest/gtest.h>
+
+// Keep this boundary because the repository formatter otherwise merges GoogleTest into project headers.
 #include <application/application.h>
 #include <application/runtime/game_output.h>
+#include <application/service_manager.h>
 #include <graphics/backend/completion_access.h>
-#include <gtest/gtest.h>
 #include <renderer/render_components.h>
+#include <resources/resource_manager.h>
 #include <window/engine/engine.h>
 #include <window/engine/factory.h>
 
@@ -77,10 +81,10 @@ public:
         EXPECT_EQ(std::this_thread::get_id(), g_harness->Owner);
         EXPECT_EQ(world.GetFrame(), plan.GetFrame());
         EXPECT_EQ(world.GetFrame(), view.GetFrame());
-        EXPECT_TRUE(view.GetCamera());
-        if (view.GetCamera()) {
-            g_harness->Cameras.push_back(view.GetCamera()->WorldTransform.Translation.X);
+        if (!view.GetCamera()) {
+            throw std::runtime_error{"each submission requires exactly one camera"};
         }
+        g_harness->Cameras.push_back(view.GetCamera()->WorldTransform.Translation.X);
         g_harness->Worlds.push_back(world.GetDelta().WorldId);
         return {.Status = NGraphics::EFrameSubmissionStatus::PRESENTED,
                 .Completion = NGraphics::CompletionSet{
@@ -105,6 +109,21 @@ std::unique_ptr<NApplication::NRuntime::IGameOutput> MakeOutput(NWindow::Window&
                                                                 const NGraphics::PresentationConfig&) {
     return std::make_unique<Output>();
 }
+
+class HarnessScope final {
+public:
+    explicit HarnessScope(Harness& harness) {
+        g_harness = &harness;
+        NWindow::NEngine::SetWindowEngineFactoryForTests(&MakeWindow);
+        NApplication::NRuntime::SetGameOutputFactoryForTests(&MakeOutput);
+    }
+
+    ~HarnessScope() {
+        NApplication::NRuntime::SetGameOutputFactoryForTests(nullptr);
+        NWindow::NEngine::SetWindowEngineFactoryForTests(nullptr);
+        g_harness = nullptr;
+    }
+};
 
 struct Session {
     int Starts = 0;
@@ -190,46 +209,35 @@ private:
 
 TEST(First3DGame, CpuApplicationPublishesManualScenesAndStopsWithSharedServices) {
     Harness harness;
-    g_harness = &harness;
-    NWindow::NEngine::SetWindowEngineFactoryForTests(&MakeWindow);
-    NApplication::NRuntime::SetGameOutputFactoryForTests(&MakeOutput);
-    try {
-        App app;
-        const auto* services = &app.GetServices();
-        const auto* resources = &app.GetResources();
-        const std::uint64_t firstWorld = app.First.Camera.WorldId;
-        const std::uint64_t secondWorld = app.Second.Camera.WorldId;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        harness.Events = [&] {
-            if (harness.Worlds.size() >= 6) {
-                app.RequestShutdown();
-            }
-            if (std::chrono::steady_clock::now() > deadline) {
-                throw std::runtime_error{"CPU game sample timed out"};
-            }
-        };
-        app.Run();
-        EXPECT_EQ(services, &app.GetServices());
-        EXPECT_EQ(resources, &app.GetResources());
-        EXPECT_EQ(app.SessionRef.Starts, 1);
-        EXPECT_EQ(app.SessionRef.Stops, 1);
-        EXPECT_EQ(app.Updates, app.Posts);
-        ASSERT_GE(harness.Worlds.size(), 6U);
-        EXPECT_EQ(harness.Worlds.front(), firstWorld);
-        EXPECT_EQ(harness.Worlds.back(), secondWorld);
-        EXPECT_FLOAT_EQ(harness.Cameras.front(), 1.0F);
-        EXPECT_FLOAT_EQ(harness.Cameras.back(), 2.0F);
-        EXPECT_EQ(app.GetFrameDiagnostics().Submitted, app.GetFrameDiagnostics().Completed);
-        EXPECT_EQ(app.GetFrameDiagnostics().Completed, app.GetFrameDiagnostics().Recycled);
-    } catch (...) {
-        NApplication::NRuntime::SetGameOutputFactoryForTests(nullptr);
-        NWindow::NEngine::SetWindowEngineFactoryForTests(nullptr);
-        g_harness = nullptr;
-        throw;
-    }
-    NApplication::NRuntime::SetGameOutputFactoryForTests(nullptr);
-    NWindow::NEngine::SetWindowEngineFactoryForTests(nullptr);
-    g_harness = nullptr;
+    HarnessScope scope{harness};
+    App app;
+    const NApplication::ServiceManager* services = &app.GetServices();
+    const NResources::ResourceManager* resources = &app.GetResources();
+    const std::uint64_t firstWorld = app.First.Camera.WorldId;
+    const std::uint64_t secondWorld = app.Second.Camera.WorldId;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    harness.Events = [&] {
+        if (harness.Worlds.size() >= 6) {
+            app.RequestShutdown();
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error{"CPU game sample timed out"};
+        }
+    };
+    app.Run();
+    EXPECT_EQ(services, &app.GetServices());
+    EXPECT_EQ(resources, &app.GetResources());
+    EXPECT_EQ(app.SessionRef.Starts, 1);
+    EXPECT_EQ(app.SessionRef.Stops, 1);
+    EXPECT_EQ(app.Updates, app.Posts);
+    ASSERT_GE(harness.Worlds.size(), 6U);
+    ASSERT_EQ(harness.Cameras.size(), harness.Worlds.size());
+    EXPECT_EQ(harness.Worlds.front(), firstWorld);
+    EXPECT_EQ(harness.Worlds.back(), secondWorld);
+    EXPECT_FLOAT_EQ(harness.Cameras.front(), 1.0F);
+    EXPECT_FLOAT_EQ(harness.Cameras.back(), 2.0F);
+    EXPECT_EQ(app.GetFrameDiagnostics().Submitted, app.GetFrameDiagnostics().Completed);
+    EXPECT_EQ(app.GetFrameDiagnostics().Completed, app.GetFrameDiagnostics().Recycled);
 }
 
 } // namespace

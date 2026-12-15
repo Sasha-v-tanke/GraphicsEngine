@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <GraphicsEngine/application/application.h>
+#include <GraphicsEngine/application/view_registry.h>
 #include <GraphicsEngine/graphics/image.h>
 #include <GraphicsEngine/graphics/material.h>
 #include <GraphicsEngine/math/vector.h>
@@ -87,6 +88,13 @@ public:
         return m_session;
     }
 
+    [[nodiscard]] bool HasSwitchedSceneAndCamera() const {
+        const NApplication::ViewRegistry::CapturedView captured =
+                GetServices().Get<NApplication::ViewRegistry>().Capture(m_view, GetScenes());
+        return GetScenes().GetActiveHandle() == m_second.Handle && captured.Scene == m_second.Handle &&
+               captured.Camera == m_second.Camera;
+    }
+
 private:
     GameScene CreateScene(const char* name, NMath::Vec3 position) {
         GameScene result;
@@ -163,10 +171,11 @@ int main(int argc, char** argv) {
         application.Run();
         const NApplication::FrameDiagnostics diagnostics = application.GetFrameDiagnostics();
         const GameSession& session = application.GetSession();
+        const bool switched = application.HasSwitchedSceneAndCamera();
         std::cout << "frames=" << session.Frames << " service starts=" << session.Starts << " stops=" << session.Stops
                   << " submitted=" << diagnostics.Submitted << " completed=" << diagnostics.Completed
-                  << " recycled=" << diagnostics.Recycled << '\n';
-        return session.Starts == 1 && session.Stops == 1 && diagnostics.Submitted != 0 &&
+                  << " recycled=" << diagnostics.Recycled << " scene_and_camera_switched=" << switched << '\n';
+        return switched && session.Starts == 1 && session.Stops == 1 && diagnostics.Submitted != 0 &&
                                diagnostics.Submitted == diagnostics.Completed &&
                                diagnostics.Completed == diagnostics.Recycled
                      ? 0

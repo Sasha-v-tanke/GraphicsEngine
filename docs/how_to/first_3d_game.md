@@ -22,7 +22,7 @@ cmake --build /tmp/first-3d-game-build
 
 Передайте полный путь к каталогу с `cube.obj` и `checker.png`. При запуске ожидаются сообщение о пропуске объекта,
 затем `Material READY`, видимый движущийся куб, смена позиции после переключения сцены и итоговая строка со
-`service starts=1 stops=1` и равными ненулевыми `submitted`, `completed`, `recycled`.
+`service starts=1 stops=1`, `scene_and_camera_switched=1` и равными ненулевыми `submitted`, `completed`, `recycled`.
 
 ## Что делает приложение
 
