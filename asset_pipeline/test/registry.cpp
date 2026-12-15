@@ -119,6 +119,7 @@ int main() {
     Check(concurrentRegistry.Register(std::move(threadSafeImporter)));
     std::barrier start{5};
     std::vector<std::jthread> workers;
+    workers.reserve(4);
     for (int worker = 0; worker < 4; ++worker) {
         workers.emplace_back([&] {
             start.arrive_and_wait();
