@@ -11,6 +11,7 @@ SOURCES(
     scene_runtime.cpp
     game_frame_bridge.cpp
     game_application.cpp
+    first_3d_game.cpp
     post_update.cpp
     service_manager.cpp
 )
