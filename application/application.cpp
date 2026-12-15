@@ -181,11 +181,11 @@ void Application::Run() {
     }
     m_frameLoop->CheckRestart();
     m_running = true;
-    {
-        std::lock_guard lock{m_sceneRequestMutex};
-        m_shutdownRequested.store(false);
-    }
     try {
+        {
+            std::lock_guard lock{m_sceneRequestMutex};
+            m_shutdownRequested.store(false);
+        }
         if (m_gameMode && m_hasCompletedRun) {
             NWindow::NInternal::ResetCloseRequest(*m_window);
         }
