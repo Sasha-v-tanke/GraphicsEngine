@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GraphicsEngine/assets/asset_meta.h"
+#include "GraphicsEngine/assets/asset_ref.h"
 
 #include <array>
 #include <cstddef>
@@ -59,6 +60,15 @@ struct RegistryRecord final {
     [[nodiscard]] friend bool operator==(const RegistryRecord&, const RegistryRecord&) = default;
 };
 
+struct SubassetRecord final {
+    AssetId Parent;
+    std::string Key;
+    std::string Provenance;
+    std::string Type;
+
+    [[nodiscard]] friend bool operator==(const SubassetRecord&, const SubassetRecord&) = default;
+};
+
 struct AssetMount final {
     std::string Name;
     std::filesystem::path Directory;
@@ -105,6 +115,43 @@ public:
     [[nodiscard]] std::expected<const RegistryRecord*, RegistryDiagnostic> FindTyped(AssetId id,
                                                                                      std::string_view type) const;
     [[nodiscard]] const std::map<AssetId, RegistryRecord>& Records() const noexcept;
+    // Returned pointers are borrowed from this immutable snapshot.
+    [[nodiscard]] const SubassetRecord* FindSubasset(AssetId parent, std::string_view key) const;
+
+    template<TaggedAsset T>
+    [[nodiscard]] std::expected<const RegistryRecord*, AssetRefDiagnostic> Resolve(const AssetRef<T>& ref) const {
+        const RegistryRecord* parent = Find(ref.Id);
+        if (parent == nullptr) {
+            return std::unexpected(AssetRefDiagnostic{EAssetRefError::MISSING_ASSET, ref.Id, {}, "unknown AssetId"});
+        }
+        const std::string_view tag = AssetTypeTag<T>::Value;
+        if (!IsValidAssetRefToken(tag)) {
+            return std::unexpected(AssetRefDiagnostic{EAssetRefError::INVALID_TAG, ref.Id, {}, "invalid type tag"});
+        }
+        if (!ref.SubassetKey) {
+            if (parent->Type != tag) {
+                return std::unexpected(
+                        AssetRefDiagnostic{EAssetRefError::TYPE_MISMATCH, ref.Id, {}, "asset type mismatch"});
+            }
+            return parent;
+        }
+        if (!IsValidAssetRefToken(*ref.SubassetKey)) {
+            return std::unexpected(
+                    AssetRefDiagnostic{EAssetRefError::INVALID_KEY, ref.Id, *ref.SubassetKey, "invalid subasset key"});
+        }
+        const SubassetRecord* subasset = FindSubasset(ref.Id, *ref.SubassetKey);
+        if (subasset == nullptr) {
+            return std::unexpected(
+                    AssetRefDiagnostic{EAssetRefError::MISSING_SUBASSET, ref.Id, *ref.SubassetKey, "unknown subasset"});
+        }
+        if (subasset->Type != tag) {
+            return std::unexpected(AssetRefDiagnostic{EAssetRefError::TYPE_MISMATCH,
+                                                      ref.Id,
+                                                      *ref.SubassetKey,
+                                                      "subasset type mismatch"});
+        }
+        return parent;
+    }
 
 private:
     friend class AssetRegistry;
@@ -113,6 +160,7 @@ private:
     std::map<AssetId, RegistryRecord> m_records;
     std::map<std::string, AssetId, std::less<>> m_locators;
     std::map<AssetId, std::array<std::uint32_t, 8>> m_sourceFingerprints;
+    std::map<std::pair<AssetId, std::string>, SubassetRecord> m_subassets;
 };
 
 class AssetRegistry final {
@@ -129,6 +177,10 @@ public:
     RefreshDiscovered(std::span<const AssetMount> mounts,
                       const AssetTypeResolver& resolveType,
                       const AssetDiscoveryLimits& limits = {});
+
+    // Replaces the complete subasset table atomically. Keys and provenance are importer-owned stable names.
+    [[nodiscard]] std::expected<void, std::vector<AssetRefDiagnostic>>
+    PublishSubassets(std::span<const SubassetRecord> subassets);
 
 private:
     [[nodiscard]] static std::optional<RegistryDiagnostic> InsertRecord(RegistrySnapshot& snapshot,

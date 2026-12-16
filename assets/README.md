@@ -14,6 +14,26 @@ The reserved `.meta` suffix is detected ASCII-case-insensitively on every filesy
 
 This module has no runtime resource, GPU, or Vulkan ownership.
 
+## Typed AssetRef and subassets
+
+`AssetRef<T>` stores an `AssetId` and an optional importer-owned subasset key. A consumer specializes
+`AssetTypeTag<T>::Value` with the stable logical type used by the authoring registry. The type tag is checked
+when parsing a serialized reference and when resolving it against a retained `RegistrySnapshot`. C++ RTTI,
+source paths and import array positions never form persistent identity. The strict text representation is
+`asset_id=<32 lowercase hex>`, `type=<tag>`, and an optional `subasset=<key>`, each terminated by LF.
+Tags, keys and provenance are at most 64 ASCII characters: a lowercase letter followed by lowercase letters,
+digits, underscores or hyphens. Importers must preserve keys across reordering and reject ambiguous provenance.
+
+`AssetRegistry::PublishSubassets` takes the complete subasset table and replaces it atomically. Each row
+names its parent `AssetId`, stable local key, stable provenance and logical type. The same key may occur under
+different parents. Duplicate keys, repeated provenance within a parent, missing parents and invalid fields
+produce structured diagnostics and leave the published snapshot intact. Resolution returns the parent registry
+record or a structured error; it never creates a runtime resource handle. A retained snapshot owns its mapping
+and stays valid across later publications. `Refresh` carries subasset rows through a `.meta` preserving rename;
+`RefreshDiscovered` drops rows if source bytes, importer metadata or the logical parent type change. Importers then
+publish a new complete mapping after reimport. The caller must keep sources quiescent through refresh and
+publication, as with the existing registry contract.
+
 Reader and writer enforce limits of 65536 total bytes, 4096 bytes per line (excluding LF), and 256 settings. Empty values, CR/LF inside fields and `=` inside setting keys are rejected. Allocation exceptions propagate; serialization completes before creating the temporary file, whose descriptor and name are then guarded by RAII.
 
 Traversal admits at most 4096 entries (including the lock file), 32 levels (root entries are level 1), and 16 MiB of metadata per call. Limits are public constants in `asset_meta.h`. Baseline creation costs O(N + B) plus O(N log N) sorting and O(N) transient memory. Multi-root uniqueness is checked by the registry during discovery.
