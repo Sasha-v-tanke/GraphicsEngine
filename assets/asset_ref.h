@@ -3,6 +3,7 @@
 #include "asset_id.h"
 
 #include <concepts>
+#include <cstddef>
 #include <expected>
 #include <optional>
 #include <string>
