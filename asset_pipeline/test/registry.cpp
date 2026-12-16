@@ -60,6 +60,22 @@ Importer<std::string> MakeImporter(const std::string& name, const std::string& e
     return importer;
 }
 
+bool ThrowProbe(std::span<const std::byte>) {
+    throw 1;
+}
+
+std::expected<std::string, std::string> ThrowImport(std::span<const std::byte>) {
+    throw 2;
+}
+
+std::expected<void, std::string> ThrowValidate(const std::string&) {
+    throw 3;
+}
+
+std::expected<std::vector<std::byte>, std::string> ThrowCook(const std::string&) {
+    throw 4;
+}
+
 } // namespace
 
 int main() {
@@ -83,16 +99,16 @@ int main() {
 
     ImporterRegistry callbackErrors;
     Importer<std::string> probeThrows = MakeImporter("probe", ".probe", 'P');
-    probeThrows.Description.Probe = [](std::span<const std::byte>) -> bool { throw 1; };
+    probeThrows.Description.Probe = ThrowProbe;
     Check(callbackErrors.Register(std::move(probeThrows)));
     Importer<std::string> importThrows = MakeImporter("import", ".import", 'I');
-    importThrows.Import = [](std::span<const std::byte>) -> std::expected<std::string, std::string> { throw 2; };
+    importThrows.Import = ThrowImport;
     Check(callbackErrors.Register(std::move(importThrows)));
     Importer<std::string> validateThrows = MakeImporter("validate", ".validate", 'V');
-    validateThrows.Validate = [](const std::string&) -> std::expected<void, std::string> { throw 3; };
+    validateThrows.Validate = ThrowValidate;
     Check(callbackErrors.Register(std::move(validateThrows)));
     Importer<std::string> cookThrows = MakeImporter("cook", ".cook", 'C');
-    cookThrows.Cook = [](const std::string&) -> std::expected<std::vector<std::byte>, std::string> { throw 4; };
+    cookThrows.Cook = ThrowCook;
     Check(callbackErrors.Register(std::move(cookThrows)));
     Check(callbackErrors.Execute(".none", source, EOperation::IMPORT).error() ==
           NAssetPipeline::Diagnostic{EDiagnosticCode::IMPORT_FAILED, "importer probe threw"});
