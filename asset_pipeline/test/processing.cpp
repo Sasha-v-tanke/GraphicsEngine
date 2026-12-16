@@ -19,9 +19,9 @@ NAssetPipeline::IrType Type(std::string name) {
     return {std::move(name), "fixture", 1};
 }
 
-NAssetPipeline::Processor MakeStage(std::string name,
+NAssetPipeline::Processor MakeStage(const std::string& name,
                                     std::string input,
-                                    std::string output,
+                                    const std::string& output,
                                     std::vector<std::string> dependencies,
                                     std::vector<std::string>& log) {
     NAssetPipeline::Processor processor;
