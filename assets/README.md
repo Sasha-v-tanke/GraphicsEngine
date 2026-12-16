@@ -14,6 +14,27 @@ The reserved `.meta` suffix is detected ASCII-case-insensitively on every filesy
 
 This module has no runtime resource, GPU, or Vulkan ownership.
 
+## Authoring dependencies
+
+`DependencyGraph::Update` consumes a complete table of importer or metadata edges and a retained
+`RegistrySnapshot`. Each edge identifies the source and target by `AssetId`, an optional stable subasset key,
+the expected logical type and parent schema version, policy, origin, and stable provenance token. A missing
+hard target or subasset, type or schema mismatch, invalid edge, or hard cycle rejects the update without
+changing the published graph. Missing soft and optional references stay in `Edges()` and appear in sorted
+`Unresolved()` diagnostics. Soft and optional edges do not constrain the hard dependency order.
+
+The immutable graph snapshot owns its registry snapshot. Keep the graph snapshot alive while reading its
+tables. `TopologicalOrder()` includes each currently registered asset once, with hard dependencies before
+consumers and AssetId ordering for ties. Inputs are limited to 65,536 edges and 4,096 changed source IDs.
+Writers are serialized; concurrent readers can retain an earlier complete snapshot.
+
+`Update` returns the sorted affected IDs. Importers pass changed source IDs after reimport; changing an
+edge also marks its source. Invalidation propagates through hard reverse edges from both the old and new
+graph, so removing an edge still reaches existing dependents. Repeating an identical table with no changed
+sources returns an empty affected set. This is authoring invalidation only: the caller remains responsible
+for publishing registry and subasset snapshots before building a matching graph, and for supplying source
+content changes. No runtime manifest or loading policy is produced here.
+
 ## Typed AssetRef and subassets
 
 `AssetRef<T>` stores an `AssetId` and an optional importer-owned subasset key. A consumer specializes
