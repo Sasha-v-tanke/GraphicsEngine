@@ -481,6 +481,7 @@ AssetRegistry::RefreshDiscovered(std::span<const AssetMount> mounts,
             return std::unexpected(
                     std::vector{RegistryDiagnostic{ERegistryError::LIMIT_EXCEEDED, "", "registry version exhausted"}});
         }
+        next->m_subassetHistory = previous->m_subassetHistory;
         for (const auto& [identity, subasset]: previous->m_subassets) {
             const RegistryRecord* old = previous->Find(identity.first);
             const RegistryRecord* current = next->Find(identity.first);

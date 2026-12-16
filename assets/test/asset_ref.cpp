@@ -122,8 +122,8 @@ TEST_F(AssetRefFixture, FailedPublicationRollsBackAndOldSnapshotSurvives) {
     ASSERT_TRUE(m_registry.PublishSubassets(initial));
     const std::shared_ptr<const NAssets::RegistrySnapshot> old = m_registry.Snapshot();
     const std::vector<NAssets::SubassetRecord> duplicate{
-            {first, "body", "one", "mesh"},
-            {first, "body", "two", "mesh"},
+            {first, "new_body", "one", "mesh"},
+            {first, "new_body", "two", "mesh"},
     };
     EXPECT_EQ(m_registry.PublishSubassets(duplicate).error().back().Code, NAssets::EAssetRefError::DUPLICATE_SUBASSET);
     const std::vector<NAssets::SubassetRecord> ambiguous{
@@ -141,6 +141,85 @@ TEST_F(AssetRefFixture, FailedPublicationRollsBackAndOldSnapshotSurvives) {
     ASSERT_TRUE(m_registry.PublishSubassets(std::span<const NAssets::SubassetRecord>{}));
     EXPECT_EQ(m_registry.Snapshot()->FindSubasset(first, "body"), nullptr);
     EXPECT_NE(old->FindSubasset(first, "body"), nullptr);
+}
+
+TEST_F(AssetRefFixture, RejectsKeyReassignmentWithoutPublishing) {
+    const NAssets::AssetId first = *NAssets::AssetId::Parse(FIRST_ID);
+    const std::array original{NAssets::SubassetRecord{first, "body", "mesh_body", "mesh"}};
+    ASSERT_TRUE(m_registry.PublishSubassets(original));
+    const std::shared_ptr<const NAssets::RegistrySnapshot> before = m_registry.Snapshot();
+    const std::array replacement{NAssets::SubassetRecord{first, "body", "different_body", "mesh"}};
+    const auto rejected = m_registry.PublishSubassets(replacement);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().front().Code, NAssets::EAssetRefError::AMBIGUOUS_PROVENANCE);
+    EXPECT_EQ(m_registry.Snapshot(), before);
+    EXPECT_EQ(before->FindSubasset(first, "body")->Provenance, "mesh_body");
+}
+
+TEST_F(AssetRefFixture, DiscoveryInvalidationKeepsIdentityThroughReorderAndReimport) {
+    const NAssets::AssetId first = *NAssets::AssetId::Parse(FIRST_ID);
+    const std::array mounts{NAssets::AssetMount{"sdk", m_root}};
+    const auto resolveType = [](std::string_view, const NAssets::AssetMeta&) { return "scene"; };
+    ASSERT_TRUE(m_registry.RefreshDiscovered(mounts, resolveType));
+    const std::array original{
+            NAssets::SubassetRecord{first, "body", "mesh_body", "mesh"},
+            NAssets::SubassetRecord{first, "paint", "material_paint", "material"},
+    };
+    ASSERT_TRUE(m_registry.PublishSubassets(original));
+    const std::shared_ptr<const NAssets::RegistrySnapshot> before = m_registry.Snapshot();
+
+    std::ofstream(m_root / "first.obj", std::ios::trunc) << "paint,body";
+    const auto changed = m_registry.RefreshDiscovered(mounts, resolveType);
+    ASSERT_TRUE(changed);
+    ASSERT_EQ(changed->Changes.size(), 1);
+    EXPECT_EQ(changed->Changes.front().Kind, NAssets::EAssetChange::MODIFIED);
+    const std::shared_ptr<const NAssets::RegistrySnapshot> invalidated = m_registry.Snapshot();
+    EXPECT_EQ(invalidated->FindSubasset(first, "body"), nullptr);
+    EXPECT_EQ(invalidated->Resolve(NAssets::AssetRef<Mesh>{first, "body"}).error().Code,
+              NAssets::EAssetRefError::MISSING_SUBASSET);
+    EXPECT_NE(before->FindSubasset(first, "body"), nullptr);
+
+    const std::array changedKey{NAssets::SubassetRecord{first, "new_body", "mesh_body", "mesh"}};
+    const auto rejected = m_registry.PublishSubassets(changedKey);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().front().Code, NAssets::EAssetRefError::AMBIGUOUS_PROVENANCE);
+    EXPECT_EQ(m_registry.Snapshot(), invalidated);
+
+    const std::array reassigned{NAssets::SubassetRecord{first, "body", "other_mesh", "mesh"}};
+    const auto rejectedReassignment = m_registry.PublishSubassets(reassigned);
+    ASSERT_FALSE(rejectedReassignment);
+    EXPECT_EQ(rejectedReassignment.error().front().Code, NAssets::EAssetRefError::AMBIGUOUS_PROVENANCE);
+    EXPECT_EQ(m_registry.Snapshot(), invalidated);
+
+    const std::array reordered{original[1], original[0]};
+    ASSERT_TRUE(m_registry.PublishSubassets(reordered));
+    EXPECT_TRUE(m_registry.Snapshot()->Resolve(NAssets::AssetRef<Mesh>{first, "body"}));
+    EXPECT_EQ(m_registry.Snapshot()->FindSubasset(first, "body")->Provenance, "mesh_body");
+}
+
+TEST_F(AssetRefFixture, DeletedKeyRemainsReservedAndOversizedFieldsFailBeforeStaging) {
+    const NAssets::AssetId first = *NAssets::AssetId::Parse(FIRST_ID);
+    const std::array original{NAssets::SubassetRecord{first, "body", "mesh_body", "mesh"}};
+    ASSERT_TRUE(m_registry.PublishSubassets(original));
+    ASSERT_TRUE(m_registry.PublishSubassets(std::span<const NAssets::SubassetRecord>{}));
+    const std::shared_ptr<const NAssets::RegistrySnapshot> deleted = m_registry.Snapshot();
+    EXPECT_EQ(deleted->FindSubasset(first, "body"), nullptr);
+
+    const std::array reassigned{NAssets::SubassetRecord{first, "body", "other_mesh", "mesh"}};
+    const auto rejected = m_registry.PublishSubassets(reassigned);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().front().Code, NAssets::EAssetRefError::AMBIGUOUS_PROVENANCE);
+    EXPECT_EQ(m_registry.Snapshot(), deleted);
+
+    const std::array oversized{NAssets::SubassetRecord{first, std::string(4096, 'a'), "new_mesh", "mesh"}};
+    const auto invalid = m_registry.PublishSubassets(oversized);
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error().front().Code, NAssets::EAssetRefError::INVALID_KEY);
+    EXPECT_TRUE(invalid.error().front().Key.empty());
+    EXPECT_EQ(m_registry.Snapshot(), deleted);
+
+    ASSERT_TRUE(m_registry.PublishSubassets(original));
+    EXPECT_EQ(m_registry.Snapshot()->FindSubasset(first, "body")->Provenance, "mesh_body");
 }
 
 } // namespace

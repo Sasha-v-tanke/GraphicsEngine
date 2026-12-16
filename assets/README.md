@@ -27,12 +27,17 @@ digits, underscores or hyphens. Importers must preserve keys across reordering a
 `AssetRegistry::PublishSubassets` takes the complete subasset table and replaces it atomically. Each row
 names its parent `AssetId`, stable local key, stable provenance and logical type. The same key may occur under
 different parents. Duplicate keys, repeated provenance within a parent, missing parents and invalid fields
-produce structured diagnostics and leave the published snapshot intact. Resolution returns the parent registry
-record or a structured error; it never creates a runtime resource handle. A retained snapshot owns its mapping
-and stays valid across later publications. `Refresh` carries subasset rows through a `.meta` preserving rename;
-`RefreshDiscovered` drops rows if source bytes, importer metadata or the logical parent type change. Importers then
-publish a new complete mapping after reimport. The caller must keep sources quiescent through refresh and
-publication, as with the existing registry contract.
+produce structured diagnostics and leave the published snapshot intact. A parent/key cannot be reassigned to
+another provenance or type, and a parent/provenance cannot acquire another key. These reservations remain in
+the registry snapshot when a subasset disappears or its live mapping is invalidated. Resolution uses only live
+rows and returns the parent registry record or a structured error; it never creates a runtime resource handle.
+A retained snapshot owns its mapping and stays valid across later publications. `Refresh` carries live rows
+through a `.meta` preserving rename; `RefreshDiscovered` invalidates them if source bytes, importer metadata
+or the logical parent type change while retaining the identity reservations. Importers publish a complete live
+mapping after reimport. The caller must keep sources quiescent through refresh and publication, as with the
+existing registry contract. Live and historical subasset counts are each limited to 65,536. The reservations
+are process-local: detecting remaps across registry reconstruction
+requires importer-stable provenance and keys or a separately specified durable sidecar mapping.
 
 Reader and writer enforce limits of 65536 total bytes, 4096 bytes per line (excluding LF), and 256 settings. Empty values, CR/LF inside fields and `=` inside setting keys are rejected. Allocation exceptions propagate; serialization completes before creating the temporary file, whose descriptor and name are then guarded by RAII.
 

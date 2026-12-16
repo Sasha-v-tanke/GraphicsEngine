@@ -24,6 +24,7 @@ namespace NAssets {
 
 inline constexpr std::size_t MAX_REGISTRY_SOURCES = 4096;
 inline constexpr std::size_t MAX_REGISTRY_SCAN_ENTRIES = 16384;
+inline constexpr std::size_t MAX_REGISTRY_SUBASSETS = MAX_REGISTRY_SOURCES * 16;
 
 enum class ERegistryError {
     INVALID_ROOT,
@@ -162,6 +163,8 @@ private:
     std::map<std::string, AssetId, std::less<>> m_locators;
     std::map<AssetId, std::array<std::uint32_t, 8>> m_sourceFingerprints;
     std::map<std::pair<AssetId, std::string>, SubassetRecord> m_subassets;
+    // Reservations survive removal and invalidation for this registry's lifetime.
+    std::map<std::pair<AssetId, std::string>, SubassetRecord> m_subassetHistory;
 };
 
 class AssetRegistry final {

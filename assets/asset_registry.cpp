@@ -224,6 +224,7 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
         });
         return std::unexpected(std::move(diagnostics));
     }
+    next->m_subassetHistory = previous->m_subassetHistory;
     for (const auto& [identity, subasset]: previous->m_subassets) {
         const RegistryRecord* old = previous->Find(identity.first);
         const RegistryRecord* current = next->Find(identity.first);
@@ -240,8 +241,7 @@ std::expected<void, std::vector<AssetRefDiagnostic>>
 AssetRegistry::PublishSubassets(std::span<const SubassetRecord> subassets) {
     std::lock_guard writerLock(m_writerMutex);
     const std::shared_ptr<const RegistrySnapshot> previous = Snapshot();
-    std::vector<AssetRefDiagnostic> diagnostics;
-    if (subassets.size() > MAX_REGISTRY_SOURCES * 16) {
+    if (subassets.size() > MAX_REGISTRY_SUBASSETS) {
         return std::unexpected(
                 std::vector{AssetRefDiagnostic{EAssetRefError::LIMIT_EXCEEDED, {}, {}, "too many subassets"}});
     }
@@ -249,11 +249,23 @@ AssetRegistry::PublishSubassets(std::span<const SubassetRecord> subassets) {
         return std::unexpected(
                 std::vector{AssetRefDiagnostic{EAssetRefError::LIMIT_EXCEEDED, {}, {}, "registry version exhausted"}});
     }
+    // Validate borrowed fields before copying them into staging storage or diagnostics.
+    for (const SubassetRecord& subasset: subassets) {
+        if (!IsValidAssetRefToken(subasset.Key) || !IsValidAssetRefToken(subasset.Provenance)) {
+            return std::unexpected(std::vector{
+                    AssetRefDiagnostic{EAssetRefError::INVALID_KEY, subasset.Parent, {}, "invalid key or provenance"}});
+        }
+        if (!IsValidAssetRefToken(subasset.Type)) {
+            return std::unexpected(std::vector{
+                    AssetRefDiagnostic{EAssetRefError::INVALID_TAG, subasset.Parent, {}, "invalid type tag"}});
+        }
+    }
     auto next = std::make_shared<RegistrySnapshot>(*previous);
     next->m_subassets.clear();
+    std::vector<AssetRefDiagnostic> diagnostics;
     std::set<std::pair<AssetId, std::string>> provenance;
     std::map<std::pair<AssetId, std::string>, std::string> previousKeys;
-    for (const auto& [identity, subasset]: previous->m_subassets) {
+    for (const auto& [identity, subasset]: previous->m_subassetHistory) {
         previousKeys.emplace(std::pair{subasset.Parent, subasset.Provenance}, subasset.Key);
     }
     std::vector<SubassetRecord> ordered(subassets.begin(), subassets.end());
@@ -264,17 +276,22 @@ AssetRegistry::PublishSubassets(std::span<const SubassetRecord> subassets) {
     for (const SubassetRecord& subasset: ordered) {
         if (previous->Find(subasset.Parent) == nullptr) {
             diagnostics.push_back({EAssetRefError::MISSING_ASSET, subasset.Parent, subasset.Key, "unknown parent"});
-        } else if (!IsValidAssetRefToken(subasset.Key) || !IsValidAssetRefToken(subasset.Provenance)) {
-            diagnostics.push_back(
-                    {EAssetRefError::INVALID_KEY, subasset.Parent, subasset.Key, "invalid key or provenance"});
-        } else if (!IsValidAssetRefToken(subasset.Type)) {
-            diagnostics.push_back({EAssetRefError::INVALID_TAG, subasset.Parent, subasset.Key, "invalid type tag"});
+        } else if (const auto found = previous->m_subassetHistory.find({subasset.Parent, subasset.Key});
+                   found != previous->m_subassetHistory.end() && found->second.Provenance != subasset.Provenance) {
+            diagnostics.push_back({EAssetRefError::AMBIGUOUS_PROVENANCE,
+                                   subasset.Parent,
+                                   subasset.Key,
+                                   "stable key belongs to another provenance"});
         } else if (const auto found = previousKeys.find({subasset.Parent, subasset.Provenance});
                    found != previousKeys.end() && found->second != subasset.Key) {
             diagnostics.push_back({EAssetRefError::AMBIGUOUS_PROVENANCE,
                                    subasset.Parent,
                                    subasset.Key,
                                    "provenance changed stable key"});
+        } else if (const auto found = previous->m_subassetHistory.find({subasset.Parent, subasset.Key});
+                   found != previous->m_subassetHistory.end() && found->second.Type != subasset.Type) {
+            diagnostics.push_back(
+                    {EAssetRefError::TYPE_MISMATCH, subasset.Parent, subasset.Key, "stable subasset type changed"});
         } else if (!provenance.emplace(subasset.Parent, subasset.Provenance).second) {
             diagnostics.push_back({EAssetRefError::AMBIGUOUS_PROVENANCE,
                                    subasset.Parent,
@@ -285,6 +302,15 @@ AssetRegistry::PublishSubassets(std::span<const SubassetRecord> subassets) {
                                    subasset.Parent,
                                    subasset.Key,
                                    "duplicate subasset key within parent"});
+        } else if (!next->m_subassetHistory.contains({subasset.Parent, subasset.Key})) {
+            if (next->m_subassetHistory.size() == MAX_REGISTRY_SUBASSETS) {
+                diagnostics.push_back({EAssetRefError::LIMIT_EXCEEDED,
+                                       subasset.Parent,
+                                       subasset.Key,
+                                       "subasset history limit exceeded"});
+            } else {
+                next->m_subassetHistory.emplace(std::pair{subasset.Parent, subasset.Key}, subasset);
+            }
         }
     }
     if (!diagnostics.empty()) {
