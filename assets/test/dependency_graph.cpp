@@ -107,6 +107,18 @@ TEST_F(DependencyFixture, HardCycleAndMissingHardRollback) {
     EXPECT_EQ(graph.Snapshot(), old);
 }
 
+TEST_F(DependencyFixture, CycleDiagnosticNamesCycleMemberNotDependent) {
+    const AssetId dependent = Add('1', "dependent.obj");
+    const AssetId b = Add('2', "b.obj");
+    const AssetId c = Add('3', "c.obj");
+    DependencyGraph graph;
+    const auto result = graph.Update(Refresh(), std::vector{Edge(dependent, b), Edge(b, c), Edge(c, b)});
+    ASSERT_FALSE(result);
+    ASSERT_EQ(result.error().size(), 1);
+    EXPECT_EQ(result.error().front().Code, EDependencyError::HARD_CYCLE);
+    EXPECT_EQ(result.error().front().Source, b);
+}
+
 TEST_F(DependencyFixture, SoftAndOptionalMissingStayAsUnresolvedReferences) {
     const AssetId a = Add('1', "a.obj");
     const AssetId missing = *AssetId::Parse(std::string(32, 'f'));

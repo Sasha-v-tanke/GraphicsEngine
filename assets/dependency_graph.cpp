@@ -146,11 +146,29 @@ DependencyGraph::Update(std::shared_ptr<const RegistrySnapshot> registry,
         }
     }
     if (next->m_order.size() != indegree.size()) {
-        for (const auto& [id, count]: indegree) {
-            if (count != 0) {
-                errors.push_back({EDependencyError::HARD_CYCLE, id, id, {}});
+        std::map<AssetId, std::set<AssetId>> forward;
+        for (const DependencyEdge& edge: next->m_edges) {
+            if (edge.Policy == EDependencyPolicy::HARD) {
+                forward[edge.Source].insert(edge.Target);
             }
         }
+        AssetId cursor{};
+        for (const auto& [id, count]: indegree) {
+            if (count != 0) {
+                cursor = id;
+                break;
+            }
+        }
+        std::set<AssetId> visited;
+        while (visited.insert(cursor).second) {
+            for (const AssetId target: forward[cursor]) {
+                if (indegree.at(target) != 0) {
+                    cursor = target;
+                    break;
+                }
+            }
+        }
+        errors.push_back({EDependencyError::HARD_CYCLE, cursor, cursor, {}});
         return std::unexpected(std::move(errors));
     }
 
