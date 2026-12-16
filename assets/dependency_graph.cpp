@@ -33,7 +33,7 @@ void AddReverseEdges(const DependencySnapshot& snapshot, std::map<AssetId, std::
 
 } // namespace
 
-const std::shared_ptr<const RegistrySnapshot>& DependencySnapshot::Registry() const noexcept {
+std::shared_ptr<const RegistrySnapshot> DependencySnapshot::Registry() const noexcept {
     return m_registry;
 }
 

@@ -65,7 +65,7 @@ struct DependencyDiagnostic final {
 
 class DependencySnapshot final {
 public:
-    [[nodiscard]] const std::shared_ptr<const RegistrySnapshot>& Registry() const noexcept;
+    [[nodiscard]] std::shared_ptr<const RegistrySnapshot> Registry() const noexcept;
     [[nodiscard]] const std::vector<DependencyEdge>& Edges() const noexcept;
     [[nodiscard]] const std::vector<DependencyDiagnostic>& Unresolved() const noexcept;
     // Hard dependencies precede their consumers. Each registry AssetId occurs once.
