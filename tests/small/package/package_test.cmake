@@ -446,6 +446,36 @@ _GRAPHICS_ENGINE_RUN(
     ${consumerTestArguments}
 )
 
+set(assetsConsumerBuildDirectory "${assetPipelineTestDirectory}/assets-consumer")
+
+_GRAPHICS_ENGINE_RUN(
+    "Assets installed consumer configuration"
+    "${CMAKE_COMMAND}"
+    -S
+    "${GRAPHICS_ENGINE_SOURCE_DIR}/assets/test/consumer"
+    -B
+    "${assetsConsumerBuildDirectory}"
+    "-DCMAKE_PREFIX_PATH=${assetPipelineInstallDirectory}"
+    ${consumerConfigureArguments}
+)
+
+_GRAPHICS_ENGINE_RUN(
+    "Assets installed consumer build"
+    "${CMAKE_COMMAND}"
+    --build
+    "${assetsConsumerBuildDirectory}"
+    ${consumerBuildArguments}
+)
+
+_GRAPHICS_ENGINE_RUN(
+    "Assets installed consumer run"
+    "${GRAPHICS_ENGINE_CTEST_COMMAND}"
+    --test-dir
+    "${assetsConsumerBuildDirectory}"
+    --output-on-failure
+    ${consumerTestArguments}
+)
+
 set(assetPipelineCli "${assetPipelineInstallDirectory}/bin/graphics-engine-assets")
 execute_process(
     COMMAND "${assetPipelineCli}" --help

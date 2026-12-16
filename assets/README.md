@@ -14,6 +14,34 @@ The reserved `.meta` suffix is detected ASCII-case-insensitively on every filesy
 
 This module has no runtime resource, GPU, or Vulkan ownership.
 
+## Typed AssetRef and subassets
+
+`AssetRef<T>` stores an `AssetId` and an optional importer-owned subasset key. A consumer specializes
+`AssetTypeTag<T>::Value` with the stable logical type used by the authoring registry. The type tag is checked
+when parsing a serialized reference and when resolving it against a retained `RegistrySnapshot`. C++ RTTI,
+source paths and import array positions never form persistent identity. The strict text representation is
+`asset_id=<32 lowercase hex>`, `type=<tag>`, and an optional `subasset=<key>`, each terminated by LF.
+Tags, keys and provenance are at most 64 ASCII characters: a lowercase letter followed by lowercase letters,
+digits, underscores or hyphens. Importers must preserve keys across reordering and reject ambiguous provenance.
+
+`AssetRegistry::PublishSubassets` takes the complete subasset table and replaces it atomically. Each row
+names its parent `AssetId`, stable local key, stable provenance and logical type. The same key may occur under
+different parents. Duplicate keys, repeated provenance within a parent, missing parents and invalid fields
+produce structured diagnostics and leave the published snapshot intact. A parent/key cannot be reassigned to
+another provenance or type, and a parent/provenance cannot acquire another key. These reservations remain in
+the registry snapshot when a subasset disappears or its live mapping is invalidated. Resolution uses only live
+rows and returns the parent registry record or a structured error; it never creates a runtime resource handle.
+A retained snapshot owns its mapping and stays valid across later publications. Both refresh paths carry live
+rows only when source bytes can be fingerprinted and match, and importer metadata and logical parent type agree.
+A `.meta` preserving rename with unchanged source bytes keeps its rows; changed or unverifiable source bytes
+invalidate them while retaining the identity reservations. Importers publish a complete live
+mapping after reimport. The caller must keep sources quiescent through refresh and publication, as with the
+existing registry contract. Live and historical subasset counts are each limited to 65,536. The reservations
+are process-local. Across registry reconstruction, each importer must own a canonical, injective mapping from
+permanent, never reused provenance to key within each parent `AssetId`, independent of order and process. An
+importer update must not silently change a key's meaning. If it cannot guarantee this mapping or provenance is
+ambiguous, it must reject the import or use its own specified durable mapping; this registry does not persist one.
+
 Reader and writer enforce limits of 65536 total bytes, 4096 bytes per line (excluding LF), and 256 settings. Empty values, CR/LF inside fields and `=` inside setting keys are rejected. Allocation exceptions propagate; serialization completes before creating the temporary file, whose descriptor and name are then guarded by RAII.
 
 Traversal admits at most 4096 entries (including the lock file), 32 levels (root entries are level 1), and 16 MiB of metadata per call. Limits are public constants in `asset_meta.h`. Baseline creation costs O(N + B) plus O(N log N) sorting and O(N) transient memory. Multi-root uniqueness is checked by the registry during discovery.

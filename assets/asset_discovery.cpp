@@ -481,6 +481,20 @@ AssetRegistry::RefreshDiscovered(std::span<const AssetMount> mounts,
             return std::unexpected(
                     std::vector{RegistryDiagnostic{ERegistryError::LIMIT_EXCEEDED, "", "registry version exhausted"}});
         }
+        next->m_subassetHistory = previous->m_subassetHistory;
+        for (const auto& [identity, subasset]: previous->m_subassets) {
+            const RegistryRecord* old = previous->Find(identity.first);
+            const RegistryRecord* current = next->Find(identity.first);
+            const auto oldFingerprint = previous->m_sourceFingerprints.find(identity.first);
+            const auto currentFingerprint = next->m_sourceFingerprints.find(identity.first);
+            if (old != nullptr && current != nullptr && old->Type == current->Type &&
+                old->Importer == current->Importer && old->SchemaVersion == current->SchemaVersion &&
+                old->Settings == current->Settings && oldFingerprint != previous->m_sourceFingerprints.end() &&
+                currentFingerprint != next->m_sourceFingerprints.end() &&
+                oldFingerprint->second == currentFingerprint->second) {
+                next->m_subassets.emplace(identity, subasset);
+            }
+        }
         next->m_version = previous->Version() + 1;
         PublishSnapshot(std::move(next));
     }
