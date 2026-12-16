@@ -5,11 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -85,6 +83,8 @@ public:
     [[nodiscard]] std::shared_ptr<const DependencySnapshot> Snapshot() const;
 
     // The importer supplies the complete edge table and changed source IDs after registry publication.
+    // Include added and removed AssetIds, even if they have no edges or are absent from the new registry.
+    // Also include content/metadata changes that leave the edge table unchanged.
     // A failed update preserves the old graph; readers retain its registry and graph for their lifetime.
     // Concurrent readers are safe. Writers are serialized; a caller must not reenter Update.
     [[nodiscard]] std::expected<std::vector<AssetId>, std::vector<DependencyDiagnostic>>

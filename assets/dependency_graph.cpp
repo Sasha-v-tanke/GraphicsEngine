@@ -1,8 +1,18 @@
 #include "dependency_graph.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <span>
+#include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace NAssets {
 namespace {
@@ -66,7 +76,10 @@ DependencyGraph::Update(std::shared_ptr<const RegistrySnapshot> registry,
     // Validate borrowed strings before copying them into staging storage or diagnostics.
     for (const DependencyEdge& edge: edges) {
         if (!IsValidAssetRefToken(edge.Type) || !IsValidAssetRefToken(edge.Provenance) ||
-            (edge.SubassetKey && !IsValidAssetRefToken(*edge.SubassetKey)) || edge.SchemaVersion == 0) {
+            (edge.SubassetKey && !IsValidAssetRefToken(*edge.SubassetKey)) || edge.SchemaVersion == 0 ||
+            (edge.Policy != EDependencyPolicy::HARD && edge.Policy != EDependencyPolicy::SOFT &&
+             edge.Policy != EDependencyPolicy::OPTIONAL) ||
+            (edge.Origin != EDependencyOrigin::IMPORTER && edge.Origin != EDependencyOrigin::METADATA)) {
             errors.push_back({EDependencyError::INVALID_EDGE, edge.Source, edge.Target, {}});
         }
     }
@@ -99,6 +112,10 @@ DependencyGraph::Update(std::shared_ptr<const RegistrySnapshot> registry,
         if (target != nullptr && edge.SubassetKey) {
             subasset = next->m_registry->FindSubasset(edge.Target, *edge.SubassetKey);
         }
+        if (target != nullptr && target->SchemaVersion != edge.SchemaVersion) {
+            errors.push_back({EDependencyError::SCHEMA_MISMATCH, edge.Source, edge.Target, edge.Provenance});
+            continue;
+        }
         if (target == nullptr || (edge.SubassetKey && subasset == nullptr)) {
             EDependencyError code = EDependencyError::MISSING_HARD;
             if (edge.Policy == EDependencyPolicy::SOFT) {
@@ -117,10 +134,6 @@ DependencyGraph::Update(std::shared_ptr<const RegistrySnapshot> registry,
         const std::string& actualType = subasset == nullptr ? target->Type : subasset->Type;
         if (actualType != edge.Type) {
             errors.push_back({EDependencyError::TYPE_MISMATCH, edge.Source, edge.Target, edge.Provenance});
-            continue;
-        }
-        if (target->SchemaVersion != edge.SchemaVersion) {
-            errors.push_back({EDependencyError::SCHEMA_MISMATCH, edge.Source, edge.Target, edge.Provenance});
             continue;
         }
         if (edge.Policy == EDependencyPolicy::HARD && reverse[edge.Target].insert(edge.Source).second) {

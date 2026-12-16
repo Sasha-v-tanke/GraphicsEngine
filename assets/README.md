@@ -33,7 +33,8 @@ edge also marks its source. Invalidation propagates through hard reverse edges f
 graph, so removing an edge still reaches existing dependents. Repeating an identical table with no changed
 sources returns an empty affected set. This is authoring invalidation only: the caller remains responsible
 for publishing registry and subasset snapshots before building a matching graph, and for supplying source
-content changes. No runtime manifest or loading policy is produced here.
+content changes. The caller must pass added and removed AssetIds, including IDs absent from the new registry,
+and source changes whose edge table did not change. No runtime manifest or loading policy is produced here.
 
 ## Typed AssetRef and subassets
 

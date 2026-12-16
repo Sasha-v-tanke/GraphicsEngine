@@ -1,11 +1,14 @@
 #include "GraphicsEngine/assets/dependency_graph.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -132,6 +135,22 @@ TEST_F(DependencyFixture, SoftAndOptionalMissingStayAsUnresolvedReferences) {
     EXPECT_EQ(snapshot->Unresolved()[1].Code, EDependencyError::MISSING_OPTIONAL);
 }
 
+TEST_F(DependencyFixture, SoftAndMixedCyclesDoNotFailHardOrdering) {
+    const AssetId a = Add('1', "a.obj");
+    const AssetId b = Add('2', "b.obj");
+    const auto registry = Refresh();
+    DependencyGraph graph;
+    const std::vector soft{Edge(a, b, EDependencyPolicy::SOFT), Edge(b, a, EDependencyPolicy::SOFT)};
+    ASSERT_TRUE(graph.Update(registry, soft));
+    EXPECT_EQ(graph.Snapshot()->TopologicalOrder(), (std::vector{a, b}));
+    EXPECT_TRUE(graph.Snapshot()->Unresolved().empty());
+
+    const std::vector mixed{Edge(a, b), Edge(b, a, EDependencyPolicy::SOFT)};
+    ASSERT_TRUE(graph.Update(registry, mixed));
+    EXPECT_EQ(graph.Snapshot()->TopologicalOrder(), (std::vector{b, a}));
+    EXPECT_TRUE(graph.Snapshot()->Unresolved().empty());
+}
+
 TEST_F(DependencyFixture, ReimportChangedEdgeAffectsOnlyHardDependents) {
     const AssetId a = Add('1', "package_a.obj");
     const AssetId b = Add('2', "package_b.obj");
@@ -147,6 +166,83 @@ TEST_F(DependencyFixture, ReimportChangedEdgeAffectsOnlyHardDependents) {
     const auto propagated = graph.Update(registry, std::vector{Edge(a, c), Edge(c, d)}, changed);
     ASSERT_TRUE(propagated);
     EXPECT_EQ(*propagated, (std::vector{a, c, d}));
+}
+
+TEST_F(DependencyFixture, SourceRefreshAndSubassetReimportPublishExactAffectedSet) {
+    const AssetId a = Add('1', "a.obj");
+    const AssetId b = Add('2', "b.obj");
+    const AssetId c = Add('3', "c.obj");
+    const AssetId d = Add('4', "d.obj");
+    const std::vector mounts{NAssets::AssetMount{"package", m_root}};
+    const auto resolveType = [](std::string_view, const AssetMeta&) { return std::string("mesh"); };
+    ASSERT_TRUE(m_registry.RefreshDiscovered(mounts, resolveType));
+    const std::vector subassets{NAssets::SubassetRecord{b, "body", "mesh_body", "mesh"}};
+    ASSERT_TRUE(m_registry.PublishSubassets(subassets));
+    DependencyEdge fromA = Edge(a, b);
+    fromA.SubassetKey = "body";
+    DependencyEdge fromD = Edge(d, b);
+    fromD.SubassetKey = "body";
+    const std::vector beforeEdges{fromA, fromD, Edge(b, c)};
+    DependencyGraph graph;
+    ASSERT_TRUE(graph.Update(m_registry.Snapshot(), beforeEdges));
+    const auto old = graph.Snapshot();
+
+    std::ofstream(m_root / "b.obj", std::ios::trunc) << "changed source bytes";
+    const auto refresh = m_registry.RefreshDiscovered(mounts, resolveType);
+    ASSERT_TRUE(refresh);
+    ASSERT_EQ(refresh->Changes.size(), 1);
+    EXPECT_EQ(refresh->Changes.front().Kind, NAssets::EAssetChange::MODIFIED);
+    EXPECT_EQ(refresh->Changes.front().Id, b);
+    EXPECT_EQ(m_registry.Snapshot()->FindSubasset(b, "body"), nullptr);
+    const std::vector afterEdges{fromA, fromD};
+    const std::vector changed{refresh->Changes.front().Id};
+    const auto premature = graph.Update(m_registry.Snapshot(), afterEdges, changed);
+    ASSERT_FALSE(premature);
+    EXPECT_EQ(premature.error().front().Code, EDependencyError::MISSING_HARD);
+    EXPECT_EQ(graph.Snapshot(), old);
+
+    ASSERT_TRUE(m_registry.PublishSubassets(subassets));
+    const auto affected = graph.Update(m_registry.Snapshot(), afterEdges, changed);
+    ASSERT_TRUE(affected);
+    EXPECT_EQ(*affected, (std::vector{a, b, d}));
+    EXPECT_EQ(graph.Snapshot()->Registry(), m_registry.Snapshot());
+    EXPECT_NE(old->Registry()->FindSubasset(b, "body"), nullptr);
+    EXPECT_EQ(old->Edges().size(), beforeEdges.size());
+    EXPECT_NE(std::find(old->Edges().begin(), old->Edges().end(), Edge(b, c)), old->Edges().end());
+    const auto repeated = graph.Update(m_registry.Snapshot(), afterEdges);
+    ASSERT_TRUE(repeated);
+    EXPECT_TRUE(repeated->empty());
+}
+
+TEST_F(DependencyFixture, CallerPassesAddedAndRemovedIdsEvenWithoutEdges) {
+    const AssetId a = Add('1', "a.obj");
+    const std::vector mounts{NAssets::AssetMount{"package", m_root}};
+    const auto resolveType = [](std::string_view, const AssetMeta&) { return std::string("mesh"); };
+    ASSERT_TRUE(m_registry.RefreshDiscovered(mounts, resolveType));
+    DependencyGraph graph;
+    ASSERT_TRUE(graph.Update(m_registry.Snapshot(), {}));
+    const AssetId b = Add('2', "b.obj");
+    const auto added = m_registry.RefreshDiscovered(mounts, resolveType);
+    ASSERT_TRUE(added);
+    ASSERT_EQ(added->Changes.size(), 1);
+    EXPECT_EQ(added->Changes.front().Kind, NAssets::EAssetChange::ADDED);
+    const std::vector changed{added->Changes.front().Id};
+    const auto addAffected = graph.Update(m_registry.Snapshot(), {}, changed);
+    ASSERT_TRUE(addAffected);
+    EXPECT_EQ(*addAffected, (std::vector{b}));
+
+    std::filesystem::remove(m_root / "b.obj");
+    std::filesystem::remove(NAssets::MetaPathFor(m_root / "b.obj"));
+    const auto removed = m_registry.RefreshDiscovered(mounts, resolveType);
+    ASSERT_TRUE(removed);
+    ASSERT_EQ(removed->Changes.size(), 1);
+    EXPECT_EQ(removed->Changes.front().Kind, NAssets::EAssetChange::REMOVED);
+    EXPECT_EQ(removed->Changes.front().Id, b);
+    const std::vector removedId{removed->Changes.front().Id};
+    const auto removeAffected = graph.Update(m_registry.Snapshot(), {}, removedId);
+    ASSERT_TRUE(removeAffected);
+    EXPECT_EQ(*removeAffected, (std::vector{b}));
+    EXPECT_EQ(graph.Snapshot()->TopologicalOrder(), (std::vector{a}));
 }
 
 TEST_F(DependencyFixture, TypeAndSchemaMismatchRollbackBeforePublication) {
@@ -210,6 +306,61 @@ TEST_F(DependencyFixture, StableSubassetKeyIsValidatedBeforePublication) {
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().front().Code, EDependencyError::MISSING_HARD);
     EXPECT_EQ(graph.Snapshot(), old);
+}
+
+TEST_F(DependencyFixture, UnknownPolicyAndOriginRollbackBeforeStaging) {
+    const AssetId a = Add('1', "a.obj");
+    const AssetId b = Add('2', "b.obj");
+    const auto registry = Refresh();
+    DependencyGraph graph;
+    ASSERT_TRUE(graph.Update(registry, std::vector{Edge(a, b)}));
+    const auto old = graph.Snapshot();
+
+    DependencyEdge invalidPolicy = Edge(a, b);
+    invalidPolicy.Policy = static_cast<EDependencyPolicy>(255);
+    const auto policy = graph.Update(registry, std::vector{invalidPolicy});
+    ASSERT_FALSE(policy);
+    ASSERT_EQ(policy.error().size(), 1);
+    EXPECT_EQ(policy.error().front().Code, EDependencyError::INVALID_EDGE);
+    EXPECT_EQ(graph.Snapshot(), old);
+
+    DependencyEdge invalidOrigin = Edge(a, b);
+    invalidOrigin.Origin = static_cast<EDependencyOrigin>(255);
+    const auto origin = graph.Update(registry, std::vector{invalidOrigin});
+    ASSERT_FALSE(origin);
+    ASSERT_EQ(origin.error().size(), 1);
+    EXPECT_EQ(origin.error().front().Code, EDependencyError::INVALID_EDGE);
+    EXPECT_EQ(graph.Snapshot(), old);
+}
+
+TEST_F(DependencyFixture, ExistingParentSchemaPrecedesMissingSubassetForSoftAndOptional) {
+    const AssetId a = Add('1', "a.obj");
+    const AssetId b = Add('2', "b.obj");
+    const auto registry = Refresh();
+    DependencyGraph graph;
+    ASSERT_TRUE(graph.Update(registry, std::vector{Edge(a, b)}));
+    const auto old = graph.Snapshot();
+
+    for (const EDependencyPolicy policy: {EDependencyPolicy::SOFT, EDependencyPolicy::OPTIONAL}) {
+        const auto beforeMismatch = graph.Snapshot();
+        DependencyEdge edge = Edge(a, b, policy, "mesh", 2);
+        edge.SubassetKey = "missing";
+        const auto mismatch = graph.Update(registry, std::vector{edge});
+        ASSERT_FALSE(mismatch);
+        ASSERT_EQ(mismatch.error().size(), 1);
+        EXPECT_EQ(mismatch.error().front().Code, EDependencyError::SCHEMA_MISMATCH);
+        EXPECT_EQ(graph.Snapshot(), beforeMismatch);
+
+        edge.SchemaVersion = 1;
+        const auto compatible = graph.Update(registry, std::vector{edge});
+        ASSERT_TRUE(compatible);
+        ASSERT_EQ(graph.Snapshot()->Unresolved().size(), 1);
+        EXPECT_EQ(graph.Snapshot()->Unresolved().front().Code,
+                  policy == EDependencyPolicy::SOFT ? EDependencyError::MISSING_SOFT
+                                                    : EDependencyError::MISSING_OPTIONAL);
+        ASSERT_TRUE(graph.Update(registry, std::vector{Edge(a, b)}));
+        EXPECT_TRUE(old->Unresolved().empty());
+    }
 }
 
 TEST_F(DependencyFixture, OversizedBorrowedProvenanceIsRejectedBeforeStaging) {
