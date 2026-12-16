@@ -7,7 +7,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <typeindex>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -16,6 +18,10 @@ namespace NAssetPipeline {
 inline constexpr std::size_t MAX_PROCESSORS = 64;
 inline constexpr std::size_t MAX_IR_BYTES = 256ULL * 1024 * 1024;
 inline constexpr std::size_t MAX_SETTINGS_BYTES = 64ULL * 1024;
+inline constexpr std::size_t MAX_STAGE_NAME_BYTES = 128;
+inline constexpr std::size_t MAX_SCHEMA_NAME_BYTES = 128;
+inline constexpr std::size_t MAX_DEPENDENCIES = MAX_PROCESSORS - 1;
+inline constexpr std::size_t MAX_DIAGNOSTIC_BYTES = 256;
 
 struct IrType final {
     std::string Name;
@@ -32,6 +38,7 @@ public:
 
     template<typename T>
     [[nodiscard]] static IrArtifact Create(IrType type, T value, std::size_t sizeBytes) {
+        static_assert(std::is_copy_constructible_v<T> && !std::is_pointer_v<T> && !std::is_reference_v<T>);
         IrArtifact artifact;
         artifact.m_type = std::move(type);
         artifact.m_sizeBytes = sizeBytes;
@@ -66,6 +73,9 @@ public:
     [[nodiscard]] bool IsValid() const noexcept {
         return m_payload != nullptr;
     }
+    [[nodiscard]] std::type_index GetCppType() const noexcept {
+        return m_cppType;
+    }
 
 private:
     IrType m_type;
@@ -88,6 +98,8 @@ struct ProcessorDescription final {
     std::string SettingsSchema;
     std::uint32_t SettingsVersion = 0;
     std::vector<std::string> Dependencies;
+    std::type_index InputCppType = typeid(void);
+    std::type_index OutputCppType = typeid(void);
 };
 
 struct Processor final {
@@ -107,6 +119,7 @@ enum class EProcessorError {
     MISSING_DEPENDENCY,
     CYCLIC_DEPENDENCY,
     TYPE_MISMATCH,
+    PAYLOAD_TYPE_MISMATCH,
     SCHEMA_MISMATCH,
     VERSION_MISMATCH,
     INVALID_SETTINGS,

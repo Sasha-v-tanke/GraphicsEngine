@@ -2,6 +2,7 @@
 #include <expected>
 #include <span>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,8 @@ int main() {
     }
     NAssetPipeline::Processor processor;
     processor.Description = {"increment", 1, {"number", "fixture", 1}, {"number", "fixture", 1}, "settings", 1, {}};
+    processor.Description.InputCppType = typeid(int);
+    processor.Description.OutputCppType = typeid(int);
     processor.Run = [](const NAssetPipeline::IrArtifact& input, const NAssetPipeline::ProcessorSettings&) {
         return std::expected<NAssetPipeline::IrArtifact, std::string>{
                 NAssetPipeline::IrArtifact::Create({"number", "fixture", 1}, *input.View<int>() + 1, sizeof(int))};

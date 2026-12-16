@@ -1,7 +1,10 @@
+#include <cstddef>
 #include <cstdlib>
+#include <expected>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -26,6 +29,8 @@ NAssetPipeline::Processor MakeStage(const std::string& name,
                                     std::vector<std::string>& log) {
     NAssetPipeline::Processor processor;
     processor.Description = {name, 1, Type(std::move(input)), Type(output), "settings", 1, std::move(dependencies)};
+    processor.Description.InputCppType = typeid(int);
+    processor.Description.OutputCppType = typeid(int);
     processor.Run = [name, output, &log](const NAssetPipeline::IrArtifact& artifact,
                                          const NAssetPipeline::ProcessorSettings&) {
         log.push_back(name);
@@ -128,4 +133,107 @@ int main() {
     Check(ordered.ExecuteProcessors(source, std::vector<ProcessorRequest>{Request("beta"), Request("alpha")})
                   .has_value());
     Check(log == std::vector<std::string>({"alpha", "beta"}));
+
+    bool invoked = false;
+    ImporterRegistry typed;
+    NAssetPipeline::Processor typedStage = MakeStage("typed", "source", "typed", {}, log);
+    typedStage.Run = [&invoked](const IrArtifact&, const NAssetPipeline::ProcessorSettings&) {
+        invoked = true;
+        return std::expected<IrArtifact, std::string>{IrArtifact::Create(Type("typed"), 2, sizeof(int))};
+    };
+    Check(typed.RegisterProcessor(std::move(typedStage)).has_value());
+    const IrArtifact wrongPayload = IrArtifact::Create(Type("source"), std::string("x"), 1);
+    const std::expected<IrArtifact, NAssetPipeline::ProcessorDiagnostic> wrongInput =
+            typed.ExecuteProcessors(wrongPayload, std::vector<ProcessorRequest>{Request("typed")});
+    Check(!wrongInput && wrongInput.error().Code == EProcessorError::PAYLOAD_TYPE_MISMATCH);
+    Check(wrongInput.error().Stage == "typed" && !invoked);
+
+    ImporterRegistry wrongPayloadOutput;
+    NAssetPipeline::Processor wrongPayloadStage = MakeStage("typed", "source", "typed", {}, log);
+    wrongPayloadStage.Run = [](const IrArtifact&, const NAssetPipeline::ProcessorSettings&) {
+        return std::expected<IrArtifact, std::string>{IrArtifact::Create(Type("typed"), std::string("x"), 1)};
+    };
+    Check(wrongPayloadOutput.RegisterProcessor(std::move(wrongPayloadStage)).has_value());
+    const std::expected<IrArtifact, NAssetPipeline::ProcessorDiagnostic> wrongOutputPayload =
+            wrongPayloadOutput.ExecuteProcessors(source, std::vector<ProcessorRequest>{Request("typed")});
+    Check(!wrongOutputPayload && wrongOutputPayload.error().Code == EProcessorError::PAYLOAD_TYPE_MISMATCH);
+
+    ImporterRegistry limits;
+    NAssetPipeline::Processor longName = MakeStage("x", "source", "x", {}, log);
+    longName.Description.Name = std::string(NAssetPipeline::MAX_STAGE_NAME_BYTES + 1, 'x');
+    Check(limits.RegisterProcessor(std::move(longName)).error().Code == EProcessorError::INVALID_REGISTRATION);
+    NAssetPipeline::Processor longSchema = MakeStage("x", "source", "x", {}, log);
+    longSchema.Description.Input.Schema = std::string(NAssetPipeline::MAX_SCHEMA_NAME_BYTES + 1, 'x');
+    Check(limits.RegisterProcessor(std::move(longSchema)).error().Code == EProcessorError::INVALID_REGISTRATION);
+    NAssetPipeline::Processor longDependency = MakeStage("x", "source", "x", {}, log);
+    longDependency.Description.Dependencies = {std::string(NAssetPipeline::MAX_STAGE_NAME_BYTES + 1, 'x')};
+    Check(limits.RegisterProcessor(std::move(longDependency)).error().Code == EProcessorError::INVALID_REGISTRATION);
+    NAssetPipeline::Processor manyDependencies = MakeStage("x", "source", "x", {}, log);
+    manyDependencies.Description.Dependencies.resize(NAssetPipeline::MAX_DEPENDENCIES + 1, "dependency");
+    Check(limits.RegisterProcessor(std::move(manyDependencies)).error().Code == EProcessorError::INVALID_REGISTRATION);
+    NAssetPipeline::Processor missingCppType = MakeStage("x", "source", "x", {}, log);
+    missingCppType.Description.InputCppType = typeid(void);
+    Check(limits.RegisterProcessor(std::move(missingCppType)).error().Code == EProcessorError::INVALID_REGISTRATION);
+    Check(limits.ExecuteProcessors(source,
+                                   std::vector<ProcessorRequest>{
+                                           Request(std::string(NAssetPipeline::MAX_STAGE_NAME_BYTES + 1, 'x'))})
+                  .error()
+                  .Code == EProcessorError::LIMIT_EXCEEDED);
+    ProcessorRequest longRequestSchema = Request("typed");
+    longRequestSchema.Settings.Schema = std::string(NAssetPipeline::MAX_SCHEMA_NAME_BYTES + 1, 'x');
+    Check(typed.ExecuteProcessors(source, std::vector<ProcessorRequest>{longRequestSchema}).error().Code ==
+          EProcessorError::LIMIT_EXCEEDED);
+    ProcessorRequest largeSettings = Request("typed");
+    largeSettings.Settings.Bytes.resize(NAssetPipeline::MAX_SETTINGS_BYTES + 1);
+    Check(typed.ExecuteProcessors(source, std::vector<ProcessorRequest>{largeSettings}).error().Code ==
+          EProcessorError::LIMIT_EXCEEDED);
+    Check(typed.ExecuteProcessors(
+                       IrArtifact::Create({std::string(NAssetPipeline::MAX_STAGE_NAME_BYTES + 1, 'x'), "fixture", 1},
+                                          1,
+                                          sizeof(int)),
+                       std::vector<ProcessorRequest>{Request("typed")})
+                  .error()
+                  .Code == EProcessorError::LIMIT_EXCEEDED);
+    Check(typed.ExecuteProcessors(IrArtifact::Create(Type("source"), 1, NAssetPipeline::MAX_IR_BYTES + 1),
+                                  std::vector<ProcessorRequest>{Request("typed")})
+                  .error()
+                  .Code == EProcessorError::LIMIT_EXCEEDED);
+
+    NAssetPipeline::Processor duplicate = MakeStage("typed", "source", "typed", {}, log);
+    Check(typed.RegisterProcessor(std::move(duplicate)).error().Code == EProcessorError::INVALID_REGISTRATION);
+    Check(typed.ExecuteProcessors(source, std::vector<ProcessorRequest>{Request("typed"), Request("typed")})
+                  .error()
+                  .Code == EProcessorError::MISSING_STAGE);
+    ImporterRegistry cycle;
+    Check(cycle.RegisterProcessor(MakeStage("a", "source", "a", {"b"}, log)).has_value());
+    Check(cycle.RegisterProcessor(MakeStage("b", "a", "b", {"a"}, log)).has_value());
+    log.clear();
+    Check(cycle.ExecuteProcessors(source, std::vector<ProcessorRequest>{Request("a"), Request("b")}).error().Code ==
+          EProcessorError::CYCLIC_DEPENDENCY);
+    Check(log.empty());
+
+    ImporterRegistry lateFailure;
+    Check(lateFailure.RegisterProcessor(MakeStage("first", "source", "first", {}, log)).has_value());
+    NAssetPipeline::Processor lateStage = MakeStage("second", "first", "second", {"first"}, log);
+    lateStage.Run = [&log](const IrArtifact&, const NAssetPipeline::ProcessorSettings&) {
+        log.emplace_back("second");
+        return std::expected<IrArtifact, std::string>{std::unexpected("failed")};
+    };
+    Check(lateFailure.RegisterProcessor(std::move(lateStage)).has_value());
+    log.clear();
+    const std::expected<IrArtifact, NAssetPipeline::ProcessorDiagnostic> failedLate =
+            lateFailure.ExecuteProcessors(source, std::vector<ProcessorRequest>{Request("second"), Request("first")});
+    Check(!failedLate && failedLate.error().Stage == "second" &&
+          failedLate.error().Code == EProcessorError::CALLBACK_FAILED);
+    Check(log == std::vector<std::string>({"first", "second"}) && *source.View<int>() == 1);
+
+    std::vector<int> original{1, 2};
+    IrArtifact owned = IrArtifact::Create(Type("source"), original, original.size() * sizeof(int));
+    original[0] = 9;
+    IrArtifact shared = owned;
+    owned = {};
+    std::optional<std::vector<int>> editedPayload = shared.CopyForEdit<std::vector<int>>();
+    Check(editedPayload.has_value());
+    (*editedPayload)[1] = 9;
+    Check(*shared.View<std::vector<int>>() == std::vector<int>({1, 2}));
 }

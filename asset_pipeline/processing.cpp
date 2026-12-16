@@ -2,26 +2,37 @@
 #include "processing.h"
 
 #include <algorithm>
+#include <expected>
 #include <map>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
+#include <typeindex>
+#include <typeinfo>
 #include <utility>
+#include <vector>
 
 namespace NAssetPipeline {
 namespace {
 
 bool IsValidType(const IrType& type) {
-    return !type.Name.empty() && !type.Schema.empty() && type.Version != 0;
+    return !type.Name.empty() && type.Name.size() <= MAX_STAGE_NAME_BYTES && !type.Schema.empty() &&
+           type.Schema.size() <= MAX_SCHEMA_NAME_BYTES && type.Version != 0;
 }
 
-std::expected<void, ProcessorDiagnostic>
-ValidateArtifact(const IrArtifact& artifact, const IrType& expected, const std::string& stage) {
+std::expected<void, ProcessorDiagnostic> ValidateArtifact(const IrArtifact& artifact,
+                                                          const IrType& expected,
+                                                          std::type_index expectedCppType,
+                                                          const std::string& stage) {
     if (!artifact.IsValid() || artifact.GetSizeBytes() == 0) {
         return std::unexpected(ProcessorDiagnostic{EProcessorError::EMPTY_ARTIFACT, stage, "empty artifact"});
     }
     if (artifact.GetSizeBytes() > MAX_IR_BYTES) {
         return std::unexpected(ProcessorDiagnostic{EProcessorError::LIMIT_EXCEEDED, stage, "artifact too large"});
+    }
+    if (!IsValidType(artifact.GetType())) {
+        return std::unexpected(ProcessorDiagnostic{EProcessorError::LIMIT_EXCEEDED, stage, "invalid IR metadata"});
     }
     if (artifact.GetType().Name != expected.Name) {
         return std::unexpected(ProcessorDiagnostic{EProcessorError::TYPE_MISMATCH, stage, "IR type mismatch"});
@@ -32,6 +43,10 @@ ValidateArtifact(const IrArtifact& artifact, const IrType& expected, const std::
     if (artifact.GetType().Version != expected.Version) {
         return std::unexpected(ProcessorDiagnostic{EProcessorError::VERSION_MISMATCH, stage, "IR version mismatch"});
     }
+    if (artifact.GetCppType() != expectedCppType) {
+        return std::unexpected(
+                ProcessorDiagnostic{EProcessorError::PAYLOAD_TYPE_MISMATCH, stage, "C++ payload type mismatch"});
+    }
     return {};
 }
 
@@ -39,16 +54,19 @@ ValidateArtifact(const IrArtifact& artifact, const IrType& expected, const std::
 
 std::expected<void, ProcessorDiagnostic> ImporterRegistry::RegisterProcessor(Processor processor) {
     const ProcessorDescription& description = processor.Description;
-    if (m_processors.size() >= MAX_PROCESSORS || description.Name.empty() || description.Version == 0 ||
-        !IsValidType(description.Input) || !IsValidType(description.Output) || description.SettingsSchema.empty() ||
-        description.SettingsVersion == 0 || !processor.Run || description.Dependencies.size() >= MAX_PROCESSORS) {
-        return std::unexpected(ProcessorDiagnostic{EProcessorError::INVALID_REGISTRATION,
-                                                   description.Name,
-                                                   "invalid processor description"});
+    if (m_processors.size() >= MAX_PROCESSORS || description.Name.empty() ||
+        description.Name.size() > MAX_STAGE_NAME_BYTES || description.Version == 0 || !IsValidType(description.Input) ||
+        !IsValidType(description.Output) || description.SettingsSchema.empty() ||
+        description.SettingsSchema.size() > MAX_SCHEMA_NAME_BYTES || description.SettingsVersion == 0 ||
+        description.InputCppType == typeid(void) || description.OutputCppType == typeid(void) || !processor.Run ||
+        description.Dependencies.size() > MAX_DEPENDENCIES) {
+        return std::unexpected(
+                ProcessorDiagnostic{EProcessorError::INVALID_REGISTRATION, {}, "invalid processor description"});
     }
     std::set<std::string> dependencies;
     for (const std::string& dependency: description.Dependencies) {
-        if (dependency.empty() || dependency == description.Name || !dependencies.insert(dependency).second) {
+        if (dependency.empty() || dependency.size() > MAX_STAGE_NAME_BYTES || dependency == description.Name ||
+            !dependencies.insert(dependency).second) {
             return std::unexpected(
                     ProcessorDiagnostic{EProcessorError::INVALID_REGISTRATION, description.Name, "invalid dependency"});
         }
@@ -72,6 +90,11 @@ ImporterRegistry::ExecuteProcessors(const IrArtifact& source, std::span<const Pr
     std::map<std::string, const Processor*> selected;
     std::map<std::string, const ProcessorRequest*> settings;
     for (const ProcessorRequest& request: requests) {
+        if (request.Name.empty() || request.Name.size() > MAX_STAGE_NAME_BYTES ||
+            request.Settings.Schema.size() > MAX_SCHEMA_NAME_BYTES) {
+            return std::unexpected(
+                    ProcessorDiagnostic{EProcessorError::LIMIT_EXCEEDED, {}, "request metadata invalid"});
+        }
         const auto found = std::find_if(m_processors.begin(), m_processors.end(), [&](const Processor& processor) {
             return processor.Description.Name == request.Name;
         });
@@ -128,17 +151,19 @@ ImporterRegistry::ExecuteProcessors(const IrArtifact& source, std::span<const Pr
     for (const std::string& name: order) {
         const Processor& processor = *selected.at(name);
         const std::expected<void, ProcessorDiagnostic> input =
-                ValidateArtifact(current, processor.Description.Input, name);
+                ValidateArtifact(current, processor.Description.Input, processor.Description.InputCppType, name);
         if (!input) {
             return std::unexpected(input.error());
         }
         try {
             std::expected<IrArtifact, std::string> result = processor.Run(current, settings.at(name)->Settings);
             if (!result) {
-                return std::unexpected(ProcessorDiagnostic{EProcessorError::CALLBACK_FAILED, name, result.error()});
+                return std::unexpected(ProcessorDiagnostic{EProcessorError::CALLBACK_FAILED,
+                                                           name,
+                                                           result.error().substr(0, MAX_DIAGNOSTIC_BYTES)});
             }
             const std::expected<void, ProcessorDiagnostic> output =
-                    ValidateArtifact(*result, processor.Description.Output, name);
+                    ValidateArtifact(*result, processor.Description.Output, processor.Description.OutputCppType, name);
             if (!output) {
                 return std::unexpected(output.error());
             }
