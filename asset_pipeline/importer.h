@@ -1,5 +1,7 @@
 #pragma once
 
+#include "GraphicsEngine/asset_pipeline/processing.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -72,6 +74,13 @@ struct Result final {
 
 class ImporterRegistry final {
 public:
+    [[nodiscard]] std::expected<void, ProcessorDiagnostic> RegisterProcessor(Processor processor);
+
+    // Registration must finish before concurrent calls. Callbacks must be thread-safe and side-effect-free;
+    // only the final artifact is returned, after every stage and contract check succeeds.
+    [[nodiscard]] std::expected<IrArtifact, ProcessorDiagnostic>
+    ExecuteProcessors(const IrArtifact& source, std::span<const ProcessorRequest> requests) const;
+
     template<typename T>
     [[nodiscard]] std::expected<void, Diagnostic> Register(Importer<T> importer) {
         if (m_entries.size() >= MAX_IMPORTERS || importer.Description.Name.empty() ||
@@ -160,6 +169,7 @@ private:
     };
 
     std::vector<std::unique_ptr<EntryBase>> m_entries;
+    std::vector<Processor> m_processors;
 };
 
 [[nodiscard]] std::string_view DiagnosticName(EDiagnosticCode code) noexcept;
