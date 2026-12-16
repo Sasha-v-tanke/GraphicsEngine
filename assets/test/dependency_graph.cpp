@@ -212,4 +212,19 @@ TEST_F(DependencyFixture, StableSubassetKeyIsValidatedBeforePublication) {
     EXPECT_EQ(graph.Snapshot(), old);
 }
 
+TEST_F(DependencyFixture, OversizedBorrowedProvenanceIsRejectedBeforeStaging) {
+    const AssetId a = Add('1', "a.obj");
+    const AssetId b = Add('2', "b.obj");
+    DependencyGraph graph;
+    ASSERT_TRUE(graph.Update(Refresh(), {}));
+    const auto old = graph.Snapshot();
+    DependencyEdge edge = Edge(a, b);
+    edge.Provenance = std::string(1024 * 1024, 'x');
+    const auto result = graph.Update(m_registry.Snapshot(), std::vector{edge});
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().front().Code, EDependencyError::INVALID_EDGE);
+    EXPECT_TRUE(result.error().front().Provenance.empty());
+    EXPECT_EQ(graph.Snapshot(), old);
+}
+
 } // namespace

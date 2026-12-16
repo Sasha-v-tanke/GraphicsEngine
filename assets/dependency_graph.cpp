@@ -63,6 +63,17 @@ DependencyGraph::Update(std::shared_ptr<const RegistrySnapshot> registry,
     if (registry == nullptr || edges.size() > MAX_DEPENDENCY_EDGES || changedSources.size() > MAX_REGISTRY_SOURCES) {
         return std::unexpected(std::vector{DependencyDiagnostic{EDependencyError::LIMIT_EXCEEDED, {}, {}, {}}});
     }
+    // Validate borrowed strings before copying them into staging storage or diagnostics.
+    for (const DependencyEdge& edge: edges) {
+        if (!IsValidAssetRefToken(edge.Type) || !IsValidAssetRefToken(edge.Provenance) ||
+            (edge.SubassetKey && !IsValidAssetRefToken(*edge.SubassetKey)) || edge.SchemaVersion == 0) {
+            errors.push_back({EDependencyError::INVALID_EDGE, edge.Source, edge.Target, {}});
+        }
+    }
+    if (!errors.empty()) {
+        std::sort(errors.begin(), errors.end(), DiagnosticLess);
+        return std::unexpected(std::move(errors));
+    }
 
     std::shared_ptr<DependencySnapshot> next = std::make_shared<DependencySnapshot>();
     next->m_registry = std::move(registry);
@@ -81,11 +92,6 @@ DependencyGraph::Update(std::shared_ptr<const RegistrySnapshot> registry,
     for (const DependencyEdge& edge: next->m_edges) {
         if (next->m_registry->Find(edge.Source) == nullptr) {
             errors.push_back({EDependencyError::MISSING_SOURCE, edge.Source, edge.Target, edge.Provenance});
-            continue;
-        }
-        if (!IsValidAssetRefToken(edge.Type) || !IsValidAssetRefToken(edge.Provenance) ||
-            (edge.SubassetKey && !IsValidAssetRefToken(*edge.SubassetKey)) || edge.SchemaVersion == 0) {
-            errors.push_back({EDependencyError::INVALID_EDGE, edge.Source, edge.Target, edge.Provenance});
             continue;
         }
         const RegistryRecord* target = next->m_registry->Find(edge.Target);
