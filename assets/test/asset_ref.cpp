@@ -222,4 +222,109 @@ TEST_F(AssetRefFixture, DeletedKeyRemainsReservedAndOversizedFieldsFailBeforeSta
     EXPECT_EQ(m_registry.Snapshot()->FindSubasset(first, "body")->Provenance, "mesh_body");
 }
 
+TEST_F(AssetRefFixture, PublicRefreshInvalidatesRemovedSubassetWithUnchangedMeta) {
+    const NAssets::AssetId first = *NAssets::AssetId::Parse(FIRST_ID);
+    const std::array original{NAssets::SubassetRecord{first, "mesh_a", "a", "mesh"}};
+    ASSERT_TRUE(m_registry.PublishSubassets(original));
+    const std::shared_ptr<const NAssets::RegistrySnapshot> before = m_registry.Snapshot();
+
+    std::ofstream(m_root / "first.obj", std::ios::trunc) << "b";
+    ASSERT_TRUE(m_registry.Refresh(m_root, {{"first.obj", "scene"}, {"second.obj", "scene"}}));
+    const auto after = m_registry.Snapshot();
+    EXPECT_EQ(after->Resolve(NAssets::AssetRef<Mesh>{first, "mesh_a"}).error().Code,
+              NAssets::EAssetRefError::MISSING_SUBASSET);
+    EXPECT_TRUE(before->Resolve(NAssets::AssetRef<Mesh>{first, "mesh_a"}));
+
+    const std::array reassigned{NAssets::SubassetRecord{first, "mesh_a", "b", "mesh"}};
+    const auto rejected = m_registry.PublishSubassets(reassigned);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().front().Code, NAssets::EAssetRefError::AMBIGUOUS_PROVENANCE);
+    EXPECT_EQ(m_registry.Snapshot(), after);
+}
+
+TEST_F(AssetRefFixture, PublicRefreshInvalidatesUnverifiableSource) {
+    const NAssets::AssetId first = *NAssets::AssetId::Parse(FIRST_ID);
+    const std::array original{NAssets::SubassetRecord{first, "mesh_a", "a", "mesh"}};
+    ASSERT_TRUE(m_registry.PublishSubassets(original));
+    const auto before = m_registry.Snapshot();
+
+    std::filesystem::resize_file(m_root / "first.obj", NAssets::AssetDiscoveryLimits{}.MaxFileBytes + 1);
+    ASSERT_TRUE(m_registry.Refresh(m_root, {{"first.obj", "scene"}, {"second.obj", "scene"}}));
+    EXPECT_EQ(m_registry.Snapshot()->Resolve(NAssets::AssetRef<Mesh>{first, "mesh_a"}).error().Code,
+              NAssets::EAssetRefError::MISSING_SUBASSET);
+    EXPECT_TRUE(before->Resolve(NAssets::AssetRef<Mesh>{first, "mesh_a"}));
+}
+
+TEST_F(AssetRefFixture, SourceImporterKeepsIdentityAcrossRegistryReconstruction) {
+    const NAssets::AssetId first = *NAssets::AssetId::Parse(FIRST_ID);
+    const NAssets::AssetId second = *NAssets::AssetId::Parse(SECOND_ID);
+    const auto sources = std::vector<NAssets::RegistrySource>{{"first.obj", "scene"}, {"second.obj", "scene"}};
+    const auto writeSource = [this](std::string_view name, std::string_view content) {
+        std::ofstream(m_root / name, std::ios::trunc) << content;
+    };
+    const auto readSource = [this](NAssets::AssetId parent, std::string_view name) {
+        std::vector<NAssets::SubassetRecord> rows;
+        std::ifstream source(m_root / name);
+        EXPECT_TRUE(source.is_open());
+        std::string provenance;
+        while (std::getline(source, provenance, ',')) {
+            rows.push_back({parent, "mesh_" + provenance, provenance, "mesh"});
+        }
+        return rows;
+    };
+    const auto import = [&](NAssets::AssetRegistry& registry) {
+        auto rows = readSource(first, "first.obj");
+        auto other = readSource(second, "second.obj");
+        rows.insert(rows.end(), other.begin(), other.end());
+        return registry.PublishSubassets(rows);
+    };
+
+    writeSource("first.obj", "a,b");
+    writeSource("second.obj", "a");
+    std::string serialized;
+    {
+        NAssets::AssetRegistry registryA;
+        ASSERT_TRUE(registryA.Refresh(m_root, sources));
+        ASSERT_TRUE(import(registryA));
+        const auto encoded = NAssets::SerializeAssetRef(NAssets::AssetRef<Mesh>{first, "mesh_a"});
+        ASSERT_TRUE(encoded);
+        serialized = *encoded;
+    }
+
+    writeSource("first.obj", "b,a");
+    NAssets::AssetRegistry registryB;
+    ASSERT_TRUE(registryB.Refresh(m_root, sources));
+    ASSERT_TRUE(import(registryB));
+    const auto restored = NAssets::ParseAssetRef<Mesh>(serialized);
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(registryB.Snapshot()->Resolve(*restored));
+    EXPECT_TRUE(registryB.Snapshot()->Resolve(NAssets::AssetRef<Mesh>{second, "mesh_a"}));
+
+    writeSource("first.obj", "b");
+    ASSERT_TRUE(registryB.Refresh(m_root, sources));
+    EXPECT_EQ(registryB.Snapshot()->Resolve(*restored).error().Code, NAssets::EAssetRefError::MISSING_SUBASSET);
+    ASSERT_TRUE(import(registryB));
+    EXPECT_EQ(registryB.Snapshot()->Resolve(*restored).error().Code, NAssets::EAssetRefError::MISSING_SUBASSET);
+
+    writeSource("first.obj", "b,c");
+    ASSERT_TRUE(registryB.Refresh(m_root, sources));
+    ASSERT_TRUE(import(registryB));
+    EXPECT_EQ(registryB.Snapshot()->Resolve(*restored).error().Code, NAssets::EAssetRefError::MISSING_SUBASSET);
+    EXPECT_TRUE(registryB.Snapshot()->Resolve(NAssets::AssetRef<Mesh>{first, "mesh_c"}));
+
+    writeSource("first.obj", "b,c,a");
+    ASSERT_TRUE(registryB.Refresh(m_root, sources));
+    ASSERT_TRUE(import(registryB));
+    EXPECT_TRUE(registryB.Snapshot()->Resolve(*restored));
+
+    writeSource("first.obj", "b,c,a,a");
+    ASSERT_TRUE(registryB.Refresh(m_root, sources));
+    const auto invalidated = registryB.Snapshot();
+    const auto ambiguous = import(registryB);
+    ASSERT_FALSE(ambiguous);
+    EXPECT_EQ(ambiguous.error().front().Code, NAssets::EAssetRefError::AMBIGUOUS_PROVENANCE);
+    EXPECT_EQ(registryB.Snapshot(), invalidated);
+    EXPECT_EQ(invalidated->Resolve(*restored).error().Code, NAssets::EAssetRefError::MISSING_SUBASSET);
+}
+
 } // namespace

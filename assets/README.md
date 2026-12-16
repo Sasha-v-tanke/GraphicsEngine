@@ -31,13 +31,16 @@ produce structured diagnostics and leave the published snapshot intact. A parent
 another provenance or type, and a parent/provenance cannot acquire another key. These reservations remain in
 the registry snapshot when a subasset disappears or its live mapping is invalidated. Resolution uses only live
 rows and returns the parent registry record or a structured error; it never creates a runtime resource handle.
-A retained snapshot owns its mapping and stays valid across later publications. `Refresh` carries live rows
-through a `.meta` preserving rename; `RefreshDiscovered` invalidates them if source bytes, importer metadata
-or the logical parent type change while retaining the identity reservations. Importers publish a complete live
+A retained snapshot owns its mapping and stays valid across later publications. Both refresh paths carry live
+rows only when source bytes can be fingerprinted and match, and importer metadata and logical parent type agree.
+A `.meta` preserving rename with unchanged source bytes keeps its rows; changed or unverifiable source bytes
+invalidate them while retaining the identity reservations. Importers publish a complete live
 mapping after reimport. The caller must keep sources quiescent through refresh and publication, as with the
 existing registry contract. Live and historical subasset counts are each limited to 65,536. The reservations
-are process-local: detecting remaps across registry reconstruction
-requires importer-stable provenance and keys or a separately specified durable sidecar mapping.
+are process-local. Across registry reconstruction, each importer must own a canonical, injective mapping from
+permanent, never reused provenance to key within each parent `AssetId`, independent of order and process. An
+importer update must not silently change a key's meaning. If it cannot guarantee this mapping or provenance is
+ambiguous, it must reject the import or use its own specified durable mapping; this registry does not persist one.
 
 Reader and writer enforce limits of 65536 total bytes, 4096 bytes per line (excluding LF), and 256 settings. Empty values, CR/LF inside fields and `=` inside setting keys are rejected. Allocation exceptions propagate; serialization completes before creating the temporary file, whose descriptor and name are then guarded by RAII.
 

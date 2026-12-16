@@ -1,4 +1,5 @@
 #include "asset_registry.h"
+#include "source_fingerprint.h"
 
 #include <algorithm>
 #include <limits>
@@ -205,6 +206,14 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
                                   .Importer = meta->Importer,
                                   .SchemaVersion = meta->SchemaVersion,
                                   .Settings = meta->Settings};
+            std::error_code sizeError;
+            const auto sourceSize = std::filesystem::file_size(root / *locator, sizeError);
+            if (!sizeError && sourceSize <= AssetDiscoveryLimits{}.MaxFileBytes &&
+                sourceSize <= NDetail::MAX_FINGERPRINT_BYTES) {
+                const auto fingerprint = NDetail::FingerprintSource(root / *locator, sourceSize);
+                if (fingerprint)
+                    next->m_sourceFingerprints.emplace(record.Id, *fingerprint);
+            }
             if (const auto diagnostic = InsertRecord(*next, std::move(record))) {
                 diagnostics.push_back(*diagnostic);
                 if (diagnostic->Code == ERegistryError::DUPLICATE_LOCATOR)
@@ -228,8 +237,13 @@ AssetRegistry::Refresh(const std::filesystem::path& suppliedRoot, const std::vec
     for (const auto& [identity, subasset]: previous->m_subassets) {
         const RegistryRecord* old = previous->Find(identity.first);
         const RegistryRecord* current = next->Find(identity.first);
+        const auto oldFingerprint = previous->m_sourceFingerprints.find(identity.first);
+        const auto currentFingerprint = next->m_sourceFingerprints.find(identity.first);
         if (old != nullptr && current != nullptr && old->Type == current->Type && old->Importer == current->Importer &&
-            old->SchemaVersion == current->SchemaVersion && old->Settings == current->Settings) {
+            old->SchemaVersion == current->SchemaVersion && old->Settings == current->Settings &&
+            oldFingerprint != previous->m_sourceFingerprints.end() &&
+            currentFingerprint != next->m_sourceFingerprints.end() &&
+            oldFingerprint->second == currentFingerprint->second) {
             next->m_subassets.emplace(identity, subasset);
         }
     }
