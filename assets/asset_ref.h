@@ -98,7 +98,7 @@ template<TaggedAsset T>
         return std::unexpected(AssetRefDiagnostic{EAssetRefError::TYPE_MISMATCH, *id, {}, "type mismatch"});
     }
     value.remove_prefix(typeEnd + 1);
-    AssetRef<T> ref{.Id = *id};
+    AssetRef<T> ref{.Id = *id, .SubassetKey = std::nullopt};
     if (!value.empty()) {
         if (!value.starts_with(keyPrefix) || !value.ends_with('\n')) {
             return std::unexpected(

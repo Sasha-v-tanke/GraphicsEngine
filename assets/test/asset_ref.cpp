@@ -59,7 +59,8 @@ protected:
                                         name,
                                         NAssets::AssetMeta{.Id = *NAssets::AssetId::Parse(identity),
                                                            .Importer = "fixture",
-                                                           .SchemaVersion = 1}));
+                                                           .SchemaVersion = 1,
+                                                           .Settings = {}}));
     }
 
     NAssets::AssetRegistry m_registry;
