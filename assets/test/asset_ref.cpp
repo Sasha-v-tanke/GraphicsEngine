@@ -224,6 +224,8 @@ TEST_F(AssetRefFixture, DeletedKeyRemainsReservedAndOversizedFieldsFailBeforeSta
 
 TEST_F(AssetRefFixture, PublicRefreshInvalidatesRemovedSubassetWithUnchangedMeta) {
     const NAssets::AssetId first = *NAssets::AssetId::Parse(FIRST_ID);
+    std::ofstream(m_root / "first.obj", std::ios::trunc) << "a,b";
+    ASSERT_TRUE(m_registry.Refresh(m_root, {{"first.obj", "scene"}, {"second.obj", "scene"}}));
     const std::array original{NAssets::SubassetRecord{first, "mesh_a", "a", "mesh"}};
     ASSERT_TRUE(m_registry.PublishSubassets(original));
     const std::shared_ptr<const NAssets::RegistrySnapshot> before = m_registry.Snapshot();
