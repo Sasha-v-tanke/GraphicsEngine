@@ -274,22 +274,22 @@ AssetRegistry::PublishSubassets(std::span<const SubassetRecord> subassets) {
                std::tie(second.Parent, second.Key, second.Provenance, second.Type);
     });
     for (const SubassetRecord& subasset: ordered) {
+        const auto priorKey = previous->m_subassetHistory.find({subasset.Parent, subasset.Key});
+        const auto priorProvenance = previousKeys.find({subasset.Parent, subasset.Provenance});
         if (previous->Find(subasset.Parent) == nullptr) {
             diagnostics.push_back({EAssetRefError::MISSING_ASSET, subasset.Parent, subasset.Key, "unknown parent"});
-        } else if (const auto found = previous->m_subassetHistory.find({subasset.Parent, subasset.Key});
-                   found != previous->m_subassetHistory.end() && found->second.Provenance != subasset.Provenance) {
+        } else if (priorKey != previous->m_subassetHistory.end() &&
+                   priorKey->second.Provenance != subasset.Provenance) {
             diagnostics.push_back({EAssetRefError::AMBIGUOUS_PROVENANCE,
                                    subasset.Parent,
                                    subasset.Key,
                                    "stable key belongs to another provenance"});
-        } else if (const auto found = previousKeys.find({subasset.Parent, subasset.Provenance});
-                   found != previousKeys.end() && found->second != subasset.Key) {
+        } else if (priorProvenance != previousKeys.end() && priorProvenance->second != subasset.Key) {
             diagnostics.push_back({EAssetRefError::AMBIGUOUS_PROVENANCE,
                                    subasset.Parent,
                                    subasset.Key,
                                    "provenance changed stable key"});
-        } else if (const auto found = previous->m_subassetHistory.find({subasset.Parent, subasset.Key});
-                   found != previous->m_subassetHistory.end() && found->second.Type != subasset.Type) {
+        } else if (priorKey != previous->m_subassetHistory.end() && priorKey->second.Type != subasset.Type) {
             diagnostics.push_back(
                     {EAssetRefError::TYPE_MISMATCH, subasset.Parent, subasset.Key, "stable subasset type changed"});
         } else if (!provenance.emplace(subasset.Parent, subasset.Provenance).second) {
