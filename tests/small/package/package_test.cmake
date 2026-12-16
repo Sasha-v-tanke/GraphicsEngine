@@ -392,6 +392,91 @@ _GRAPHICS_ENGINE_RUN(
 
 
 # =============================================================================
+# Offline Asset Pipeline consumer outside the engine build tree
+# =============================================================================
+
+if (DEFINED ENV{TMPDIR} AND NOT "$ENV{TMPDIR}" STREQUAL "")
+    set(assetPipelineTemporaryRoot "$ENV{TMPDIR}")
+else ()
+    set(assetPipelineTemporaryRoot "/tmp")
+endif ()
+
+string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef assetPipelineSuffix)
+set(assetPipelineTestDirectory
+    "${assetPipelineTemporaryRoot}/graphics-engine-asset-pipeline-${assetPipelineSuffix}")
+set(assetPipelineInstallDirectory "${assetPipelineTestDirectory}/install")
+set(assetPipelineConsumerBuildDirectory "${assetPipelineTestDirectory}/consumer")
+file(MAKE_DIRECTORY "${assetPipelineTestDirectory}")
+
+_GRAPHICS_ENGINE_RUN(
+    "Asset Pipeline temporary installation"
+    "${CMAKE_COMMAND}"
+    --install
+    "${GRAPHICS_ENGINE_BINARY_DIR}"
+    --prefix
+    "${assetPipelineInstallDirectory}"
+    ${installConfigurationArguments}
+)
+
+_GRAPHICS_ENGINE_RUN(
+    "Asset Pipeline installed consumer configuration"
+    "${CMAKE_COMMAND}"
+    -S
+    "${GRAPHICS_ENGINE_SOURCE_DIR}/asset_pipeline/test/consumer"
+    -B
+    "${assetPipelineConsumerBuildDirectory}"
+    "-DCMAKE_PREFIX_PATH=${assetPipelineInstallDirectory}"
+    ${consumerConfigureArguments}
+)
+
+_GRAPHICS_ENGINE_RUN(
+    "Asset Pipeline installed consumer build"
+    "${CMAKE_COMMAND}"
+    --build
+    "${assetPipelineConsumerBuildDirectory}"
+    ${consumerBuildArguments}
+)
+
+_GRAPHICS_ENGINE_RUN(
+    "Asset Pipeline installed consumer run"
+    "${GRAPHICS_ENGINE_CTEST_COMMAND}"
+    --test-dir
+    "${assetPipelineConsumerBuildDirectory}"
+    --output-on-failure
+    ${consumerTestArguments}
+)
+
+set(assetPipelineCli "${assetPipelineInstallDirectory}/bin/graphics-engine-assets")
+execute_process(
+    COMMAND "${assetPipelineCli}" --help
+    RESULT_VARIABLE assetPipelineHelpResult
+    OUTPUT_VARIABLE assetPipelineHelpOutput
+    ERROR_VARIABLE assetPipelineHelpError
+)
+if (NOT assetPipelineHelpResult STREQUAL "0"
+    OR NOT assetPipelineHelpOutput MATCHES "^Usage: graphics-engine-assets"
+    OR NOT assetPipelineHelpError STREQUAL "")
+    message(FATAL_ERROR "Installed Asset Pipeline CLI help failed")
+endif ()
+
+set(assetPipelineUnknownSource "${assetPipelineTestDirectory}/unknown.unknown")
+file(WRITE "${assetPipelineUnknownSource}" "unknown")
+execute_process(
+    COMMAND "${assetPipelineCli}" validate "${assetPipelineUnknownSource}"
+    RESULT_VARIABLE assetPipelineUnknownResult
+    OUTPUT_VARIABLE assetPipelineUnknownOutput
+    ERROR_VARIABLE assetPipelineUnknownError
+)
+if (NOT assetPipelineUnknownResult STREQUAL "3"
+    OR NOT assetPipelineUnknownOutput STREQUAL ""
+    OR NOT assetPipelineUnknownError STREQUAL "unknown_format:.unknown\n")
+    message(FATAL_ERROR "Installed Asset Pipeline CLI unknown-format check failed")
+endif ()
+
+file(REMOVE_RECURSE "${assetPipelineTestDirectory}")
+
+
+# =============================================================================
 # Invalid component
 # =============================================================================
 

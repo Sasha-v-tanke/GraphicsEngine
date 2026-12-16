@@ -142,6 +142,7 @@ _GRAPHICS_ENGINE_COLLECT_PACKAGE_GRAPH(
 set(
     graphicsEngineInstallTargets
     GraphicsEnginePackage
+    GraphicsEngineAssetPipeline
 )
 
 foreach (target IN LISTS graphicsEngineLinkTargets)
@@ -273,6 +274,8 @@ endif ()
 # =============================================================================
 
 set(graphicsEngineApiHeaders)
+
+list(APPEND graphicsEngineApiTargets GraphicsEngineAssetPipeline)
 
 foreach (target IN LISTS graphicsEngineApiTargets)
     get_target_property(

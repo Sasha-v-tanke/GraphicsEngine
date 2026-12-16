@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.31)
+project(GraphicsEngineAssetPipelineConsumer LANGUAGES CXX)
+find_package(GraphicsEngine REQUIRED CONFIG COMPONENTS AssetPipeline)
+add_executable(GraphicsEngineAssetPipelineConsumer main.cpp)
+target_link_libraries(GraphicsEngineAssetPipelineConsumer PRIVATE GraphicsEngine::AssetPipeline)
+target_compile_features(GraphicsEngineAssetPipelineConsumer PRIVATE cxx_std_23)
+enable_testing()
+add_test(NAME GraphicsEngineAssetPipelineConsumerRun COMMAND GraphicsEngineAssetPipelineConsumer)
