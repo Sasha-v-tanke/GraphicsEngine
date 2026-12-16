@@ -147,6 +147,19 @@ int main() {
             typed.ExecuteProcessors(wrongPayload, std::vector<ProcessorRequest>{Request("typed")});
     Check(!wrongInput && wrongInput.error().Code == EProcessorError::PAYLOAD_TYPE_MISMATCH);
     Check(wrongInput.error().Stage == "typed" && !invoked);
+    const IrArtifact invalidMetadata =
+            IrArtifact::Create({"source", std::string(NAssetPipeline::MAX_SCHEMA_NAME_BYTES + 1, 'x'), 1},
+                               1,
+                               sizeof(int));
+    ProcessorRequest invalidVersion = Request("typed");
+    invalidVersion.Version = 2;
+    Check(typed.ExecuteProcessors(invalidMetadata, std::vector<ProcessorRequest>{invalidVersion}).error().Code ==
+          EProcessorError::VERSION_MISMATCH);
+    const std::expected<IrArtifact, NAssetPipeline::ProcessorDiagnostic> rejectedMetadata =
+            typed.ExecuteProcessors(invalidMetadata, std::vector<ProcessorRequest>{Request("typed")});
+    Check(!rejectedMetadata && rejectedMetadata.error().Code == EProcessorError::LIMIT_EXCEEDED);
+    Check(rejectedMetadata.error().Stage == "typed" && !invoked);
+    Check(invalidMetadata.View<int>() != nullptr && *invalidMetadata.View<int>() == 1);
 
     ImporterRegistry wrongPayloadOutput;
     NAssetPipeline::Processor wrongPayloadStage = MakeStage("typed", "source", "typed", {}, log);

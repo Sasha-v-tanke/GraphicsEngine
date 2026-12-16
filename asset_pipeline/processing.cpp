@@ -147,16 +147,17 @@ ImporterRegistry::ExecuteProcessors(const IrArtifact& source, std::span<const Pr
         }
     }
 
-    IrArtifact current = source;
+    const IrArtifact* current = &source;
+    IrArtifact produced;
     for (const std::string& name: order) {
         const Processor& processor = *selected.at(name);
         const std::expected<void, ProcessorDiagnostic> input =
-                ValidateArtifact(current, processor.Description.Input, processor.Description.InputCppType, name);
+                ValidateArtifact(*current, processor.Description.Input, processor.Description.InputCppType, name);
         if (!input) {
             return std::unexpected(input.error());
         }
         try {
-            std::expected<IrArtifact, std::string> result = processor.Run(current, settings.at(name)->Settings);
+            std::expected<IrArtifact, std::string> result = processor.Run(*current, settings.at(name)->Settings);
             if (!result) {
                 return std::unexpected(ProcessorDiagnostic{EProcessorError::CALLBACK_FAILED,
                                                            name,
@@ -167,12 +168,13 @@ ImporterRegistry::ExecuteProcessors(const IrArtifact& source, std::span<const Pr
             if (!output) {
                 return std::unexpected(output.error());
             }
-            current = std::move(*result);
+            produced = std::move(*result);
+            current = &produced;
         } catch (...) {
             return std::unexpected(ProcessorDiagnostic{EProcessorError::CALLBACK_THREW, name, "processor threw"});
         }
     }
-    return current;
+    return produced;
 }
 
 } // namespace NAssetPipeline
