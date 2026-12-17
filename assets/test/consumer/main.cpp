@@ -2,6 +2,7 @@
 
 #include <GraphicsEngine/assets/asset_ref.h>
 #include <GraphicsEngine/assets/asset_registry.h>
+#include <GraphicsEngine/assets/dependency_graph.h>
 
 struct ConsumerMesh final {};
 
@@ -22,5 +23,10 @@ int main() {
     }
     NAssets::AssetRegistry registry;
     const auto missing = registry.Snapshot()->Resolve(ref);
-    return !missing && missing.error().Code == NAssets::EAssetRefError::MISSING_ASSET ? 0 : 1;
+    NAssets::DependencyGraph graph;
+    const auto updated = graph.Update(registry.Snapshot(), {});
+    return !missing && missing.error().Code == NAssets::EAssetRefError::MISSING_ASSET && updated &&
+                           graph.Snapshot()->TopologicalOrder().empty()
+                 ? 0
+                 : 1;
 }
