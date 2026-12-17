@@ -34,7 +34,8 @@ The canonical binary v1 format uses little-endian lengths, ordered records and c
 magic, version, exact payload length and a 64-bit FNV-1a payload integrity hash. This hash detects accidental
 damage; it is not an authenticity check. Decoding rejects trailing data, noncanonical order, invalid fields,
 bad lengths and unsupported versions. Input and output are capped at 16 MiB, with at most 65,536 records,
-artifacts, variants and dependency edges each. Allocation failures propagate. `RuntimeManifestStore::Publish`
+artifacts, variants and dependency edges each, plus 64 profiles per record. Allocation failures propagate.
+`RuntimeManifestStore::Publish`
 validates and allocates an entire candidate before swapping its `shared_ptr` under a mutex. Readers retaining
 `Snapshot()` see one complete generation, including after a failed publication.
 

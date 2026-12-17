@@ -22,6 +22,7 @@ inline constexpr std::size_t MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 inline constexpr std::size_t MAX_MANIFEST_RECORDS = 65536;
 inline constexpr std::size_t MAX_MANIFEST_ARTIFACTS = 65536;
 inline constexpr std::size_t MAX_MANIFEST_VARIANTS = 65536;
+inline constexpr std::size_t MAX_MANIFEST_PROFILES_PER_RECORD = 64;
 
 enum class EManifestError {
     INVALID_FORMAT,

@@ -131,6 +131,12 @@ TEST(RuntimeManifest, RejectsInvalidReferencesAndArtifacts) {
     records[1].Variants.pop_back();
     EXPECT_EQ(NAssets::RuntimeManifest::Build(records, Artifacts()).error().Code,
               NAssets::EManifestError::PROFILE_MISMATCH);
+    records = Records();
+    for (std::size_t index = 0; index <= NAssets::MAX_MANIFEST_PROFILES_PER_RECORD; ++index) {
+        records[0].Variants.push_back({"profile" + std::to_string(index), {KEY_A, "base"}});
+    }
+    EXPECT_EQ(NAssets::RuntimeManifest::Build(records, Artifacts()).error().Code,
+              NAssets::EManifestError::LIMIT_EXCEEDED);
 }
 
 TEST(RuntimeManifest, BoundedDecoderAndAtomicPublication) {

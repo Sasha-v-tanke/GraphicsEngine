@@ -183,6 +183,9 @@ std::expected<RuntimeManifest, ManifestDiagnostic> RuntimeManifest::Build(std::s
             record.Variants.empty()) {
             return std::unexpected(Error(EManifestError::INVALID_MAPPING, record.Id, "invalid record"));
         }
+        if (record.Variants.size() > MAX_MANIFEST_PROFILES_PER_RECORD) {
+            return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED, record.Id, "too many profiles"));
+        }
         if (!index.emplace(key, position).second) {
             return std::unexpected(Error(EManifestError::DUPLICATE_MAPPING, record.Id, "duplicate asset mapping"));
         }
@@ -387,7 +390,7 @@ std::expected<RuntimeManifest, ManifestDiagnostic> RuntimeManifest::Decode(std::
         }
         record.Id = key.first;
         record.SubassetKey = std::move(key.second);
-        if (variants > MAX_MANIFEST_VARIANTS - totalVariants ||
+        if (variants > MAX_MANIFEST_PROFILES_PER_RECORD || variants > MAX_MANIFEST_VARIANTS - totalVariants ||
             dependencies > MAX_DEPENDENCY_EDGES - totalDependencies) {
             return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED, record.Id));
         }
