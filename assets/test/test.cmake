@@ -4,3 +4,4 @@ TEST_LABELS(small cpp assets)
 set_tests_properties(${GRAPHICS_ENGINE_CURRENT_TARGET} PROPERTIES TIMEOUT 90)
 
 RECURSE(registry_fault)
+RECURSE(manifest_fault)

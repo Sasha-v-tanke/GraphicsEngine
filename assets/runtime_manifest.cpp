@@ -25,12 +25,78 @@ constexpr std::array<std::byte, 8> MAGIC{std::byte{'G'},
                                          std::byte{'0'},
                                          std::byte{'1'}};
 constexpr std::size_t HEADER_BYTES = 24;
+constexpr std::size_t COUNT_BYTES = 8;
 
 using RecordKey = std::pair<AssetId, std::optional<std::string>>;
 using ArtifactKey = std::pair<std::string, std::string>;
 
 ManifestDiagnostic Error(EManifestError code, AssetId id = {}, std::string detail = {}) {
     return ManifestDiagnostic{code, id, std::move(detail)};
+}
+
+class EncodedSize final {
+public:
+    [[nodiscard]] bool Add(std::size_t count) noexcept {
+        if (count > MAX_MANIFEST_BYTES - m_size) {
+            return false;
+        }
+        m_size += count;
+        return true;
+    }
+
+    [[nodiscard]] bool AddString(std::string_view value) noexcept {
+        return value.size() <= 64 && Add(1 + value.size());
+    }
+
+    [[nodiscard]] bool AddKey(const std::optional<std::string>& subassetKey) noexcept {
+        return Add(17) && (!subassetKey || AddString(*subassetKey));
+    }
+
+    [[nodiscard]] std::size_t Get() const noexcept {
+        return m_size;
+    }
+
+private:
+    std::size_t m_size = HEADER_BYTES + COUNT_BYTES;
+};
+
+std::expected<std::size_t, ManifestDiagnostic> Preflight(std::span<const ManifestRecord> records,
+                                                         std::span<const ManifestArtifact> artifacts) {
+    if (records.size() > MAX_MANIFEST_RECORDS || artifacts.size() > MAX_MANIFEST_ARTIFACTS) {
+        return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED));
+    }
+    EncodedSize size;
+    for (const ManifestArtifact& artifact: artifacts) {
+        if (!size.AddString(artifact.Key) || !size.AddString(artifact.Variant)) {
+            return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED));
+        }
+    }
+    std::size_t variantCount = 0;
+    std::size_t dependencyCount = 0;
+    for (const ManifestRecord& record: records) {
+        if (record.Variants.size() > MAX_MANIFEST_PROFILES_PER_RECORD ||
+            record.Variants.size() > MAX_MANIFEST_VARIANTS - variantCount ||
+            record.Dependencies.size() > MAX_DEPENDENCY_EDGES - dependencyCount) {
+            return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED, record.Id));
+        }
+        variantCount += record.Variants.size();
+        dependencyCount += record.Dependencies.size();
+        if (!size.AddKey(record.SubassetKey) || !size.AddString(record.Type) || !size.Add(8)) {
+            return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED, record.Id));
+        }
+        for (const ManifestVariant& variant: record.Variants) {
+            if (!size.AddString(variant.Profile) || !size.AddString(variant.Artifact.Key) ||
+                !size.AddString(variant.Artifact.Variant)) {
+                return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED, record.Id));
+            }
+        }
+        for (const ManifestDependency& dependency: record.Dependencies) {
+            if (!size.AddKey(dependency.SubassetKey) || !size.AddString(dependency.Type) || !size.Add(1)) {
+                return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED, record.Id));
+            }
+        }
+    }
+    return size.Get();
 }
 
 bool IsArtifactKey(std::string_view key) {
@@ -152,8 +218,9 @@ private:
 
 std::expected<RuntimeManifest, ManifestDiagnostic> RuntimeManifest::Build(std::span<const ManifestRecord> records,
                                                                           std::span<const ManifestArtifact> artifacts) {
-    if (records.size() > MAX_MANIFEST_RECORDS || artifacts.size() > MAX_MANIFEST_ARTIFACTS) {
-        return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED));
+    const std::expected<std::size_t, ManifestDiagnostic> encodedSize = Preflight(records, artifacts);
+    if (!encodedSize) {
+        return std::unexpected(encodedSize.error());
     }
     RuntimeManifest result;
     result.m_records.assign(records.begin(), records.end());
@@ -288,14 +355,17 @@ std::expected<RuntimeManifest, ManifestDiagnostic> RuntimeManifest::Build(std::s
     std::ranges::sort(result.m_records, [](const ManifestRecord& lhs, const ManifestRecord& rhs) {
         return RecordKey{lhs.Id, lhs.SubassetKey} < RecordKey{rhs.Id, rhs.SubassetKey};
     });
-    if (result.Encode().empty()) {
-        return std::unexpected(Error(EManifestError::LIMIT_EXCEEDED));
-    }
     return result;
 }
 
 std::vector<std::byte> RuntimeManifest::Encode() const {
-    std::vector<std::byte> bytes(HEADER_BYTES);
+    const std::expected<std::size_t, ManifestDiagnostic> encodedSize = Preflight(m_records, m_artifacts);
+    if (!encodedSize) {
+        return {};
+    }
+    std::vector<std::byte> bytes;
+    bytes.reserve(*encodedSize);
+    bytes.resize(HEADER_BYTES);
     WriteInteger(bytes, m_artifacts.size(), 4);
     WriteInteger(bytes, m_records.size(), 4);
     for (const ManifestArtifact& artifact: m_artifacts) {
@@ -317,9 +387,6 @@ std::vector<std::byte> RuntimeManifest::Encode() const {
             WriteString(bytes, dependency.Type);
             WriteInteger(bytes, static_cast<std::uint8_t>(dependency.Policy), 1);
         }
-    }
-    if (bytes.size() > MAX_MANIFEST_BYTES) {
-        return {};
     }
     std::ranges::copy(MAGIC, bytes.begin());
     bytes[8] = std::byte{1};
