@@ -4,10 +4,9 @@
 #include "scene_handle.h"
 
 #include <map>
-#include <set>
-
 #include <memory>
 #include <optional>
+#include <set>
 #include <thread>
 #include <vector>
 

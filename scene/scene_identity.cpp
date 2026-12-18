@@ -62,8 +62,7 @@ void Scene::BindObject(PersistentObjectId id, NEcs::EntityReference entity) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Persistent object identity is invalid");
     }
     const NEcs::World::EStructuralState state = m_world.GetStructuralState(entity);
-    if (state != NEcs::World::EStructuralState::ALIVE &&
-        state != NEcs::World::EStructuralState::PENDING_CREATE) {
+    if (state != NEcs::World::EStructuralState::ALIVE && state != NEcs::World::EStructuralState::PENDING_CREATE) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot bind an absent or retiring entity");
     }
     const auto existing = m_objects.find(id);
@@ -84,8 +83,7 @@ void Scene::ForgetDestroyedObject(PersistentObjectId id) {
     if (entry == m_objects.end()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::NOT_FOUND, "Persistent object identity is not reserved");
     }
-    if (entry->second &&
-        m_world.GetStructuralState(*entry->second) != NEcs::World::EStructuralState::DESTROYED) {
+    if (entry->second && m_world.GetStructuralState(*entry->second) != NEcs::World::EStructuralState::DESTROYED) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot release an object that is still in World");
     }
     m_objects.erase(entry);

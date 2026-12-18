@@ -27,8 +27,8 @@ struct PersistentObjectId {
         return High != 0 || Low != 0;
     }
 
-    [[nodiscard]] friend constexpr auto operator<=>(const PersistentObjectId&, const PersistentObjectId&) noexcept =
-            default;
+    [[nodiscard]] friend constexpr auto operator<=>(const PersistentObjectId&,
+                                                    const PersistentObjectId&) noexcept = default;
 };
 
 // Section and runtime Entity generations are deliberately not part of this serialized identity.

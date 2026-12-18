@@ -5,10 +5,10 @@
 #include <map>
 #include <memory>
 #include <span>
-#include <thread>
-#include <vector>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <GraphicsEngine/ecs/entity_ref.h>
 #include <GraphicsEngine/ecs/name_component.h>
