@@ -53,6 +53,8 @@ Keep this issue open until the CPU matrix, sanitizer/fault checks, installed con
 
 ## Installed consumer regression
 
-`GraphicsEngineFirst3DGameInstalled` installs into a separate prefix, builds the actual sample against the installed package and executes its CPU asset check. It does not create a window and is not GPU acceptance. Run with `ctest --preset ci-lite -R '^GraphicsEngineFirst3DGameInstalled$' --verbose`. For the full GPU run use the executable and assets command above; a usable display, Vulkan 1.3 presentation device and validation layers are required. The compute-only CI job is not WSI evidence.
+`GraphicsEngineFirst3DGameInstalled` installs into a separate prefix, builds the separate First3DGameAssets executable against the installed package and executes its CPU asset check. It does not create a window and is not GPU acceptance. Run with `ctest --preset ci-lite -R '^GraphicsEngineFirst3DGameInstalled$' --verbose`. For the full GPU run use the executable and assets command above; a usable display, Vulkan 1.3 presentation device and validation layers are required. The compute-only CI job is not WSI evidence.
 
 Prior HEAD 7b407a2: Linux small and ASan/UBSan small passed (run 50358846385); individual successful test output was not retained. New consumer and unload/shared mesh assertions require a fresh run.
+
+The CPU SDK intentionally excludes GraphPresentation. The isolated test configures `FIRST_3D_GAME_ASSETS_ONLY=ON`; the default consumer configuration still builds the full GPU sample. On HEAD 0bede47 both Linux jobs passed GameAcceptance and 36/37 small tests; the installed consumer failed at the GPU-only header. The split requires a fresh CI run.

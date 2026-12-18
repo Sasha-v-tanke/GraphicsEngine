@@ -26,11 +26,11 @@ if (sanitizers)
         "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=${flags}")
 endif ()
 run_checked("Install SDK" "${CMAKE_COMMAND}" --install "${ENGINE_BINARY}" --prefix "${root}/sdk" ${buildArgs})
-run_checked("Configure installed sample" "${CMAKE_COMMAND}"
+run_checked("Configure installed CPU asset consumer" "${CMAKE_COMMAND}"
     -S "${ENGINE_SOURCE}/samples/sample_9_first_3d_game/consumer" -B "${root}/consumer"
-    "-DCMAKE_PREFIX_PATH=${root}/sdk" "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF"
+    "-DFIRST_3D_GAME_ASSETS_ONLY=ON" "-DCMAKE_PREFIX_PATH=${root}/sdk" "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF"
     "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF" ${configArgs})
-run_checked("Build installed sample" "${CMAKE_COMMAND}" --build "${root}/consumer" ${buildArgs})
+run_checked("Build installed CPU asset consumer" "${CMAKE_COMMAND}" --build "${root}/consumer" ${buildArgs})
 set(testArgs)
 if (TEST_CONFIG)
     list(APPEND testArgs -C "${TEST_CONFIG}")

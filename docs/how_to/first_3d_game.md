@@ -65,5 +65,8 @@ GPU API. Загрузчики выполняют ввод с диска, поэ�
   в `stderr`. Для CPU проверки без дисплея используйте `GraphicsEngineApplicationTests`.
 
 
-Для отдельной CPU-проверки установленного executable используйте `First3DGame --check-assets <assets-directory>`.
+Для отдельной CPU-проверки установленного executable используйте `First3DGameAssets <assets-directory>`.
 Она проверяет загрузку OBJ/PNG через публичный SDK без окна; не подтверждает GPU presentation.
+
+Для CPU SDK конфигурируйте consumer с `-DFIRST_3D_GAME_ASSETS_ONLY=ON`: модуль GraphPresentation в таком SDK отсутствует.
+Обычная конфигурация по-прежнему собирает полный First3DGame.
