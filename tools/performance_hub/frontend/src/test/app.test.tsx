@@ -24,10 +24,14 @@ afterEach(() => {
 
 describe('Performance Hub shell', () => {
   it('does not repeat the health request after its result rerenders the app', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ status: 'ok', version: '0.1.0', detail: 'Storage available' }), { status: 200 }))
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => new Response(JSON.stringify(
+      url === '/health'
+        ? { status: 'ok', version: '0.1.0', detail: 'Storage available' }
+        : { items: [], available: false, total: 0, offset: 0, limit: 20 },
+    )))
     const { root } = render(<App />)
     await act(async () => { root.render(<App />) })
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/health')).toHaveLength(1)
   })
 
   it('renders an API error and retries health on demand', async () => {
