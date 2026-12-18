@@ -36,3 +36,25 @@ if (GRAPHICS_ENGINE_BUILD_VULKAN AND GRAPHICS_ENGINE_BUILD_GLFW)
     set_tests_properties(GraphicsEngineApplicationPresentationTests PROPERTIES TIMEOUT 45
         ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
 endif ()
+
+TEST_SUITE(GameAcceptance)
+TEST(GameAcceptance)
+SOURCES(game_acceptance.cpp)
+PRIVATE_DEPENDS(Application Engine)
+TEST_LABELS(small cpp application acceptance)
+set_tests_properties(GraphicsEngineGameAcceptanceTests PROPERTIES TIMEOUT 90)
+
+if (GRAPHICS_ENGINE_INSTALL)
+    add_test(
+        NAME GraphicsEngineFirst3DGameInstalled
+        COMMAND ${CMAKE_COMMAND}
+            "-DENGINE_SOURCE=${PROJECT_SOURCE_DIR}"
+            "-DENGINE_BINARY=${PROJECT_BINARY_DIR}"
+            "-DTEST_CONFIG=$<CONFIG>"
+            "-DTEST_CTEST=${CMAKE_CTEST_COMMAND}"
+            "-DTEST_ASAN=${GRAPHICS_ENGINE_ENABLE_ASAN}"
+            "-DTEST_UBSAN=${GRAPHICS_ENGINE_ENABLE_UBSAN}"
+            -P "${CMAKE_CURRENT_LIST_DIR}/first_3d_game_installed.cmake"
+    )
+    set_tests_properties(GraphicsEngineFirst3DGameInstalled PROPERTIES LABELS "small;package;application" TIMEOUT 300)
+endif ()
