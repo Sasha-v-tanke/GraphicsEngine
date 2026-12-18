@@ -168,7 +168,8 @@ int main(int argc, char** argv) {
             NResources::ResourceManager resources;
             const std::filesystem::path assets{argv[2]};
             const auto mesh = NResources::LoadMesh(resources, {"mesh", "first_3d_game/cube"}, assets / "cube.obj");
-            const auto image = NResources::LoadImage(resources, {"image", "first_3d_game/checker"}, assets / "checker.png");
+            const auto image =
+                    NResources::LoadImage(resources, {"image", "first_3d_game/checker"}, assets / "checker.png");
             return resources.TryAcquire(mesh) && resources.TryAcquire(image) ? 0 : 1;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

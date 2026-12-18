@@ -187,7 +187,7 @@ private:
         result.Model = result.Source->CreateEntity("model")
                                .AddComponent<NRenderer::TransformComponent>()
                                .AddComponent<NRenderer::RenderableComponent>(
-                                       NRenderer::RenderableComponent{.Mesh = SharedMesh})
+                                       NRenderer::RenderableComponent{.Mesh = SharedMesh, .Material = {}})
                                .GetReference();
         return result;
     }
@@ -246,8 +246,10 @@ TEST(GameAcceptance, ManualSceneSwitchAndCameraSelectionAcrossWorkerFrameMatrix)
             EXPECT_FALSE(app.GetScenes().IsRegistered(app.First.Handle));
             EXPECT_TRUE(app.GetScenes().IsRegistered(app.Second.Handle));
             EXPECT_TRUE(app.GetResources().TryAcquire(app.SharedMesh));
-            EXPECT_EQ(app.Second.Source->GetWorld().GetComponent<NRenderer::RenderableComponent>(
-                              app.Second.Model.Identity).Mesh, app.SharedMesh);
+            EXPECT_EQ(app.Second.Source->GetWorld()
+                              .GetComponent<NRenderer::RenderableComponent>(app.Second.Model.Identity)
+                              .Mesh,
+                      app.SharedMesh);
             ASSERT_GE(harness.Worlds.size(), 6U);
             ASSERT_EQ(harness.Cameras.size(), harness.Worlds.size());
             EXPECT_EQ(harness.Worlds.front(), firstWorld);
