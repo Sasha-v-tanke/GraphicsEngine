@@ -205,6 +205,10 @@ private:
             RequestSceneActivation(Second.Handle);
             RequestCameraBinding(View, Second.Handle, Second.Camera);
         }
+        // Stop at a completed user callback pair, not during the next admitted update.
+        if (Posts == 10) {
+            RequestShutdown();
+        }
     }
 };
 
@@ -221,9 +225,6 @@ TEST(GameAcceptance, ManualSceneSwitchAndCameraSelectionAcrossWorkerFrameMatrix)
             const std::uint64_t secondWorld = app.Second.Camera.WorldId;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
             harness.Events = [&] {
-                if (harness.Worlds.size() >= 6) {
-                    app.RequestShutdown();
-                }
                 if (std::chrono::steady_clock::now() > deadline) {
                     throw std::runtime_error{"game acceptance matrix timed out"};
                 }
@@ -235,6 +236,7 @@ TEST(GameAcceptance, ManualSceneSwitchAndCameraSelectionAcrossWorkerFrameMatrix)
             EXPECT_EQ(app.SessionRef.Stops, 1);
             EXPECT_TRUE(harness.OutputStopped);
             EXPECT_EQ(app.Updates, app.Posts);
+            EXPECT_EQ(app.Posts, 10);
             ASSERT_GE(harness.Worlds.size(), 6U);
             ASSERT_EQ(harness.Cameras.size(), harness.Worlds.size());
             EXPECT_EQ(harness.Worlds.front(), firstWorld);
