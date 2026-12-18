@@ -42,7 +42,7 @@ TEST(SceneIdentity, PendingCreationAndDestroyNeverExposeRuntimeReference) {
     auto scene = manager.Acquire(handle);
     scene->ReserveObjectIds(std::vector{NEXT_ID});
     EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, NEXT_ID}).Status, NScene::EObjectResolveStatus::PENDING);
-    const NEcs::EntityRef pending = scene->CreatePersistentEntity(LOCAL_ID);
+    NEcs::EntityRef pending = scene->CreatePersistentEntity(LOCAL_ID);
     EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::PENDING);
     EXPECT_FALSE(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Entity.has_value());
     scene->CommitPending();
@@ -120,7 +120,7 @@ TEST(SceneIdentity, UnloadAndGenerationReuseDoNotReviveOldSceneIdentity) {
     manager.Activate(reused);
     EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::UNLOADED);
     NTest::ExpectError(NCommon::EError::ALREADY_EXISTS,
-                       [&] { manager.RegisterScene(std::make_unique<NScene::Scene>("collision", SECOND_SCENE)); });
+                       [&] { static_cast<void>(manager.RegisterScene(std::make_unique<NScene::Scene>("collision", SECOND_SCENE))); });
     manager.Unload(reused);
     const NScene::SceneHandle reload = manager.CreateScene("reload", FIRST_SCENE);
     manager.Activate(reload);
