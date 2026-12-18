@@ -1,14 +1,21 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <application/application.h>
+#include <application/runtime/application_access.h>
+#include <application/runtime/frame_loop.h>
 #include <application/runtime/game_output.h>
+#include <application/runtime/scene_runtime.h>
 #include <graphics/backend/completion_access.h>
 #include <gtest/gtest.h>
 #include <renderer/render_components.h>
@@ -27,6 +34,9 @@ struct State {
     bool OutputActive = false;
     bool Suspended = false;
     bool FailServiceStart = false;
+    bool FailSubmit = false;
+    bool StopInUpdate = false;
+    bool StopInPostUpdate = false;
     bool CheckMotion = true;
     NWindow::WindowSize Size{160, 120};
     int WindowDestroyed = 0;
@@ -42,6 +52,8 @@ struct State {
     std::vector<std::size_t> Views;
     std::vector<std::optional<NRenderer::RenderView>> Selected;
     std::function<void()> Events;
+    std::function<void()> OnSubmit;
+    std::function<void()> OnCompletionQuery;
 };
 thread_local State* g_state = nullptr;
 
@@ -131,6 +143,12 @@ public:
             --m_state.NotReady;
             return {.Status = NGraphics::EFrameSubmissionStatus::NOT_READY, .Completion = {}};
         }
+        if (m_state.OnSubmit) {
+            m_state.OnSubmit();
+        }
+        if (m_state.FailSubmit) {
+            throw std::runtime_error{"graph submit failed"};
+        }
         if (m_state.CheckMotion) {
             for (const auto& view: world.GetViews()) {
                 EXPECT_FLOAT_EQ(view.WorldTransform.Translation.X, static_cast<float>(m_next + 2));
@@ -151,6 +169,9 @@ public:
     }
     [[nodiscard]] NGraphics::ECompletionStatus GetCompletionStatus(const NGraphics::CompletionSet&) const override {
         EXPECT_EQ(std::this_thread::get_id(), m_state.Owner);
+        if (m_state.OnCompletionQuery) {
+            m_state.OnCompletionQuery();
+        }
         return m_state.Completed ? NGraphics::ECompletionStatus::SUCCEEDED : NGraphics::ECompletionStatus::PENDING;
     }
 
@@ -204,10 +225,15 @@ struct ProbeService {
     int Stops = 0;
 };
 
+NCommon::UserTask<int> ReadyUserTask() {
+    co_return 7;
+}
+
 class GameApp final: public NApplication::Application {
 public:
     GameApp(const NApplication::ApplicationConfig& config, State& state, bool camera = false)
-        : Application(config) {
+        : Application(config)
+        , m_state(state) {
         Probe = &GetServices().Register<ProbeService, NScene::SceneManager>(state);
         EXPECT_FALSE(GetScenes().GetActiveHandle());
         if (camera) {
@@ -230,6 +256,18 @@ public:
     std::atomic<int> Systems = 0;
     int Closes = 0;
 
+    [[nodiscard]] NCommon::Job<int> StartUserJob(std::function<int()> function) {
+        return RunAsync(std::move(function));
+    }
+
+    [[nodiscard]] NCommon::Job<int> StartUserTask() {
+        return Spawn(ReadyUserTask());
+    }
+
+    void DispatchMain(std::function<void()> function) {
+        RunOnMainThread(std::move(function));
+    }
+
 private:
     void OnClose() override {
         ++Closes;
@@ -237,6 +275,9 @@ private:
     void OnUpdate() override {
         EXPECT_TRUE(NCommon::TaskSystem::IsCurrentThreadWorker());
         const int update = ++Updates;
+        if (m_state.StopInUpdate) {
+            RequestShutdown();
+        }
         if (Source) {
             Source->GetWorld().GetComponent<NRenderer::TransformComponent>(Camera).Value.Translation.X =
                     static_cast<float>(update);
@@ -244,11 +285,62 @@ private:
     }
     void OnPostUpdate() override {
         EXPECT_TRUE(NCommon::TaskSystem::IsCurrentThreadWorker());
+        if (m_state.StopInPostUpdate) {
+            RequestShutdown();
+        }
         if (Source) {
             Source->GetWorld().GetComponent<NRenderer::TransformComponent>(Camera).Value.Translation.X += 1;
         }
         ++Posts;
     }
+
+private:
+    State& m_state;
+};
+
+class CountingEngineFactory final: public NApplication::NRuntime::IEngineFactory {
+public:
+    [[nodiscard]] std::unique_ptr<NEngine::Engine> Create(NEngine::EngineConfig config) override {
+        return std::make_unique<NEngine::Engine>(config);
+    }
+
+    [[nodiscard]] std::optional<NEngine::FrameKey> TryBeginFrame(NEngine::Engine& engine) override {
+        ++Admissions;
+        return engine.TryBeginFrame();
+    }
+
+    int Admissions = 0;
+};
+
+class StopAtFrameCheckpoint final: public NApplication::NRuntime::IFrameLoopCallbacks {
+public:
+    StopAtFrameCheckpoint(std::mutex& admissionMutex, std::atomic_bool& stopRequested)
+        : m_admissionMutex(admissionMutex)
+        , m_stopRequested(stopRequested) {
+    }
+
+    void OnUpdate() override {
+        ++Updates;
+    }
+
+    void OnPostUpdate() override {
+    }
+
+    [[nodiscard]] bool IsShutdownRequested() const override {
+        if (m_checks++ == 0) {
+            std::lock_guard lock{m_admissionMutex};
+            m_stopRequested.store(true);
+            return false;
+        }
+        return m_stopRequested.load();
+    }
+
+    int Updates = 0;
+
+private:
+    std::mutex& m_admissionMutex;
+    std::atomic_bool& m_stopRequested;
+    mutable int m_checks = 0;
 };
 
 NApplication::ApplicationConfig Config(std::size_t workers = 1, std::size_t slots = 2) {
@@ -560,6 +652,220 @@ TEST_F(GameApplication, OutputStartupFailureRollsBackServicesAndAllowsRetry) {
     EXPECT_EQ(app.Probe->Starts, 2);
     EXPECT_EQ(app.Probe->Stops, 2);
     NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { app.GetServices().Register<int>(); });
+}
+
+TEST_F(GameApplication, WorkerCallbackStopClosesAdmissionBeforeOutputAndServicesStop) {
+    for (const bool stopInPostUpdate: {false, true}) {
+        for (const std::size_t workers: {1U, 2U, 8U}) {
+            for (const std::size_t slots: {1U, 2U, 3U}) {
+                SCOPED_TRACE(testing::Message()
+                             << workers << " workers / " << slots << " slots / post " << stopInPostUpdate);
+                Output.Close = false;
+                Output.Starts = 0;
+                Output.Stops = 0;
+                Output.Frames.clear();
+                Output.WorldIds.clear();
+                Output.Views.clear();
+                Output.Selected.clear();
+                Output.StopInUpdate = !stopInPostUpdate;
+                Output.StopInPostUpdate = stopInPostUpdate;
+                GameApp app{Config(workers, slots), Output};
+                app.Run();
+                EXPECT_TRUE(Output.Close);
+                EXPECT_EQ(app.Updates.load(), 1);
+                EXPECT_LE(app.Posts.load(), 1);
+                EXPECT_EQ(Output.Starts, 1);
+                EXPECT_EQ(Output.Stops, 1);
+                EXPECT_EQ(app.Probe->Starts, 1);
+                EXPECT_EQ(app.Probe->Stops, 1);
+                EXPECT_EQ(app.GetFrameDiagnostics().Submitted, app.GetFrameDiagnostics().Recycled);
+            }
+        }
+    }
+}
+
+TEST_F(GameApplication, ShutdownRejectsNewJobsAndDrainsAcceptedWorker) {
+    GameApp app{Config(1, 3), Output};
+    std::binary_semaphore started{0};
+    std::binary_semaphore release{0};
+    std::atomic<int> completed{0};
+    std::optional<NCommon::Job<int>> accepted;
+    std::jthread requester;
+    std::jthread lateHandoff;
+    std::promise<void> handoffFinished;
+    std::future<void> handoffResult = handoffFinished.get_future();
+    std::atomic<int> mainCommands{0};
+    Output.Events = [&] {
+        accepted.emplace(app.StartUserJob([&] {
+            started.release();
+            release.acquire();
+            ++completed;
+            return 7;
+        }));
+        started.acquire();
+        requester = std::jthread([&] { app.RequestShutdown(); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!app.IsShutdownRequested()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                release.release();
+                throw std::runtime_error{"shutdown request timeout"};
+            }
+            std::this_thread::yield();
+        }
+        EXPECT_FALSE(Output.Close);
+        NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                           [&] { [[maybe_unused]] NCommon::Job<int> rejected = app.StartUserJob([] { return 9; }); });
+        NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                           [&] { [[maybe_unused]] NCommon::Job<int> rejected = app.StartUserTask(); });
+        app.DispatchMain([&] { ++mainCommands; });
+        lateHandoff = std::jthread([&] {
+            app.DispatchMain([&] { ++mainCommands; });
+            handoffFinished.set_value();
+        });
+        EXPECT_EQ(handoffResult.wait_for(std::chrono::seconds{1}), std::future_status::ready);
+        EXPECT_FALSE(Output.Close);
+        release.release();
+    };
+    app.Run();
+    requester.join();
+    lateHandoff.join();
+    EXPECT_EQ(mainCommands.load(), 0);
+    EXPECT_EQ(app.Updates.load(), 0);
+    EXPECT_TRUE(Output.Frames.empty());
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_EQ(completed.load(), 1);
+    ASSERT_TRUE(accepted->IsReady());
+    const auto result = accepted->TryTake();
+    ASSERT_TRUE(result.has_value());
+    if (result->has_value()) {
+        EXPECT_EQ(**result, 7);
+    } else {
+        EXPECT_EQ(result->error().Code, NCommon::EError::CANCELLED);
+    }
+    EXPECT_EQ(app.Probe->Stops, 1);
+    EXPECT_EQ(Output.Stops, 1);
+}
+
+TEST_F(GameApplication, StopBetweenCheckpointAndReservationRejectsNewFrame) {
+    std::mutex admissionMutex;
+    std::atomic_bool stopRequested{false};
+    auto factory = std::make_unique<CountingEngineFactory>();
+    CountingEngineFactory* observer = factory.get();
+    NApplication::NRuntime::FrameLoop loop{Config(1, 1), std::move(factory)};
+    loop.SetAdmissionGate(admissionMutex, stopRequested);
+    StopAtFrameCheckpoint callbacks{admissionMutex, stopRequested};
+    loop.Start();
+    EXPECT_FALSE(loop.Step(callbacks));
+    EXPECT_EQ(observer->Admissions, 0);
+    EXPECT_EQ(callbacks.Updates, 0);
+    loop.Stop();
+}
+
+TEST_F(GameApplication, StopAfterReservationDiscardsPendingSceneBatch) {
+    GameApp app{Config(), Output};
+    auto& scenes = app.GetScenes();
+    const auto scene = scenes.CreateScene("pending-at-stop");
+    app.RequestSceneActivation(scene);
+    auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+            app.GetResources(),
+            [](const auto&, const auto&, const auto&, const auto&) {});
+    auto* host = runtime.get();
+    auto engine =
+            NEngine::NRuntime::EngineFactory::Create({.MaxActiveFrames = 1, .WorkerCount = 1}, std::move(runtime));
+    engine->Start();
+    bool reservedBeforeStop = false;
+    const auto frame = host->TryBeginFrame(
+            *engine,
+            scenes,
+            [&](auto& registry) { NApplication::NRuntime::ApplicationAccess::PublishSceneRequests(app, registry); },
+            [&](auto& owner) {
+                auto reserved = owner.TryBeginFrame();
+                if (reserved) {
+                    reservedBeforeStop = true;
+                    app.RequestShutdown();
+                }
+                return reserved;
+            });
+    ASSERT_TRUE(reservedBeforeStop);
+    ASSERT_TRUE(frame);
+    EXPECT_TRUE(app.IsShutdownRequested());
+    EXPECT_FALSE(scenes.GetActiveHandle());
+    EXPECT_TRUE(host->AbortFrame(*engine, *frame));
+    engine->Stop();
+    EXPECT_FALSE(engine->GetLastError());
+}
+
+TEST_F(GameApplication, ShutdownInsideRenderDrainsAcceptedFrame) {
+    GameApp app{Config(), Output};
+    Output.Completed = false;
+    int completionQueries = 0;
+    Output.OnCompletionQuery = [&] {
+        EXPECT_TRUE(Output.OutputActive);
+        EXPECT_TRUE(Output.WindowLive);
+        EXPECT_EQ(app.Probe->Stops, 0);
+        if (++completionQueries == 3) {
+            Output.Completed = true;
+        }
+    };
+    Output.OnSubmit = [&] {
+        EXPECT_FALSE(Output.Close);
+        app.RequestShutdown();
+        EXPECT_TRUE(Output.WindowLive);
+    };
+    app.Run();
+    ASSERT_EQ(Output.Frames.size(), 1U);
+    EXPECT_EQ(completionQueries, 3);
+    EXPECT_EQ(Output.Stops, 1);
+    EXPECT_EQ(app.Probe->Stops, 1);
+    EXPECT_EQ(app.GetFrameDiagnostics().Submitted, app.GetFrameDiagnostics().Recycled);
+}
+
+TEST_F(GameApplication, ShutdownInsideFailingRenderPreservesErrorAndDrains) {
+    GameApp app{Config(), Output};
+    Output.FailSubmit = true;
+    Output.OnSubmit = [&] { app.RequestShutdown(); };
+    try {
+        app.Run();
+        FAIL() << "expected render failure";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "graph submit failed");
+    }
+    EXPECT_TRUE(Output.Frames.empty());
+    EXPECT_EQ(Output.Stops, 1);
+    EXPECT_EQ(app.Probe->Stops, 1);
+}
+
+TEST_F(GameApplication, FatalSubmitErrorRefusesRestartAndKeepsOriginalFailure) {
+    GameApp app{Config(), Output};
+    Output.FailSubmit = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    Output.Events = [&] {
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error{"submit failure timeout"};
+        }
+    };
+    try {
+        app.Run();
+        FAIL() << "expected graph submission failure";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "graph submit failed");
+    }
+    const int updates = app.Updates.load();
+    const int serviceStarts = app.Probe->Starts;
+    const int outputStarts = Output.Starts;
+    EXPECT_EQ(Output.Stops, 1);
+    EXPECT_EQ(app.Probe->Stops, 1);
+    Output.FailSubmit = false;
+    try {
+        app.Run();
+        FAIL() << "fatal presentation restart was accepted";
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "graph submit failed");
+    }
+    EXPECT_EQ(app.Updates.load(), updates);
+    EXPECT_EQ(app.Probe->Starts, serviceStarts);
+    EXPECT_EQ(Output.Starts, outputStarts);
+    EXPECT_EQ(Output.Stops, 1);
 }
 
 TEST_F(GameApplication, ServiceStartupFailureClosesOutputAndAllowsRetry) {

@@ -62,7 +62,10 @@ private:
     }
 
     void OnClose() override {
-        m_application.m_shutdownRequested.store(true);
+        {
+            std::lock_guard lock{m_application.m_sceneRequestMutex};
+            m_application.m_shutdownRequested.store(true);
+        }
         if (m_application.m_frameLoop) {
             m_application.m_frameLoop->GetMainExecutor().Stop();
         }
@@ -147,14 +150,23 @@ Application::Application(const ApplicationConfig& config)
         GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Presentation requires Vulkan and GLFW");
 #endif
     }()) {
+    m_frameLoop->SetAdmissionGate(m_sceneRequestMutex, m_shutdownRequested);
 }
 
 void Application::SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job) {
+    std::lock_guard lock{m_sceneRequestMutex};
+    if (m_shutdownRequested.load()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Application shutdown closed user job admission");
+    }
     m_frameLoop->SubmitUserJob(job);
 }
 
 void Application::RunOnMainThreadImpl(void* context, void (*invoke)(void*)) {
-    m_frameLoop->GetMainExecutor().Invoke([context, invoke] { invoke(context); });
+    std::unique_lock lock{m_sceneRequestMutex};
+    if (m_shutdownRequested.load()) {
+        return;
+    }
+    m_frameLoop->GetMainExecutor().Invoke([context, invoke] { invoke(context); }, &lock);
 }
 
 Application::~Application() {
@@ -172,8 +184,13 @@ void Application::Run() {
     if (std::this_thread::get_id() != m_applicationThread || m_running) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Run requires an idle Application owner thread");
     }
+    m_frameLoop->CheckRestart();
     m_running = true;
     try {
+        {
+            std::lock_guard lock{m_sceneRequestMutex};
+            m_shutdownRequested.store(false);
+        }
         if (m_gameMode && m_hasCompletedRun) {
             NWindow::NInternal::ResetCloseRequest(*m_window);
         }
@@ -181,11 +198,19 @@ void Application::Run() {
         if (m_gameMode) {
             GetScenes().SetRuntimeControlled(true);
         }
-        m_shutdownRequested.store(m_window->ShouldClose());
+        {
+            std::lock_guard lock{m_sceneRequestMutex};
+            if (m_window->ShouldClose()) {
+                m_shutdownRequested.store(true);
+            }
+        }
         m_frameLoop->Start(
                 {m_window.get(), [](void* window) noexcept {
                      NWindow::NInternal::GetWindowEngine(*static_cast<NWindow::Window*>(window)).WakeEventLoop();
                  }});
+        if (m_shutdownRequested.load() && !m_window->ShouldClose()) {
+            RequestShutdown();
+        }
         while (!m_window->ShouldClose()) {
             RunFrame();
         }
@@ -222,17 +247,20 @@ void Application::Run() {
 }
 
 void Application::RequestShutdown() {
+    {
+        std::lock_guard lock{m_sceneRequestMutex};
+        m_shutdownRequested.store(true);
+    }
     const auto close = [this] {
         m_window->RequestClose();
-        m_shutdownRequested.store(true);
         if (m_frameLoop) {
             m_frameLoop->GetMainExecutor().Stop();
         }
     };
     if (std::this_thread::get_id() == m_applicationThread) {
         close();
-    } else {
-        RunOnMainThread(close);
+    } else if (m_frameLoop->GetMainExecutor().GetGeneration() != 0) {
+        m_frameLoop->GetMainExecutor().Invoke(close);
     }
 }
 
@@ -306,9 +334,14 @@ void Application::RequestCameraUnbinding(ViewHandle view) {
 
 void Application::PublishSceneRequests(NScene::SceneManager& scenes) {
     std::deque<SceneRequest> pending;
+    bool admitted = false;
     {
         std::lock_guard lock{m_sceneRequestMutex};
         pending.swap(m_sceneRequests);
+        admitted = !m_shutdownRequested.load();
+    }
+    if (!admitted) {
+        return;
     }
     ViewRegistry& views = m_services->Get<ViewRegistry>();
     while (!pending.empty()) {
@@ -361,6 +394,7 @@ void Application::RunFrame() {
     m_window->ProcessEvents();
 
     if (m_window->ShouldClose()) {
+        std::lock_guard lock{m_sceneRequestMutex};
         m_shutdownRequested.store(true);
         return;
     }

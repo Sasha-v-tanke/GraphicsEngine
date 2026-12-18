@@ -11,6 +11,10 @@ public:
     [[nodiscard]] static MainExecutor& GetMainExecutor(Application& application) noexcept {
         return application.m_frameLoop->GetMainExecutor();
     }
+
+    static void PublishSceneRequests(Application& application, NScene::SceneManager& scenes) {
+        application.PublishSceneRequests(scenes);
+    }
 };
 
 } // namespace NApplication::NRuntime
