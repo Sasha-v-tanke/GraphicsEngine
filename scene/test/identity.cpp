@@ -119,8 +119,9 @@ TEST(SceneIdentity, UnloadAndGenerationReuseDoNotReviveOldSceneIdentity) {
     EXPECT_NE(reused.GetGeneration(), handle.GetGeneration());
     manager.Activate(reused);
     EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::UNLOADED);
-    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS,
-                       [&] { static_cast<void>(manager.RegisterScene(std::make_unique<NScene::Scene>("collision", SECOND_SCENE))); });
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
+        static_cast<void>(manager.RegisterScene(std::make_unique<NScene::Scene>("collision", SECOND_SCENE)));
+    });
     manager.Unload(reused);
     const NScene::SceneHandle reload = manager.CreateScene("reload", FIRST_SCENE);
     manager.Activate(reload);
