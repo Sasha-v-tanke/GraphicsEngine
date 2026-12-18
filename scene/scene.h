@@ -1,6 +1,12 @@
 #pragma once
 
+#include "scene_identity.h"
+
+#include <map>
 #include <memory>
+#include <span>
+#include <thread>
+#include <vector>
 #include <string>
 #include <utility>
 
@@ -14,8 +20,10 @@ namespace NScene {
 
 class Scene: private NCommon::NonTransferable {
 public:
-    explicit Scene(std::string name = {})
-        : m_name(std::move(name)) {
+    explicit Scene(std::string name = {}, SceneId id = {})
+        : m_name(std::move(name))
+        , m_sceneId(id)
+        , m_ownerThread(std::this_thread::get_id()) {
     }
 
     virtual ~Scene() = default;
@@ -23,6 +31,20 @@ public:
     [[nodiscard]] const std::string& GetName() const noexcept {
         return m_name;
     }
+
+    [[nodiscard]] SceneId GetSceneId() const noexcept {
+        return m_sceneId;
+    }
+
+    // Only authoring/persisted objects receive IDs. These methods require the scene owner phase.
+    void ReserveObjectIds(std::span<const PersistentObjectId> ids);
+    // Prefab local IDs may repeat across instances; destination IDs must be unique scene-wide.
+    void ReserveRemappedObjectIds(std::span<const std::pair<PersistentObjectId, PersistentObjectId>> remap);
+    void BindObject(PersistentObjectId id, NEcs::EntityReference entity);
+    void ForgetDestroyedObject(PersistentObjectId id);
+    [[nodiscard]] ObjectResolution ResolveObject(PersistentObjectId id) const;
+    [[nodiscard]] std::optional<PersistentObjectId> FindObjectId(NEcs::EntityReference entity) const;
+    [[nodiscard]] NEcs::EntityRef CreatePersistentEntity(PersistentObjectId id, std::string name = {});
 
     [[nodiscard]] NEcs::World& GetWorld() noexcept {
         return m_world;
@@ -61,8 +83,16 @@ public:
     }
 
 private:
+    void ValidateIdentityThread() const;
+    void AdoptIdentityThread(std::thread::id thread) noexcept;
+
+private:
     std::string m_name;
+    const SceneId m_sceneId;
+    std::thread::id m_ownerThread;
+    std::map<PersistentObjectId, std::optional<NEcs::EntityReference>> m_objects;
     NEcs::World m_world;
+    friend class SceneManager;
 };
 
 } // namespace NScene

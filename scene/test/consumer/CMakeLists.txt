@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.31)
+project(GraphicsEngineSceneIdentityConsumer LANGUAGES CXX)
+
+find_package(GraphicsEngine CONFIG REQUIRED)
+add_executable(GraphicsEngineSceneIdentityConsumer main.cpp)
+target_compile_features(GraphicsEngineSceneIdentityConsumer PRIVATE cxx_std_23)
+target_link_libraries(GraphicsEngineSceneIdentityConsumer PRIVATE GraphicsEngine::GraphicsEngine)
+
+enable_testing()
+add_test(NAME GraphicsEngineSceneIdentityConsumer COMMAND GraphicsEngineSceneIdentityConsumer)

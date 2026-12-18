@@ -1,0 +1,159 @@
+#include <future>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include <GraphicsEngine/scene/scene_manager.h>
+#include <gtest/gtest.h>
+#include <tests/common/test_error.h>
+
+namespace {
+
+constexpr NScene::SceneId FIRST_SCENE{1, 5};
+constexpr NScene::SceneId SECOND_SCENE{2, 5};
+constexpr NScene::PersistentObjectId LOCAL_ID{0, 7};
+constexpr NScene::PersistentObjectId NEXT_ID{0, 8};
+
+TEST(SceneIdentity, SameLocalIdIsDistinctAcrossScenesAndInactiveReferencesRemainUnloaded) {
+    NScene::SceneManager manager;
+    const NScene::SceneHandle first = manager.CreateScene("one", FIRST_SCENE);
+    const NScene::SceneHandle second = manager.CreateScene("two", SECOND_SCENE);
+    const auto left = manager.Acquire(first)->CreatePersistentEntity(LOCAL_ID);
+    const auto right = manager.Acquire(second)->CreatePersistentEntity(LOCAL_ID);
+    manager.Acquire(first)->CommitPending();
+    manager.Acquire(second)->CommitPending();
+    manager.Activate(first);
+    const auto loaded = manager.ResolveObject({FIRST_SCENE, LOCAL_ID});
+    ASSERT_TRUE(loaded.Entity.has_value());
+    EXPECT_EQ(loaded.Status, NScene::EObjectResolveStatus::LOADED);
+    EXPECT_EQ(*loaded.Entity, left.GetReference());
+    EXPECT_EQ(manager.ResolveObject({SECOND_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::UNLOADED);
+    manager.Activate(second);
+    EXPECT_EQ(*manager.ResolveObject({SECOND_SCENE, LOCAL_ID}).Entity, right.GetReference());
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::UNLOADED);
+    manager.Deactivate();
+    EXPECT_EQ(manager.ResolveObject({SECOND_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::UNLOADED);
+}
+
+TEST(SceneIdentity, PendingCreationAndDestroyNeverExposeRuntimeReference) {
+    NScene::SceneManager manager;
+    const NScene::SceneHandle handle = manager.CreateScene("pending", FIRST_SCENE);
+    manager.Activate(handle);
+    auto scene = manager.Acquire(handle);
+    scene->ReserveObjectIds(std::vector{NEXT_ID});
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, NEXT_ID}).Status, NScene::EObjectResolveStatus::PENDING);
+    const NEcs::EntityRef pending = scene->CreatePersistentEntity(LOCAL_ID);
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::PENDING);
+    EXPECT_FALSE(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Entity.has_value());
+    scene->CommitPending();
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::LOADED);
+    EXPECT_EQ(scene->FindObjectId(pending.GetReference()), LOCAL_ID);
+    pending.Destroy();
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::PENDING);
+    scene->CommitPending();
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
+    EXPECT_FALSE(scene->FindObjectId(pending.GetReference()).has_value());
+    const NEcs::EntityRef replacement = scene->CreateEntity();
+    scene->CommitPending();
+    EXPECT_NE(replacement.GetReference(), pending.GetReference());
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
+    scene->ForgetDestroyedObject(LOCAL_ID);
+    scene->BindObject(LOCAL_ID, replacement.GetReference());
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::LOADED);
+}
+
+TEST(SceneIdentity, ImportCollisionIsRejectedBeforeMaterialization) {
+    NScene::Scene scene("authoring", FIRST_SCENE);
+    scene.ReserveObjectIds(std::vector{LOCAL_ID});
+    const std::size_t before = scene.GetWorld().GetAliveEntityCount();
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
+        static_cast<void>(scene.CreatePersistentEntity(LOCAL_ID));
+    });
+    EXPECT_EQ(scene.GetWorld().GetAliveEntityCount(), before);
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
+        scene.ReserveObjectIds(std::vector{NEXT_ID, LOCAL_ID});
+    });
+    EXPECT_EQ(scene.ResolveObject(NEXT_ID).Status, NScene::EObjectResolveStatus::MISSING);
+    const NEcs::EntityRef existing = scene.CreateEntity();
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
+        scene.ReserveObjectIds(std::vector{LOCAL_ID, LOCAL_ID});
+    });
+    scene.BindObject(LOCAL_ID, existing.GetReference());
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
+        scene.BindObject(NEXT_ID, existing.GetReference());
+    });
+    scene.CommitPending();
+    EXPECT_EQ(scene.ResolveObject(LOCAL_ID).Status, NScene::EObjectResolveStatus::LOADED);
+}
+
+TEST(SceneIdentity, PrefabRemapSeparatesInstancesAndRejectsAtomicCollision) {
+    NScene::Scene scene("prefabs", FIRST_SCENE);
+    const NScene::PersistentObjectId first{11, 1};
+    const NScene::PersistentObjectId second{11, 2};
+    const NScene::PersistentObjectId third{12, 1};
+    const std::vector<std::pair<NScene::PersistentObjectId, NScene::PersistentObjectId>> instanceOne{
+            {LOCAL_ID, first}, {NEXT_ID, second}};
+    const std::vector<std::pair<NScene::PersistentObjectId, NScene::PersistentObjectId>> instanceTwo{
+            {LOCAL_ID, third}};
+    scene.ReserveRemappedObjectIds(instanceOne);
+    scene.ReserveRemappedObjectIds(instanceTwo);
+    EXPECT_EQ(scene.ResolveObject(first).Status, NScene::EObjectResolveStatus::PENDING);
+    EXPECT_EQ(scene.ResolveObject(third).Status, NScene::EObjectResolveStatus::PENDING);
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
+        scene.ReserveRemappedObjectIds(std::vector<std::pair<NScene::PersistentObjectId, NScene::PersistentObjectId>>{
+                {LOCAL_ID, NScene::PersistentObjectId{14, 1}}, {NEXT_ID, third}});
+    });
+    EXPECT_EQ(scene.ResolveObject({14, 1}).Status, NScene::EObjectResolveStatus::MISSING);
+    const NEcs::EntityRef entity = scene.CreateEntity();
+    scene.BindObject(third, entity.GetReference());
+    scene.CommitPending();
+    EXPECT_EQ(scene.FindObjectId(entity.GetReference()), third);
+}
+
+TEST(SceneIdentity, UnloadAndGenerationReuseDoNotReviveOldSceneIdentity) {
+    NScene::SceneManager manager;
+    const NScene::SceneHandle handle = manager.CreateScene("old", FIRST_SCENE);
+    manager.Activate(handle);
+    static_cast<void>(manager.Acquire(handle)->CreatePersistentEntity(LOCAL_ID));
+    manager.Acquire(handle)->CommitPending();
+    auto retained = manager.Acquire(handle);
+    manager.Unload(handle);
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::UNLOADED);
+    const NScene::SceneHandle reused = manager.CreateScene("new", SECOND_SCENE);
+    EXPECT_EQ(reused.GetSlotIndex(), handle.GetSlotIndex());
+    EXPECT_NE(reused.GetGeneration(), handle.GetGeneration());
+    manager.Activate(reused);
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::UNLOADED);
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
+        manager.RegisterScene(std::make_unique<NScene::Scene>("collision", SECOND_SCENE));
+    });
+    manager.Unload(reused);
+    const NScene::SceneHandle reload = manager.CreateScene("reload", FIRST_SCENE);
+    manager.Activate(reload);
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
+    EXPECT_EQ(retained->ResolveObject(LOCAL_ID).Status, NScene::EObjectResolveStatus::LOADED);
+}
+
+TEST(SceneIdentity, LookupIsOwnerPhaseOnly) {
+    NScene::SceneManager manager;
+    const NScene::SceneHandle handle = manager.CreateScene("thread", FIRST_SCENE);
+    manager.Activate(handle);
+    auto scene = manager.Acquire(handle);
+    const NEcs::EntityRef object = scene->CreatePersistentEntity(LOCAL_ID);
+    scene->CommitPending();
+    auto worker = std::async(std::launch::async, [&] {
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] {
+            static_cast<void>(scene->ResolveObject(LOCAL_ID));
+        });
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] {
+            static_cast<void>(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}));
+        });
+        NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] {
+            scene->BindObject(NEXT_ID, object.GetReference());
+        });
+    });
+    worker.get();
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::LOADED);
+}
+
+} // namespace
