@@ -16,6 +16,7 @@
 #include <application/service_manager.h>
 #include <graphics/backend/completion_access.h>
 #include <renderer/render_components.h>
+#include <resources/mesh_data.h>
 #include <resources/resource_manager.h>
 #include <window/engine/engine.h>
 #include <window/engine/factory.h>
@@ -148,6 +149,8 @@ public:
                        .Game = NApplication::GameConfig{}})
         , SessionRef(GetServices().Register<Session>())
         , View(GetMainWindowView()) {
+        SharedMesh = GetResources().Request<NResources::MeshData>({"mesh", "acceptance/shared"});
+        GetResources().PublishReady(GetResources().BeginLoading(SharedMesh), std::make_shared<NResources::MeshData>());
         First = CreateScene("first", 1.0F);
         Second = CreateScene("second", 2.0F);
         GetScenes().Activate(First.Handle);
@@ -167,6 +170,7 @@ public:
     SceneData First;
     SceneData Second;
     NResources::ResourceManager* Resources = nullptr;
+    NResources::ResourceHandle<NResources::MeshData> SharedMesh;
     int Updates = 0;
     int Posts = 0;
 
@@ -182,7 +186,8 @@ private:
                                 .GetReference();
         result.Model = result.Source->CreateEntity("model")
                                .AddComponent<NRenderer::TransformComponent>()
-                               .AddComponent<NRenderer::RenderableComponent>()
+                               .AddComponent<NRenderer::RenderableComponent>(
+                                       NRenderer::RenderableComponent{.Mesh = SharedMesh})
                                .GetReference();
         return result;
     }
@@ -204,6 +209,7 @@ private:
         if (Posts == 3) {
             RequestSceneActivation(Second.Handle);
             RequestCameraBinding(View, Second.Handle, Second.Camera);
+            RequestSceneUnload(First.Handle);
         }
         // Stop at a completed user callback pair, not during the next admitted update.
         if (Posts == 10) {
@@ -237,6 +243,11 @@ TEST(GameAcceptance, ManualSceneSwitchAndCameraSelectionAcrossWorkerFrameMatrix)
             EXPECT_TRUE(harness.OutputStopped);
             EXPECT_EQ(app.Updates, app.Posts);
             EXPECT_EQ(app.Posts, 10);
+            EXPECT_FALSE(app.GetScenes().IsRegistered(app.First.Handle));
+            EXPECT_TRUE(app.GetScenes().IsRegistered(app.Second.Handle));
+            EXPECT_TRUE(app.GetResources().TryAcquire(app.SharedMesh));
+            EXPECT_EQ(app.Second.Source->GetWorld().GetComponent<NRenderer::RenderableComponent>(
+                              app.Second.Model.Identity).Mesh, app.SharedMesh);
             ASSERT_GE(harness.Worlds.size(), 6U);
             ASSERT_EQ(harness.Cameras.size(), harness.Worlds.size());
             EXPECT_EQ(harness.Worlds.front(), firstWorld);

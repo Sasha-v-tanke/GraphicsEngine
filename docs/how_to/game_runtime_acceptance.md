@@ -49,3 +49,10 @@ The matrix is a run checklist, not proof of success. Full Time/Input/EventBus fu
 ## Completion gates
 
 Keep this issue open until the CPU matrix, sanitizer/fault checks, installed consumer and available Vulkan+GLFW tests have recorded outcomes. Record the exact compiler, CMake version, device/driver, command, test result and any supported environment skips. Findings requiring Scene publication, World commit, FrameScheduler, ResourceIdentity or public Application API changes belong to their owners, not this PR.
+
+
+## Installed consumer regression
+
+`GraphicsEngineFirst3DGameInstalled` installs into a separate prefix, builds the actual sample against the installed package and executes its CPU asset check. It does not create a window and is not GPU acceptance. Run with `ctest --preset ci-lite -R '^GraphicsEngineFirst3DGameInstalled$' --verbose`. For the full GPU run use the executable and assets command above; a usable display, Vulkan 1.3 presentation device and validation layers are required. The compute-only CI job is not WSI evidence.
+
+Prior HEAD 7b407a2: Linux small and ASan/UBSan small passed (run 50358846385); individual successful test output was not retained. New consumer and unload/shared mesh assertions require a fresh run.
