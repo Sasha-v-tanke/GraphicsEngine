@@ -36,3 +36,10 @@ if (GRAPHICS_ENGINE_BUILD_VULKAN AND GRAPHICS_ENGINE_BUILD_GLFW)
     set_tests_properties(GraphicsEngineApplicationPresentationTests PROPERTIES TIMEOUT 45
         ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
 endif ()
+
+TEST_SUITE(GameAcceptance)
+TEST(GameAcceptance)
+SOURCES(game_acceptance.cpp)
+PRIVATE_DEPENDS(Application Engine)
+TEST_LABELS(small cpp application acceptance)
+set_tests_properties(GraphicsEngineGameAcceptanceTests PROPERTIES TIMEOUT 90)
