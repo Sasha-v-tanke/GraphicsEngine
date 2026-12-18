@@ -5,6 +5,20 @@ endif ()
 set(root "${GRAPHICS_ENGINE_BINARY_DIR}/scene-identity-package-test")
 set(prefix "${root}/install")
 set(build "${root}/consumer")
+set(consumerSanitizers)
+if (GRAPHICS_ENGINE_ENABLE_ASAN)
+    list(APPEND consumerSanitizers address)
+endif ()
+if (GRAPHICS_ENGINE_ENABLE_UBSAN)
+    list(APPEND consumerSanitizers undefined)
+endif ()
+set(consumerConfigureArguments)
+if (consumerSanitizers)
+    list(JOIN consumerSanitizers "," consumerSanitizerFlags)
+    list(APPEND consumerConfigureArguments
+        "-DCMAKE_CXX_FLAGS=-fsanitize=${consumerSanitizerFlags} -fno-omit-frame-pointer"
+        "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=${consumerSanitizerFlags}")
+endif ()
 file(REMOVE_RECURSE "${root}")
 set(config)
 if (GRAPHICS_ENGINE_TEST_CONFIG)
@@ -27,6 +41,7 @@ execute_process(
         -B "${build}"
         "-DCMAKE_PREFIX_PATH=${prefix}"
         "-DCMAKE_CXX_STANDARD=23"
+        ${consumerConfigureArguments}
     RESULT_VARIABLE result
     OUTPUT_VARIABLE output
     ERROR_VARIABLE error
