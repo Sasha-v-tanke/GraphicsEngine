@@ -34,6 +34,7 @@ public:
     void Pump(int width, int height);
     void Drain() noexcept override;
     void Start();
+    void CheckRestart();
     [[nodiscard]] FrameDiagnostics GetDiagnostics();
 
 private:

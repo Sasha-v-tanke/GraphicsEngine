@@ -53,6 +53,13 @@ void PresentationRuntime::Start() {
     m_diagnostics = {};
 }
 
+void PresentationRuntime::CheckRestart() {
+    std::lock_guard lock{m_mutex};
+    if (m_failure) {
+        std::rethrow_exception(m_failure);
+    }
+}
+
 void PresentationRuntime::Draw(const NEngine::NRuntime::FrameContext& frame) {
     Enqueue(frame, nullptr, nullptr);
 }

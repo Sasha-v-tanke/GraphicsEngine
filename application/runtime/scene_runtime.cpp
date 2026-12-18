@@ -33,14 +33,14 @@ SceneRuntime::SceneRuntime(NResources::ResourceManager& resources,
     }
 }
 
-std::optional<NEngine::FrameKey>
-SceneRuntime::TryBeginFrame(NEngine::Engine& engine,
-                            NScene::SceneManager& scenes,
-                            const std::function<void(NScene::SceneManager&)>& publish) {
+std::optional<NEngine::FrameKey> SceneRuntime::TryBeginFrame(NEngine::Engine& engine,
+                                                             NScene::SceneManager& scenes,
+                                                             const std::function<void(NScene::SceneManager&)>& publish,
+                                                             const ReserveFrame& reserve) {
     if (std::this_thread::get_id() != m_owner || (m_engine != nullptr && m_engine != &engine)) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Scene publication requires its owner Engine/thread");
     }
-    const auto frame = engine.TryBeginFrame();
+    const auto frame = reserve ? reserve(engine) : engine.TryBeginFrame();
     if (!frame) {
         return {};
     }

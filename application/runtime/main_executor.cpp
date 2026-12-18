@@ -105,7 +105,7 @@ MainExecutor::Generation MainExecutor::GetGeneration() const {
     return m_generation;
 }
 
-void MainExecutor::Invoke(Command command) {
+void MainExecutor::Invoke(Command command, std::unique_lock<std::mutex>* admissionLock) {
     if (!command) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Main command is empty");
     }
@@ -121,11 +121,17 @@ void MainExecutor::Invoke(Command command) {
         generation = m_generation;
     }
     if (std::this_thread::get_id() == m_consumer) {
+        if (admissionLock != nullptr) {
+            admissionLock->unlock();
+        }
         command();
         return;
     }
     const auto waitStarted = std::chrono::steady_clock::now();
     const MainCompletion completion = Post(generation, std::move(command));
+    if (admissionLock != nullptr) {
+        admissionLock->unlock();
+    }
     const auto state = completion.Wait();
     {
         std::lock_guard lock{m_mutex};
