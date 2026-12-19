@@ -72,25 +72,53 @@ void SceneManager::ValidateHandle(SceneHandle handle) const {
     }
 }
 
-SceneHandle SceneManager::CreateScene(std::string name) {
+SceneHandle SceneManager::CreateScene(std::string name, SceneId id) {
     ValidateThread();
-    return RegisterScene(std::make_unique<Scene>(std::move(name)));
+    return RegisterScene(std::make_unique<Scene>(std::move(name), id));
 }
 
 SceneHandle SceneManager::RegisterScene(std::unique_ptr<Scene> scene) {
+    return RegisterSceneImpl(std::move(scene), nullptr);
+}
+
+SceneHandle SceneManager::RegisterSceneImpl(std::unique_ptr<Scene> scene, void (*beforeKnownInsert)()) {
     ValidateThread();
     if (scene == nullptr) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Cannot register a null scene");
     }
-    std::shared_ptr<Scene> value{std::move(scene)};
-    if (m_freeSlots.empty()) {
-        m_entries.push_back({std::move(value), 1});
-        return {m_ownerId, m_entries.size() - 1, 1};
+    const SceneId persistentId = scene->GetSceneId();
+    if (persistentId.IsValid() && m_persistentScenes.contains(persistentId)) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::ALREADY_EXISTS, "Persistent scene identity collision");
     }
-    const auto index = m_freeSlots.back();
-    m_freeSlots.pop_back();
-    m_entries[index].Value = std::move(value);
-    return {m_ownerId, index, m_entries[index].Generation};
+    std::shared_ptr<Scene> value{std::move(scene)};
+    value->AdoptIdentityThread(m_thread);
+    const bool reuse = !m_freeSlots.empty();
+    const std::size_t index = reuse ? m_freeSlots.back() : m_entries.size();
+    const std::uint64_t generation = reuse ? m_entries[index].Generation : 1;
+    const SceneHandle handle{m_ownerId, index, generation};
+    if (!reuse) {
+        m_entries.reserve(m_entries.size() + 1);
+    }
+    if (persistentId.IsValid()) {
+        const auto inserted = m_persistentScenes.emplace(persistentId, handle);
+        try {
+            if (beforeKnownInsert != nullptr) {
+                beforeKnownInsert();
+            }
+            m_knownScenes.insert(persistentId);
+        } catch (...) {
+            m_persistentScenes.erase(inserted.first);
+            throw;
+        }
+    }
+    // Capacity and both registries are ready; publishing the slot cannot allocate.
+    if (reuse) {
+        m_entries[index].Value = std::move(value);
+        m_freeSlots.pop_back();
+    } else {
+        m_entries.push_back({std::move(value), generation});
+    }
+    return handle;
 }
 
 bool SceneManager::IsRegistered(SceneHandle handle) const {
@@ -119,6 +147,7 @@ void SceneManager::Unload(SceneHandle handle) {
     ValidatePublication();
     ValidateHandle(handle);
     auto& entry = m_entries[handle.m_slotIndex];
+    const SceneId persistentId = entry.Value->GetSceneId();
     if (entry.Generation != std::numeric_limits<std::uint64_t>::max()) {
         // Reserve reuse before invalidating anything: allocation failure leaves the registry unchanged.
         m_freeSlots.push_back(handle.m_slotIndex);
@@ -126,6 +155,9 @@ void SceneManager::Unload(SceneHandle handle) {
     }
     if (m_active == handle) {
         m_active.reset();
+    }
+    if (persistentId.IsValid()) {
+        m_persistentScenes.erase(persistentId);
     }
     // Release last ownership only after registry mutation is complete.
     auto retired = std::move(entry.Value);
@@ -139,6 +171,21 @@ std::optional<SceneHandle> SceneManager::GetActiveHandle() const {
 std::shared_ptr<Scene> SceneManager::AcquireActive() const {
     ValidateThread();
     return m_active.has_value() ? Acquire(*m_active) : nullptr;
+}
+
+ObjectResolution SceneManager::ResolveObject(SceneObjectId id) const {
+    ValidateThread();
+    if (!id.IsValid()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Persistent scene object identity is invalid");
+    }
+    const auto entry = m_persistentScenes.find(id.Scene);
+    if (entry == m_persistentScenes.end()) {
+        return {m_knownScenes.contains(id.Scene) ? EObjectResolveStatus::UNLOADED : EObjectResolveStatus::MISSING, {}};
+    }
+    if (!m_active || *m_active != entry->second) {
+        return {EObjectResolveStatus::UNLOADED, {}};
+    }
+    return Acquire(entry->second)->ResolveObject(id.Object);
 }
 
 } // namespace NScene

@@ -5,6 +5,7 @@ API(
     static_bvh.h
     spatial_bounds.h
     scene.h
+    scene_identity.h
     scene_handle.h
     scene_manager.h
 )
@@ -14,6 +15,7 @@ SOURCES(
     spatial_query_detail.h
     static_bvh.cpp
     spatial_bounds.cpp
+    scene_identity.cpp
     scene_manager.cpp
 )
 
