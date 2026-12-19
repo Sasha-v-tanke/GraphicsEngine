@@ -81,7 +81,9 @@ class JobStore:
         return JobState(row["status"], failure)
 
     def create(self, snapshot: RunConfig) -> JobRecord:
-        record = JobRecord(uuid4(), "queued", datetime.now(UTC), build_profile=snapshot.build_profile)
+        record = JobRecord(
+            uuid4(), "queued", datetime.now(UTC), build_profile=snapshot.build_profile
+        )
         with self._db:
             self._db.execute(
                 "INSERT INTO jobs(id, created_at, status, snapshot) VALUES (?, ?, ?, ?)",
@@ -122,7 +124,8 @@ class JobStore:
         params = (kind,) if kind != "all" else ()
         total = self._db.execute("SELECT COUNT(*) FROM jobs" + where, params).fetchone()[0]
         rows = self._db.execute(
-            f"SELECT * FROM jobs{where} ORDER BY created_at {order}, rowid {order} LIMIT ? OFFSET ?",
+            f"SELECT * FROM jobs{where} ORDER BY created_at {order}, "
+            f"rowid {order} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         )
         return JobsSnapshot(tuple(self.record(row) for row in rows), total)

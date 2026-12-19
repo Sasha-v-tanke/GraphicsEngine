@@ -9,17 +9,32 @@ import sqlite3
 import stat
 from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 from uuid import UUID
 
 from performance_hub.api.errors import ApiError
 from performance_hub.application.import_service import JobImport, import_report
-from performance_hub.application.job_execution import StepFailed, UnsupportedJob, build, measure, prepare
+from performance_hub.application.job_execution import (
+    StepFailed,
+    UnsupportedJob,
+    build,
+    measure,
+    prepare,
+)
 from performance_hub.application.job_process import JobStopped, run_command
 from performance_hub.application.job_state import FailureStep, JobEvent, JobFailure, transition_job
 from performance_hub.application.job_store import JobStore
-from performance_hub.application.jobs import JobKindFilter, JobRecord, JobSort, JobsService, JobsSnapshot
+from performance_hub.application.jobs import (
+    JobKindFilter,
+    JobRecord,
+    JobSort,
+    JobsService,
+    JobsSnapshot,
+)
 from performance_hub.application.presets import PresetsService, RunConfig
 from performance_hub.config import Settings
+
+T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
 _ACTIVE = ("preparing", "building", "running")
@@ -125,7 +140,7 @@ class JobRunner(JobsService):
         self._refresh()
         return self._store.record(self._job(job_id))
 
-    async def _discover[T](self, operation: Callable[[], T]) -> T:
+    async def _discover(self, operation: Callable[[], T]) -> T:
         if self._active_job is not None or self._catalog_active:
             raise ApiError(409, "runner_busy", "Benchmark execution domain is busy")
         self._catalog_active = True

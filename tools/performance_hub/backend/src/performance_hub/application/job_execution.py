@@ -105,7 +105,9 @@ async def prepare(
                 ],
                 "build",
             )
-            catalog = await _catalog(repository, config.build_profile, command, "catalog-after-build")
+            catalog = await _catalog(
+                repository, config.build_profile, command, "catalog-after-build"
+            )
             return await _validated_binary(repository, config, command, catalog)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
             raise StepFailed(FailureStep.BUILD, str(error)) from error

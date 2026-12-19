@@ -109,8 +109,11 @@ class PresetsService:
             str(self._catalog),
             "--repo",
             str(self._repository_root),
-            *(["--list-profiles"] if build_profile is None else ["--build-preset=" + build_profile]),
         ]
+        if build_profile is None:
+            command.append("--list-profiles")
+        else:
+            command.append("--build-preset=" + build_profile)
         for case in cases:
             command.extend(("--select", case))
         try:

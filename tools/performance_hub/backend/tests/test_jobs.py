@@ -13,7 +13,13 @@ from starlette.types import Message, Scope
 from performance_hub.api.contracts import Job
 from performance_hub.api.dependencies import get_jobs
 from performance_hub.api.routes.jobs import EventResponse, event_stream
-from performance_hub.application.jobs import JobKindFilter, JobRecord, JobSort, JobsService, JobsSnapshot
+from performance_hub.application.jobs import (
+    JobKindFilter,
+    JobRecord,
+    JobSort,
+    JobsService,
+    JobsSnapshot,
+)
 
 FIXTURES = Path(__file__).parents[1] / "contracts" / "fixtures.json"
 
