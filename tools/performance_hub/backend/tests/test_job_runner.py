@@ -124,6 +124,7 @@ def _create(client: TestClient, preset_id: UUID, revision: int) -> str:
     response = client.post("/api/v1/jobs", json={"preset_id": str(preset_id), "revision": revision})
     assert response.status_code == 202
     assert response.json()["status"] == "queued"
+    assert response.json()["run_id"] is None
     return response.json()["id"]
 
 
@@ -158,6 +159,31 @@ def _running_process(pid: int) -> bool:
     return True
 
 
+def test_http_catalog_without_build(runner_settings: Settings) -> None:
+    settings = runner_settings
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        endpoint = "/api/v1/catalog?build_profile=benchmark"
+        response = client.get(endpoint)
+        assert response.status_code == 200
+        catalog = response.json()
+        assert catalog["status"] == "ready"
+        assert {case["name"] for case in catalog["cases"]} == {*CASES, "BM_Case[10]"}
+        assert catalog["binary_fingerprint"]
+        (settings.repository_root / "build/GraphicsEngineBenchmarks").unlink()
+        profiles = client.get("/api/v1/build-profiles")
+        assert profiles.status_code == 200
+        assert any(
+            item["id"] == "benchmark" and item["supported"]
+            for item in profiles.json()["items"]
+        )
+        missing = client.get(endpoint).json()
+        assert missing["status"] == "not_built"
+        assert missing["cases"] == []
+        assert missing["binary_fingerprint"] is None
+        assert client.get("/api/v1/catalog?build_profile=unknown").json()["status"] == "unsupported"
+        assert client.get("/api/v1/jobs").json()["total"] == 0
+
+
 def test_exact_selection_snapshot_and_unique_artifacts(runner_settings: Settings) -> None:
     settings = runner_settings
     preset_id, revision = _preset(settings, build=True)
@@ -187,6 +213,11 @@ def test_exact_selection_snapshot_and_unique_artifacts(runner_settings: Settings
     with TestClient(create_app(settings), base_url="http://localhost") as client:
         assert _status(client, first) == "completed"
         assert _status(client, second) == "completed"
+        expected = {first: rows[0]["run_id"], second: rows[1]["run_id"]}
+        for job_id, run_id in expected.items():
+            assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] == run_id
+        items = client.get("/api/v1/jobs").json()["items"]
+        assert {item["id"]: item["run_id"] for item in items} == expected
 
 
 @pytest.mark.parametrize(
@@ -204,6 +235,7 @@ def test_failures_never_complete(runner_settings: Settings, failure: str, step: 
         assert row["failure_step"] == step
         assert row["failure_message"]
         assert row["run_id"] is None
+        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] is None
 
 
 @pytest.mark.parametrize("cancel", [True, False])
@@ -829,3 +861,37 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
             sort_keys=True,
         )
     )
+
+
+def test_explicit_build(runner_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = runner_settings
+    root = settings.repository_root
+    binary = root / "build/GraphicsEngineBenchmarks"
+    binary.rename(root / "cached-binary")
+    _script(
+        root / "cmake",
+        "import shutil, sys\n"
+        "if sys.argv[1] == '--build':\n"
+        "    shutil.copy('cached-binary', 'build/GraphicsEngineBenchmarks')\n",
+    )
+    monkeypatch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        response = client.post("/api/v1/builds", json={"build_profile": "benchmark"})
+        assert response.status_code == 202
+        job = response.json()
+        job_id = job["id"]
+        assert job["kind"] == "build"
+        _wait(lambda: _status(client, job_id) == "completed")
+        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] is None
+        assert client.get("/api/v1/jobs").json()["total"] == 0
+        assert client.get("/api/v1/jobs?kind=all").json()["total"] == 1
+        assert client.get("/api/v1/jobs?kind=build").json()["total"] == 1
+        assert client.get("/api/v1/catalog?build_profile=benchmark").json()["status"] == "ready"
+        assert not (settings.data_root / "jobs" / job_id / "report.json").exists()
+        invalid = client.post("/api/v1/builds", json={"build_profile": "benchmark", "args": []})
+        assert invalid.status_code == 422
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        saved = client.get(f"/api/v1/jobs/{job_id}").json()
+        assert saved["kind"] == "build"
+        assert saved["status"] == "completed"
+        assert saved["run_id"] is None

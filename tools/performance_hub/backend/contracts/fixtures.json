@@ -16,6 +16,14 @@
     "total": 0,
     "available": false
   },
+  "job_completed": {
+    "id": "34bacf4e-6f26-4135-9d1d-ac4f4209812e",
+    "status": "completed",
+    "created_at": "2026-01-01T00:00:00Z",
+    "run_id": "bc8e9ca9-597d-4c7c-a04b-c5dd851d6827",
+    "kind": "measurement",
+    "build_profile": "benchmark"
+  },
   "runner_unavailable": {
     "error": {
       "code": "runner_unavailable",

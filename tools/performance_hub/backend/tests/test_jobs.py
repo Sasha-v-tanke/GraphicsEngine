@@ -13,9 +13,21 @@ from starlette.types import Message, Scope
 from performance_hub.api.contracts import Job
 from performance_hub.api.dependencies import get_jobs
 from performance_hub.api.routes.jobs import EventResponse, event_stream
-from performance_hub.application.jobs import JobRecord, JobSort, JobsService, JobsSnapshot
+from performance_hub.application.jobs import (
+    JobKindFilter,
+    JobRecord,
+    JobSort,
+    JobsService,
+    JobsSnapshot,
+)
 
 FIXTURES = Path(__file__).parents[1] / "contracts" / "fixtures.json"
+
+
+def test_catalog_unavailable(client: TestClient) -> None:
+    response = client.get("/api/v1/catalog?build_profile=benchmark")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "catalog_unavailable"
 
 
 def test_stub_list_and_pagination(client: TestClient) -> None:
@@ -52,6 +64,11 @@ def test_job_input_rejects_paths_and_commands(client: TestClient) -> None:
             "/api/v1/jobs", json={"preset_id": str(uuid4()), "revision": 1, field: "../outside"}
         )
         assert response.status_code == 422
+
+
+def test_completed_job_contract() -> None:
+    fixture = json.loads(FIXTURES.read_text())["job_completed"]
+    assert Job.model_validate(fixture).model_dump(mode="json") == fixture
 
 
 def test_job_timestamps_are_utc() -> None:
@@ -165,7 +182,10 @@ def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
     class FakeJobs(JobsService):
         available = True
 
-        async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
+        async def list_jobs(
+            self, offset: int, limit: int, sort: JobSort, kind: JobKindFilter = "measurement"
+        ) -> JobsSnapshot:
+            assert kind == "measurement"
             assert (offset, limit, sort) == (3, 5, "created_at")
             return JobsSnapshot(items=(record,), total=4)
 
