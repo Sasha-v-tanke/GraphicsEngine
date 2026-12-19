@@ -34,7 +34,7 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
         "build_if_needed": False,
         "workload": None,
     }
-    database = tmp_path / "performance-hub.sqlite3"
+    database = tmp_path / "data" / "performance-hub.sqlite3"
     with closing(sqlite3.connect(database)) as db, db:
         db.execute(
             "CREATE TABLE runs (run_id TEXT, source TEXT, status TEXT, run_config_json TEXT)"
@@ -63,13 +63,17 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
         db.execute(
             "INSERT INTO metric_descriptors VALUES ('time', '[]', 'ns', 'minimize', 'mean')"
         )
-    result = read_run(tmp_path, run_id)
+    result = read_run(tmp_path / "data", run_id)
     assert result["run_id"] == run_id
     assert result["config"].model_dump(mode="json") == config
     assert len(result["metrics"]["samples"]) == 1
     assert result["metrics"]["samples"][0].value == 12.5
     service = type("RunReader", (), {"get_run": lambda self, value: read_run(tmp_path, value)})()
-    settings = Settings(repository_root=tmp_path / "repo", data_root=tmp_path)
+    repository_root = tmp_path / "repository"
+    data_root = tmp_path / "data"
+    repository_root.mkdir()
+    data_root.mkdir()
+    settings = Settings(repository_root=repository_root, data_root=data_root)
     app = create_app(settings)
     app.dependency_overrides[get_jobs] = lambda: service
     with TestClient(app) as client:
@@ -79,4 +83,4 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
         assert response.json()["config"]["cases"] == config["cases"]
         assert len(response.json()["metrics"]["samples"]) == 1
     with pytest.raises(LookupError):
-        read_run(tmp_path, uuid4())
+        read_run(tmp_path / "data", uuid4())
