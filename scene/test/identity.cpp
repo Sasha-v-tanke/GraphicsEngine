@@ -12,8 +12,8 @@ namespace NScene {
 
 struct SceneManagerRegistrationTestAccess {
     static void FailRegistration(SceneManager& manager, SceneId id) {
-        static_cast<void>(manager.RegisterSceneImpl(std::make_unique<Scene>("failure", id),
-                                                    [] { throw std::bad_alloc{}; }));
+        static_cast<void>(
+                manager.RegisterSceneImpl(std::make_unique<Scene>("failure", id), [] { throw std::bad_alloc{}; }));
     }
 };
 
@@ -74,8 +74,7 @@ TEST(SceneIdentity, PendingCreationAndDestroyNeverExposeRuntimeReference) {
                        [&] { scene->BindObject(LOCAL_ID, replacement.GetReference()); });
     NTest::ExpectError(NCommon::EError::ALREADY_EXISTS,
                        [&] { static_cast<void>(scene->CreatePersistentEntity(LOCAL_ID)); });
-    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS,
-                       [&] { scene->ReserveObjectIds(std::vector{LOCAL_ID}); });
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] { scene->ReserveObjectIds(std::vector{LOCAL_ID}); });
     NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
         scene->ReserveRemappedObjectIds(
                 std::vector<std::pair<NScene::PersistentObjectId, NScene::PersistentObjectId>>{{NEXT_ID, LOCAL_ID}});
