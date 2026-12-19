@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
@@ -124,15 +125,26 @@ class JobRunner(JobsService):
         self._refresh()
         return self._store.record(self._job(job_id))
 
-    async def catalog(self, build_profile: str) -> dict:
+    async def _discover[T](self, operation: Callable[[], T]) -> T:
         if self._active_job is not None or self._catalog_active:
             raise ApiError(409, "runner_busy", "Benchmark execution domain is busy")
         self._catalog_active = True
         try:
-            return await asyncio.to_thread(self._presets.catalog, build_profile)
+            task = asyncio.create_task(asyncio.to_thread(operation))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
         finally:
             self._catalog_active = False
             self._wake.set()
+
+    async def catalog(self, build_profile: str) -> dict:
+        return await self._discover(lambda: self._presets.catalog(build_profile))
+
+    async def build_profiles(self) -> list[dict]:
+        return await self._discover(self._presets.build_profiles)
 
     async def create_build(self, build_profile: str) -> JobRecord:
         record = self._store.create_build(build_profile)

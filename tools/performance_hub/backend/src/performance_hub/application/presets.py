@@ -1,6 +1,7 @@
 """Versioned presets and immutable resolved benchmark configurations."""
 
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -100,7 +101,7 @@ class PresetsService:
         db.row_factory = sqlite3.Row
         return db
 
-    def _catalog_call(self, build_profile: str, cases: list[str]) -> dict:
+    def _catalog_call(self, build_profile: str | None, cases: list[str]) -> dict:
         if not self._catalog.is_file():
             raise ApiError(503, "catalog_unavailable", "Benchmark catalog is unavailable")
         command = [
@@ -108,8 +109,7 @@ class PresetsService:
             str(self._catalog),
             "--repo",
             str(self._repository_root),
-            "--build-preset",
-            build_profile,
+            *(["--list-profiles"] if build_profile is None else ["--build-preset=" + build_profile]),
         ]
         for case in cases:
             command.extend(("--select", case))
@@ -127,6 +127,25 @@ class PresetsService:
             return json.loads(result.stdout)
         except (ValueError, UnicodeDecodeError) as error:
             raise ApiError(503, "catalog_unavailable", "Benchmark catalog is invalid") from error
+
+    def build_profiles(self) -> list[dict]:
+        profiles = self._catalog_call(None, [])["profiles"]
+        items = []
+        for profile in profiles:
+            name = profile["buildPreset"]
+            catalog = self.catalog(name)
+            state = catalog["status"]["state"]
+            supported = state in ("ready", "not_built", "stale")
+            available = supported and shutil.which("cmake") is not None
+            items.append(
+                {
+                    "id": name,
+                    "supported": supported,
+                    "build_available": available,
+                    "diagnostic": None if available else "Build profile is unavailable",
+                }
+            )
+        return items
 
     def catalog(self, build_profile: str) -> dict:
         return self._catalog_call(build_profile, [])

@@ -31,6 +31,26 @@ class Catalog(BaseModel):
     diagnostic: str | None
 
 
+class BuildProfile(BaseModel):
+    id: str
+    supported: bool
+    build_available: bool
+    diagnostic: str | None
+
+
+class BuildProfiles(BaseModel):
+    items: list[BuildProfile]
+
+
+@router.get("/build-profiles", response_model=BuildProfiles)
+async def get_build_profiles(jobs: JobsDep) -> BuildProfiles:
+    try:
+        items = await jobs.build_profiles()
+        return BuildProfiles(items=[BuildProfile.model_validate(item) for item in items])
+    except RunnerUnavailable as error:
+        raise ApiError(503, "catalog_unavailable", "Benchmark catalog is unavailable") from error
+
+
 @router.get("/catalog", response_model=Catalog)
 async def get_catalog(
     jobs: JobsDep, build_profile: Annotated[str, Query(min_length=1, max_length=120)]

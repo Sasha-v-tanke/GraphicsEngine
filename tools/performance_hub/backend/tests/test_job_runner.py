@@ -170,6 +170,12 @@ def test_http_catalog_without_build(runner_settings: Settings) -> None:
         assert {case["name"] for case in catalog["cases"]} == {*CASES, "BM_Case[10]"}
         assert catalog["binary_fingerprint"]
         (settings.repository_root / "build/GraphicsEngineBenchmarks").unlink()
+        profiles = client.get("/api/v1/build-profiles")
+        assert profiles.status_code == 200
+        assert any(
+            item["id"] == "benchmark" and item["supported"]
+            for item in profiles.json()["items"]
+        )
         missing = client.get(endpoint).json()
         assert missing["status"] == "not_built"
         assert missing["cases"] == []

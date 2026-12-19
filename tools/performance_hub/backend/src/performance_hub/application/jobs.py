@@ -64,6 +64,9 @@ class JobsService:
     async def create_build(self, build_profile: str) -> JobRecord:
         raise RunnerUnavailable
 
+    async def build_profiles(self) -> list[dict]:
+        raise RunnerUnavailable
+
     async def catalog(self, build_profile: str) -> dict:
         raise RunnerUnavailable
 
