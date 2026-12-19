@@ -76,9 +76,9 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
     settings = Settings(repository_root=repository_root, data_root=data_root)
     app = create_app(settings)
     app.dependency_overrides[get_jobs] = lambda: service
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         response = client.get(f"/api/v1/runs/{run_id}")
-        assert response.status_code == 200
+        assert response.status_code == 200, f"{response.status_code}: {response.text}"
         assert response.json()["run_id"] == str(run_id)
         assert response.json()["config"]["cases"] == config["cases"]
         assert len(response.json()["metrics"]["samples"]) == 1
