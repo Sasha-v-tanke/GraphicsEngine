@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Query
 from pydantic import AwareDatetime, BaseModel
 
+from performance_hub.api.contracts import BuildRequest, Job
 from performance_hub.api.dependencies import JobsDep
 from performance_hub.api.errors import ApiError
 from performance_hub.application.jobs import RunnerUnavailable
@@ -52,3 +53,8 @@ async def get_catalog(
         )
     except (KeyError, TypeError, ValueError) as error:
         raise ApiError(503, "catalog_unavailable", "Benchmark catalog is invalid") from error
+
+
+@router.post("/builds", response_model=Job, status_code=202)
+async def create_build(request: BuildRequest, jobs: JobsDep) -> Job:
+    return Job.model_validate(await jobs.create_build(request.build_profile), from_attributes=True)

@@ -18,6 +18,8 @@ JobStatus = Literal[
     "interrupted",
     "unsupported",
 ]
+JobKind = Literal["measurement", "build"]
+JobKindFilter = Literal["measurement", "build", "all"]
 JobSort = Literal["created_at", "-created_at"]
 
 
@@ -27,6 +29,8 @@ class JobRecord:
     status: JobStatus
     created_at: datetime
     run_id: UUID | None = None
+    kind: JobKind = "measurement"
+    build_profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,10 +61,15 @@ class JobsService:
         self._closed = asyncio.Event()
         self._changed = asyncio.Event()
 
+    async def create_build(self, build_profile: str) -> JobRecord:
+        raise RunnerUnavailable
+
     async def catalog(self, build_profile: str) -> dict:
         raise RunnerUnavailable
 
-    async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
+    async def list_jobs(
+        self, offset: int, limit: int, sort: JobSort, kind: JobKindFilter = "measurement"
+    ) -> JobsSnapshot:
         return JobsSnapshot(items=(), total=0)
 
     async def get_job(self, job_id: UUID) -> JobRecord:

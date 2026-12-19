@@ -13,7 +13,7 @@ from starlette.types import Message, Scope
 from performance_hub.api.contracts import Job
 from performance_hub.api.dependencies import get_jobs
 from performance_hub.api.routes.jobs import EventResponse, event_stream
-from performance_hub.application.jobs import JobRecord, JobSort, JobsService, JobsSnapshot
+from performance_hub.application.jobs import JobKindFilter, JobRecord, JobSort, JobsService, JobsSnapshot
 
 FIXTURES = Path(__file__).parents[1] / "contracts" / "fixtures.json"
 
@@ -176,7 +176,10 @@ def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
     class FakeJobs(JobsService):
         available = True
 
-        async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
+        async def list_jobs(
+            self, offset: int, limit: int, sort: JobSort, kind: JobKindFilter = "measurement"
+        ) -> JobsSnapshot:
+            assert kind == "measurement"
             assert (offset, limit, sort) == (3, 5, "created_at")
             return JobsSnapshot(items=(record,), total=4)
 

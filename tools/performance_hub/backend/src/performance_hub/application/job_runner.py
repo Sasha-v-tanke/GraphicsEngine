@@ -12,11 +12,11 @@ from uuid import UUID
 
 from performance_hub.api.errors import ApiError
 from performance_hub.application.import_service import JobImport, import_report
-from performance_hub.application.job_execution import StepFailed, UnsupportedJob, measure, prepare
+from performance_hub.application.job_execution import StepFailed, UnsupportedJob, build, measure, prepare
 from performance_hub.application.job_process import JobStopped, run_command
 from performance_hub.application.job_state import FailureStep, JobEvent, JobFailure, transition_job
 from performance_hub.application.job_store import JobStore
-from performance_hub.application.jobs import JobRecord, JobSort, JobsService, JobsSnapshot
+from performance_hub.application.jobs import JobKindFilter, JobRecord, JobSort, JobsService, JobsSnapshot
 from performance_hub.application.presets import PresetsService, RunConfig
 from performance_hub.config import Settings
 
@@ -119,7 +119,7 @@ class JobRunner(JobsService):
         self, job_id: UUID, event: JobEvent | JobFailure, run_id: str | None = None
     ) -> JobRecord:
         row = self._job(job_id)
-        next_state = transition_job(self._store.state(row), event)
+        next_state = transition_job(self._store.state(row), event, row["kind"])
         self._store.update(job_id, next_state, run_id)
         self._refresh()
         return self._store.record(self._job(job_id))
@@ -134,8 +134,16 @@ class JobRunner(JobsService):
             self._catalog_active = False
             self._wake.set()
 
-    async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
-        return self._store.list_jobs(min(offset, (1 << 63) - 1), limit, sort)
+    async def create_build(self, build_profile: str) -> JobRecord:
+        record = self._store.create_build(build_profile)
+        self._wake.set()
+        self._refresh()
+        return record
+
+    async def list_jobs(
+        self, offset: int, limit: int, sort: JobSort, kind: JobKindFilter = "measurement"
+    ) -> JobsSnapshot:
+        return self._store.list_jobs(min(offset, (1 << 63) - 1), limit, sort, kind)
 
     async def get_job(self, job_id: UUID) -> JobRecord:
         return self._store.record(self._job(job_id))
@@ -201,8 +209,17 @@ class JobRunner(JobsService):
         try:
             if row["status"] == "queued":
                 self._advance(job_id, JobEvent.START_PREPARING)
-                config = RunConfig.model_validate_json(row["snapshot"])
                 artifacts.mkdir(mode=0o700)
+                if row["kind"] == "build":
+                    await build(
+                        self._settings.repository_root,
+                        json.loads(row["snapshot"])["build_profile"],
+                        command,
+                        lambda: self._advance(job_id, JobEvent.START_BUILDING),
+                    )
+                    self._advance(job_id, JobEvent.BUILD_SUCCEEDED)
+                    return
+                config = RunConfig.model_validate_json(row["snapshot"])
                 executable = await prepare(
                     self._settings.repository_root,
                     config,

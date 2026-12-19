@@ -855,3 +855,37 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
             sort_keys=True,
         )
     )
+
+
+def test_explicit_build(runner_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = runner_settings
+    root = settings.repository_root
+    binary = root / "build/GraphicsEngineBenchmarks"
+    binary.rename(root / "cached-binary")
+    _script(
+        root / "cmake",
+        "import shutil, sys\n"
+        "if sys.argv[1] == '--build':\n"
+        "    shutil.copy('cached-binary', 'build/GraphicsEngineBenchmarks')\n",
+    )
+    monkeypatch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        response = client.post("/api/v1/builds", json={"build_profile": "benchmark"})
+        assert response.status_code == 202
+        job = response.json()
+        job_id = job["id"]
+        assert job["kind"] == "build"
+        _wait(lambda: _status(client, job_id) == "completed")
+        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] is None
+        assert client.get("/api/v1/jobs").json()["total"] == 0
+        assert client.get("/api/v1/jobs?kind=all").json()["total"] == 1
+        assert client.get("/api/v1/jobs?kind=build").json()["total"] == 1
+        assert client.get("/api/v1/catalog?build_profile=benchmark").json()["status"] == "ready"
+        assert not (settings.data_root / "jobs" / job_id / "report.json").exists()
+        invalid = client.post("/api/v1/builds", json={"build_profile": "benchmark", "args": []})
+        assert invalid.status_code == 422
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        saved = client.get(f"/api/v1/jobs/{job_id}").json()
+        assert saved["kind"] == "build"
+        assert saved["status"] == "completed"
+        assert saved["run_id"] is None
