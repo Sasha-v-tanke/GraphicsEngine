@@ -128,6 +128,9 @@ class PresetsService:
         except (ValueError, UnicodeDecodeError) as error:
             raise ApiError(503, "catalog_unavailable", "Benchmark catalog is invalid") from error
 
+    def catalog(self, build_profile: str) -> dict:
+        return self._catalog_call(build_profile, [])
+
     def validate(self, value: PresetInput) -> RunConfig:
         if len(value.cases) != len(set(value.cases)) or any(
             not name.strip() for name in value.cases

@@ -18,6 +18,12 @@ from performance_hub.application.jobs import JobRecord, JobSort, JobsService, Jo
 FIXTURES = Path(__file__).parents[1] / "contracts" / "fixtures.json"
 
 
+def test_catalog_unavailable(client: TestClient) -> None:
+    response = client.get("/api/v1/catalog?build_profile=benchmark")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "catalog_unavailable"
+
+
 def test_stub_list_and_pagination(client: TestClient) -> None:
     response = client.get("/api/v1/jobs")
     assert response.status_code == 200

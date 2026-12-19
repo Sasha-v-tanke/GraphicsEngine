@@ -159,6 +159,25 @@ def _running_process(pid: int) -> bool:
     return True
 
 
+def test_http_catalog_without_build(runner_settings: Settings) -> None:
+    settings = runner_settings
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        endpoint = "/api/v1/catalog?build_profile=benchmark"
+        response = client.get(endpoint)
+        assert response.status_code == 200
+        catalog = response.json()
+        assert catalog["status"] == "ready"
+        assert {case["name"] for case in catalog["cases"]} == {*CASES, "BM_Case[10]"}
+        assert catalog["binary_fingerprint"]
+        (settings.repository_root / "build/GraphicsEngineBenchmarks").unlink()
+        missing = client.get(endpoint).json()
+        assert missing["status"] == "not_built"
+        assert missing["cases"] == []
+        assert missing["binary_fingerprint"] is None
+        assert client.get("/api/v1/catalog?build_profile=unknown").json()["status"] == "unsupported"
+        assert client.get("/api/v1/jobs").json()["total"] == 0
+
+
 def test_exact_selection_snapshot_and_unique_artifacts(runner_settings: Settings) -> None:
     settings = runner_settings
     preset_id, revision = _preset(settings, build=True)

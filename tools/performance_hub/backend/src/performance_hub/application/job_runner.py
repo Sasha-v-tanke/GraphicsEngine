@@ -56,6 +56,7 @@ class JobRunner(JobsService):
         self._artifacts = settings.data_root / "jobs"
         self._wake = asyncio.Event()
         self._active_job: UUID | None = None
+        self._catalog_active = False
         self._stop = asyncio.Event()
         self._worker: asyncio.Task[None] | None = None
         self._lock_fd: int
@@ -123,6 +124,16 @@ class JobRunner(JobsService):
         self._refresh()
         return self._store.record(self._job(job_id))
 
+    async def catalog(self, build_profile: str) -> dict:
+        if self._active_job is not None or self._catalog_active:
+            raise ApiError(409, "runner_busy", "Benchmark execution domain is busy")
+        self._catalog_active = True
+        try:
+            return await asyncio.to_thread(self._presets.catalog, build_profile)
+        finally:
+            self._catalog_active = False
+            self._wake.set()
+
     async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
         return self._store.list_jobs(min(offset, (1 << 63) - 1), limit, sort)
 
@@ -154,6 +165,10 @@ class JobRunner(JobsService):
 
     async def _work(self) -> None:
         while not self._closed.is_set():
+            if self._catalog_active:
+                self._wake.clear()
+                await self._wake.wait()
+                continue
             row = self._store.next()
             if row is None:
                 self._wake.clear()

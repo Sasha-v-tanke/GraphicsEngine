@@ -57,6 +57,9 @@ class JobsService:
         self._closed = asyncio.Event()
         self._changed = asyncio.Event()
 
+    async def catalog(self, build_profile: str) -> dict:
+        raise RunnerUnavailable
+
     async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
         return JobsSnapshot(items=(), total=0)
 
