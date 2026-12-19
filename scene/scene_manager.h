@@ -44,6 +44,7 @@ private:
     };
 
     static std::uint64_t AcquireOwnerId();
+    SceneHandle RegisterSceneImpl(std::unique_ptr<Scene> scene, void (*beforeKnownInsert)());
     void ValidateThread() const;
     void ValidatePublication() const;
     void SetRuntimeControlled(bool controlled);
@@ -61,6 +62,7 @@ private:
     std::optional<SceneHandle> m_active;
     bool m_runtimeControlled = false;
     bool m_publicationOpen = false;
+    friend struct SceneManagerRegistrationTestAccess;
     friend class NApplication::Application;
     friend class NApplication::NRuntime::SceneRuntime;
 };

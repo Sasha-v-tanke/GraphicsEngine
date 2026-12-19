@@ -78,6 +78,10 @@ SceneHandle SceneManager::CreateScene(std::string name, SceneId id) {
 }
 
 SceneHandle SceneManager::RegisterScene(std::unique_ptr<Scene> scene) {
+    return RegisterSceneImpl(std::move(scene), nullptr);
+}
+
+SceneHandle SceneManager::RegisterSceneImpl(std::unique_ptr<Scene> scene, void (*beforeKnownInsert)()) {
     ValidateThread();
     if (scene == nullptr) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Cannot register a null scene");
@@ -88,19 +92,31 @@ SceneHandle SceneManager::RegisterScene(std::unique_ptr<Scene> scene) {
     }
     std::shared_ptr<Scene> value{std::move(scene)};
     value->AdoptIdentityThread(m_thread);
-    SceneHandle handle;
-    if (m_freeSlots.empty()) {
-        m_entries.push_back({std::move(value), 1});
-        handle = {m_ownerId, m_entries.size() - 1, 1};
-    } else {
-        const auto index = m_freeSlots.back();
-        m_freeSlots.pop_back();
-        m_entries[index].Value = std::move(value);
-        handle = {m_ownerId, index, m_entries[index].Generation};
+    const bool reuse = !m_freeSlots.empty();
+    const std::size_t index = reuse ? m_freeSlots.back() : m_entries.size();
+    const std::uint64_t generation = reuse ? m_entries[index].Generation : 1;
+    const SceneHandle handle{m_ownerId, index, generation};
+    if (!reuse) {
+        m_entries.reserve(m_entries.size() + 1);
     }
     if (persistentId.IsValid()) {
-        m_persistentScenes.emplace(persistentId, handle);
-        m_knownScenes.insert(persistentId);
+        const auto inserted = m_persistentScenes.emplace(persistentId, handle);
+        try {
+            if (beforeKnownInsert != nullptr) {
+                beforeKnownInsert();
+            }
+            m_knownScenes.insert(persistentId);
+        } catch (...) {
+            m_persistentScenes.erase(inserted.first);
+            throw;
+        }
+    }
+    // Capacity and both registries are ready; publishing the slot cannot allocate.
+    if (reuse) {
+        m_entries[index].Value = std::move(value);
+        m_freeSlots.pop_back();
+    } else {
+        m_entries.push_back({std::move(value), generation});
     }
     return handle;
 }

@@ -1,11 +1,23 @@
 #include <future>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
 #include <GraphicsEngine/scene/scene_manager.h>
 #include <gtest/gtest.h>
 #include <tests/common/test_error.h>
+
+namespace NScene {
+
+struct SceneManagerRegistrationTestAccess {
+    static void FailRegistration(SceneManager& manager, SceneId id) {
+        static_cast<void>(manager.RegisterSceneImpl(std::make_unique<Scene>("failure", id),
+                                                    [] { throw std::bad_alloc{}; }));
+    }
+};
+
+} // namespace NScene
 
 namespace {
 
@@ -58,8 +70,18 @@ TEST(SceneIdentity, PendingCreationAndDestroyNeverExposeRuntimeReference) {
     EXPECT_NE(replacement.GetReference(), pending.GetReference());
     EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
     scene->ForgetDestroyedObject(LOCAL_ID);
-    scene->BindObject(LOCAL_ID, replacement.GetReference());
-    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::LOADED);
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS,
+                       [&] { scene->BindObject(LOCAL_ID, replacement.GetReference()); });
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS,
+                       [&] { static_cast<void>(scene->CreatePersistentEntity(LOCAL_ID)); });
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS,
+                       [&] { scene->ReserveObjectIds(std::vector{LOCAL_ID}); });
+    NTest::ExpectError(NCommon::EError::ALREADY_EXISTS, [&] {
+        scene->ReserveRemappedObjectIds(
+                std::vector<std::pair<NScene::PersistentObjectId, NScene::PersistentObjectId>>{{NEXT_ID, LOCAL_ID}});
+    });
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
+    EXPECT_FALSE(scene->FindObjectId(replacement.GetReference()).has_value());
 }
 
 TEST(SceneIdentity, ImportCollisionIsRejectedBeforeMaterialization) {
@@ -127,6 +149,26 @@ TEST(SceneIdentity, UnloadAndGenerationReuseDoNotReviveOldSceneIdentity) {
     manager.Activate(reload);
     EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
     EXPECT_EQ(retained->ResolveObject(LOCAL_ID).Status, NScene::EObjectResolveStatus::LOADED);
+}
+
+TEST(SceneIdentity, RegistrationFailurePreservesNewAndPreviouslyKnownIdentities) {
+    NScene::SceneManager manager;
+    EXPECT_THROW(NScene::SceneManagerRegistrationTestAccess::FailRegistration(manager, FIRST_SCENE), std::bad_alloc);
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
+    const NScene::SceneHandle first = manager.CreateScene("first", FIRST_SCENE);
+    EXPECT_EQ(first.GetSlotIndex(), 0u);
+    EXPECT_EQ(first.GetGeneration(), 1u);
+    manager.Unload(first);
+    EXPECT_THROW(NScene::SceneManagerRegistrationTestAccess::FailRegistration(manager, FIRST_SCENE), std::bad_alloc);
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::UNLOADED);
+    EXPECT_FALSE(manager.IsRegistered(first));
+    EXPECT_THROW(NScene::SceneManagerRegistrationTestAccess::FailRegistration(manager, SECOND_SCENE), std::bad_alloc);
+    EXPECT_EQ(manager.ResolveObject({SECOND_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
+    const NScene::SceneHandle retry = manager.CreateScene("retry", FIRST_SCENE);
+    EXPECT_EQ(retry.GetSlotIndex(), first.GetSlotIndex());
+    EXPECT_EQ(retry.GetGeneration(), first.GetGeneration() + 1);
+    manager.Activate(retry);
+    EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::MISSING);
 }
 
 TEST(SceneIdentity, LookupIsOwnerPhaseOnly) {

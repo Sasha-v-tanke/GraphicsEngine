@@ -86,7 +86,10 @@ void Scene::ForgetDestroyedObject(PersistentObjectId id) {
     if (entry->second && m_world.GetStructuralState(*entry->second) != NEcs::World::EStructuralState::DESTROYED) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot release an object that is still in World");
     }
-    m_objects.erase(entry);
+    // Keep the destroyed reference as a local tombstone; it must never be rebound.
+    if (!entry->second) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Cannot forget an unbound reservation");
+    }
 }
 
 ObjectResolution Scene::ResolveObject(PersistentObjectId id) const {

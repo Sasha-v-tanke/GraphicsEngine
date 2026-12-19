@@ -41,6 +41,7 @@ public:
     // Prefab local IDs may repeat across instances; destination IDs must be unique scene-wide.
     void ReserveRemappedObjectIds(std::span<const std::pair<PersistentObjectId, PersistentObjectId>> remap);
     void BindObject(PersistentObjectId id, NEcs::EntityReference entity);
+    // Retains the destroyed identity as a tombstone for this Scene lifetime.
     void ForgetDestroyedObject(PersistentObjectId id);
     [[nodiscard]] ObjectResolution ResolveObject(PersistentObjectId id) const;
     [[nodiscard]] std::optional<PersistentObjectId> FindObjectId(NEcs::EntityReference entity) const;
