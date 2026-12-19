@@ -6,6 +6,7 @@
 #include <GraphicsEngine/assets/asset_registry.h>
 #include <GraphicsEngine/assets/dependency_graph.h>
 #include <GraphicsEngine/assets/runtime_manifest.h>
+#include <GraphicsEngine/resources/resource_manager.h>
 
 struct ConsumerMesh final {};
 
@@ -31,8 +32,19 @@ int main() {
     const NAssets::ManifestArtifact artifact{std::string(64, 'a'), "base"};
     const NAssets::ManifestRecord record{ref.Id, "body", "mesh", {{"desktop", artifact}}, {}};
     const auto manifest = NAssets::RuntimeManifest::Build(std::span(&record, 1), std::span(&artifact, 1));
-    if (!manifest || !manifest->Resolve(ref, "desktop") || !NAssets::RuntimeManifest::Decode(manifest->Encode())) {
+    if (!manifest || !NAssets::RuntimeManifest::Decode(manifest->Encode())) {
         return 2;
+    }
+    const auto resolved = manifest->Resolve(ref, "desktop");
+    if (!resolved || resolved->Identity.GetDomain() != NResources::EResourceIdentityDomain::ASSET) {
+        return 3;
+    }
+    NResources::ResourceManager resources;
+    const auto asset = resources.Request<ConsumerMesh>(resolved->Identity);
+    const auto legacy = resources.Request<ConsumerMesh>(
+            NResources::ResourceIdentity::FromPath("mesh", "asset/0123456789abcdef0123456789abcdef/body"));
+    if (asset == legacy) {
+        return 4;
     }
     return !missing && missing.error().Code == NAssets::EAssetRefError::MISSING_ASSET && updated &&
                            graph.Snapshot()->TopologicalOrder().empty()

@@ -25,10 +25,15 @@ or variant, duplicate mapping, missing hard dependency or hard dependency profil
 cycle rejects the candidate.
 Missing soft and optional dependencies remain in the returned dependency table for later fallback policy.
 
-`Resolve(AssetRef<T>, profile)` returns `ResourceIdentity{type, "asset/<AssetId>[/<subasset>]"}` and the chosen
+`Resolve(AssetRef<T>, profile)` returns `ResourceIdentity::FromAsset(type, "asset/<AssetId>[/<subasset>]")` and the chosen
 artifact pair. The identity is independent of host source roots and stays the same across profiles; the selected
 artifact may differ. `ResourceIdentity::FromPath` remains available for legacy callers. This module never opens
 packages, calls `ResourceManager`, or prepares GPU resources.
+
+Manifest resolution constructs the `ASSET` domain of `ResourceIdentity`, including through `ResolveTyped`.
+The legacy constructor and `FromPath` construct the separate `LEGACY` domain. Equal class/key text therefore
+does not alias one ResourceManager entry. Both domains use the stable global scope; no mount-specific scope is
+introduced. Existing binary consumers of `ResourceIdentity` must be rebuilt.
 
 The canonical binary v1 format uses little-endian lengths, ordered records and catalog entries, an eight-byte
 magic, version, exact payload length and a 64-bit FNV-1a payload integrity hash. This hash detects accidental

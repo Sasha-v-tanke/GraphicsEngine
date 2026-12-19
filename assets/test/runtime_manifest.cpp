@@ -88,9 +88,16 @@ TEST(RuntimeManifest, RoundTripDeterminismAndResolution) {
 
     const auto desktop = decoded->Resolve(NAssets::AssetRef<Mesh>{FIRST, "body"}, "desktop");
     const auto mobile = decoded->Resolve(NAssets::AssetRef<Mesh>{FIRST, "body"}, "mobile");
+    const auto untyped = decoded->ResolveTyped(FIRST, std::optional<std::string>{"body"}, "mesh", "desktop");
     ASSERT_TRUE(desktop);
     ASSERT_TRUE(mobile);
-    EXPECT_EQ(desktop->Identity, (NResources::ResourceIdentity{"mesh", "asset/" + FIRST.ToString() + "/body"}));
+    ASSERT_TRUE(untyped);
+    EXPECT_EQ(desktop->Identity, untyped->Identity);
+    EXPECT_EQ(desktop->Identity.GetDomain(), NResources::EResourceIdentityDomain::ASSET);
+    EXPECT_EQ(desktop->Identity.GetScope(), NResources::EResourceIdentityScope::GLOBAL);
+    EXPECT_EQ(desktop->Identity.GetResourceType(), "mesh");
+    EXPECT_EQ(desktop->Identity.GetCanonicalLocalKey(), "asset/" + FIRST.ToString() + "/body");
+    EXPECT_NE(desktop->Identity, (NResources::ResourceIdentity{"mesh", "asset/" + FIRST.ToString() + "/body"}));
     EXPECT_EQ(desktop->Artifact, (NAssets::ManifestArtifact{KEY_A, "base"}));
     EXPECT_EQ(mobile->Artifact, (NAssets::ManifestArtifact{KEY_B, "mobile"}));
     ASSERT_EQ(desktop->Dependencies.size(), 3);

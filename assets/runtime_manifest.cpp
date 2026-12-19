@@ -532,7 +532,7 @@ RuntimeManifest::ResolveTyped(AssetId id,
     if (subassetKey) {
         keyString += "/" + *subassetKey;
     }
-    return ResolvedAsset{NResources::ResourceIdentity{position->Type, std::move(keyString)},
+    return ResolvedAsset{NResources::ResourceIdentity::FromAsset(position->Type, std::move(keyString)),
                          variant->Artifact,
                          position->Dependencies};
 }
