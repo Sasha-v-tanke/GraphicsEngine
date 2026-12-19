@@ -14,6 +14,7 @@ from uuid import UUID
 
 from performance_hub.api.errors import ApiError
 from performance_hub.application.import_service import JobImport, import_report
+from performance_hub.application.run_read import read_run
 from performance_hub.application.job_execution import (
     StepFailed,
     UnsupportedJob,
@@ -160,6 +161,12 @@ class JobRunner(JobsService):
 
     async def build_profiles(self) -> list[dict]:
         return await self._discover(self._presets.build_profiles)
+
+    async def get_run(self, run_id: UUID) -> dict:
+        try:
+            return await asyncio.to_thread(read_run, self._settings.data_root, run_id)
+        except LookupError as error:
+            raise ApiError(404, "run_not_found", "Run does not exist") from error
 
     async def create_build(self, build_profile: str) -> JobRecord:
         record = self._store.create_build(build_profile)

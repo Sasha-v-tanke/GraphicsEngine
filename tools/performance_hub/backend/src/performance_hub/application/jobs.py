@@ -61,6 +61,9 @@ class JobsService:
         self._closed = asyncio.Event()
         self._changed = asyncio.Event()
 
+    async def get_run(self, run_id: UUID) -> dict:
+        raise RunnerUnavailable
+
     async def create_build(self, build_profile: str) -> JobRecord:
         raise RunnerUnavailable
 
