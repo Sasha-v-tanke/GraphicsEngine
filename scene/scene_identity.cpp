@@ -8,9 +8,12 @@
 
 namespace NScene {
 
-void Scene::ValidateIdentityThread() const {
+void Scene::ValidateIdentityPhase() const {
     if (m_ownerThread != std::this_thread::get_id()) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Scene identity access requires its owner phase");
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Scene identity access requires its owner thread");
+    }
+    if (m_world.IsRunningSystems_.load() || m_world.m_isCommitting.load() || m_world.ExecutionPoisoned_.load()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Scene identity access requires a quiescent World");
     }
 }
 
@@ -19,7 +22,7 @@ void Scene::AdoptIdentityThread(std::thread::id thread) noexcept {
 }
 
 void Scene::ReserveObjectIds(std::span<const PersistentObjectId> ids) {
-    ValidateIdentityThread();
+    ValidateIdentityPhase();
     std::set<PersistentObjectId> incoming;
     for (PersistentObjectId id: ids) {
         if (!id.IsValid()) {
@@ -37,7 +40,7 @@ void Scene::ReserveObjectIds(std::span<const PersistentObjectId> ids) {
 }
 
 void Scene::ReserveRemappedObjectIds(std::span<const std::pair<PersistentObjectId, PersistentObjectId>> remap) {
-    ValidateIdentityThread();
+    ValidateIdentityPhase();
     std::set<PersistentObjectId> localIds;
     std::set<PersistentObjectId> destinationIds;
     for (const auto& [source, destination]: remap) {
@@ -57,7 +60,7 @@ void Scene::ReserveRemappedObjectIds(std::span<const std::pair<PersistentObjectI
 }
 
 void Scene::BindObject(PersistentObjectId id, NEcs::EntityReference entity) {
-    ValidateIdentityThread();
+    ValidateIdentityPhase();
     if (!id.IsValid()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Persistent object identity is invalid");
     }
@@ -78,7 +81,7 @@ void Scene::BindObject(PersistentObjectId id, NEcs::EntityReference entity) {
 }
 
 void Scene::ForgetDestroyedObject(PersistentObjectId id) {
-    ValidateIdentityThread();
+    ValidateIdentityPhase();
     const auto entry = m_objects.find(id);
     if (entry == m_objects.end()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::NOT_FOUND, "Persistent object identity is not reserved");
@@ -93,7 +96,7 @@ void Scene::ForgetDestroyedObject(PersistentObjectId id) {
 }
 
 ObjectResolution Scene::ResolveObject(PersistentObjectId id) const {
-    ValidateIdentityThread();
+    ValidateIdentityPhase();
     if (!id.IsValid()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Persistent object identity is invalid");
     }
@@ -117,7 +120,7 @@ ObjectResolution Scene::ResolveObject(PersistentObjectId id) const {
 }
 
 std::optional<PersistentObjectId> Scene::FindObjectId(NEcs::EntityReference entity) const {
-    ValidateIdentityThread();
+    ValidateIdentityPhase();
     if (m_world.GetStructuralState(entity) != NEcs::World::EStructuralState::ALIVE) {
         return std::nullopt;
     }
@@ -130,7 +133,7 @@ std::optional<PersistentObjectId> Scene::FindObjectId(NEcs::EntityReference enti
 }
 
 NEcs::EntityRef Scene::CreatePersistentEntity(PersistentObjectId id, std::string name) {
-    ValidateIdentityThread();
+    ValidateIdentityPhase();
     if (!id.IsValid()) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Persistent object identity is invalid");
     }

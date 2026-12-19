@@ -4,7 +4,9 @@
 #include <utility>
 #include <vector>
 
+#include <GraphicsEngine/lib/thread/task/task_system.h>
 #include <GraphicsEngine/scene/scene_manager.h>
+#include <ecs/internal/system_run.h>
 #include <gtest/gtest.h>
 #include <tests/common/test_error.h>
 
@@ -185,6 +187,54 @@ TEST(SceneIdentity, LookupIsOwnerPhaseOnly) {
     });
     worker.get();
     EXPECT_EQ(manager.ResolveObject({FIRST_SCENE, LOCAL_ID}).Status, NScene::EObjectResolveStatus::LOADED);
+}
+
+void ExpectIdentityPhaseRejected(NScene::Scene& scene, NEcs::EntityReference entity) {
+    NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { static_cast<void>(scene.ResolveObject(LOCAL_ID)); });
+    NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { static_cast<void>(scene.FindObjectId(entity)); });
+    NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { scene.ReserveObjectIds(std::vector{NEXT_ID}); });
+    NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { scene.BindObject(NEXT_ID, entity); });
+    NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] { scene.ForgetDestroyedObject(LOCAL_ID); });
+    NTest::ExpectError(NCommon::EError::INVALID_STATE,
+                       [&] { static_cast<void>(scene.CreatePersistentEntity(NEXT_ID)); });
+    NTest::ExpectError(NCommon::EError::INVALID_STATE, [&] {
+        scene.ReserveRemappedObjectIds(
+                std::vector<std::pair<NScene::PersistentObjectId, NScene::PersistentObjectId>>{{LOCAL_ID, NEXT_ID}});
+    });
+}
+
+struct IdentityCommitProbe {
+    IdentityCommitProbe(NScene::Scene* scene, NEcs::EntityReference entity) {
+        ExpectIdentityPhaseRejected(*scene, entity);
+    }
+};
+
+TEST(SceneIdentity, PreparedActiveAndCommitPhasesRejectBeforeMutation) {
+    auto scene = std::make_shared<NScene::Scene>("phase", FIRST_SCENE);
+    const auto entity = scene->CreatePersistentEntity(LOCAL_ID).GetReference();
+    scene->CommitPending();
+    auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+    NCommon::TaskSystem tasks{1};
+    std::promise<NEcs::NInternal::SystemRunOutcome> finished;
+    auto prepared =
+            NEcs::NInternal::PrepareSystems(world, tasks, [&](const NEcs::NInternal::SystemRunOutcome& outcome) {
+                finished.set_value(outcome);
+            });
+    ExpectIdentityPhaseRejected(*scene, entity);
+    prepared.GetHandle().RequestCancel();
+    prepared.Start();
+    EXPECT_EQ(finished.get_future().get().Status, NEcs::NInternal::ESystemRunStatus::CANCELLED);
+    world->RegisterSystem({}, [&](NEcs::World&) { ExpectIdentityPhaseRejected(*scene, entity); });
+    world->RunSystems();
+    world->QueueAddComponent<IdentityCommitProbe>(entity, scene.get(), entity);
+    world->ApplyDeferredStructuralChanges();
+    scene->CommitPending();
+    EXPECT_EQ(world->GetAliveEntityCount(), 1u);
+    EXPECT_EQ(scene->ResolveObject(LOCAL_ID).Status, NScene::EObjectResolveStatus::LOADED);
+    EXPECT_EQ(scene->ResolveObject(NEXT_ID).Status, NScene::EObjectResolveStatus::MISSING);
+    static_cast<void>(scene->CreatePersistentEntity(NEXT_ID));
+    scene->CommitPending();
+    EXPECT_EQ(world->GetAliveEntityCount(), 2u);
 }
 
 } // namespace

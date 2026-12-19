@@ -36,7 +36,9 @@ public:
         return m_sceneId;
     }
 
-    // Only authoring/persisted objects receive IDs. These methods require the scene owner phase.
+    // Only authoring/persisted objects receive IDs. These methods require the scene owner and a quiescent World.
+    // Callers must exclude new World work for the entire operation (runtime frame admission does this).
+    // The phase preflight is not a lock or an admission guard.
     void ReserveObjectIds(std::span<const PersistentObjectId> ids);
     // Prefab local IDs may repeat across instances; destination IDs must be unique scene-wide.
     void ReserveRemappedObjectIds(std::span<const std::pair<PersistentObjectId, PersistentObjectId>> remap);
@@ -84,7 +86,7 @@ public:
     }
 
 private:
-    void ValidateIdentityThread() const;
+    void ValidateIdentityPhase() const;
     void AdoptIdentityThread(std::thread::id thread) noexcept;
 
 private:
