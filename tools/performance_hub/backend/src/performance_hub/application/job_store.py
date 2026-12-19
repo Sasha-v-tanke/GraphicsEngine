@@ -50,7 +50,12 @@ class JobStore:
 
     @staticmethod
     def record(row: sqlite3.Row) -> JobRecord:
-        return JobRecord(UUID(row["id"]), row["status"], datetime.fromisoformat(row["created_at"]))
+        return JobRecord(
+            UUID(row["id"]),
+            row["status"],
+            datetime.fromisoformat(row["created_at"]),
+            UUID(row["run_id"]) if row["run_id"] is not None else None,
+        )
 
     @staticmethod
     def state(row: sqlite3.Row) -> JobState:

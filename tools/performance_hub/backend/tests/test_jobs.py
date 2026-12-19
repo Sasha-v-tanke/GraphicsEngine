@@ -54,6 +54,11 @@ def test_job_input_rejects_paths_and_commands(client: TestClient) -> None:
         assert response.status_code == 422
 
 
+def test_completed_job_contract() -> None:
+    fixture = json.loads(FIXTURES.read_text())["job_completed"]
+    assert Job.model_validate(fixture).model_dump(mode="json") == fixture
+
+
 def test_job_timestamps_are_utc() -> None:
     job = Job(
         id=uuid4(),

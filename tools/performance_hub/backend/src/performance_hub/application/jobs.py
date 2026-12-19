@@ -26,6 +26,7 @@ class JobRecord:
     id: UUID
     status: JobStatus
     created_at: datetime
+    run_id: UUID | None = None
 
 
 @dataclass(frozen=True)

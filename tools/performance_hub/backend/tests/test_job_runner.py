@@ -124,6 +124,7 @@ def _create(client: TestClient, preset_id: UUID, revision: int) -> str:
     response = client.post("/api/v1/jobs", json={"preset_id": str(preset_id), "revision": revision})
     assert response.status_code == 202
     assert response.json()["status"] == "queued"
+    assert response.json()["run_id"] is None
     return response.json()["id"]
 
 
@@ -187,6 +188,11 @@ def test_exact_selection_snapshot_and_unique_artifacts(runner_settings: Settings
     with TestClient(create_app(settings), base_url="http://localhost") as client:
         assert _status(client, first) == "completed"
         assert _status(client, second) == "completed"
+        expected = {first: rows[0]["run_id"], second: rows[1]["run_id"]}
+        for job_id, run_id in expected.items():
+            assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] == run_id
+        items = client.get("/api/v1/jobs").json()["items"]
+        assert {item["id"]: item["run_id"] for item in items} == expected
 
 
 @pytest.mark.parametrize(
@@ -204,6 +210,7 @@ def test_failures_never_complete(runner_settings: Settings, failure: str, step: 
         assert row["failure_step"] == step
         assert row["failure_message"]
         assert row["run_id"] is None
+        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] is None
 
 
 @pytest.mark.parametrize("cancel", [True, False])

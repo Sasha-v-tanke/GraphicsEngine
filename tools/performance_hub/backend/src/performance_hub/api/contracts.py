@@ -22,6 +22,7 @@ class Job(BaseModel):
     id: UUID
     status: JobStatus
     created_at: AwareDatetime
+    run_id: UUID | None = None
 
     @field_validator("created_at")
     @classmethod
