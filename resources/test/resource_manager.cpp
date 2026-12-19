@@ -116,6 +116,42 @@ TEST(ResourceManager, CoalescesDuplicateIdentity) {
     EXPECT_EQ(first, second);
 }
 
+TEST(ResourceManager, SeparatesAssetAndLegacyDomainsWithEqualText) {
+    ResourceManager resources;
+    const ResourceIdentity legacy{"shader", "asset/shared"};
+    const ResourceIdentity asset = ResourceIdentity::FromAsset("shader", "asset/shared");
+    const ResourceIdentity assetAgain = ResourceIdentity::FromAsset("shader", "asset/shared");
+
+    EXPECT_EQ(legacy, ResourceIdentity::FromPath("shader", "asset/./shared"));
+    EXPECT_EQ(NResources::ResourceIdentityHash{}(legacy),
+              NResources::ResourceIdentityHash{}(ResourceIdentity::FromPath("shader", "asset/./shared")));
+    EXPECT_EQ(legacy.GetDomain(), NResources::EResourceIdentityDomain::LEGACY);
+    EXPECT_EQ(asset.GetDomain(), NResources::EResourceIdentityDomain::ASSET);
+    EXPECT_EQ(asset.GetScope(), NResources::EResourceIdentityScope::GLOBAL);
+    EXPECT_NE(asset, legacy);
+    EXPECT_EQ(NResources::ResourceIdentityHash{}(asset), NResources::ResourceIdentityHash{}(assetAgain));
+
+    const auto legacyHandle = resources.Request<TestShaderArtifact>(legacy);
+    const auto assetHandle = resources.Request<TestShaderArtifact>(asset);
+    EXPECT_NE(legacyHandle, assetHandle);
+    EXPECT_EQ(resources.Request<TestShaderArtifact>(assetAgain), assetHandle);
+    EXPECT_EQ(resources.Request<TestShaderArtifact>(ResourceIdentity::FromPath("shader", "asset/shared")),
+              legacyHandle);
+
+    resources.PublishReady(resources.BeginLoading(legacyHandle),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "legacy"}));
+    resources.PublishReady(resources.BeginLoading(assetHandle),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "asset"}));
+    ASSERT_TRUE(resources.GetCpuResource(legacyHandle));
+    ASSERT_TRUE(resources.GetCpuResource(assetHandle));
+    EXPECT_EQ(resources.GetCpuResource(legacyHandle)->Name, "legacy");
+    EXPECT_EQ(resources.GetCpuResource(assetHandle)->Name, "asset");
+
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        static_cast<void>(resources.Request<TextureArtifact>(ResourceIdentity::FromAsset("shader", "asset/shared")));
+    });
+}
+
 TEST(ResourceManager, CoalescesNormalizedPathAliases) {
     ResourceManager resources;
 
