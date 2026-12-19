@@ -123,6 +123,8 @@ TEST(ResourceManager, SeparatesAssetAndLegacyDomainsWithEqualText) {
     const ResourceIdentity assetAgain = ResourceIdentity::FromAsset("shader", "asset/shared");
 
     EXPECT_EQ(legacy, ResourceIdentity::FromPath("shader", "asset/./shared"));
+    EXPECT_EQ(NResources::ResourceIdentityHash{}(legacy),
+              NResources::ResourceIdentityHash{}(ResourceIdentity::FromPath("shader", "asset/./shared")));
     EXPECT_EQ(legacy.GetDomain(), NResources::EResourceIdentityDomain::LEGACY);
     EXPECT_EQ(asset.GetDomain(), NResources::EResourceIdentityDomain::ASSET);
     EXPECT_EQ(asset.GetScope(), NResources::EResourceIdentityScope::GLOBAL);

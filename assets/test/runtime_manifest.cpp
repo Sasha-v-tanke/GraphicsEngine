@@ -93,6 +93,7 @@ TEST(RuntimeManifest, RoundTripDeterminismAndResolution) {
     ASSERT_TRUE(mobile);
     ASSERT_TRUE(untyped);
     EXPECT_EQ(desktop->Identity, untyped->Identity);
+    EXPECT_EQ(desktop->Identity, mobile->Identity);
     EXPECT_EQ(desktop->Identity.GetDomain(), NResources::EResourceIdentityDomain::ASSET);
     EXPECT_EQ(desktop->Identity.GetScope(), NResources::EResourceIdentityScope::GLOBAL);
     EXPECT_EQ(desktop->Identity.GetResourceType(), "mesh");
