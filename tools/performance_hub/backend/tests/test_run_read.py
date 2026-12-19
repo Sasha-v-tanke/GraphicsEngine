@@ -39,7 +39,13 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
             (str(run_id), json.dumps({
                 "origin": "google-benchmark-json",
                 "runner_snapshot": config,
-                "metric_snapshot": {"version": 1, "descriptors": {}, "original_units": []},
+                "metric_snapshot": {
+                    "version": 1,
+                    "descriptors": {"time": ["benchmark", "time"]},
+                    "original_units": [
+                        ['["BM_Case[1]","cpu"]', "time", 0, "ns"]
+                    ],
+                },
             })),
         )
         db.execute("CREATE TABLE metric_samples (run_id, case_key, metric_id, repetition, value)")
