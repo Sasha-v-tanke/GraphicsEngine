@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from contextlib import closing
@@ -70,7 +71,11 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
     assert result["config"].model_dump(mode="json") == config
     assert len(result["metrics"]["samples"]) == 1
     assert result["metrics"]["samples"][0].value == 12.5
-    service = type("RunReader", (), {"get_run": lambda self, value: read_run(data_root, value)})()
+    class RunReader:
+        async def get_run(self, value):
+            return await asyncio.to_thread(read_run, data_root, value)
+
+    service = RunReader()
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
     settings = Settings(repository_root=repository_root, data_root=data_root)
