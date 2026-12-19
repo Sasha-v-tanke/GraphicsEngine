@@ -21,8 +21,10 @@ if (consumerSanitizers)
 endif ()
 file(REMOVE_RECURSE "${root}")
 set(config)
+set(ctestConfig)
 if (GRAPHICS_ENGINE_TEST_CONFIG)
     list(APPEND config --config "${GRAPHICS_ENGINE_TEST_CONFIG}")
+    list(APPEND ctestConfig -C "${GRAPHICS_ENGINE_TEST_CONFIG}")
 endif ()
 
 execute_process(
@@ -61,7 +63,7 @@ if (NOT result EQUAL 0)
 endif ()
 
 execute_process(
-    COMMAND ctest --test-dir "${build}" --output-on-failure ${config}
+    COMMAND ctest --test-dir "${build}" --output-on-failure ${ctestConfig}
     RESULT_VARIABLE result
     OUTPUT_VARIABLE output
     ERROR_VARIABLE error
