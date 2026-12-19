@@ -6,7 +6,12 @@ from uuid import uuid4
 
 import pytest
 
+from fastapi.testclient import TestClient
+
+from performance_hub.api.dependencies import get_jobs
 from performance_hub.application.run_read import read_run
+from performance_hub.config import Settings
+from performance_hub.main import create_app
 
 
 def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
@@ -60,8 +65,18 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
         )
     result = read_run(tmp_path, run_id)
     assert result["run_id"] == run_id
-    assert result["config"] == config
+    assert result["config"].model_dump(mode="json") == config
     assert len(result["metrics"]["samples"]) == 1
     assert result["metrics"]["samples"][0].value == 12.5
+    service = type("RunReader", (), {"get_run": lambda self, value: read_run(tmp_path, value)})()
+    settings = Settings(repository_root=tmp_path / "repo", data_root=tmp_path)
+    app = create_app(settings)
+    app.dependency_overrides[get_jobs] = lambda: service
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/runs/{run_id}")
+        assert response.status_code == 200
+        assert response.json()["run_id"] == str(run_id)
+        assert response.json()["config"]["cases"] == config["cases"]
+        assert len(response.json()["metrics"]["samples"]) == 1
     with pytest.raises(LookupError):
         read_run(tmp_path, uuid4())
