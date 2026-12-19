@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 #include <application/application_config.h>
@@ -55,11 +57,13 @@ public:
     ~FrameLoop();
 
     void Start(MainExecutor::Wakeup wakeup = {});
+    void SetAdmissionGate(std::mutex& mutex, std::atomic_bool& shutdownRequested) noexcept;
     [[nodiscard]] MainExecutor& GetMainExecutor() noexcept {
         return m_mainExecutor;
     }
 
     void Stop() noexcept;
+    void CheckRestart();
     void SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job);
     void CheckError() const;
 
@@ -73,6 +77,10 @@ public:
 
 private:
     class EngineStopGuard;
+
+    [[nodiscard]] std::optional<NEngine::FrameKey> ReserveEngineFrame(NEngine::Engine& engine);
+    [[nodiscard]] std::optional<NEngine::FrameKey> TryBeginFrame();
+    [[nodiscard]] bool IsAdmissionClosed() const noexcept;
 
     enum class EFrameCheckpoint {
         READY_FOR_USER_UPDATE,
@@ -90,6 +98,8 @@ private:
     EFrameCheckpoint m_frameCheckpoint = EFrameCheckpoint::READY_FOR_USER_UPDATE;
     std::optional<NEngine::FrameKey> m_reservedFrame;
     std::uint64_t m_progressVersion = 0;
+    std::mutex* m_admissionMutex = nullptr;
+    std::atomic_bool* m_shutdownRequested = nullptr;
 };
 
 } // namespace NApplication::NRuntime
