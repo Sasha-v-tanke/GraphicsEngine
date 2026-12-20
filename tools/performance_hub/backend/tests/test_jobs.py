@@ -69,6 +69,9 @@ def test_job_input_rejects_paths_and_commands(client: TestClient) -> None:
 def test_completed_job_contract() -> None:
     fixture = json.loads(FIXTURES.read_text())["job_completed"]
     assert Job.model_validate(fixture).model_dump(mode="json") == fixture
+    assert fixture["preset_id"] is not None
+    assert fixture["revision"] == 3
+    assert fixture["failure"] is None
 
 
 def test_job_timestamps_are_utc() -> None:
@@ -196,3 +199,27 @@ def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
     assert response.json()["available"] is True
     assert response.json()["items"][0]["id"] == str(record.id)
     assert response.json()["total"] == 4
+
+
+
+def test_failed_job_has_structured_safe_failure() -> None:
+    fixture = json.loads(FIXTURES.read_text())["job_failed"]
+    job = Job.model_validate(fixture)
+    assert job.failure is not None
+    assert job.failure.step == "build"
+    assert job.failure.message == "Benchmark build failed"
+    assert job.preset_id is not None
+    assert job.revision == 3
+
+
+def test_build_job_has_no_preset_identity() -> None:
+    job = Job(
+        id=uuid4(),
+        status="completed",
+        created_at=datetime.now(UTC),
+        kind="build",
+        build_profile="benchmark",
+    )
+    assert job.preset_id is None
+    assert job.revision is None
+    assert job.failure is None

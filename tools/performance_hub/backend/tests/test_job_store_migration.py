@@ -75,3 +75,42 @@ def test_failed_v1_migration_rolls_back_rename_and_version(tmp_path: Path) -> No
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
         assert db.execute("SELECT id FROM jobs").fetchone() == (job_id,)
         assert db.execute("SELECT sentinel FROM jobs_v1").fetchone() == ("keep",)
+
+
+
+def test_job_record_exposes_preset_identity_and_safe_structured_failure(tmp_path: Path) -> None:
+    from performance_hub.application.job_state import FailureStep, JobFailure, JobState
+    from performance_hub.application.presets import RunConfig
+
+    store = JobStore(tmp_path)
+    try:
+        config = RunConfig(
+            preset_id=UUID("11111111-1111-4111-8111-111111111111"),
+            revision=7,
+            build_profile="benchmark",
+            cases=["BM_A"],
+            exact_filter="^BM_A$",
+            catalog_version="catalog-v1",
+            binary_fingerprint="sha256:test",
+            measurement={"warmup_seconds": 0, "repetitions": 1, "min_time_seconds": 0.1},
+            build_if_needed=False,
+            workload=None,
+        )
+        created = store.create(config)
+        row = store.get(created.id)
+        assert row is not None
+        store.update(created.id, JobState("failed", JobFailure(FailureStep.BUILD, "/private/path")), None)
+        failed = store.record(store.get(created.id))
+        assert failed.preset_id == config.preset_id
+        assert failed.revision == 7
+        assert failed.failure is not None
+        assert failed.failure.step == "build"
+        assert failed.failure.message == "Benchmark build failed"
+
+        build = store.create_build("benchmark")
+        build_record = store.record(store.get(build.id))
+        assert build_record.preset_id is None
+        assert build_record.revision is None
+        assert build_record.failure is None
+    finally:
+        store.close()
