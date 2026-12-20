@@ -58,7 +58,9 @@ FrameLoop::FrameLoop(const ApplicationConfig& config, std::unique_ptr<NGraphics:
 FrameLoop::FrameLoop(const ApplicationConfig& config,
                      NScene::SceneManager& scenes,
                      NResources::ResourceManager& resources,
-                     std::unique_ptr<IGameOutput> output)
+                     std::unique_ptr<IGameOutput> output,
+                     std::function<void(NScene::SceneManager&)> publish,
+                     std::function<ViewRegistry::CapturedView(const NScene::SceneManager&)> captureView)
     : m_gamePresentation(std::make_unique<PresentationRuntime>(std::move(output))) {
     auto* presentation = m_gamePresentation.get();
     m_engineFactory = std::make_unique<GameFrameBridge>(
@@ -67,8 +69,13 @@ FrameLoop::FrameLoop(const ApplicationConfig& config,
             [presentation](const auto& frame, const auto&, const auto& world, const auto& plan) {
                 presentation->Consume(frame, world, plan);
             },
-            GameFrameBridge::Publication{},
-            [presentation] { presentation->Drain(); });
+            std::move(publish),
+            [presentation] { presentation->Drain(); },
+            std::move(captureView),
+            [presentation](const auto& frame, const auto&, const auto& world, const auto& plan, const auto& view) {
+                presentation->Consume(frame, world, plan, view);
+            },
+            [this](NEngine::Engine& engine) { return ReserveEngineFrame(engine); });
     m_engine = CreateEngine(*m_engineFactory,
                             {.MaxActiveFrames = config.MaxActiveFrames, .WorkerCount = config.WorkerCount});
     m_presentation = presentation;
@@ -114,8 +121,48 @@ void FrameLoop::Start(MainExecutor::Wakeup wakeup) {
     }
 }
 
+void FrameLoop::SetAdmissionGate(std::mutex& mutex, std::atomic_bool& shutdownRequested) noexcept {
+    m_admissionMutex = &mutex;
+    m_shutdownRequested = &shutdownRequested;
+}
+
+bool FrameLoop::IsAdmissionClosed() const noexcept {
+    return m_shutdownRequested != nullptr && m_shutdownRequested->load();
+}
+
+std::optional<NEngine::FrameKey> FrameLoop::ReserveEngineFrame(NEngine::Engine& engine) {
+    if (m_admissionMutex != nullptr) {
+        std::lock_guard lock{*m_admissionMutex};
+        if (IsAdmissionClosed()) {
+            return {};
+        }
+        return engine.TryBeginFrame();
+    }
+    return engine.TryBeginFrame();
+}
+
+std::optional<NEngine::FrameKey> FrameLoop::TryBeginFrame() {
+    if (m_gamePresentation) {
+        return m_engineFactory->TryBeginFrame(*m_engine);
+    }
+    if (m_admissionMutex != nullptr) {
+        std::lock_guard lock{*m_admissionMutex};
+        if (IsAdmissionClosed()) {
+            return {};
+        }
+        return m_engineFactory ? m_engineFactory->TryBeginFrame(*m_engine) : m_engine->TryBeginFrame();
+    }
+    return m_engineFactory ? m_engineFactory->TryBeginFrame(*m_engine) : m_engine->TryBeginFrame();
+}
+
 void FrameLoop::SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job) {
     m_engine->SubmitUserJob(job);
+}
+
+void FrameLoop::CheckRestart() {
+    if (m_presentation) {
+        m_presentation->CheckRestart();
+    }
 }
 
 void FrameLoop::Stop() noexcept {
@@ -143,25 +190,34 @@ bool FrameLoop::Step(IFrameLoopCallbacks& callbacks) {
         return progressed;
     }
     if (m_frameCheckpoint == EFrameCheckpoint::READY_FOR_USER_UPDATE) {
-        m_reservedFrame = m_engineFactory ? m_engineFactory->TryBeginFrame(*m_engine) : m_engine->TryBeginFrame();
+        m_reservedFrame = TryBeginFrame();
         if (!m_reservedFrame) {
             return progressed;
         }
         m_frameCheckpoint = EFrameCheckpoint::WAITING_ENGINE_UPDATE;
+        bool shouldAbort = false;
         try {
-            callbacks.CaptureInput();
-            if (!NEngine::NRuntime::EngineFactory::BindUserPostUpdate(
-                        *m_engine,
-                        *m_reservedFrame,
-                        std::make_shared<NEngine::NRuntime::UserPostUpdate>(&callbacks, [](void* target) {
-                            static_cast<IFrameLoopCallbacks*>(target)->OnPostUpdate();
-                        }))) {
-                GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Frame post-update admission failed");
+            std::unique_lock<std::mutex> admissionLock;
+            if (m_admissionMutex != nullptr) {
+                admissionLock = std::unique_lock<std::mutex>{*m_admissionMutex};
             }
-            if (!m_engine->ScheduleUserUpdate(*m_reservedFrame, [&callbacks] { callbacks.OnUpdate(); })) {
-                GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Frame user update admission failed");
+            if (IsAdmissionClosed()) {
+                shouldAbort = true;
+            } else {
+                callbacks.CaptureInput();
+                if (!NEngine::NRuntime::EngineFactory::BindUserPostUpdate(
+                            *m_engine,
+                            *m_reservedFrame,
+                            std::make_shared<NEngine::NRuntime::UserPostUpdate>(&callbacks, [](void* target) {
+                                static_cast<IFrameLoopCallbacks*>(target)->OnPostUpdate();
+                            }))) {
+                    GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Frame post-update admission failed");
+                }
+                if (!m_engine->ScheduleUserUpdate(*m_reservedFrame, [&callbacks] { callbacks.OnUpdate(); })) {
+                    GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Frame user update admission failed");
+                }
+                progressed = true;
             }
-            progressed = true;
         } catch (...) {
             if (m_engineFactory) {
                 (void)m_engineFactory->AbortFrame(*m_engine, *m_reservedFrame);
@@ -171,6 +227,16 @@ bool FrameLoop::Step(IFrameLoopCallbacks& callbacks) {
             m_reservedFrame.reset();
             m_frameCheckpoint = EFrameCheckpoint::READY_FOR_USER_UPDATE;
             throw;
+        }
+        if (shouldAbort) {
+            if (m_engineFactory) {
+                (void)m_engineFactory->AbortFrame(*m_engine, *m_reservedFrame);
+            } else {
+                (void)m_engine->AbortFrame(*m_reservedFrame);
+            }
+            m_reservedFrame.reset();
+            m_frameCheckpoint = EFrameCheckpoint::READY_FOR_USER_UPDATE;
+            return progressed;
         }
     }
 

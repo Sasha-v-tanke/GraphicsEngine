@@ -6,6 +6,8 @@
 #include <graphics/presentation.h>
 #include <renderer/render_world.h>
 #include <renderer/renderer.h>
+#include <renderer/view_selection.h>
+#include <resources/resource_manager.h>
 
 namespace NApplication::NRuntime {
 
@@ -18,6 +20,10 @@ public:
     virtual void SetPresentationSize(int width, int height) = 0;
     [[nodiscard]] virtual NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
                                                                         const NRenderer::RenderPlan& plan) = 0;
+    [[nodiscard]] virtual NGraphics::FrameSubmissionSetResult
+    TrySubmit(const NRenderer::RenderWorld& world, const NRenderer::RenderPlan& plan, const NRenderer::ViewSelection&) {
+        return TrySubmit(world, plan);
+    }
     [[nodiscard]] virtual NGraphics::ECompletionStatus
     GetCompletionStatus(const NGraphics::CompletionSet& completion) const = 0;
     // A definitive result proves the accepted work of this output is safe to retire.
@@ -30,6 +36,7 @@ using GameOutputFactory = std::unique_ptr<IGameOutput> (*)(NWindow::Window&, con
 // Owner-thread-only seam, matching Window's internal test factory. Not installed as public API.
 void SetGameOutputFactoryForTests(GameOutputFactory factory) noexcept;
 [[nodiscard]] std::unique_ptr<IGameOutput> CreateGameOutput(NWindow::Window& window,
-                                                            const NGraphics::PresentationConfig& config);
+                                                            const NGraphics::PresentationConfig& config,
+                                                            NResources::ResourceManager& resources);
 
 } // namespace NApplication::NRuntime

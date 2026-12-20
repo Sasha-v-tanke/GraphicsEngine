@@ -17,7 +17,10 @@ public:
                     NResources::ResourceManager& resources,
                     SceneRuntime::Consumer consumer,
                     Publication publish = {},
-                    std::function<void()> drain = {});
+                    std::function<void()> drain = {},
+                    SceneRuntime::CaptureView captureView = {},
+                    SceneRuntime::ViewConsumer viewConsumer = {},
+                    SceneRuntime::ReserveFrame reserve = {});
 
     [[nodiscard]] std::unique_ptr<NEngine::Engine> Create(NEngine::EngineConfig config) override;
     [[nodiscard]] std::optional<NEngine::FrameKey> TryBeginFrame(NEngine::Engine& engine) override;
@@ -29,6 +32,9 @@ private:
     SceneRuntime::Consumer m_consumer;
     Publication m_publish;
     std::function<void()> m_drain;
+    SceneRuntime::CaptureView m_captureView;
+    SceneRuntime::ViewConsumer m_viewConsumer;
+    SceneRuntime::ReserveFrame m_reserve;
     SceneRuntime* m_runtime = nullptr;
     NEngine::Engine* m_engine = nullptr;
 };

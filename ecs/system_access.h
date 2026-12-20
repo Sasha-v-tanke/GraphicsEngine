@@ -39,6 +39,7 @@ struct SystemSchedule {
     std::uint64_t Id = 0;
     std::vector<std::uint64_t> Before = {};
     std::vector<std::uint64_t> After = {};
+    std::uint32_t MaxEntityCreates = 0;
 };
 
 namespace NSystem {

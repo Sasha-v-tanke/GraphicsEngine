@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include <application/view_registry.h>
 #include <engine/runtime/frame_runtime.h>
 #include <renderer/extraction.h>
 #include <renderer/renderer.h>
@@ -30,15 +31,27 @@ public:
                                         const ScenePublication&,
                                         const NRenderer::RenderWorld&,
                                         const NRenderer::RenderPlan&)>;
+    using ViewConsumer = std::function<void(const NEngine::NRuntime::FrameContext&,
+                                            const ScenePublication&,
+                                            const NRenderer::RenderWorld&,
+                                            const NRenderer::RenderPlan&,
+                                            const ViewSnapshot&)>;
+    using CaptureView = std::function<ViewRegistry::CapturedView(const NScene::SceneManager&)>;
+    using ReserveFrame = std::function<std::optional<NEngine::FrameKey>(NEngine::Engine&)>;
 
-    SceneRuntime(NResources::ResourceManager& resources, Consumer consumer, std::function<void()> drain = {});
+    SceneRuntime(NResources::ResourceManager& resources,
+                 Consumer consumer,
+                 std::function<void()> drain = {},
+                 CaptureView captureView = {},
+                 ViewConsumer viewConsumer = {});
 
     // Owner thread only. Publish executes after successful reservation, before any worker sees this frame.
     // Backpressure does not invoke publish. On success the caller completes user Update and requests Draw.
     [[nodiscard]] std::optional<NEngine::FrameKey>
     TryBeginFrame(NEngine::Engine& engine,
                   NScene::SceneManager& scenes,
-                  const std::function<void(NScene::SceneManager&)>& publish = {});
+                  const std::function<void(NScene::SceneManager&)>& publish = {},
+                  const ReserveFrame& reserve = {});
 
     // Owner thread only. Successful abort releases only the exact, unsubmitted publication.
     [[nodiscard]] bool AbortFrame(NEngine::Engine& engine, NEngine::FrameKey frame);
@@ -63,6 +76,8 @@ private:
 
     NResources::ResourceManager& m_resources;
     Consumer m_consumer;
+    CaptureView m_captureView;
+    ViewConsumer m_viewConsumer;
     std::function<void()> m_drain;
     const std::thread::id m_owner = std::this_thread::get_id();
     NEngine::Engine* m_engine = nullptr;

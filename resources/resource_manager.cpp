@@ -16,10 +16,13 @@ namespace NResources {
 
 std::size_t ResourceIdentityHash::operator()(const ResourceIdentity& identity) const noexcept {
     const std::hash<std::string_view> hash;
-    const std::size_t resourceClass = hash(identity.GetResourceClass());
-    const std::size_t key = hash(identity.GetKey());
-
-    return resourceClass ^ (key + 0x9e3779b97f4a7c15ULL + (resourceClass << 6U) + (resourceClass >> 2U));
+    const auto combine = [](std::size_t seed, std::size_t value) {
+        return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U));
+    };
+    std::size_t result = static_cast<std::size_t>(identity.GetDomain());
+    result = combine(result, static_cast<std::size_t>(identity.GetScope()));
+    result = combine(result, hash(identity.GetResourceType()));
+    return combine(result, hash(identity.GetCanonicalLocalKey()));
 }
 
 std::size_t ResourceMemorySize<ImageData>::GetBytes(const ImageData& data) {

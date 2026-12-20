@@ -12,16 +12,16 @@ Application владеет ServiceManager весь lifetime. В нём зара�
 и ViewRegistry (в таком dependency order); пользователь добавляет свои сервисы в конструкторе до первого Run.
 Scene никогда не создаётся и не активируется автоматически. Public `GetServices/GetScenes/GetResources` возвращают
 заимствованные ссылки; их per-service affinity сохраняется. `GetMainWindowView/BindCamera` используют ViewRegistry;
-BindCamera разрешён на owner thread до Run. Безопасные runtime scene/view requests и initial commit добавляет
-FEATURE-0095, основанная на FEATURE-0087.
+BindCamera разрешён на owner thread до Run. Runtime scene/view requests описаны ниже;
+initial commit выполняет существующий ECS FEATURE-0087.
 
 Внутренняя factory создаёт GameFrameBridge с единственным Engine-owned SceneRuntime. Publication, worker
 OnUpdate, асинхронный ScheduleWorldUpdate, OnPostUpdate, commit и immutable extraction идут через существующий
 phase graph. PresentationRuntime заимствует только immutable RenderWorld/RenderPlan текущего frame slot;
 перед публикацией intent регистрируется GPU future. Owner-thread output использует GraphPresentation и стандартный
-builder с явным `nullopt` camera: на этом этапе отображается clear-only graph, без неявного выбора первой камеры
-или неподготовленных Mesh/Material. Selected view и automatic GPU preparation/opaque rendering принадлежат
-FEATURE-0095/0096 и IMPROVE-0083; данный PR их не имитирует.
+builder с per-frame `ViewSelection`: без камеры отображается clear-only graph, без неявного выбора первой камеры.
+Production submission проходит через `GraphPresentation::Render(world, plan, view, resources)` с существующей
+GPU preparation и возвращает тот же completion token; новый uploader или граф не создаётся.
 
 NOT_READY/SUSPENDED/OUT_OF_DATE сохраняют один intent, не повторяя callbacks. Stop закрывает MainExecutor,
 присоединяет CPU phases, дренирует output по exact GPU completions, освобождает native presentation, затем
@@ -146,7 +146,7 @@ Scene binding с полным совпадением `FrameKey`. Stale/submitted
 освобождается без ожидания следующего кадра или Stop, вне metadata lock. `OnUpdate` выполняется на worker, затем
 `ScheduleWorldUpdate` передаёт семантическое завершение через `UpdateCompletion` без worker wait. После ECS join
 Engine вызывает worker `OnPostUpdate`, а `SceneRuntime::FinalizePostUpdate` применяет deferred structural commands
-перед extraction. Автоматический начальный commit/scene systems из FEATURE-0087/0095 этим мостом не вводится.
+перед extraction. Начальный commit выполняет существующий ECS перед первым системным Update.
 
 Extraction удерживает Scene/World до quiescence, затем освобождает Scene lease. `Renderer::Prepare` и consumer читают
 только immutable `RenderWorld` и `RenderPlan` текущего слота. Consumer регистрирует GPU completion в `FrameContext`
@@ -185,6 +185,12 @@ admission, отменяет update, присоединяет CPU work, вызы�
 Оконные API доступны на main. Из `OnUpdate` и `OnPostUpdate` используйте `RunOnMainThread`; основной цикл продолжает события и ограниченные порции команд, пока worker ожидает. `RequestShutdown` сам передаёт закрытие на main; `IsShutdownRequested` читает опубликованный атомарный флаг. `GetInputSnapshot` в обоих callbacks предоставляет размеры окна/framebuffer и монотонный номер snapshot, зафиксированные на main перед публикацией текущего callback. Snapshot не меняется до следующего допуска кадра. Пользовательские input-данные из оконных callbacks требуют собственного immutable snapshot либо синхронизации: оконные callbacks могут исполняться одновременно с обоими callbacks. Прямой доступ к изменяемому состоянию Window из worker запрещён.
 
 Объект callbacks внутреннего FrameLoop обязан переживать Stop. Application хранит его вместе с runtime, а не на стеке одной итерации событий. Наследник Application обязан закончить Run до разрушения собственных полей. При закрытии сначала останавливается MainExecutor: pending команды получают SKIPPED, ожидающие workers освобождаются. Затем Engine отменяет queued user callbacks, запрашивает отмену ECS и ждёт semantic completion, CPU tails и GPU. Исключение OnUpdate или OnPostUpdate сохраняется в runtime error channel и передаётся вызывающему Run; commit/Extract этого кадра отменяются; следующий Run создаёт новое поколение кадров. Queued OnPostUpdate при Stop пропускается, уже начавшийся callback дренируется перед освобождением его target.
+
+`RequestShutdown` закрывает допуск `RunAsync` и `Spawn` сразу при публикации запроса, ещё до передачи закрытия Window в основной поток. Запрос и отправка новой задачи сериализованы: задача, допущенная раньше запроса, остаётся во владении Engine и дренируется при `Stop`; поздняя отправка получает `INVALID_STATE`. Уже выполняющееся пользовательское тело не прерывается принудительно и должно завершиться или обработать свой stop token.
+
+Тот же запрос закрывает допуск новых `RunOnMainThread` и резервирование кадров. Задачи main executor, помещённые до запроса, завершаются либо получают `SKIPPED` при остановке; внутреннее закрытие Window доставляется отдельно и не использует закрытый пользовательский допуск. Резервирование слота сериализовано с запросом stop, а кадр, зарезервированный до него, повторно проверяется до публикации пользовательского `OnUpdate`: при остановке reservation отменяется без нового callback. Pending scene batch допускается под тем же shutdown gate; если stop опубликован до его принятия, запросы отбрасываются без изменения Scene. Scene publication и уничтожение отклонённых запросов выполняются вне блокировки, чтобы пользовательский код и деструкторы могли безопасно публиковать последующие запросы.
+
+Порядок завершения `Application::Run()` для игрового режима: закрытие допуска main-команд → `Engine::Stop()` с присоединением CPU producers → отмена ещё не отправленных presentation intents → ожидание подтверждения всех отправленных GPU completions либо доказанного `DEVICE_LOST` → `GraphPresentation`/Graphics `Stop()` → закрытие публикации Scene и очистка отложенных запросов → остановка сервисов в обратном порядке зависимостей. Деструктор уничтожает frame runtime перед сервисами, затем Window. При ошибке запуска применяется тот же безопасный порядок только для созданных стадий; исходное исключение сохраняется при ошибках остановки сервисов. Неизвестный результат `UNCONFIRMED` не разрешает освобождать ресурсы, которые ещё может использовать GPU. После обычного выхода повторный `Run()` создаёт новое поколение кадров; после фатальной ошибки presentation runtime повторный `Start()` отклоняется.
 
 Публикация задач и структурные изменения не используют блокирующее ожидание child work на workers. Долгая монолитная OnUpdate всё ещё занимает один worker и не разбивается scheduler автоматически. Приоритеты main-команд учитывают происхождение кадра; выбор команд ограничивает голодание при высокой нагрузке.
 
@@ -383,5 +389,27 @@ Aspect ratio вычисляется из framebuffer size только в коп
 `NRenderer::ViewSelection` содержит только frame identity, размеры и optional `RenderView`.
 Построитель проверяет совпадение frame identity с `RenderWorld`; отсутствие камеры означает
 кадр только с очисткой, нулевой размер — приостановленную поверхность. Renderer не зависит
-от Application или Scene. Подключение к FrameLoop/SceneRuntime и автоматическая публикация
-из Application относятся к FEATURE-0095/0094; текущий registry не меняет эти пути.
+от Application или Scene.
+
+В игровом режиме `Application::RequestSceneActivation`, `RequestSceneDeactivation`,
+`RequestSceneUnload`, `RequestCameraBinding` и `RequestCameraUnbinding` принимают команды из любого
+потока. Владелец применяет их в порядке поступления только после успешного `TryBeginFrame`.
+При backpressure команды остаются в очереди. После reservation очередь извлекается под mutex,
+а Scene операции и деструкторы выполняются без него. Реентрантный запрос попадает в следующий кадр.
+Прямой `SceneManager::Activate` до `Run`
+допустим на потоке владельца; во время `Run` прямые `Activate/Deactivate/Unload`
+отклоняются. Неверный handle при применении сообщает ошибку `Run`.
+
+После применения запросов владелец фиксирует идентичности Scene/камеры и размер framebuffer
+для данного слота. Публикация камеры после extraction использует только эти значения и
+immutable `RenderWorld`, без чтения изменяемого ECS с основного потока. Существующий ECS
+`BindCamera` до `Run` принимает pending identity, сохраняя проверку Scene/World и поколения;
+`CommitUserInitialization` выполняется перед первым системным Update; отдельного commit
+или пути обновления в Application нет. Отсутствующая, stale или disabled камера даёт
+пустой `ViewSelection` и clear-only кадр; снимок предыдущего кадра не меняется после
+переключения, выгрузки или resize. `SceneRuntime` удерживает Scene/World до завершения
+update/extraction, а слот со снимком и leases остаётся занятым до GPU completion.
+Общие `ServiceManager` и `ResourceManager` живут до остановки Engine и не заменяются
+при переключении Scene.
+`GetFrameDiagnostics()` сообщает число clear-only публикаций и причину последней
+публикации по номеру кадра через `LastViewDiagnostic`.

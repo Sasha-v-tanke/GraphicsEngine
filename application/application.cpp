@@ -62,7 +62,10 @@ private:
     }
 
     void OnClose() override {
-        m_application.m_shutdownRequested.store(true);
+        {
+            std::lock_guard lock{m_application.m_sceneRequestMutex};
+            m_application.m_shutdownRequested.store(true);
+        }
         if (m_application.m_frameLoop) {
             m_application.m_frameLoop->GetMainExecutor().Stop();
         }
@@ -119,10 +122,21 @@ Application::Application(const ApplicationConfig& config)
         if (UsesGame(config)) {
             auto presentation = config.Presentation.value_or(NGraphics::PresentationConfig{});
             presentation.MaxActiveFrames = config.MaxActiveFrames;
-            return std::make_unique<NRuntime::FrameLoop>(config,
-                                                         GetScenes(),
-                                                         GetResources(),
-                                                         NRuntime::CreateGameOutput(*m_window, presentation));
+            return std::make_unique<NRuntime::FrameLoop>(
+                    config,
+                    GetScenes(),
+                    GetResources(),
+                    NRuntime::CreateGameOutput(*m_window, presentation, GetResources()),
+                    [this](NScene::SceneManager& scenes) { PublishSceneRequests(scenes); },
+                    [this](const NScene::SceneManager& scenes) {
+                        ViewRegistry& views = m_services->Get<ViewRegistry>();
+                        const NWindow::WindowSize extent = m_window->GetFramebufferSize();
+                        const ViewHandle main = views.GetMainView();
+                        views.SetFramebufferSize(main,
+                                                 extent.Width > 0 ? static_cast<std::uint32_t>(extent.Width) : 0,
+                                                 extent.Height > 0 ? static_cast<std::uint32_t>(extent.Height) : 0);
+                        return views.Capture(main, scenes);
+                    });
         }
         if (!config.Presentation) {
             return std::make_unique<NRuntime::FrameLoop>(config);
@@ -136,14 +150,23 @@ Application::Application(const ApplicationConfig& config)
         GRAPHICS_ENGINE_THROW(NCommon::EError::UNSUPPORTED, "Presentation requires Vulkan and GLFW");
 #endif
     }()) {
+    m_frameLoop->SetAdmissionGate(m_sceneRequestMutex, m_shutdownRequested);
 }
 
 void Application::SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job) {
+    std::lock_guard lock{m_sceneRequestMutex};
+    if (m_shutdownRequested.load()) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Application shutdown closed user job admission");
+    }
     m_frameLoop->SubmitUserJob(job);
 }
 
 void Application::RunOnMainThreadImpl(void* context, void (*invoke)(void*)) {
-    m_frameLoop->GetMainExecutor().Invoke([context, invoke] { invoke(context); });
+    std::unique_lock lock{m_sceneRequestMutex};
+    if (m_shutdownRequested.load()) {
+        return;
+    }
+    m_frameLoop->GetMainExecutor().Invoke([context, invoke] { invoke(context); }, &lock);
 }
 
 Application::~Application() {
@@ -161,22 +184,45 @@ void Application::Run() {
     if (std::this_thread::get_id() != m_applicationThread || m_running) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Run requires an idle Application owner thread");
     }
+    m_frameLoop->CheckRestart();
     m_running = true;
     try {
+        {
+            std::lock_guard lock{m_sceneRequestMutex};
+            m_shutdownRequested.store(false);
+        }
         if (m_gameMode && m_hasCompletedRun) {
             NWindow::NInternal::ResetCloseRequest(*m_window);
         }
         (void)m_services->Start();
-        m_shutdownRequested.store(m_window->ShouldClose());
+        if (m_gameMode) {
+            GetScenes().SetRuntimeControlled(true);
+        }
+        {
+            std::lock_guard lock{m_sceneRequestMutex};
+            if (m_window->ShouldClose()) {
+                m_shutdownRequested.store(true);
+            }
+        }
         m_frameLoop->Start(
                 {m_window.get(), [](void* window) noexcept {
                      NWindow::NInternal::GetWindowEngine(*static_cast<NWindow::Window*>(window)).WakeEventLoop();
                  }});
+        if (m_shutdownRequested.load() && !m_window->ShouldClose()) {
+            RequestShutdown();
+        }
         while (!m_window->ShouldClose()) {
             RunFrame();
         }
         m_frameLoop->Stop();
+        if (m_gameMode) {
+            GetScenes().SetRuntimeControlled(false);
+        }
         m_frameLoop->CheckError();
+        {
+            std::lock_guard lock{m_sceneRequestMutex};
+            m_sceneRequests.clear();
+        }
         if (!m_services->Stop()) {
             if (const auto failure = m_services->GetFailure()) {
                 std::rethrow_exception(failure);
@@ -186,6 +232,13 @@ void Application::Run() {
         m_hasCompletedRun = true;
     } catch (...) {
         m_frameLoop->Stop();
+        if (m_gameMode) {
+            GetScenes().SetRuntimeControlled(false);
+        }
+        {
+            std::lock_guard lock{m_sceneRequestMutex};
+            m_sceneRequests.clear();
+        }
         (void)m_services->Stop();
         m_running = false;
         throw;
@@ -194,17 +247,20 @@ void Application::Run() {
 }
 
 void Application::RequestShutdown() {
+    {
+        std::lock_guard lock{m_sceneRequestMutex};
+        m_shutdownRequested.store(true);
+    }
     const auto close = [this] {
         m_window->RequestClose();
-        m_shutdownRequested.store(true);
         if (m_frameLoop) {
             m_frameLoop->GetMainExecutor().Stop();
         }
     };
     if (std::this_thread::get_id() == m_applicationThread) {
         close();
-    } else {
-        RunOnMainThread(close);
+    } else if (m_frameLoop->GetMainExecutor().GetGeneration() != 0) {
+        m_frameLoop->GetMainExecutor().Invoke(close);
     }
 }
 
@@ -251,6 +307,66 @@ void Application::BindCamera(ViewHandle view, NScene::SceneHandle scene, NEcs::E
     m_services->Get<ViewRegistry>().BindCamera(view, GetScenes(), scene, camera);
 }
 
+void Application::RequestSceneActivation(NScene::SceneHandle scene) {
+    std::lock_guard lock{m_sceneRequestMutex};
+    m_sceneRequests.push_back({SceneRequest::EAction::ACTIVATE, scene, {}, {}});
+}
+
+void Application::RequestSceneDeactivation() {
+    std::lock_guard lock{m_sceneRequestMutex};
+    m_sceneRequests.push_back({SceneRequest::EAction::DEACTIVATE, {}, {}, {}});
+}
+
+void Application::RequestSceneUnload(NScene::SceneHandle scene) {
+    std::lock_guard lock{m_sceneRequestMutex};
+    m_sceneRequests.push_back({SceneRequest::EAction::UNLOAD, scene, {}, {}});
+}
+
+void Application::RequestCameraBinding(ViewHandle view, NScene::SceneHandle scene, NEcs::EntityReference camera) {
+    std::lock_guard lock{m_sceneRequestMutex};
+    m_sceneRequests.push_back({SceneRequest::EAction::BIND_CAMERA, scene, view, camera});
+}
+
+void Application::RequestCameraUnbinding(ViewHandle view) {
+    std::lock_guard lock{m_sceneRequestMutex};
+    m_sceneRequests.push_back({SceneRequest::EAction::UNBIND_CAMERA, {}, view, {}});
+}
+
+void Application::PublishSceneRequests(NScene::SceneManager& scenes) {
+    std::deque<SceneRequest> pending;
+    bool admitted = false;
+    {
+        std::lock_guard lock{m_sceneRequestMutex};
+        pending.swap(m_sceneRequests);
+        admitted = !m_shutdownRequested.load();
+    }
+    if (!admitted) {
+        return;
+    }
+    ViewRegistry& views = m_services->Get<ViewRegistry>();
+    while (!pending.empty()) {
+        const SceneRequest request = pending.front();
+        pending.pop_front();
+        switch (request.Action) {
+        case SceneRequest::EAction::ACTIVATE:
+            scenes.Activate(request.Scene);
+            break;
+        case SceneRequest::EAction::DEACTIVATE:
+            scenes.Deactivate();
+            break;
+        case SceneRequest::EAction::UNLOAD:
+            scenes.Unload(request.Scene);
+            break;
+        case SceneRequest::EAction::BIND_CAMERA:
+            views.SetCameraBinding(request.View, request.Scene, request.Camera);
+            break;
+        case SceneRequest::EAction::UNBIND_CAMERA:
+            views.UnbindCamera(request.View);
+            break;
+        }
+    }
+}
+
 void Application::OnUpdate() {
 }
 
@@ -278,6 +394,7 @@ void Application::RunFrame() {
     m_window->ProcessEvents();
 
     if (m_window->ShouldClose()) {
+        std::lock_guard lock{m_sceneRequestMutex};
         m_shutdownRequested.store(true);
         return;
     }

@@ -11,13 +11,13 @@
 #include <stdexcept>
 #include <thread>
 
-#include <ecs/world.h>
 #include <engine/runtime/frame_runtime.h>
 #include <renderer/extraction.h>
 #include <renderer/presentation/presentation.h>
 #include <renderer/render_components.h>
 #include <resources/resource_manager.h>
 #include <samples/sample_5_triangle/shaders.h>
+#include <scene/scene.h>
 #include <window/window.h>
 #include <window/window_runtime.h>
 
@@ -25,7 +25,7 @@ namespace NTriangle {
 
 struct Scene {
     NResources::ResourceManager Resources;
-    NEcs::World World;
+    NScene::Scene World;
     NResources::ResourceHandle<NResources::MeshData> Mesh;
     NResources::ResourceHandle<NGraphics::Material> Material;
 
@@ -42,12 +42,10 @@ struct Scene {
         Resources.PublishReady(
                 Resources.BeginLoading(Material),
                 std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "triangle"}));
-        const auto camera = World.CreateEntity();
-        World.AddComponent<NRenderer::TransformComponent>(camera);
-        World.AddComponent<NRenderer::CameraComponent>(camera);
-        const auto triangle = World.CreateEntity();
-        World.AddComponent<NRenderer::TransformComponent>(triangle);
-        World.AddComponent<NRenderer::RenderableComponent>(triangle, NRenderer::RenderableComponent{Mesh, Material});
+        World.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
+        World.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::RenderableComponent>(
+                NRenderer::RenderableComponent{Mesh, Material});
+        World.CommitPending();
     }
     NGraphics::GraphicsPipelineDescriptor Pipeline(NGraphics::EPixelFormat format) {
         auto shader = [&](NResources::EShaderStage stage, const std::vector<std::uint32_t>& words, const char* name) {
@@ -99,8 +97,9 @@ public:
         pending->Plan = &plan;
     }
     void Extract(const NEngine::NRuntime::FrameContext& frame) override {
-        const auto& snapshot =
-                NRenderer::NInternal::ExtractRenderWorld(m_scene.World, m_scene.Resources, frame.GetStorage());
+        const auto& snapshot = NRenderer::NInternal::ExtractRenderWorld(m_scene.World.GetWorld(),
+                                                                        m_scene.Resources,
+                                                                        frame.GetStorage());
         auto pending = std::make_unique<Pending>();
         pending->Snapshot = &snapshot;
         frame.RegisterGpuCompletion(pending->Done.get_future().share());

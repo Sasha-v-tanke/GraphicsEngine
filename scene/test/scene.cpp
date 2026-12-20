@@ -215,13 +215,13 @@ TEST(Scene, ParallelExtractionRetainsOldSceneAcrossSwitchAndUnload) {
         scenes.Activate(old);
         std::shared_ptr<NScene::Scene> source = scenes.AcquireActive();
         for (int index = 0; index < 1031; ++index) {
-            const NEcs::Entity entity = source->GetWorld().CreateEntity();
-            source->GetWorld().AddComponent<NRenderer::TransformComponent>(entity).Value.Translation.X =
-                    static_cast<float>(index);
-            source->GetWorld().AddComponent<NRenderer::RenderableComponent>(
-                    entity,
-                    NRenderer::RenderableComponent{.Mesh = mesh, .Material = material});
+            source->CreateEntity()
+                    .AddComponent<NRenderer::TransformComponent>(
+                            NRenderer::TransformComponent{.Value = {.Translation = {static_cast<float>(index), 0, 0}}})
+                    .AddComponent<NRenderer::RenderableComponent>(
+                            NRenderer::RenderableComponent{.Mesh = mesh, .Material = material});
         }
+        source->CommitPending();
         NEngine::NController::FrameScheduler scheduler{NEngine::EngineConfig{.MaxActiveFrames = 1}};
         const NEngine::NController::FrameHandle frame = *scheduler.TryAcquireFrame();
         scheduler.ArmFrame(frame);

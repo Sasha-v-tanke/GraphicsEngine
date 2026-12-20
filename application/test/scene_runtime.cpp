@@ -1,17 +1,26 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <semaphore>
+#include <stdexcept>
 #include <stop_token>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <application/runtime/scene_runtime.h>
+#include <ecs/system_context.h>
+#include <engine/controller/frame_scheduler.h>
+#include <engine/runtime/update_completion.h>
+#include <engine/runtime/world_update.h>
 #include <graphics/material.h>
 #include <gtest/gtest.h>
+#include <renderer/extraction.h>
 #include <renderer/render_components.h>
 #include <resources/async_resource_loader.h>
 #include <resources/mesh_loader.h>
@@ -54,6 +63,7 @@ struct ReadGate {
 struct HeldFrame {
     NApplication::NRuntime::ScenePublication Publication;
     const NRenderer::RenderWorld* Snapshot = nullptr;
+    std::optional<NApplication::ViewSnapshot> View;
     std::size_t Commands = 0;
     std::promise<void> Gpu;
     bool Completed = false;
@@ -66,10 +76,14 @@ struct GpuConsumer {
     void Consume(const NEngine::NRuntime::FrameContext& frame,
                  const NApplication::NRuntime::ScenePublication& publication,
                  const NRenderer::RenderWorld& snapshot,
-                 const NRenderer::RenderPlan& plan) {
+                 const NRenderer::RenderPlan& plan,
+                 const NApplication::ViewSnapshot* view = nullptr) {
         auto held = std::make_shared<HeldFrame>();
         held->Publication = publication;
         held->Snapshot = &snapshot;
+        if (view != nullptr) {
+            held->View = *view;
+        }
         held->Commands = plan.GetDrawCommands().size();
         frame.RegisterGpuCompletion(held->Gpu.get_future().share());
         std::lock_guard lock{Mutex};
@@ -101,6 +115,127 @@ struct GpuConsumer {
 
 class SceneSwitching: public testing::TestWithParam<std::size_t> {};
 
+struct SpawnCameraSystem {
+    using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<NRenderer::CameraComponent>,
+                                         NEcs::NSystem::Write<NRenderer::TransformComponent>>;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    static void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        context.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
+    }
+};
+
+TEST(SceneRuntime, InitialAndSystemCreatesAreCommittedBeforeExtraction) {
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {1U, 2U, 3U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
+            NResources::ResourceManager resources;
+            NScene::SceneManager scenes;
+            const auto scene = scenes.CreateScene("pending");
+            auto source = scenes.Acquire(scene);
+            const auto initial = source->CreateEntity()
+                                         .AddComponent<NRenderer::TransformComponent>()
+                                         .AddComponent<NRenderer::CameraComponent>();
+            source->AddSystem<SpawnCameraSystem>();
+            EXPECT_TRUE(initial.IsPending());
+            GpuConsumer gpu;
+            auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                    resources,
+                    [&](const auto& frame, const auto& publication, const auto& snapshot, const auto& plan) {
+                        gpu.Consume(frame, publication, snapshot, plan);
+                    },
+                    [&] { gpu.Drain(); });
+            auto* host = runtime.get();
+            auto engine = NEngine::NRuntime::EngineFactory::Create({slots, workers}, std::move(runtime));
+            engine->Start();
+            const auto frame = host->TryBeginFrame(*engine, scenes, [&](auto& registry) { registry.Activate(scene); });
+            ASSERT_TRUE(frame);
+            ASSERT_TRUE(engine->CompleteUserUpdate(*frame));
+            ASSERT_TRUE(engine->Draw());
+            ASSERT_TRUE(Eventually([&] { return gpu.Count() == 1 || engine->GetLastError().has_value(); }));
+            ASSERT_FALSE(engine->GetLastError());
+            ASSERT_EQ(gpu.Get(0)->Snapshot->GetViews().size(), 2U);
+            EXPECT_FALSE(initial.IsPending());
+            engine->Stop();
+            EXPECT_FALSE(engine->GetLastError());
+        }
+    }
+}
+
+class GatedSpawnCameraSystem {
+public:
+    using Access = SpawnCameraSystem::Access;
+    static constexpr std::uint32_t MAX_ENTITY_CREATES = 1;
+
+    GatedSpawnCameraSystem(std::promise<void>& queued, std::shared_future<void> release)
+        : m_queued(queued)
+        , m_release(std::move(release)) {
+    }
+
+    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+        context.CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
+        m_queued.set_value();
+        if (m_release.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+            throw std::runtime_error{"cancelled camera producer was not released"};
+        }
+    }
+
+private:
+    std::promise<void>& m_queued;
+    std::shared_future<void> m_release;
+};
+
+TEST(SceneRuntime, CancelledSystemCreateIsAbsentFromExtraction) {
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {1U, 2U, 3U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
+            NResources::ResourceManager resources;
+            std::promise<void> queued;
+            std::future<void> queuedFuture = queued.get_future();
+            std::promise<void> release;
+            const auto scene = std::make_shared<NScene::Scene>();
+            const auto world = std::shared_ptr<NEcs::World>{scene, &scene->GetWorld()};
+            const NEcs::Entity initial = scene->CreateEntity()
+                                                 .AddComponent<NRenderer::TransformComponent>()
+                                                 .AddComponent<NRenderer::CameraComponent>()
+                                                 .GetReference()
+                                                 .Identity;
+            scene->AddSystem<GatedSpawnCameraSystem>(queued, release.get_future().share());
+            NCommon::TaskSystem tasks{workers};
+            // The completion callback may run while TaskSystem drains after a test timeout.
+            auto finished = std::make_shared<std::promise<NEngine::NRuntime::UpdateOutcome>>();
+            std::future<NEngine::NRuntime::UpdateOutcome> finishedFuture = finished->get_future();
+            const auto completion = std::make_shared<NEngine::NRuntime::UpdateCompletion>(
+                    [finished](NEngine::NRuntime::UpdateOutcome outcome) { finished->set_value(std::move(outcome)); });
+            NEngine::NRuntime::ScheduleWorldUpdate(world, tasks, completion);
+            const bool enqueued = queuedFuture.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
+            if (enqueued) {
+                completion->RequestStop();
+            }
+            release.set_value();
+            ASSERT_TRUE(enqueued);
+            ASSERT_EQ(finishedFuture.wait_for(std::chrono::seconds{5}), std::future_status::ready);
+            EXPECT_EQ(finishedFuture.get().Status, NEngine::NRuntime::EUpdateStatus::CANCELLED);
+            EXPECT_EQ(world->GetAliveEntityCount(), 1U);
+            NEngine::NController::FrameScheduler scheduler{NEngine::EngineConfig{.MaxActiveFrames = slots}};
+            const std::optional<NEngine::NController::FrameHandle> frame = scheduler.TryAcquireFrame();
+            ASSERT_TRUE(frame);
+            scheduler.ArmFrame(*frame);
+            scheduler.BeginUpdate(*frame);
+            scheduler.EndUpdate(*frame);
+            scheduler.SignalDraw(*frame);
+            scheduler.BeginFinalize(*frame);
+            const NRenderer::RenderWorld& snapshot =
+                    NRenderer::NInternal::ExtractRenderWorld(*world, resources, scheduler.GetFrameStorage(*frame));
+            ASSERT_EQ(snapshot.GetViews().size(), 1U);
+            EXPECT_EQ(snapshot.GetViews().front().Id.Index, initial.Index);
+            EXPECT_EQ(snapshot.GetViews().front().Id.Generation, initial.Generation);
+            scheduler.CompleteFrame(*frame);
+            scheduler.RecycleFrame(*frame);
+        }
+    }
+}
+
 TEST_P(SceneSwitching, DelayedIoSwitchUnloadAndEmptyStateWithThreeActiveSlots) {
     NResources::ResourceManager resources;
     NCommon::TaskSystem ioTasks{GetParam()};
@@ -122,15 +257,14 @@ TEST_P(SceneSwitching, DelayedIoSwitchUnloadAndEmptyStateWithThreeActiveSlots) {
     NScene::SceneManager scenes;
     const auto makeScene = [&](const char* name) {
         const auto handle = scenes.CreateScene(name);
-        auto& world = scenes.Acquire(handle)->GetWorld();
-        const auto camera = world.CreateEntity();
-        world.AddComponent<NRenderer::TransformComponent>(camera);
-        world.AddComponent<NRenderer::CameraComponent>(camera);
+        auto source = scenes.Acquire(handle);
+        source->CreateEntity().AddComponent<NRenderer::TransformComponent>().AddComponent<NRenderer::CameraComponent>();
         for (const auto mesh: {shared, delayed}) {
-            const auto object = world.CreateEntity();
-            world.AddComponent<NRenderer::TransformComponent>(object);
-            world.AddComponent<NRenderer::RenderableComponent>(object, NRenderer::RenderableComponent{mesh, material});
+            source->CreateEntity()
+                    .AddComponent<NRenderer::TransformComponent>()
+                    .AddComponent<NRenderer::RenderableComponent>(NRenderer::RenderableComponent{mesh, material});
         }
+        source->CommitPending();
         return handle;
     };
     const auto firstScene = makeScene("first");
@@ -209,6 +343,110 @@ TEST_P(SceneSwitching, DelayedIoSwitchUnloadAndEmptyStateWithThreeActiveSlots) {
     EXPECT_FALSE(engine->GetLastError());
     EXPECT_EQ(engine->GetGpuRecycledFrameCount(), 25U);
     loader.Shutdown();
+}
+
+TEST(SceneRuntime, SelectedViewAndResourceLeasesSurviveSwitchUntilExactCompletion) {
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {2U, 3U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
+            NResources::ResourceManager resources;
+            const auto mesh = resources.Request<NResources::MeshData>({"mesh", "held"});
+            const std::string obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+            resources.PublishReady(resources.BeginLoading(mesh), NResources::DecodeMesh(std::as_bytes(std::span{obj})));
+            const auto material = resources.Request<NGraphics::Material>({"material", "held"});
+            resources.PublishReady(
+                    resources.BeginLoading(material),
+                    std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "held"}));
+            NScene::SceneManager scenes;
+            NApplication::ViewRegistry views;
+            const NApplication::ViewHandle main = views.GetMainView();
+            views.SetFramebufferSize(main, 800, 400);
+            const auto makeScene = [&](const char* name, float x) {
+                const NScene::SceneHandle scene = scenes.CreateScene(name);
+                auto& world = scenes.Acquire(scene)->GetWorld();
+                const NEcs::Entity camera = world.CreateEntity();
+                world.AddComponent<NRenderer::TransformComponent>(camera).Value.Translation.X = x;
+                world.AddComponent<NRenderer::CameraComponent>(camera);
+                const NEcs::Entity object = world.CreateEntity();
+                world.AddComponent<NRenderer::TransformComponent>(object);
+                world.AddComponent<NRenderer::RenderableComponent>(object,
+                                                                   NRenderer::RenderableComponent{mesh, material});
+                return std::pair{scene, world.GetEntityReference(camera)};
+            };
+            const auto [firstScene, firstCamera] = makeScene("first", 10.0F);
+            const auto [secondScene, secondCamera] = makeScene("second", 20.0F);
+            const std::weak_ptr<NScene::Scene> firstLifetime = scenes.Acquire(firstScene);
+            views.BindCamera(main, scenes, firstScene, firstCamera);
+            GpuConsumer gpu;
+            auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                    resources,
+                    [](const auto&, const auto&, const auto&, const auto&) {},
+                    [&] { gpu.Drain(); },
+                    [&](const NScene::SceneManager& registry) { return views.Capture(main, registry); },
+                    [&](const auto& frame,
+                        const auto& publication,
+                        const auto& world,
+                        const auto& plan,
+                        const NApplication::ViewSnapshot& view) {
+                        gpu.Consume(frame, publication, world, plan, &view);
+                    });
+            auto* host = runtime.get();
+            auto engine = NEngine::NRuntime::EngineFactory::Create({slots, workers}, std::move(runtime));
+            engine->Start();
+            const auto admit = [&](const auto& publish, std::size_t count) {
+                const auto frame = host->TryBeginFrame(*engine, scenes, publish);
+                EXPECT_TRUE(frame);
+                if (!frame) {
+                    return false;
+                }
+                EXPECT_TRUE(engine->CompleteUserUpdate(*frame));
+                EXPECT_TRUE(engine->Draw());
+                return Eventually([&] { return gpu.Count() == count || engine->GetLastError().has_value(); }) &&
+                       !engine->GetLastError();
+            };
+            ASSERT_TRUE(admit([&](auto& registry) { registry.Activate(firstScene); }, 1));
+            ASSERT_TRUE(admit(
+                    [&](auto& registry) {
+                        registry.Activate(secondScene);
+                        views.SetCameraBinding(main, secondScene, secondCamera);
+                        registry.Unload(firstScene);
+                    },
+                    2));
+            if (slots == 3) {
+                ASSERT_TRUE(admit([](auto&) {}, 3));
+            }
+            const std::shared_ptr<HeldFrame> first = gpu.Get(0);
+            const std::shared_ptr<HeldFrame> second = gpu.Get(1);
+            ASSERT_TRUE(first->View);
+            ASSERT_TRUE(second->View);
+            ASSERT_TRUE(first->View->GetCamera());
+            ASSERT_TRUE(second->View->GetCamera());
+            EXPECT_EQ(first->View->GetFrame(), first->Snapshot->GetFrame());
+            EXPECT_EQ(second->View->GetFrame(), second->Snapshot->GetFrame());
+            EXPECT_EQ(first->View->GetCameraIdentity(), firstCamera);
+            EXPECT_EQ(second->View->GetCameraIdentity(), secondCamera);
+            EXPECT_FLOAT_EQ(first->View->GetCamera()->WorldTransform.Translation.X, 10.0F);
+            EXPECT_FLOAT_EQ(second->View->GetCamera()->WorldTransform.Translation.X, 20.0F);
+            EXPECT_FLOAT_EQ(first->View->GetCamera()->Projection.AspectRatio, 2.0F);
+            ASSERT_EQ(first->Snapshot->GetObjects().size(), 1U);
+            EXPECT_TRUE(first->Snapshot->GetObjects()[0].Mesh.IsValid());
+            EXPECT_TRUE(first->Snapshot->GetObjects()[0].Material.IsValid());
+            EXPECT_TRUE(firstLifetime.expired());
+            EXPECT_EQ(engine->GetGpuRecycledFrameCount(), 0U);
+            EXPECT_FALSE(host->TryBeginFrame(*engine, scenes));
+            gpu.Complete(0);
+            std::optional<NEngine::FrameKey> released;
+            ASSERT_TRUE(Eventually([&] {
+                released = host->TryBeginFrame(*engine, scenes);
+                return released.has_value();
+            }));
+            EXPECT_EQ(engine->GetGpuRecycledFrameCount(), 1U);
+            ASSERT_TRUE(released);
+            EXPECT_TRUE(host->AbortFrame(*engine, *released));
+            engine->Stop();
+            EXPECT_FALSE(engine->GetLastError());
+        }
+    }
 }
 
 TEST(SceneRuntime, RejectsForeignThreadAndUnboundFrames) {
@@ -313,15 +551,14 @@ TEST(SceneRuntime, IncrementalExtractionRetiresBeforeNextUpdateWhileDrawAndStopO
             const auto scene = scenes.CreateScene("overlap");
             scenes.Activate(scene);
             auto source = scenes.Acquire(scene);
-            auto& world = source->GetWorld();
-            const auto camera = world.CreateEntity();
-            world.AddComponent<NRenderer::TransformComponent>(camera);
-            world.AddComponent<NRenderer::CameraComponent>(camera);
-            const auto object = world.CreateEntity();
-            world.AddComponent<NRenderer::TransformComponent>(object);
-            world.AddComponent<NRenderer::RenderableComponent>(
-                    object,
-                    NRenderer::RenderableComponent{.Mesh = mesh, .Material = material});
+            source->CreateEntity()
+                    .AddComponent<NRenderer::TransformComponent>()
+                    .AddComponent<NRenderer::CameraComponent>();
+            auto object = source->CreateEntity()
+                                  .AddComponent<NRenderer::TransformComponent>()
+                                  .AddComponent<NRenderer::RenderableComponent>(
+                                          NRenderer::RenderableComponent{.Mesh = mesh, .Material = material});
+            source->CommitPending();
             std::binary_semaphore releaseDraw{0};
             std::promise<void> firstEntered;
             std::promise<void> secondEntered;
@@ -358,7 +595,7 @@ TEST(SceneRuntime, IncrementalExtractionRetiresBeforeNextUpdateWhileDrawAndStopO
                 std::optional<NEngine::FrameKey> frame;
                 if (!Eventually([&] {
                         frame = host->TryBeginFrame(*engine, scenes, [&](auto&) {
-                            world.GetComponent<NRenderer::TransformComponent>(object).Value.Translation.X = x;
+                            object.GetComponent<NRenderer::TransformComponent>().Value.Translation.X = x;
                         });
                         return frame.has_value();
                     })) {

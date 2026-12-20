@@ -1,13 +1,17 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 #include <application/application_config.h>
 #include <application/frame_diagnostics.h>
 #include <application/runtime/engine_factory.h>
 #include <application/runtime/main_executor.h>
+#include <application/view_registry.h>
 #include <engine/engine.h>
 #include <graphics/graphics.h>
 #include <lib/thread/job_control.h>
@@ -44,18 +48,22 @@ public:
     FrameLoop(const ApplicationConfig& config,
               NScene::SceneManager& scenes,
               NResources::ResourceManager& resources,
-              std::unique_ptr<IGameOutput> output);
+              std::unique_ptr<IGameOutput> output,
+              std::function<void(NScene::SceneManager&)> publish = {},
+              std::function<ViewRegistry::CapturedView(const NScene::SceneManager&)> captureView = {});
     void PumpPresentation(int width, int height);
     [[nodiscard]] FrameDiagnostics GetDiagnostics() const;
 
     ~FrameLoop();
 
     void Start(MainExecutor::Wakeup wakeup = {});
+    void SetAdmissionGate(std::mutex& mutex, std::atomic_bool& shutdownRequested) noexcept;
     [[nodiscard]] MainExecutor& GetMainExecutor() noexcept {
         return m_mainExecutor;
     }
 
     void Stop() noexcept;
+    void CheckRestart();
     void SubmitUserJob(const std::shared_ptr<NCommon::NJobInternal::JobControl>& job);
     void CheckError() const;
 
@@ -69,6 +77,10 @@ public:
 
 private:
     class EngineStopGuard;
+
+    [[nodiscard]] std::optional<NEngine::FrameKey> ReserveEngineFrame(NEngine::Engine& engine);
+    [[nodiscard]] std::optional<NEngine::FrameKey> TryBeginFrame();
+    [[nodiscard]] bool IsAdmissionClosed() const noexcept;
 
     enum class EFrameCheckpoint {
         READY_FOR_USER_UPDATE,
@@ -86,6 +98,8 @@ private:
     EFrameCheckpoint m_frameCheckpoint = EFrameCheckpoint::READY_FOR_USER_UPDATE;
     std::optional<NEngine::FrameKey> m_reservedFrame;
     std::uint64_t m_progressVersion = 0;
+    std::mutex* m_admissionMutex = nullptr;
+    std::atomic_bool* m_shutdownRequested = nullptr;
 };
 
 } // namespace NApplication::NRuntime

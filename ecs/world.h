@@ -869,11 +869,14 @@ private:
         command->Description.Strict = true;
         std::scoped_lock lock{DeferredStructuralMutex_};
         ValidateUserCreateAllowed();
-        DeferredStructuralCommands_.reserve(DeferredStructuralCommands_.size() + 2);
-        const Entity identity = ReserveDeferredEntityLocked(DeferredStructuralCommands_);
-        DeferredStructuralCommands_.back()->Description.Strict = true;
+        SystemInvocation* invocation = GetCurrentSystemInvocation();
+        auto& commands = GetCreateCommandsLocked();
+        commands.reserve(commands.size() + 2);
+        const Entity identity =
+                invocation ? ReserveSystemEntityLocked(*invocation) : ReserveDeferredEntityLocked(commands);
+        commands.back()->Description.Strict = true;
         command->BindEntity(identity);
-        DeferredStructuralCommands_.push_back(std::move(command));
+        commands.push_back(std::move(command));
         return GetEntityReference(identity);
     }
 
@@ -925,6 +928,10 @@ private:
     void ValidateStructuralWriteAllowed() const;
     void ValidateUnscopedAccess() const;
     void PrepareScopedInvocations(std::vector<SystemInvocation>& invocations);
+    void ReserveSystemEntities(std::vector<SystemInvocation>& invocations, const SystemExecutionGraph& graph);
+    [[nodiscard]] static Entity ReserveSystemEntityLocked(SystemInvocation& invocation);
+    [[nodiscard]] std::vector<std::unique_ptr<IDeferredCommand>>& GetCreateCommandsLocked();
+    void ReleaseSystemReservations(SystemInvocation& invocation);
     void CollectScopedDirty(std::vector<SystemInvocation>& invocations) noexcept;
     void ValidateDeferredStructuralCommandBuffer(const DeferredStructuralCommandBuffer& buffer) const;
     void ValidateSystemDeferredCommandCollectionLocked() const;

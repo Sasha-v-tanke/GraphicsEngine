@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Header, Query, Response
 from starlette.concurrency import run_in_threadpool
 
-from performance_hub.api.dependencies import PresetsDep
+from performance_hub.api.dependencies import JobsDep, PresetsDep
 from performance_hub.api.errors import ApiError
 from performance_hub.application.presets import (
     MAX_REVISION,
@@ -44,13 +44,15 @@ async def list_presets(
 
 
 @router.post("/validate", response_model=RunConfig)
-async def validate_preset(value: PresetInput, presets: PresetsDep) -> RunConfig:
-    return await run_in_threadpool(presets.validate, value)
+async def validate_preset(value: PresetInput, presets: PresetsDep, jobs: JobsDep) -> RunConfig:
+    return await jobs.run_catalog_operation(lambda: presets.validate(value))
 
 
 @router.post("", response_model=Preset, status_code=201)
-async def create_preset(value: PresetInput, response: Response, presets: PresetsDep) -> Preset:
-    preset = await run_in_threadpool(presets.create, value)
+async def create_preset(
+    value: PresetInput, response: Response, presets: PresetsDep, jobs: JobsDep
+) -> Preset:
+    preset = await jobs.run_catalog_operation(lambda: presets.create(value))
     response.headers["ETag"] = f'"{preset.revision}"'
     return preset
 
@@ -68,11 +70,14 @@ async def update_preset(
     value: PresetInput,
     response: Response,
     presets: PresetsDep,
+    jobs: JobsDep,
     if_match: Annotated[str | None, Header()] = None,
 ) -> Preset:
     if if_match is None:
         raise ApiError(428, "revision_required", "If-Match is required")
-    preset = await run_in_threadpool(presets.update, preset_id, revision_header(if_match), value)
+    preset = await jobs.run_catalog_operation(
+        lambda: presets.update(preset_id, revision_header(if_match), value)
+    )
     response.headers["ETag"] = f'"{preset.revision}"'
     return preset
 
@@ -89,10 +94,15 @@ async def delete_preset(
 
 
 @router.post("/{preset_id}/clone", response_model=Preset, status_code=201)
-async def clone_preset(preset_id: UUID, response: Response, presets: PresetsDep) -> Preset:
-    original = await run_in_threadpool(presets.get, preset_id)
-    value = PresetInput.model_validate(original.model_dump(exclude={"preset_id", "revision"}))
-    clone = await run_in_threadpool(presets.create, value)
+async def clone_preset(
+    preset_id: UUID, response: Response, presets: PresetsDep, jobs: JobsDep
+) -> Preset:
+    def clone() -> Preset:
+        original = presets.get(preset_id)
+        value = PresetInput.model_validate(original.model_dump(exclude={"preset_id", "revision"}))
+        return presets.create(value)
+
+    clone = await jobs.run_catalog_operation(clone)
     response.headers["ETag"] = f'"{clone.revision}"'
     return clone
 

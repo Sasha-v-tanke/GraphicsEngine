@@ -13,39 +13,51 @@ struct SceneRuntime::Binding {
     ScenePublication Publication;
     std::chrono::steady_clock::time_point AdmittedAt;
     std::shared_ptr<NScene::Scene> Source;
+    std::optional<ViewRegistry::CapturedView> View;
     const NRenderer::RenderWorld* Snapshot = nullptr;
     NCommon::TaskSystem* Tasks = nullptr;
 };
 
-SceneRuntime::SceneRuntime(NResources::ResourceManager& resources, Consumer consumer, std::function<void()> drain)
+SceneRuntime::SceneRuntime(NResources::ResourceManager& resources,
+                           Consumer consumer,
+                           std::function<void()> drain,
+                           CaptureView captureView,
+                           ViewConsumer viewConsumer)
     : m_resources(resources)
     , m_consumer(std::move(consumer))
+    , m_captureView(std::move(captureView))
+    , m_viewConsumer(std::move(viewConsumer))
     , m_drain(std::move(drain)) {
     if (!m_consumer) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Scene consumer is empty");
     }
 }
 
-std::optional<NEngine::FrameKey>
-SceneRuntime::TryBeginFrame(NEngine::Engine& engine,
-                            NScene::SceneManager& scenes,
-                            const std::function<void(NScene::SceneManager&)>& publish) {
+std::optional<NEngine::FrameKey> SceneRuntime::TryBeginFrame(NEngine::Engine& engine,
+                                                             NScene::SceneManager& scenes,
+                                                             const std::function<void(NScene::SceneManager&)>& publish,
+                                                             const ReserveFrame& reserve) {
     if (std::this_thread::get_id() != m_owner || (m_engine != nullptr && m_engine != &engine)) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Scene publication requires its owner Engine/thread");
     }
-    const auto frame = engine.TryBeginFrame();
+    const auto frame = reserve ? reserve(engine) : engine.TryBeginFrame();
     if (!frame) {
         return {};
     }
     try {
+        scenes.BeginPublication();
         if (publish) {
             publish(scenes);
         }
+        scenes.EndPublication();
         auto binding = std::make_shared<Binding>();
         binding->Publication.Frame = *frame;
         binding->AdmittedAt = std::chrono::steady_clock::now();
         binding->Publication.Scene = scenes.GetActiveHandle();
         binding->Source = scenes.AcquireActive();
+        if (m_captureView) {
+            binding->View = m_captureView(scenes);
+        }
         if (binding->Source) {
             binding->Publication.Name = binding->Source->GetName();
         }
@@ -61,6 +73,7 @@ SceneRuntime::TryBeginFrame(NEngine::Engine& engine,
             m_engine = &engine;
         }
     } catch (...) {
+        scenes.EndPublication();
         (void)engine.AbortFrame(*frame);
         throw;
     }
@@ -166,7 +179,12 @@ void SceneRuntime::Draw(const NEngine::NRuntime::FrameContext& frame) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Scene snapshot was not extracted");
     }
     const auto& plan = NRenderer::Renderer::Prepare(*binding->Snapshot, frame.GetMemoryResource());
-    m_consumer(frame, binding->Publication, *binding->Snapshot, plan);
+    if (binding->View && m_viewConsumer) {
+        const ViewSnapshot view = ViewRegistry::PublishCaptured(*binding->View, *binding->Snapshot);
+        m_viewConsumer(frame, binding->Publication, *binding->Snapshot, plan, view);
+    } else {
+        m_consumer(frame, binding->Publication, *binding->Snapshot, plan);
+    }
 }
 
 void SceneRuntime::Drain() noexcept {

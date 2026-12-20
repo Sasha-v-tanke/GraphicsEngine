@@ -49,7 +49,15 @@ void PresentationRuntime::Start() {
     }
     m_stopping = false;
     m_nextFrameIndex = 0;
+    m_lastDiagnosticFrame.reset();
     m_diagnostics = {};
+}
+
+void PresentationRuntime::CheckRestart() {
+    std::lock_guard lock{m_mutex};
+    if (m_failure) {
+        std::rethrow_exception(m_failure);
+    }
 }
 
 void PresentationRuntime::Draw(const NEngine::NRuntime::FrameContext& frame) {
@@ -62,12 +70,23 @@ void PresentationRuntime::Consume(const NEngine::NRuntime::FrameContext& frame,
     Enqueue(frame, &world, &plan);
 }
 
+void PresentationRuntime::Consume(const NEngine::NRuntime::FrameContext& frame,
+                                  const NRenderer::RenderWorld& world,
+                                  const NRenderer::RenderPlan& plan,
+                                  const ViewSnapshot& view) {
+    Enqueue(frame, &world, &plan, &view);
+}
+
 void PresentationRuntime::Enqueue(const NEngine::NRuntime::FrameContext& frame,
                                   const NRenderer::RenderWorld* world,
-                                  const NRenderer::RenderPlan* plan) {
+                                  const NRenderer::RenderPlan* plan,
+                                  const ViewSnapshot* view) {
     auto pending = std::make_unique<PendingFrame>();
     pending->World = world;
     pending->Plan = plan;
+    if (view != nullptr) {
+        pending->View = *view;
+    }
     pending->Submission.FrameIndex = frame.GetFrame().GetFrameIndex();
     pending->Submission.FrameSlotIndex = frame.GetFrame().GetSlotIndex();
     const auto future = pending->Promise.get_future().share();
@@ -85,6 +104,15 @@ void PresentationRuntime::Enqueue(const NEngine::NRuntime::FrameContext& frame,
     } catch (...) {
         m_queued.erase(it);
         throw;
+    }
+    if (it->second->View) {
+        if (!m_lastDiagnosticFrame || *m_lastDiagnosticFrame <= it->second->Submission.FrameIndex) {
+            m_lastDiagnosticFrame = it->second->Submission.FrameIndex;
+            m_diagnostics.LastViewDiagnostic = it->second->View->GetDiagnostic();
+        }
+        if (!it->second->View->GetCamera()) {
+            ++m_diagnostics.ClearOnly;
+        }
     }
 }
 
@@ -153,7 +181,10 @@ void PresentationRuntime::Pump(int width, int height) {
         m_submitted.push_back(nullptr);
         NGraphics::FrameSubmissionSetResult result;
         try {
-            result = m_gameOutput ? m_gameOutput->TrySubmit(*it->second->World, *it->second->Plan)
+            result = m_gameOutput ? (it->second->View ? m_gameOutput->TrySubmit(*it->second->World,
+                                                                                *it->second->Plan,
+                                                                                it->second->View->GetSelection())
+                                                      : m_gameOutput->TrySubmit(*it->second->World, *it->second->Plan))
                                   : m_graphics->TrySubmitFrameSet(it->second->Submission);
         } catch (...) {
             m_submitted.pop_back();

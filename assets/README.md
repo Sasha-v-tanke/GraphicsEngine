@@ -14,6 +14,88 @@ The reserved `.meta` suffix is detected ASCII-case-insensitively on every filesy
 
 This module has no runtime resource, GPU, or Vulkan ownership.
 
+## Runtime manifest
+
+`RuntimeManifest::Build` accepts a complete table of typed asset/subasset records and a complete catalog of
+available `(ArtifactKey, variant)` pairs. Each record maps a stable `AssetId`, optional importer-owned subasset
+key and logical type to one artifact per profile. Keys are lowercase 64-character SHA-256 identifiers supplied
+by the cooker; this layer validates their syntax and catalog membership, but does not calculate content hashes
+or read artifact payloads. Profiles, variants and types use the `AssetRef` token grammar. A missing catalog key
+or variant, duplicate mapping, missing hard dependency or hard dependency profile, wrong dependency type or hard
+cycle rejects the candidate.
+Missing soft and optional dependencies remain in the returned dependency table for later fallback policy.
+
+`Resolve(AssetRef<T>, profile)` returns `ResourceIdentity::FromAsset(type, "asset/<AssetId>[/<subasset>]")` and the chosen
+artifact pair. The identity is independent of host source roots and stays the same across profiles; the selected
+artifact may differ. `ResourceIdentity::FromPath` remains available for legacy callers. This module never opens
+packages, calls `ResourceManager`, or prepares GPU resources.
+
+Manifest resolution constructs the `ASSET` domain of `ResourceIdentity`, including through `ResolveTyped`.
+The legacy constructor and `FromPath` construct the separate `LEGACY` domain. Equal class/key text therefore
+does not alias one ResourceManager entry. Both domains use the stable global scope; no mount-specific scope is
+introduced. Existing binary consumers of `ResourceIdentity` must be rebuilt.
+
+The canonical binary v1 format uses little-endian lengths, ordered records and catalog entries, an eight-byte
+magic, version, exact payload length and a 64-bit FNV-1a payload integrity hash. This hash detects accidental
+damage; it is not an authenticity check. Decoding rejects trailing data, noncanonical order, invalid fields,
+bad lengths and unsupported versions. Input and output are capped at 16 MiB, with at most 65,536 records,
+artifacts, variants and dependency edges each, plus 64 profiles per record. `Build` checks nested counts, string
+lengths and the exact encoded size before copying input tables; `Encode` reserves only a validated bounded size.
+Allocation failures during construction propagate.
+`RuntimeManifestStore::Publish`
+validates and allocates an entire candidate before swapping its `shared_ptr` under a mutex. Readers retaining
+`Snapshot()` see one complete generation, including after a failed publication.
+
+## Authoring dependencies
+
+`DependencyGraph::Update` consumes a complete table of importer or metadata edges and a retained
+`RegistrySnapshot`. Each edge identifies the source and target by `AssetId`, an optional stable subasset key,
+the expected logical type and parent schema version, policy, origin, and stable provenance token. A missing
+hard target or subasset, type or schema mismatch, invalid edge, or hard cycle rejects the update without
+changing the published graph. Missing soft and optional references stay in `Edges()` and appear in sorted
+`Unresolved()` diagnostics. Soft and optional edges do not constrain the hard dependency order.
+
+The immutable graph snapshot owns its registry snapshot. Keep the graph snapshot alive while reading its
+tables. `TopologicalOrder()` includes each currently registered asset once, with hard dependencies before
+consumers and AssetId ordering for ties. Inputs are limited to 65,536 edges and 4,096 changed source IDs.
+Writers are serialized; concurrent readers can retain an earlier complete snapshot.
+
+`Update` returns the sorted affected IDs. Importers pass changed source IDs after reimport; changing an
+edge also marks its source. Invalidation propagates through hard reverse edges from both the old and new
+graph, so removing an edge still reaches existing dependents. Repeating an identical table with no changed
+sources returns an empty affected set. This is authoring invalidation only: the caller remains responsible
+for publishing registry and subasset snapshots before building a matching graph, and for supplying source
+content changes. The caller must pass added and removed AssetIds, including IDs absent from the new registry,
+and source changes whose edge table did not change. No runtime manifest or loading policy is produced here.
+
+## Typed AssetRef and subassets
+
+`AssetRef<T>` stores an `AssetId` and an optional importer-owned subasset key. A consumer specializes
+`AssetTypeTag<T>::Value` with the stable logical type used by the authoring registry. The type tag is checked
+when parsing a serialized reference and when resolving it against a retained `RegistrySnapshot`. C++ RTTI,
+source paths and import array positions never form persistent identity. The strict text representation is
+`asset_id=<32 lowercase hex>`, `type=<tag>`, and an optional `subasset=<key>`, each terminated by LF.
+Tags, keys and provenance are at most 64 ASCII characters: a lowercase letter followed by lowercase letters,
+digits, underscores or hyphens. Importers must preserve keys across reordering and reject ambiguous provenance.
+
+`AssetRegistry::PublishSubassets` takes the complete subasset table and replaces it atomically. Each row
+names its parent `AssetId`, stable local key, stable provenance and logical type. The same key may occur under
+different parents. Duplicate keys, repeated provenance within a parent, missing parents and invalid fields
+produce structured diagnostics and leave the published snapshot intact. A parent/key cannot be reassigned to
+another provenance or type, and a parent/provenance cannot acquire another key. These reservations remain in
+the registry snapshot when a subasset disappears or its live mapping is invalidated. Resolution uses only live
+rows and returns the parent registry record or a structured error; it never creates a runtime resource handle.
+A retained snapshot owns its mapping and stays valid across later publications. Both refresh paths carry live
+rows only when source bytes can be fingerprinted and match, and importer metadata and logical parent type agree.
+A `.meta` preserving rename with unchanged source bytes keeps its rows; changed or unverifiable source bytes
+invalidate them while retaining the identity reservations. Importers publish a complete live
+mapping after reimport. The caller must keep sources quiescent through refresh and publication, as with the
+existing registry contract. Live and historical subasset counts are each limited to 65,536. The reservations
+are process-local. Across registry reconstruction, each importer must own a canonical, injective mapping from
+permanent, never reused provenance to key within each parent `AssetId`, independent of order and process. An
+importer update must not silently change a key's meaning. If it cannot guarantee this mapping or provenance is
+ambiguous, it must reject the import or use its own specified durable mapping; this registry does not persist one.
+
 Reader and writer enforce limits of 65536 total bytes, 4096 bytes per line (excluding LF), and 256 settings. Empty values, CR/LF inside fields and `=` inside setting keys are rejected. Allocation exceptions propagate; serialization completes before creating the temporary file, whose descriptor and name are then guarded by RAII.
 
 Traversal admits at most 4096 entries (including the lock file), 32 levels (root entries are level 1), and 16 MiB of metadata per call. Limits are public constants in `asset_meta.h`. Baseline creation costs O(N + B) plus O(N log N) sorting and O(N) transient memory. Multi-root uniqueness is checked by the registry during discovery.

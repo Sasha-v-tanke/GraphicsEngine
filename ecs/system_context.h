@@ -54,6 +54,11 @@ template<typename TSystem>
     if constexpr (requires { typename TSystem::After; }) {
         schedule.After = SystemIds(static_cast<typename TSystem::After*>(nullptr));
     }
+    if constexpr (requires { TSystem::MAX_ENTITY_CREATES; }) {
+        static_assert(std::in_range<std::uint32_t>(TSystem::MAX_ENTITY_CREATES),
+                      "MAX_ENTITY_CREATES must fit in uint32_t");
+        schedule.MaxEntityCreates = static_cast<std::uint32_t>(TSystem::MAX_ENTITY_CREATES);
+    }
     return schedule;
 }
 
@@ -62,6 +67,11 @@ template<typename TSystem>
 template<typename TAccess>
 class SystemContext final {
 public:
+    [[nodiscard]] EntityRef CreateEntity() const {
+        World& world = GetWorld();
+        return world.GetEntityRef(world.QueueCreateEntity());
+    }
+
     [[nodiscard]] double DeltaTime() const {
         return GetWorld().GetSystemDeltaTime();
     }
