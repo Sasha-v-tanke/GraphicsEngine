@@ -5,8 +5,8 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
 import pytest
+from fastapi.testclient import TestClient
 
 from performance_hub.api.dependencies import get_jobs
 from performance_hub.application.run_read import read_run
