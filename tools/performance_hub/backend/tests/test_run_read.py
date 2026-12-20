@@ -193,9 +193,7 @@ def test_run_listing_uses_bounded_keyset_cursor_without_duplicates(tmp_path: Pat
             item["run_id"] for item in page_two["items"]
         )
         assert page_two["next_cursor"]
-        third = client.get(
-            f"/api/v1/runs?limit=2&cursor={page_two['next_cursor']}"
-        )
+        third = client.get(f"/api/v1/runs?limit=2&cursor={page_two['next_cursor']}")
         assert third.status_code == 200
         assert [item["run_id"] for item in third.json()["items"]] == [str(run_ids[0])]
         assert third.json()["next_cursor"] is None
