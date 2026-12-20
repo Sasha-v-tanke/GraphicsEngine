@@ -1,11 +1,11 @@
-#include <GraphicsEngine/asset_pipeline/cooking_dag.h>
-
 #include <cstddef>
 #include <cstdlib>
 #include <expected>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <GraphicsEngine/asset_pipeline/cooking_dag.h>
 
 namespace {
 
@@ -28,7 +28,7 @@ NAssetPipeline::CookNode MakeNode(std::string id,
     node.SourceFingerprint = std::move(source);
     node.SettingsFingerprint = "settings-v1";
     node.Tool = std::move(tool);
-    node.ToolVersion = version;
+    node.ToolVersion = static_cast<std::uint32_t>(version);
     node.Run = [&log, value](std::span<const NAssetPipeline::CookArtifact> dependencies) {
         log.push_back(std::to_string(value));
         std::vector<std::byte> bytes;
