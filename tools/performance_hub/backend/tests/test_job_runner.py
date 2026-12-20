@@ -952,7 +952,9 @@ def test_real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> 
 
             # A saved measurement preset must not silently compile a missing binary.
             binary.unlink()
-            no_build = _create(client, UUID(created.json()["preset_id"]), created.json()["revision"])
+            no_build = _create(
+                client, UUID(created.json()["preset_id"]), created.json()["revision"]
+            )
             _wait(lambda: _status(client, no_build) == "unsupported", timeout=30)
             assert not binary.exists()
             assert not (settings.data_root / "jobs" / no_build / "build.stdout.log").exists()
@@ -994,7 +996,9 @@ def test_real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> 
             saved = response.json()
             assert saved["run_id"] == run_id
             assert saved["config"]["cases"] == cases
-            sample_names = {json.loads(sample["case_key"])[0] for sample in saved["metrics"]["samples"]}
+            sample_names = {
+                json.loads(sample["case_key"])[0] for sample in saved["metrics"]["samples"]
+            }
             assert sample_names == set(cases)
             print(
                 json.dumps(
