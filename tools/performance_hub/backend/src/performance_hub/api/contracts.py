@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
-from performance_hub.application.jobs import JobStatus
+from performance_hub.application.jobs import JobKind, JobStatus
 
 T = TypeVar("T")
 
@@ -18,10 +18,21 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
+class JobFailure(BaseModel):
+    step: Literal["configure", "build", "execution", "import"]
+    message: str
+
+
 class Job(BaseModel):
     id: UUID
     status: JobStatus
     created_at: AwareDatetime
+    run_id: UUID | None = None
+    kind: JobKind = "measurement"
+    build_profile: str | None = None
+    preset_id: UUID | None = None
+    revision: int | None = Field(default=None, ge=1)
+    failure: JobFailure | None = None
 
     @field_validator("created_at")
     @classmethod
@@ -38,6 +49,11 @@ class Page(BaseModel, Generic[T]):
 
 class JobsPage(Page[Job]):
     available: bool
+
+
+class BuildRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    build_profile: str = Field(min_length=1, max_length=120)
 
 
 class JobRequest(BaseModel):
