@@ -72,11 +72,26 @@ def _create_database(root: Path) -> list[UUID]:
                     "version": 1,
                     "descriptors": {f"metric-{i:02d}": ["benchmark", "time"] for i in range(10)},
                     "original_units": [
-                        ([f"BM_Case[{case_index}]", "cpu"], f"metric-{metric_index:02d}", 0, "ns")
+                        (
+                            json.dumps(
+                                [f"BM_Case[{case_index}]", "cpu"],
+                                separators=(",", ":"),
+                            ),
+                            f"metric-{metric_index:02d}",
+                            0,
+                            "ns",
+                        )
                         for case_index in range(1, 5)
                         for metric_index in range(10)
                     ]
-                    + [(["BM_Case[1]", "cpu"], "metric-00", "mean", "ns")],
+                    + [
+                        (
+                            json.dumps(["BM_Case[1]", "cpu"], separators=(",", ":")),
+                            "metric-00",
+                            "mean",
+                            "ns",
+                        )
+                    ],
                 },
             }
             db.execute(
@@ -275,9 +290,9 @@ def test_run_config_remains_immutable_after_preset_edit_and_delete(tmp_path: Pat
     presets.update(preset.preset_id, 1, edited)
     presets.delete(preset.preset_id, 2)
     result = read_run(data_root, run_id)
-    assert result["config"].preset_id == preset.preset_id
-    assert result["config"].revision == 1
-    assert result["config"].cases == ["BM_Original"]
+    assert result["config"]["preset_id"] == str(preset.preset_id)
+    assert result["config"]["revision"] == 1
+    assert result["config"]["cases"] == ["BM_Original"]
 
     repository_root = tmp_path / "repository"
     repository_root.mkdir()

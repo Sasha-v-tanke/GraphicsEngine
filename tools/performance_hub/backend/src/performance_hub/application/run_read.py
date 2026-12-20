@@ -260,7 +260,7 @@ def read_run(
                 next_case_cursor = _encode_cursor({"v": 1, "case_key": selected[-1]["case_key"], "run_id": str(run_id)})
         return {
             "summary": summary,
-            "config": config,
+            "config": config.model_dump(mode="json"),
             "cases": items,
             "next_case_cursor": next_case_cursor,
         }
