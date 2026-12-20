@@ -31,12 +31,13 @@ NAssetPipeline::CookNode MakeNode(std::string id,
                                   std::string tool,
                                   std::size_t version,
                                   int value,
-                                  std::vector<std::string>& log) {
+                                  std::vector<std::string>& log,
+                                  std::string settings = "settings-v1") {
     NAssetPipeline::CookNode node;
     node.Id = std::move(id);
     node.Inputs = std::move(inputs);
     node.SourceFingerprint = std::move(source);
-    node.SettingsFingerprint = "settings-v1";
+    node.SettingsFingerprint = std::move(settings);
     node.Tool = std::move(tool);
     node.ToolVersion = static_cast<std::uint32_t>(version);
     node.Run = [&log, value](std::span<const NAssetPipeline::CookArtifact> dependencies) {
@@ -61,8 +62,8 @@ int main() {
     CookingGraph graph;
     GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("source-a", {}, "content-a", "importer", 1, 1, log)).has_value());
     GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("source-b", {}, "content-b", "importer", 1, 2, log)).has_value());
-    GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("left", {"source-a"}, "", "mesh", 1, 3, log)).has_value());
-    GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("right", {"source-a"}, "", "mesh", 1, 4, log)).has_value());
+    GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("left", {"source-a"}, "", "mesh", 1, 3, log, "mesh-left-v1")).has_value());
+    GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("right", {"source-a"}, "", "mesh", 1, 4, log, "mesh-right-v1")).has_value());
     GRAPHICS_ENGINE_CHECK(
             graph.AddNode(MakeNode("root", {"left", "right", "source-b"}, "", "package", 1, 5, log)).has_value());
 
@@ -90,11 +91,25 @@ int main() {
     GRAPHICS_ENGINE_CHECK(renamed.Build().has_value());
     GRAPHICS_ENGINE_CHECK(renamed.RemoveNode("old-name").has_value());
     GRAPHICS_ENGINE_CHECK(
-            renamed.AddNode(MakeNode("new-name", {}, "same-content", "importer", 1, 99, log)).has_value());
+            renamed.AddNode(MakeNode("new-name", {}, "same-content", "importer", 1, 7, log)).has_value());
     const auto renamedResult = renamed.Build();
     GRAPHICS_ENGINE_CHECK(renamedResult.has_value());
     GRAPHICS_ENGINE_CHECK(renamedResult->Reused == std::vector<std::string>({"new-name"}));
     GRAPHICS_ENGINE_CHECK(renamedResult->Artifacts.at("new-name").Bytes.back() == static_cast<std::byte>(7));
+
+    CookingGraph shared;
+    GRAPHICS_ENGINE_CHECK(shared.AddNode(MakeNode("shared-a", {}, "same-source", "mesh", 1, 42, log)).has_value());
+    GRAPHICS_ENGINE_CHECK(shared.AddNode(MakeNode("shared-b", {}, "same-source", "mesh", 1, 42, log)).has_value());
+    log.clear();
+    const auto sharedResult = shared.Build();
+    GRAPHICS_ENGINE_CHECK(sharedResult.has_value());
+    GRAPHICS_ENGINE_CHECK(sharedResult->Rebuilt == std::vector<std::string>({"shared-a"}));
+    GRAPHICS_ENGINE_CHECK(sharedResult->Reused == std::vector<std::string>({"shared-b"}));
+    GRAPHICS_ENGINE_CHECK(sharedResult->Artifacts.at("shared-a").Fingerprint ==
+                          sharedResult->Artifacts.at("shared-b").Fingerprint);
+    GRAPHICS_ENGINE_CHECK(sharedResult->Artifacts.at("shared-a").Bytes ==
+                          sharedResult->Artifacts.at("shared-b").Bytes);
+    GRAPHICS_ENGINE_CHECK(log == std::vector<std::string>({"42"}));
 
     CookingGraph toolVersion;
     GRAPHICS_ENGINE_CHECK(toolVersion.AddNode(MakeNode("asset", {}, "same", "tool", 1, 1, log)).has_value());
