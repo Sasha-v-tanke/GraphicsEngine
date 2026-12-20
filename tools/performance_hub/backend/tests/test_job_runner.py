@@ -945,9 +945,9 @@ def _assert_native_sse(
             if event_name is not None and payload is not None:
                 assert event_name == payload["type"]
                 frames.append(payload)
-        assert any(
-            frame["type"] == "log_reset" and frame["reason"] == "reconnect" for frame in frames
-        )
+        assert frames[0]["type"] == "refresh"
+        assert frames[1]["type"] == "log_reset"
+        assert frames[1]["reason"] == "reconnect"
         log_frames = [frame for frame in frames if frame["type"] == "log"]
         assert any(frame["source"] == expected_source for frame in log_frames)
         assert frames[-1]["type"] == "log_end"
@@ -969,40 +969,121 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
     backup = tmp_path / "GraphicsEngineBenchmarks.backup"
     shutil.copy2(binary, backup)
     try:
-        with TestClient(create_app(settings), base_url="http://localhost") as client:
-            catalog = client.get("/api/v1/catalog?build_profile=benchmark")
-            assert catalog.status_code == 200
-            assert catalog.json()["status"] == "ready"
+        with _live_http(settings) as (port, server):
+            catalog_status, catalog = _http(
+                port, "GET", "/api/v1/catalog?build_profile=benchmark"
+            )
+            assert catalog_status == 200
+            assert catalog["status"] == "ready"
             payload = PresetInput(
                 name="HTTP native acceptance",
                 cases=cases,
                 build_profile="benchmark",
                 build_if_needed=False,
             ).model_dump(mode="json")
-            created = client.post("/api/v1/presets", json=payload)
-            assert created.status_code == 201
-            preset_id = created.json()["preset_id"]
+            preset_status, created = _http(port, "POST", "/api/v1/presets", payload)
+            assert preset_status == 201
+            preset_id = created["preset_id"]
 
             # A saved measurement preset must not silently compile a missing binary.
             binary.unlink()
-            no_build = _create(client, UUID(preset_id), created.json()["revision"])
-            _wait(lambda: _status(client, no_build) == "unsupported", timeout=30)
+            no_build_status, no_build = _http(
+                port,
+                "POST",
+                "/api/v1/jobs",
+                {"preset_id": preset_id, "revision": created["revision"]},
+            )
+            assert no_build_status == 202
+            no_build_id = no_build["id"]
+            _wait(
+                lambda: _http(port, "GET", f"/api/v1/jobs/{no_build_id}")[1]["status"]
+                == "unsupported",
+                timeout=30,
+            )
             assert not binary.exists()
-            assert not (settings.data_root / "jobs" / no_build / "build.stdout.log").exists()
+            assert not (settings.data_root / "jobs" / no_build_id / "build.stdout.log").exists()
 
-            build_response = client.post("/api/v1/builds", json={"build_profile": "benchmark"})
-            assert build_response.status_code == 202
-            build_job_id = build_response.json()["id"]
-            assert build_response.json()["kind"] == "build"
-            _assert_native_sse(client, build_job_id, "completed", "build")
-            build_job = client.get(f"/api/v1/jobs/{build_job_id}").json()
+            build_status, build = _http(
+                port, "POST", "/api/v1/builds", {"build_profile": "benchmark"}
+            )
+            assert build_status == 202
+            build_job_id = build["id"]
+            assert build["kind"] == "build"
+
+            endpoint = f"/api/v1/jobs/events?job_id={build_job_id}"
+            with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+                connection.request("GET", endpoint)
+                with connection.getresponse() as response:
+                    assert response.status == 200
+                    events = _sse(response)
+                    assert next(events)[0] == "refresh"
+                    assert next(events) == (
+                        "log_reset",
+                        {"type": "log_reset", "job_id": build_job_id, "reason": "reconnect"},
+                    )
+                    active_status = _wait(
+                        lambda: (
+                            status
+                            if (
+                                status := _http(
+                                    port, "GET", f"/api/v1/jobs/{build_job_id}"
+                                )[1]["status"]
+                            )
+                            in {"preparing", "building"}
+                            else None
+                        ),
+                        timeout=15,
+                    )
+                    assert active_status in {"preparing", "building"}
+
+            _wait(lambda: server._app.state.jobs.active_clients == 0)
+
+            # Reconnect to the same live job; the stream must replay its real configure/build tail.
+            with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+                connection.request("GET", endpoint)
+                with connection.getresponse() as response:
+                    assert response.status == 200
+                    events = _sse(response)
+                    assert next(events)[0] == "refresh"
+                    assert next(events) == (
+                        "log_reset",
+                        {"type": "log_reset", "job_id": build_job_id, "reason": "reconnect"},
+                    )
+                    log_frames = []
+                    terminal = None
+                    for event_name, event in events:
+                        if event_name == "log":
+                            log_frames.append(event)
+                        elif event_name == "log_end":
+                            terminal = event
+                            break
+                    assert terminal == {
+                        "type": "log_end",
+                        "job_id": build_job_id,
+                        "status": "completed",
+                        "skipped": False,
+                    }
+                    assert log_frames
+                    assert {frame["source"] for frame in log_frames} >= {"configure", "build"}
+                    assert all(frame["text"] for frame in log_frames)
+            build_job_status, build_job = _http(
+                port, "GET", f"/api/v1/jobs/{build_job_id}"
+            )
+            assert build_job_status == 200
+            assert build_job["status"] == "completed"
+            assert build_job["kind"] == "build"
             assert build_job["run_id"] is None
             assert build_job["preset_id"] is None
             assert build_job["revision"] is None
             assert build_job["failure"] is None
             assert (settings.data_root / "jobs" / build_job_id / "build.stdout.log").is_file()
-            assert client.get("/api/v1/catalog?build_profile=benchmark").json()["status"] == "ready"
+            catalog_status, catalog = _http(
+                port, "GET", "/api/v1/catalog?build_profile=benchmark"
+            )
+            assert catalog_status == 200
+            assert catalog["status"] == "ready"
 
+        with TestClient(create_app(settings), base_url="http://localhost") as client:
             refreshed = client.post("/api/v1/presets", json=payload)
             assert refreshed.status_code == 201
             preset_id = refreshed.json()["preset_id"]
