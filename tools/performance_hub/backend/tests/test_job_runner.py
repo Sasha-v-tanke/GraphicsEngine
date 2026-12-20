@@ -19,6 +19,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
+from performance_hub.api.errors import ApiError
 from performance_hub.api.job_logs import CHUNK_BYTES, FRAME_BYTES, TAIL_BYTES
 from performance_hub.api.routes.jobs import event_stream
 from performance_hub.application.job_process import supported
@@ -228,7 +229,7 @@ def test_catalog_admission_is_single_and_released_after_exception(
 
             first = asyncio.create_task(runner.run_catalog_operation(blocked))
             assert await asyncio.to_thread(entered.wait, 5)
-            with pytest.raises(Exception) as busy:
+            with pytest.raises(ApiError) as busy:
                 await runner.run_catalog_operation(lambda: "second admission")
             assert getattr(busy.value, "code", None) == "runner_busy"
             release.set()
@@ -916,6 +917,88 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
             sort_keys=True,
         )
     )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("HUB_TEST_RUNNER_IMPORT") or not os.environ.get("HUB_TEST_RUNNER_CASES"),
+    reason="Set HUB_TEST_RUNNER_IMPORT and HUB_TEST_RUNNER_CASES to real native inputs",
+)
+def test_real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None:
+    settings = Settings(
+        repository_root=REPOSITORY,
+        data_root=tmp_path / "data",
+        native_import=Path(os.environ["HUB_TEST_RUNNER_IMPORT"]),
+    )
+    cases = json.loads(os.environ["HUB_TEST_RUNNER_CASES"])
+    assert len(cases) == 2 and len(set(cases)) == 2
+    binary = REPOSITORY / "cmake-build-benchmark" / "GraphicsEngineBenchmarks"
+    assert binary.is_file()
+    backup = tmp_path / "GraphicsEngineBenchmarks.backup"
+    shutil.copy2(binary, backup)
+    run_id: str | None = None
+    try:
+        with TestClient(create_app(settings), base_url="http://localhost") as client:
+            catalog = client.get("/api/v1/catalog?build_profile=benchmark")
+            assert catalog.status_code == 200
+            assert catalog.json()["status"] == "ready"
+            payload = PresetInput(
+                name="HTTP native acceptance",
+                cases=cases,
+                build_profile="benchmark",
+                build_if_needed=False,
+            ).model_dump(mode="json")
+            created = client.post("/api/v1/presets", json=payload)
+            assert created.status_code == 201
+
+            # A saved measurement preset must not silently compile a missing binary.
+            binary.unlink()
+            no_build = _create(client, UUID(created.json()["preset_id"]), created.json()["revision"])
+            _wait(lambda: _status(client, no_build) == "unsupported", timeout=30)
+            assert not binary.exists()
+            assert not (settings.data_root / "jobs" / no_build / "build.stdout.log").exists()
+
+            build_response = client.post(
+                "/api/v1/builds", json={"build_profile": "benchmark"}
+            )
+            assert build_response.status_code == 202
+            build_job_id = build_response.json()["id"]
+            assert build_response.json()["kind"] == "build"
+            _wait(lambda: _status(client, build_job_id) == "completed", timeout=180)
+            build_job = client.get(f"/api/v1/jobs/{build_job_id}").json()
+            assert build_job["run_id"] is None
+            assert (settings.data_root / "jobs" / build_job_id / "build.stdout.log").is_file()
+            assert client.get("/api/v1/catalog?build_profile=benchmark").json()["status"] == "ready"
+
+            refreshed = client.post("/api/v1/presets", json=payload)
+            assert refreshed.status_code == 201
+            job_id = _create(
+                client, UUID(refreshed.json()["preset_id"]), refreshed.json()["revision"]
+            )
+            _wait(lambda: _status(client, job_id) == "completed", timeout=120)
+            completed = client.get(f"/api/v1/jobs/{job_id}").json()
+            assert completed["run_id"]
+            run_id = completed["run_id"]
+            directory = settings.data_root / "jobs" / job_id
+            assert sorted((directory / "selection.stdout.log").read_text().splitlines()) == sorted(
+                cases
+            )
+            report = json.loads((directory / "report.json").read_bytes())
+            assert {row.get("run_name", row.get("name")) for row in report["benchmarks"]} == set(
+                cases
+            )
+
+        # Recreate the application against the same data_root and read only via HTTP.
+        with TestClient(create_app(settings), base_url="http://localhost") as restarted:
+            response = restarted.get(f"/api/v1/runs/{run_id}")
+            assert response.status_code == 200
+            saved = response.json()
+            assert saved["run_id"] == run_id
+            assert saved["config"]["cases"] == cases
+            sample_names = {json.loads(sample["case_key"])[0] for sample in saved["metrics"]["samples"]}
+            assert sample_names == set(cases)
+    finally:
+        if not binary.exists():
+            shutil.copy2(backup, binary)
 
 
 def test_explicit_build(runner_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
