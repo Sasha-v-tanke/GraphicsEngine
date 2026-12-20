@@ -242,6 +242,15 @@ def test_run_detail_keyset_cases_and_bounded_metric_overview(tmp_path: Path) -> 
     "eyJjYXNlX2tleSI6WyJCTSIsImNwdSJdLCJydW5faWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJ2IjoxfQ",
     ],
 )
+@pytest.mark.parametrize("query", ["case_limit=0", "case_limit=101"])
+def test_run_detail_rejects_out_of_range_case_limits(tmp_path: Path, query: str) -> None:
+    client, run_ids = _client(tmp_path)
+    with client:
+        response = client.get(f"/api/v1/runs/{run_ids[0]}?{query}")
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
 def test_run_detail_rejects_invalid_case_cursor(tmp_path: Path, cursor: str) -> None:
     client, run_ids = _client(tmp_path)
     with client:

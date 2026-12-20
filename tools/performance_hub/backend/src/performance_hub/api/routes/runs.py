@@ -10,6 +10,7 @@ router = APIRouter(prefix="/runs", tags=["Runs"])
 
 
 class RunMetric(BaseModel):
+    model_config = ConfigDict(frozen=True)
     metric_id: str
     value: float
     unit: str
