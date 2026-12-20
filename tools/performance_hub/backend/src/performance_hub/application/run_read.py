@@ -210,6 +210,10 @@ def _case_metrics(
             case_key,
             run_id,
             case_key,
+            run_id,
+            case_key,
+            run_id,
+            case_key,
             _MAX_CASE_METRICS,
         ),
     ).fetchall()
