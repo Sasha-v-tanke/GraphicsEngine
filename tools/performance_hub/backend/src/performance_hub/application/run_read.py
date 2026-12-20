@@ -106,9 +106,7 @@ def list_runs(root: Path, limit: int, cursor: str | None) -> dict[str, object]:
     query = (
         "SELECT run_id,source,status,started_at_utc,ended_at_utc,job_id,git_revision,"
         "run_config_json,(SELECT COUNT(*) FROM run_cases c WHERE c.run_id=r.run_id) AS case_count "
-        "FROM runs r WHERE source='import' AND status='completed' "
-        "AND json_extract(run_config_json,'$.origin')='google-benchmark-json' "
-        "AND json_type(run_config_json,'$.runner_snapshot')='object'"
+        "FROM runs r WHERE source='import' AND status='completed'"
         + seek
         + " ORDER BY started_at_utc DESC,run_id DESC LIMIT ?"
     )

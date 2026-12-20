@@ -111,9 +111,11 @@ with `preset_id` and `revision`.
 GET /api/v1/runs lists published Performance Hub measurement Runs only. It
 uses `limit` 1–100 (default 50) and an opaque version-1 keyset `cursor`,
 ordered by `started_at` descending then `run_id` descending. A cursor is
-specific to this order and must be treated as opaque. Offline imports without
-a runner snapshot and staged/failed Runs are not listed. Each immutable summary
-contains RunId, JobId when available, source/status, timestamps, preset
+specific to this order and must be treated as opaque. Only published completed imports are listed; staged/failed Runs are excluded.
+Offline imports without a runner snapshot remain visible with null JobId, preset
+identity, revision and build profile, and their detail has a null RunConfig.
+No JobId or provenance is inferred from an offline import digest. Each immutable
+summary contains RunId, JobId when available, source/status, timestamps, preset
 revision, recorded Git commit, build profile and case count.
 
 GET /api/v1/runs/{run_id} returns the immutable stored RunConfig projection and
