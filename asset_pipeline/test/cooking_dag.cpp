@@ -126,6 +126,45 @@ int main() {
     GRAPHICS_ENGINE_CHECK(afterFailure.has_value());
     GRAPHICS_ENGINE_CHECK(afterFailure->Rebuilt.empty() && afterFailure->Reused.size() == 2);
 
+
+    CookingGraph bounded;
+    GRAPHICS_ENGINE_CHECK(
+            bounded.AddNode(MakeNode("base", {}, "base-content", "tool", 1, 1, log)).has_value());
+    const auto baseBuild = bounded.Build();
+    GRAPHICS_ENGINE_CHECK(baseBuild.has_value());
+    GRAPHICS_ENGINE_CHECK(baseBuild->Rebuilt == std::vector<std::string>({"base"}));
+
+    std::vector<std::string> boundedNodeIds;
+    std::string previousNode = "base";
+    const std::string largeFingerprint(1024, 's');
+    for (std::size_t index = 0; index < 70; ++index) {
+        const std::string id = "bounded-" + std::to_string(index);
+        GRAPHICS_ENGINE_CHECK(
+                bounded.AddNode(MakeNode(id, {previousNode}, largeFingerprint, "tool", 1, 2, log)).has_value());
+        boundedNodeIds.push_back(id);
+        previousNode = id;
+    }
+    const auto keyLimit = bounded.Build();
+    GRAPHICS_ENGINE_CHECK(!keyLimit && keyLimit.error().Code == ECookError::LIMIT_EXCEEDED);
+    for (const std::string& id: boundedNodeIds) {
+        GRAPHICS_ENGINE_CHECK(bounded.RemoveNode(id).has_value());
+    }
+    const auto afterLimit = bounded.Build();
+    GRAPHICS_ENGINE_CHECK(afterLimit.has_value());
+    GRAPHICS_ENGINE_CHECK(afterLimit->Rebuilt.empty());
+    GRAPHICS_ENGINE_CHECK(afterLimit->Reused == std::vector<std::string>({"base"}));
+
+    CookingGraph nodeLimit;
+    for (std::size_t index = 0; index < NAssetPipeline::MAX_COOK_NODES; ++index) {
+        const std::string id = "node-" + std::to_string(index);
+        GRAPHICS_ENGINE_CHECK(
+                nodeLimit.AddNode(MakeNode(id, {}, "source", "tool", 1, 1, log)).has_value());
+    }
+    GRAPHICS_ENGINE_CHECK(nodeLimit.GetNodeCount() == NAssetPipeline::MAX_COOK_NODES);
+    GRAPHICS_ENGINE_CHECK(
+            nodeLimit.AddNode(MakeNode("node-over-limit", {}, "source", "tool", 1, 1, log)).error().Code ==
+            ECookError::LIMIT_EXCEEDED);
+
     CookingGraph invalid;
     GRAPHICS_ENGINE_CHECK(!invalid.AddNode(MakeNode("self", {"self"}, "", "tool", 1, 1, log)).has_value());
     GRAPHICS_ENGINE_CHECK(invalid.AddNode(MakeNode("one", {}, "x", "tool", 1, 1, log)).has_value());
