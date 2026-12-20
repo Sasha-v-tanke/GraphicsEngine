@@ -62,8 +62,10 @@ int main() {
     CookingGraph graph;
     GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("source-a", {}, "content-a", "importer", 1, 1, log)).has_value());
     GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("source-b", {}, "content-b", "importer", 1, 2, log)).has_value());
-    GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("left", {"source-a"}, "", "mesh", 1, 3, log, "mesh-left-v1")).has_value());
-    GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("right", {"source-a"}, "", "mesh", 1, 4, log, "mesh-right-v1")).has_value());
+    GRAPHICS_ENGINE_CHECK(
+            graph.AddNode(MakeNode("left", {"source-a"}, "", "mesh", 1, 3, log, "mesh-left-v1")).has_value());
+    GRAPHICS_ENGINE_CHECK(
+            graph.AddNode(MakeNode("right", {"source-a"}, "", "mesh", 1, 4, log, "mesh-right-v1")).has_value());
     GRAPHICS_ENGINE_CHECK(
             graph.AddNode(MakeNode("root", {"left", "right", "source-b"}, "", "package", 1, 5, log)).has_value());
 
