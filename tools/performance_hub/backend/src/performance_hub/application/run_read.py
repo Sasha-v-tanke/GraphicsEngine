@@ -59,13 +59,13 @@ def _decode_cursor(cursor: str | None, expected: set[str]) -> dict[str, object] 
 def _summary(row: sqlite3.Row) -> dict[str, object]:
     stored = json.loads(row["run_config_json"])
     snapshot = stored.get("runner_snapshot")
-    if not isinstance(snapshot, dict):
-        raise ValueError("Run has no immutable runner snapshot")
-    config = RunConfig.model_validate(snapshot)
-    try:
-        job_id = UUID(row["job_id"])
-    except (ValueError, TypeError):
-        job_id = None
+    config = RunConfig.model_validate(snapshot) if isinstance(snapshot, dict) else None
+    job_id = None
+    if config is not None:
+        try:
+            job_id = UUID(row["job_id"])
+        except (ValueError, TypeError):
+            job_id = None
     return {
         "run_id": UUID(row["run_id"]),
         "job_id": job_id,
@@ -73,10 +73,10 @@ def _summary(row: sqlite3.Row) -> dict[str, object]:
         "status": row["status"],
         "started_at": row["started_at_utc"],
         "ended_at": row["ended_at_utc"],
-        "preset_id": config.preset_id,
-        "revision": config.revision,
+        "preset_id": config.preset_id if config is not None else None,
+        "revision": config.revision if config is not None else None,
         "git_commit": row["git_revision"] or None,
-        "build_profile": config.build_profile,
+        "build_profile": config.build_profile if config is not None else None,
         "case_count": row["case_count"],
     }
 
@@ -234,12 +234,13 @@ def read_run(
             if row is None:
                 raise LookupError(run_id)
             stored = json.loads(row["run_config_json"])
-            config = RunConfig.model_validate(stored["runner_snapshot"])
+            snapshot = stored.get("runner_snapshot")
+            config = RunConfig.model_validate(snapshot) if isinstance(snapshot, dict) else None
             units = {
                 (case_key, metric_id, str(repetition)): unit
-                for case_key, metric_id, repetition, unit in stored["metric_snapshot"][
-                    "original_units"
-                ]
+                for case_key, metric_id, repetition, unit in stored.get(
+                    "metric_snapshot", {}
+                ).get("original_units", [])
             }
             summary = _summary(row)
             seek = " AND case_key > ?" if after is not None else ""
@@ -277,7 +278,7 @@ def read_run(
                 )
         return {
             "summary": summary,
-            "config": config.model_dump(mode="json"),
+            "config": config.model_dump(mode="json") if config is not None else None,
             "cases": items,
             "next_case_cursor": next_case_cursor,
         }

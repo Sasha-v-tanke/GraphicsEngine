@@ -38,10 +38,10 @@ class RunSummary(BaseModel):
     status: Literal["completed"]
     started_at: AwareDatetime
     ended_at: AwareDatetime | None
-    preset_id: UUID
-    revision: int = Field(ge=1)
+    preset_id: UUID | None
+    revision: int | None = Field(default=None, ge=1)
     git_commit: str | None
-    build_profile: str
+    build_profile: str | None
     case_count: int = Field(ge=0)
 
 
@@ -76,7 +76,7 @@ class RunConfigProjection(BaseModel):
 class Run(BaseModel):
     model_config = ConfigDict(frozen=True)
     summary: RunSummary
-    config: RunConfigProjection
+    config: RunConfigProjection | None
     cases: tuple[RunCase, ...]
     next_case_cursor: str | None
 

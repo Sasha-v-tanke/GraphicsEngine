@@ -118,11 +118,12 @@ def _create_database(root: Path) -> list[UUID]:
                         (str(run_id), case_key),
                     )
         # Offline imports without a runner snapshot are deliberately outside this R1 listing.
+        offline_id = uuid4()
         db.execute(
             "INSERT INTO runs VALUES (?, 'completed', 'import', '2026-01-02T00:00:00Z', "
             "'2026-01-02T00:00:01Z', 'offline-digest', '', '', '', ?, NULL)",
             (
-                str(uuid4()),
+                str(offline_id),
                 json.dumps({"origin": "google-benchmark-json", "metric_snapshot": {"version": 1}}),
             ),
         )
@@ -131,7 +132,7 @@ def _create_database(root: Path) -> list[UUID]:
             "NULL, 'staged', '', '', '', '{}', NULL)",
             (str(uuid4()),),
         )
-    return run_ids
+    return run_ids + [offline_id]
 
 
 class RunReader:
@@ -162,9 +163,15 @@ def test_run_listing_uses_bounded_keyset_cursor_without_duplicates(tmp_path: Pat
         assert first.status_code == 200
         page_one = first.json()
         assert [item["run_id"] for item in page_one["items"]] == [
+            str(run_ids[4]),
             str(run_ids[3]),
-            str(run_ids[2]),
         ]
+        offline = page_one["items"][0]
+        assert offline["job_id"] is None
+        assert offline["preset_id"] is None
+        assert offline["revision"] is None
+        assert offline["build_profile"] is None
+        assert offline["git_commit"] is None
         assert page_one["next_cursor"]
 
         # A newly inserted, newer Run must not move or duplicate rows behind this cursor.
@@ -179,14 +186,20 @@ def test_run_listing_uses_bounded_keyset_cursor_without_duplicates(tmp_path: Pat
         assert second.status_code == 200
         page_two = second.json()
         assert [item["run_id"] for item in page_two["items"]] == [
+            str(run_ids[2]),
             str(run_ids[1]),
-            str(run_ids[0]),
         ]
         assert not set(item["run_id"] for item in page_one["items"]) & set(
             item["run_id"] for item in page_two["items"]
         )
-        assert page_two["next_cursor"] is None
-        assert all(item["case_count"] == 4 for item in page_one["items"])
+        assert page_two["next_cursor"]
+        third = client.get(
+            f"/api/v1/runs?limit=2&cursor={page_two['next_cursor']}"
+        )
+        assert third.status_code == 200
+        assert [item["run_id"] for item in third.json()["items"]] == [str(run_ids[0])]
+        assert third.json()["next_cursor"] is None
+        assert all(item["case_count"] == 4 for item in page_one["items"][1:])
 
 
 @pytest.mark.parametrize(
@@ -205,6 +218,19 @@ def test_run_listing_rejects_invalid_limits_and_cursors(tmp_path: Path, query: s
     assert response.status_code == 422
     if "cursor=" in query:
         assert response.json()["error"]["code"] == "invalid_cursor"
+
+
+def test_offline_import_run_has_no_invented_job_or_config_provenance(tmp_path: Path) -> None:
+    client, run_ids = _client(tmp_path)
+    with client:
+        response = client.get(f"/api/v1/runs/{run_ids[4]}")
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["summary"]["job_id"] is None
+    assert detail["summary"]["preset_id"] is None
+    assert detail["summary"]["revision"] is None
+    assert detail["summary"]["build_profile"] is None
+    assert detail["config"] is None
 
 
 def test_run_detail_keyset_cases_and_bounded_metric_overview(tmp_path: Path) -> None:
