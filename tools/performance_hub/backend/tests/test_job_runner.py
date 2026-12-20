@@ -946,8 +946,7 @@ def _assert_native_sse(
                 assert event_name == payload["type"]
                 frames.append(payload)
         assert any(
-            frame["type"] == "log_reset" and frame["reason"] == "reconnect"
-            for frame in frames
+            frame["type"] == "log_reset" and frame["reason"] == "reconnect" for frame in frames
         )
         log_frames = [frame for frame in frames if frame["type"] == "log"]
         assert any(frame["source"] == expected_source for frame in log_frames)
@@ -991,9 +990,7 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
             assert not binary.exists()
             assert not (settings.data_root / "jobs" / no_build / "build.stdout.log").exists()
 
-            build_response = client.post(
-                "/api/v1/builds", json={"build_profile": "benchmark"}
-            )
+            build_response = client.post("/api/v1/builds", json={"build_profile": "benchmark"})
             assert build_response.status_code == 202
             build_job_id = build_response.json()["id"]
             assert build_response.json()["kind"] == "build"
