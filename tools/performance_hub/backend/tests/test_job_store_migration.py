@@ -1,7 +1,7 @@
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -43,7 +43,7 @@ def test_v1_jobs_migrate_as_measurements_and_preserve_rowid(tmp_path: Path) -> N
 
     store = JobStore(tmp_path)
     try:
-        row = store.get(__import__("uuid").UUID(job_id))
+        row = store.get(UUID(job_id))
         assert row is not None
         assert row["kind"] == "measurement"
         assert store.record(row).build_profile == "benchmark"
