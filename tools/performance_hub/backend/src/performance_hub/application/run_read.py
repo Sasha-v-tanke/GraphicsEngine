@@ -224,9 +224,7 @@ def read_run(
                 "SELECT run_id,source,status,started_at_utc,ended_at_utc,job_id,git_revision,"
                 "run_config_json,(SELECT COUNT(*) FROM run_cases c "
                 "WHERE c.run_id=r.run_id) AS case_count "
-                "FROM runs r WHERE run_id=? AND source='import' AND status='completed' "
-                "AND json_extract(run_config_json,'$.origin')='google-benchmark-json' "
-                "AND json_type(run_config_json,'$.runner_snapshot')='object'",
+                "FROM runs r WHERE run_id=? AND source='import' AND status='completed'",
                 (str(run_id),),
             ).fetchone()
             if row is None:
