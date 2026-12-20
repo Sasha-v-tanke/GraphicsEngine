@@ -193,9 +193,9 @@ def test_catalog_validation_shares_admission_with_running_job(runner_settings: S
         _wait((settings.repository_root / "benchmark-started").is_file)
         response = client.post(
             "/api/v1/presets/validate",
-            json=PresetInput(
-                name="Concurrent", cases=CASES, build_profile="benchmark"
-            ).model_dump(mode="json"),
+            json=PresetInput(name="Concurrent", cases=CASES, build_profile="benchmark").model_dump(
+                mode="json"
+            ),
         )
         assert response.status_code == 409
         assert response.json()["error"]["code"] == "runner_busy"
@@ -959,9 +959,7 @@ def test_real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> 
             assert not binary.exists()
             assert not (settings.data_root / "jobs" / no_build / "build.stdout.log").exists()
 
-            build_response = client.post(
-                "/api/v1/builds", json={"build_profile": "benchmark"}
-            )
+            build_response = client.post("/api/v1/builds", json={"build_profile": "benchmark"})
             assert build_response.status_code == 202
             build_job_id = build_response.json()["id"]
             assert build_response.json()["kind"] == "build"
