@@ -7,7 +7,13 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from performance_hub.application.job_state import FailureStep, JobFailure, JobState
-from performance_hub.application.jobs import JobKindFilter, JobRecord, JobSort, JobsSnapshot
+from performance_hub.application.jobs import (
+    JobFailureRecord,
+    JobKindFilter,
+    JobRecord,
+    JobSort,
+    JobsSnapshot,
+)
 from performance_hub.application.presets import RunConfig
 
 
@@ -65,13 +71,30 @@ class JobStore:
 
     @staticmethod
     def record(row: sqlite3.Row) -> JobRecord:
+        snapshot = json.loads(row["snapshot"])
+        is_measurement = row["kind"] == "measurement"
+        failure_step = row["failure_step"]
+        failure_messages = {
+            "configure": "Benchmark configuration failed",
+            "build": "Benchmark build failed",
+            "execution": "Benchmark execution failed",
+            "import": "Run import failed",
+        }
+        failure = (
+            JobFailureRecord(failure_step, failure_messages[failure_step])
+            if failure_step is not None
+            else None
+        )
         return JobRecord(
-            UUID(row["id"]),
-            row["status"],
-            datetime.fromisoformat(row["created_at"]),
-            UUID(row["run_id"]) if row["run_id"] is not None else None,
-            row["kind"],
-            json.loads(row["snapshot"])["build_profile"],
+            id=UUID(row["id"]),
+            status=row["status"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            run_id=UUID(row["run_id"]) if row["run_id"] is not None else None,
+            kind=row["kind"],
+            build_profile=snapshot["build_profile"],
+            preset_id=UUID(snapshot["preset_id"]) if is_measurement else None,
+            revision=snapshot["revision"] if is_measurement else None,
+            failure=failure,
         )
 
     @staticmethod

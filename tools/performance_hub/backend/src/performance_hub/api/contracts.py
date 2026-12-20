@@ -18,6 +18,11 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
+class JobFailure(BaseModel):
+    step: Literal["configure", "build", "execution", "import"]
+    message: str
+
+
 class Job(BaseModel):
     id: UUID
     status: JobStatus
@@ -25,6 +30,9 @@ class Job(BaseModel):
     run_id: UUID | None = None
     kind: JobKind = "measurement"
     build_profile: str | None = None
+    preset_id: UUID | None = None
+    revision: int | None = Field(default=None, ge=1)
+    failure: JobFailure | None = None
 
     @field_validator("created_at")
     @classmethod

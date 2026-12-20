@@ -1,44 +1,242 @@
-"""Read immutable imported Runs from the canonical native SQLite repository."""
+"""Bounded read-only projections over immutable imported Runs."""
 
+import base64
+import binascii
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from performance_hub.application.import_service import read_import_snapshot
+from performance_hub.api.errors import ApiError
+from performance_hub.application.import_service import ImportServiceError
 from performance_hub.application.presets import RunConfig
 
+_MAX_CASE_METRICS = 8
 
-def read_run(root: Path, run_id: UUID) -> dict:
+
+def _database(root: Path) -> Path:
     database = root / "performance-hub.sqlite3"
     if database.is_symlink() or not database.is_file():
         raise OSError("Run storage is unavailable")
+    return database
+
+
+def _connect(root: Path) -> sqlite3.Connection:
+    return sqlite3.connect(_database(root).as_uri() + "?mode=ro", uri=True, timeout=1)
+
+
+def _encode_cursor(value: dict[str, object]) -> str:
+    payload = json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str | None, expected: set[str]) -> dict[str, object] | None:
+    if cursor is None:
+        return None
+    if not cursor or len(cursor) > 2048:
+        raise ApiError(422, "invalid_cursor", "Cursor is invalid")
     try:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+        if base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != cursor:
+            raise ValueError("non-canonical cursor")
+        value = json.loads(raw)
+        if not isinstance(value, dict) or set(value) != expected | {"v"} or value["v"] != 1:
+            raise ValueError("cursor version or shape")
+        return value
+    except (binascii.Error, UnicodeDecodeError, ValueError, TypeError):
+        raise ApiError(422, "invalid_cursor", "Cursor is invalid or unsupported") from None
+
+
+def _summary(row: sqlite3.Row) -> dict[str, object]:
+    stored = json.loads(row["run_config_json"])
+    snapshot = stored.get("runner_snapshot")
+    if not isinstance(snapshot, dict):
+        raise ValueError("Run has no immutable runner snapshot")
+    config = RunConfig.model_validate(snapshot)
+    try:
+        job_id = UUID(row["job_id"])
+    except (ValueError, TypeError):
+        job_id = None
+    return {
+        "run_id": UUID(row["run_id"]),
+        "job_id": job_id,
+        "source": row["source"],
+        "status": row["status"],
+        "started_at": row["started_at_utc"],
+        "ended_at": row["ended_at_utc"],
+        "preset_id": config.preset_id,
+        "revision": config.revision,
+        "git_commit": row["git_revision"] or None,
+        "build_profile": config.build_profile,
+        "case_count": row["case_count"],
+    }
+
+
+def list_runs(root: Path, limit: int, cursor: str | None) -> dict[str, object]:
+    position = _decode_cursor(cursor, {"started_at", "run_id"})
+    parameters: tuple[object, ...] = ()
+    seek = ""
+    if position is not None:
+        started_at = position["started_at"]
+        run_id = position["run_id"]
+        if not isinstance(started_at, str) or not isinstance(run_id, str):
+            raise ApiError(422, "invalid_cursor", "Cursor is invalid")
+        try:
+            timestamp = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+            parsed_id = UUID(run_id)
+            if timestamp.utcoffset() != timezone.utc.utcoffset(timestamp) or str(parsed_id) != run_id:
+                raise ValueError("invalid cursor key")
+        except ValueError:
+            raise ApiError(422, "invalid_cursor", "Cursor is invalid") from None
+        seek = " AND (started_at_utc < ? OR (started_at_utc = ? AND run_id < ?))"
+        parameters = (started_at, started_at, run_id)
+
+    query = (
+        "SELECT run_id,source,status,started_at_utc,ended_at_utc,job_id,git_revision,"
+        "run_config_json,(SELECT COUNT(*) FROM run_cases c WHERE c.run_id=r.run_id) AS case_count "
+        "FROM runs r WHERE source='import' AND status='completed' "
+        "AND json_extract(run_config_json,'$.origin')='google-benchmark-json' "
+        "AND json_type(run_config_json,'$.runner_snapshot')='object'"
+        + seek
+        + " ORDER BY started_at_utc DESC,run_id DESC LIMIT ?"
+    )
+    try:
+        with closing(_connect(root)) as db:
+            db.execute("BEGIN")
+            rows = db.execute(query, (*parameters, limit + 1)).fetchall()
+        has_more = len(rows) > limit
+        selected = rows[:limit]
+        items = [_summary(row) for row in selected]
+        next_cursor = None
+        if has_more and selected:
+            last = selected[-1]
+            next_cursor = _encode_cursor(
+                {"v": 1, "started_at": last["started_at_utc"], "run_id": last["run_id"]}
+            )
+        return {"items": items, "next_cursor": next_cursor}
+    except (sqlite3.Error, KeyError, TypeError, ValueError) as error:
+        raise OSError("Run storage is unavailable") from error
+
+
+def _case_cursor(cursor: str | None) -> str | None:
+    value = _decode_cursor(cursor, {"case_key"})
+    if value is None:
+        return None
+    case_key = value["case_key"]
+    if not isinstance(case_key, str) or len(case_key) > 1024:
+        raise ApiError(422, "invalid_cursor", "Case cursor is invalid")
+    try:
+        parsed = json.loads(case_key)
+        if (
+            not isinstance(parsed, list)
+            or len(parsed) != 2
+            or not isinstance(parsed[0], str)
+            or parsed[1] not in ("cpu", "real", "manual")
+            or json.dumps(parsed, separators=(",", ":"), ensure_ascii=False) != case_key
+        ):
+            raise ValueError("invalid case key")
+    except (ValueError, TypeError):
+        raise ApiError(422, "invalid_cursor", "Case cursor is invalid") from None
+    return case_key
+
+
+def _case_metrics(
+    db: sqlite3.Connection, run_id: str, case_key: str, original_units: dict
+) -> tuple[list[dict[str, object]], bool]:
+    count = db.execute(
+        "SELECT (SELECT COUNT(*) FROM metric_samples WHERE run_id=? AND case_key=?) + "
+        "(SELECT COUNT(*) FROM metric_aggregates WHERE run_id=? AND case_key=?)",
+        (run_id, case_key, run_id, case_key),
+    ).fetchone()[0]
+    rows = db.execute(
+        "SELECT metric_id,value,unit,kind,detail FROM ("
+        "SELECT s.metric_id,s.value,d.unit,'sample' AS kind,CAST(s.repetition AS TEXT) AS detail "
+        "FROM metric_samples s JOIN metric_descriptors d USING(metric_id) "
+        "WHERE s.run_id=? AND s.case_key=? UNION ALL "
+        "SELECT a.metric_id,a.value,d.unit,'aggregate' AS kind,a.aggregate_name AS detail "
+        "FROM metric_aggregates a JOIN metric_descriptors d USING(metric_id) "
+        "WHERE a.run_id=? AND a.case_key=?) "
+        "ORDER BY metric_id,kind,detail LIMIT ?",
+        (run_id, case_key, run_id, case_key, _MAX_CASE_METRICS),
+    ).fetchall()
+    metrics = []
+    for row in rows:
+        kind = row["kind"]
+        detail = row["detail"]
+        metrics.append(
+            {
+                "metric_id": row["metric_id"],
+                "value": row["value"],
+                "unit": row["unit"],
+                "original_unit": original_units.get((case_key, row["metric_id"], detail)),
+                "kind": kind,
+                "repetition": int(detail) if kind == "sample" else None,
+                "aggregate_name": detail if kind == "aggregate" else None,
+            }
+        )
+    return metrics, count > _MAX_CASE_METRICS
+
+
+def read_run(
+    root: Path, run_id: UUID, case_limit: int = 50, case_cursor: str | None = None
+) -> dict[str, object]:
+    after = _case_cursor(case_cursor)
+    try:
+        with closing(_connect(root)) as db:
             db.execute("BEGIN")
             row = db.execute(
-                "SELECT run_config_json FROM runs "
-                "WHERE run_id=? AND source='import' AND status='completed'",
+                "SELECT run_id,source,status,started_at_utc,ended_at_utc,job_id,git_revision,"
+                "run_config_json,(SELECT COUNT(*) FROM run_cases c WHERE c.run_id=r.run_id) AS case_count "
+                "FROM runs r WHERE run_id=? AND source='import' AND status='completed' "
+                "AND json_extract(run_config_json,'$.origin')='google-benchmark-json' "
+                "AND json_type(run_config_json,'$.runner_snapshot')='object'",
                 (str(run_id),),
             ).fetchone()
-        if row is None:
-            raise LookupError(run_id)
-        stored = json.loads(row[0])
-        if stored.get("origin") != "google-benchmark-json":
-            raise LookupError(run_id)
-        config = RunConfig.model_validate(stored["runner_snapshot"])
-        snapshot = read_import_snapshot(root, str(run_id))
-        if snapshot is None:
-            raise LookupError(run_id)
+            if row is None:
+                raise LookupError(run_id)
+            stored = json.loads(row["run_config_json"])
+            config = RunConfig.model_validate(stored["runner_snapshot"])
+            units = {
+                (case_key, metric_id, str(repetition)): unit
+                for case_key, metric_id, repetition, unit in stored["metric_snapshot"]["original_units"]
+            }
+            summary = _summary(row)
+            seek = " AND case_key > ?" if after is not None else ""
+            parameters = (str(run_id), after) if after is not None else (str(run_id),)
+            cases = db.execute(
+                "SELECT case_key,outcome FROM run_cases WHERE run_id=?" + seek
+                + " ORDER BY case_key LIMIT ?",
+                (*parameters, case_limit + 1),
+            ).fetchall()
+            has_more = len(cases) > case_limit
+            selected = cases[:case_limit]
+            items = []
+            for case in selected:
+                case_key = case["case_key"]
+                name, time_source = json.loads(case_key)
+                metrics, metrics_truncated = _case_metrics(db, str(run_id), case_key, units)
+                items.append(
+                    {
+                        "case_key": case_key,
+                        "name": name,
+                        "time_source": time_source,
+                        "outcome": case["outcome"],
+                        "metrics": metrics,
+                        "metrics_truncated": metrics_truncated,
+                    }
+                )
+            next_case_cursor = None
+            if has_more and selected:
+                next_case_cursor = _encode_cursor({"v": 1, "case_key": selected[-1]["case_key"]})
         return {
-            "run_id": run_id,
+            "summary": summary,
             "config": config,
-            "metrics": {
-                "descriptors": snapshot.descriptors,
-                "samples": snapshot.samples,
-                "aggregates": snapshot.aggregates,
-            },
+            "cases": items,
+            "next_case_cursor": next_case_cursor,
         }
-    except (sqlite3.Error, KeyError, TypeError, ValueError) as error:
+    except LookupError:
+        raise
+    except (sqlite3.Error, KeyError, TypeError, ValueError, ImportServiceError) as error:
         raise OSError("Run storage is unavailable") from error

@@ -21,8 +21,15 @@ JobStatus = Literal[
 JobKind = Literal["measurement", "build"]
 JobKindFilter = Literal["measurement", "build", "all"]
 JobSort = Literal["created_at", "-created_at"]
+JobFailureStep = Literal["configure", "build", "execution", "import"]
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class JobFailureRecord:
+    step: JobFailureStep
+    message: str
 
 
 @dataclass(frozen=True)
@@ -33,6 +40,9 @@ class JobRecord:
     run_id: UUID | None = None
     kind: JobKind = "measurement"
     build_profile: str | None = None
+    preset_id: UUID | None = None
+    revision: int | None = None
+    failure: JobFailureRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -67,7 +77,10 @@ class JobsService:
         """Run catalog-dependent work off the event loop."""
         return await asyncio.to_thread(operation)
 
-    async def get_run(self, run_id: UUID) -> dict:
+    async def list_runs(self, limit: int, cursor: str | None) -> dict:
+        raise RunnerUnavailable
+
+    async def get_run(self, run_id: UUID, case_limit: int, case_cursor: str | None) -> dict:
         raise RunnerUnavailable
 
     async def create_build(self, build_profile: str) -> JobRecord:

@@ -32,7 +32,7 @@ from performance_hub.application.jobs import (
     JobsSnapshot,
 )
 from performance_hub.application.presets import PresetsService, RunConfig
-from performance_hub.application.run_read import read_run
+from performance_hub.application.run_read import list_runs, read_run
 from performance_hub.config import Settings
 
 T = TypeVar("T")
@@ -165,11 +165,27 @@ class JobRunner(JobsService):
     async def build_profiles(self) -> list[dict]:
         return await self._discover(self._presets.build_profiles)
 
-    async def get_run(self, run_id: UUID) -> dict:
+    async def list_runs(self, limit: int, cursor: str | None) -> dict:
         try:
-            return await asyncio.to_thread(read_run, self._settings.data_root, run_id)
+            return await asyncio.to_thread(list_runs, self._settings.data_root, limit, cursor)
+        except ApiError:
+            raise
+        except OSError as error:
+            raise ApiError(503, "storage_unavailable", "Run storage is unavailable") from error
+
+    async def get_run(
+        self, run_id: UUID, case_limit: int, case_cursor: str | None
+    ) -> dict:
+        try:
+            return await asyncio.to_thread(
+                read_run, self._settings.data_root, run_id, case_limit, case_cursor
+            )
         except LookupError as error:
             raise ApiError(404, "run_not_found", "Run does not exist") from error
+        except ApiError:
+            raise
+        except OSError as error:
+            raise ApiError(503, "storage_unavailable", "Run storage is unavailable") from error
 
     async def create_build(self, build_profile: str) -> JobRecord:
         record = self._store.create_build(build_profile)
