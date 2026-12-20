@@ -934,7 +934,7 @@ def _assert_native_sse(
         response = client.get(f"/api/v1/jobs/events?job_id={job_id}")
         assert response.status_code == 200
         frames = []
-        for block in response.text.split("\\n\\n"):
+        for block in response.text.split("\n\n"):
             event_name = None
             payload = None
             for line in block.splitlines():
