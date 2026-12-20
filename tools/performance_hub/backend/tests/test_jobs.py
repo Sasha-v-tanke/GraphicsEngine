@@ -180,7 +180,13 @@ def test_asgi_reconnect_refreshes_snapshot(app: FastAPI) -> None:
 
 
 def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
-    record = JobRecord(id=uuid4(), status="completed", created_at=datetime.now(UTC))
+    record = JobRecord(
+        id=uuid4(),
+        status="completed",
+        created_at=datetime.now(UTC),
+        preset_id=uuid4(),
+        revision=3,
+    )
 
     class FakeJobs(JobsService):
         available = True
@@ -198,6 +204,9 @@ def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
     assert response.status_code == 200
     assert response.json()["available"] is True
     assert response.json()["items"][0]["id"] == str(record.id)
+    assert response.json()["items"][0]["preset_id"] == str(record.preset_id)
+    assert response.json()["items"][0]["revision"] == 3
+    assert response.json()["items"][0]["failure"] is None
     assert response.json()["total"] == 4
 
 

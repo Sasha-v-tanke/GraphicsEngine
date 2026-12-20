@@ -2,7 +2,6 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -10,8 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from performance_hub.api.dependencies import get_jobs
-from performance_hub.api.errors import ApiError
-from performance_hub.application.presets import PresetInput, PresetsService, RunConfig
+from performance_hub.application.presets import PresetInput, PresetsService
 from performance_hub.application.run_read import list_runs, read_run
 from performance_hub.config import Settings
 from performance_hub.main import create_app
@@ -275,3 +273,13 @@ def test_run_config_remains_immutable_after_preset_edit_and_delete(tmp_path: Pat
     assert result["config"].preset_id == preset.preset_id
     assert result["config"].revision == 1
     assert result["config"].cases == ["BM_Original"]
+
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    app = create_app(Settings(repository_root=repository_root, data_root=data_root))
+    app.dependency_overrides[get_jobs] = lambda: RunReader(data_root)
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.get(f"/api/v1/runs/{run_id}")
+    assert response.status_code == 200
+    assert response.json()["config"]["revision"] == 1
+    assert response.json()["config"]["cases"] == ["BM_Original"]
