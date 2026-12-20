@@ -59,7 +59,10 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
             ),
         )
         db.execute("CREATE TABLE metric_samples (run_id, case_key, metric_id, repetition, value)")
-        db.execute("CREATE TABLE metric_aggregates (run_id, case_key, metric_id, aggregate_name, value)")
+        db.execute(
+            "CREATE TABLE metric_aggregates "
+            "(run_id, case_key, metric_id, aggregate_name, value)"
+        )
         db.execute(
             "CREATE TABLE metric_descriptors "
             "(metric_id, group_path, unit, optimization, allowed_aggregates)"
