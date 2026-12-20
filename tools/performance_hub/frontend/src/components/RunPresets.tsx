@@ -1,5 +1,5 @@
 import { useCallback, useState, type FormEvent } from 'react'
-import { performanceApi, type Preset, type PresetInput, type RunConfig } from '../api/performance'
+import { performanceApi, PerformanceApiError, type Preset, type PresetInput, type RunConfig } from '../api/performance'
 import { CatalogPicker, type CaseSelection } from './CatalogPicker'
 import { useResource } from '../useResource'
 import { Pagination } from './controls'
@@ -158,8 +158,9 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
         <label className="control"><span>Описание</span>
           <textarea maxLength={1000} value={draft.description} onChange={(event) => edit({ description: event.target.value })} />
         </label>
-        <CatalogPicker selection={{ profile: draft.build_profile, cases: draft.cases }} query={query} onQueryChange={setQuery}
-          onChange={({ profile, cases }) => edit({ build_profile: profile, cases })} onSelectionReady={setSelectionReady} />
+        {(!preset || !config.loading) &&
+          <CatalogPicker selection={{ profile: draft.build_profile, cases: draft.cases }} query={query} onQueryChange={setQuery}
+            onChange={({ profile, cases }) => edit({ build_profile: profile, cases })} onSelectionReady={setSelectionReady} />}
         <label className="control"><span>Прогрев, с</span>
           <input type="number" required min={0} max={3600} step="any" value={Number.isNaN(draft.measurement.warmup_seconds) ? '' : draft.measurement.warmup_seconds}
             onChange={(event) => edit({ measurement: { ...draft.measurement, warmup_seconds: event.target.valueAsNumber } })} />
@@ -198,7 +199,9 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
       {error && <button type="button" disabled={pending} onClick={reload}>Перезагрузить пресет</button>}
     </div>}
     {preset && config.loading && <LoadingState label="Загружаем конфигурацию запуска…" />}
-    {config.error && <ErrorState error={config.error} retry={config.refresh} />}
+    {config.error instanceof PerformanceApiError && config.error.code === 'catalog_not_ready'
+      ? <Notice>Для запуска пресета сначала соберите профиль на странице <a href="/benchmarks">«Бенчмарки»</a>.</Notice>
+      : config.error && <ErrorState error={config.error} retry={config.refresh} />}
     {preset && config.value && <details>
       <summary>Сохранённая конфигурация запуска · версия {preset.revision}</summary>
       <pre className="job-log" tabIndex={0} aria-label="Сохранённая конфигурация запуска">{JSON.stringify(config.value, null, 2)}</pre>

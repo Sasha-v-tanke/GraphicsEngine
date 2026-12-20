@@ -166,9 +166,18 @@ disappear from the list, but old revision snapshots stay readable. This is a
 configuration snapshot; the runner verifies the binary fingerprint before it
 executes the selected cases and saves the snapshot with the published Run.
 
-Cases must match an already built, ready benchmark catalog for the chosen CMake
-build preset. No extra Google Benchmark flags or workload references are accepted
-yet. The preset service records `build_if_needed` and the runner acts on it.
+A new preset database starts with 16 editable presets defined in
+[`starter_presets.json`](../starter_presets.json). They appear before the
+`benchmark` build is available. The first successful resolution of each starter
+preset validates its exact case selection against the ready build and saves the
+usual immutable snapshot. After rebuilding, save a new revision if the catalog
+or binary fingerprint changed. Startup preserves existing databases and never
+restores a deleted preset.
+
+Saving a new or edited preset requires its cases to match a ready catalog for
+the chosen CMake build preset. Extra Google Benchmark flags and workload
+references are currently unsupported. The preset service records
+`build_if_needed` and the runner acts on it.
 Presets live in a separate versioned
 `presets.sqlite3` database under the configured data directory; the native Run
 storage schema remains owned by the C++ storage module.
