@@ -191,14 +191,24 @@ def test_catalog_validation_shares_admission_with_running_job(runner_settings: S
     with TestClient(create_app(settings), base_url="http://localhost") as client:
         job_id = _create(client, preset_id, revision)
         _wait((settings.repository_root / "benchmark-started").is_file)
-        response = client.post(
-            "/api/v1/presets/validate",
-            json=PresetInput(name="Concurrent", cases=CASES, build_profile="benchmark").model_dump(
-                mode="json"
+        payload = PresetInput(
+            name="Concurrent", cases=CASES, build_profile="benchmark"
+        ).model_dump(mode="json")
+        assert client.get(f"/api/v1/presets/{preset_id}").status_code == 200
+        busy_responses = [
+            client.get("/api/v1/catalog?build_profile=benchmark"),
+            client.get("/api/v1/build-profiles"),
+            client.post("/api/v1/presets/validate", json=payload),
+            client.post("/api/v1/presets", json=payload),
+            client.put(
+                f"/api/v1/presets/{preset_id}", json=payload, headers={"If-Match": '"1"'}
             ),
+            client.post(f"/api/v1/presets/{preset_id}/clone"),
+        ]
+        assert all(response.status_code == 409 for response in busy_responses)
+        assert all(
+            response.json()["error"]["code"] == "runner_busy" for response in busy_responses
         )
-        assert response.status_code == 409
-        assert response.json()["error"]["code"] == "runner_busy"
         assert client.post(f"/api/v1/jobs/{job_id}/cancel").status_code == 200
         _wait(lambda: _status(client, job_id) == "cancelled")
         accepted = client.post(
