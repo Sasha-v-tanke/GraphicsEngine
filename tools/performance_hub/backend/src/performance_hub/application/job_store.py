@@ -105,7 +105,12 @@ class JobStore:
 
     def create(self, snapshot: RunConfig) -> JobRecord:
         record = JobRecord(
-            uuid4(), "queued", datetime.now(UTC), build_profile=snapshot.build_profile
+            uuid4(),
+            "queued",
+            datetime.now(UTC),
+            build_profile=snapshot.build_profile,
+            preset_id=snapshot.preset_id,
+            revision=snapshot.revision,
         )
         with self._db:
             self._db.execute(

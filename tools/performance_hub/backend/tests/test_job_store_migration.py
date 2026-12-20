@@ -100,6 +100,8 @@ def test_job_record_exposes_preset_identity_and_safe_structured_failure(tmp_path
             workload=None,
         )
         created = store.create(config)
+        assert created.preset_id == config.preset_id
+        assert created.revision == 7
         row = store.get(created.id)
         assert row is not None
         store.update(created.id, JobState("failed", JobFailure(FailureStep.BUILD, "/private/path")), None)
