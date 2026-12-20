@@ -152,6 +152,43 @@ TEST(ResourceManager, SeparatesAssetAndLegacyDomainsWithEqualText) {
     });
 }
 
+TEST(ResourceManager, AssetAndLegacyLifecyclesAndLeasesRemainIndependent) {
+    ResourceManager resources;
+    const auto legacy = resources.Request<TestShaderArtifact>(ResourceIdentity{"shader", "asset/shared"});
+    const auto asset = resources.Request<TestShaderArtifact>(ResourceIdentity::FromAsset("shader", "asset/shared"));
+    ASSERT_NE(legacy, asset);
+
+    resources.PublishReady(resources.BeginLoading(legacy),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "legacy-first"}));
+    resources.PublishReady(resources.BeginLoading(asset),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "asset-first"}));
+    auto legacyLease = resources.TryAcquire(legacy);
+    auto assetLease = resources.TryAcquire(asset);
+    ASSERT_TRUE(legacyLease);
+    ASSERT_TRUE(assetLease);
+    EXPECT_EQ(legacyLease->GetVersion(), 1U);
+    EXPECT_EQ(assetLease->GetVersion(), 1U);
+
+    resources.RequestUnload(legacy);
+    EXPECT_EQ(resources.GetState(legacy), EResourceState::UNLOADING);
+    EXPECT_EQ(resources.GetState(asset), EResourceState::READY);
+    EXPECT_FALSE(resources.TryAcquire(legacy));
+    EXPECT_EQ(resources.TryAcquire(asset)->GetVersion(), 1U);
+    resources.CompleteUnload(legacy);
+    resources.PublishReady(resources.BeginLoading(legacy),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "legacy-second"}));
+    EXPECT_EQ(resources.TryAcquire(legacy)->GetVersion(), 2U);
+    EXPECT_EQ(assetLease->GetVersion(), 1U);
+    EXPECT_EQ((*legacyLease)->Name, "legacy-first");
+    EXPECT_EQ((*assetLease)->Name, "asset-first");
+
+    resources.RequestUnload(asset);
+    resources.CompleteUnload(asset);
+    EXPECT_EQ(resources.GetState(legacy), EResourceState::READY);
+    EXPECT_EQ(resources.GetCpuResource(legacy)->Name, "legacy-second");
+    EXPECT_EQ((*assetLease)->Name, "asset-first");
+}
+
 TEST(ResourceManager, CoalescesNormalizedPathAliases) {
     ResourceManager resources;
 

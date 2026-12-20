@@ -1,19 +1,27 @@
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <GraphicsEngine/assets/runtime_manifest.h>
+#include <GraphicsEngine/resources/resource_manager.h>
 #include <gtest/gtest.h>
 
 namespace {
 
-struct Mesh final {};
+struct Mesh final {
+    std::string Name;
+};
 struct Material final {};
 
 } // namespace
@@ -106,6 +114,89 @@ TEST(RuntimeManifest, RoundTripDeterminismAndResolution) {
     EXPECT_EQ(desktop->Dependencies[1].Policy, NAssets::EDependencyPolicy::OPTIONAL);
     EXPECT_EQ(desktop->Dependencies[2].Policy, NAssets::EDependencyPolicy::SOFT);
     EXPECT_EQ(NResources::ResourceIdentity::FromPath("mesh", "a/../b").GetKey(), "b");
+}
+
+TEST(RuntimeManifest, CanonicalAssetRefCoalescesConcurrentResourceRequests) {
+    const auto manifest = NAssets::RuntimeManifest::Build(Records(), Artifacts());
+    ASSERT_TRUE(manifest);
+    constexpr std::size_t requestCount = 8;
+    NResources::ResourceManager resources;
+    std::barrier start{static_cast<std::ptrdiff_t>(requestCount + 1)};
+    std::array<NResources::ResourceHandle<Mesh>, requestCount> handles;
+    std::array<std::optional<NResources::ResourceOperation<Mesh>>, requestCount> admissions;
+    std::array<std::exception_ptr, requestCount> errors;
+    std::array<std::thread, requestCount> threads;
+    for (std::size_t index = 0; index < requestCount; ++index) {
+        threads[index] = std::thread{[&, index] {
+            start.arrive_and_wait();
+            try {
+                const auto resolved = manifest->Resolve(NAssets::AssetRef<Mesh>{FIRST, "body"}, "desktop");
+                if (!resolved) {
+                    throw std::runtime_error("manifest resolution failed");
+                }
+                handles[index] = resources.Request<Mesh>(resolved->Identity);
+                admissions[index] = resources.TryBeginLoading(handles[index]);
+            } catch (...) {
+                errors[index] = std::current_exception();
+            }
+        }};
+    }
+    start.arrive_and_wait();
+    for (std::thread& thread: threads) {
+        thread.join();
+    }
+    std::size_t admitted = 0;
+    for (std::size_t index = 0; index < requestCount; ++index) {
+        ASSERT_FALSE(errors[index]);
+        EXPECT_EQ(handles[index], handles[0]);
+        admitted += admissions[index].has_value();
+    }
+    ASSERT_EQ(admitted, 1U);
+    EXPECT_EQ(resources.GetState(handles[0]), NResources::EResourceState::LOADING);
+    for (const auto& admission: admissions) {
+        if (admission) {
+            resources.PublishReady(*admission, std::make_shared<Mesh>(Mesh{.Name = "shared"}));
+        }
+    }
+    EXPECT_EQ(resources.TryAcquire(handles[0])->GetVersion(), 1U);
+}
+
+TEST(RuntimeManifest, SharedArtifactKeepsAssetIdsAndSubassetsLogicallyDistinct) {
+    const NAssets::ManifestArtifact artifact{KEY_A, "base"};
+    const std::vector<NAssets::ManifestRecord> records{
+            {FIRST, std::nullopt, "mesh", {{"desktop", artifact}}, {}},
+            {FIRST, "body", "mesh", {{"desktop", artifact}}, {}},
+            {SECOND, std::nullopt, "mesh", {{"desktop", artifact}}, {}},
+    };
+    const auto manifest = NAssets::RuntimeManifest::Build(records, std::span(&artifact, 1));
+    ASSERT_TRUE(manifest);
+    const auto firstRoot = manifest->Resolve(NAssets::AssetRef<Mesh>{FIRST, std::nullopt}, "desktop");
+    const auto firstBody = manifest->Resolve(NAssets::AssetRef<Mesh>{FIRST, "body"}, "desktop");
+    const auto secondRoot = manifest->Resolve(NAssets::AssetRef<Mesh>{SECOND, std::nullopt}, "desktop");
+    ASSERT_TRUE(firstRoot);
+    ASSERT_TRUE(firstBody);
+    ASSERT_TRUE(secondRoot);
+    EXPECT_EQ(firstRoot->Artifact, firstBody->Artifact);
+    EXPECT_EQ(firstRoot->Artifact, secondRoot->Artifact);
+    EXPECT_NE(firstRoot->Identity, firstBody->Identity);
+    EXPECT_NE(firstRoot->Identity, secondRoot->Identity);
+
+    NResources::ResourceManager resources;
+    const auto rootHandle = resources.Request<Mesh>(firstRoot->Identity);
+    const auto bodyHandle = resources.Request<Mesh>(firstBody->Identity);
+    const auto secondHandle = resources.Request<Mesh>(secondRoot->Identity);
+    EXPECT_NE(rootHandle, bodyHandle);
+    EXPECT_NE(rootHandle, secondHandle);
+    EXPECT_NE(bodyHandle, secondHandle);
+    resources.PublishReady(resources.BeginLoading(rootHandle), std::make_shared<Mesh>(Mesh{.Name = "first-root"}));
+    resources.PublishReady(resources.BeginLoading(bodyHandle), std::make_shared<Mesh>(Mesh{.Name = "first-body"}));
+    resources.PublishReady(resources.BeginLoading(secondHandle), std::make_shared<Mesh>(Mesh{.Name = "second-root"}));
+    EXPECT_EQ(resources.TryAcquire(rootHandle)->GetResource(), rootHandle);
+    EXPECT_EQ(resources.TryAcquire(bodyHandle)->GetResource(), bodyHandle);
+    EXPECT_EQ(resources.TryAcquire(secondHandle)->GetResource(), secondHandle);
+    EXPECT_EQ(resources.GetCpuResource(rootHandle)->Name, "first-root");
+    EXPECT_EQ(resources.GetCpuResource(bodyHandle)->Name, "first-body");
+    EXPECT_EQ(resources.GetCpuResource(secondHandle)->Name, "second-root");
 }
 
 TEST(RuntimeManifest, RejectsInvalidReferencesAndArtifacts) {
