@@ -17,7 +17,8 @@ void Check(bool condition,
            std::string_view expression,
            const std::source_location& location = std::source_location::current()) {
     if (!condition) {
-        std::cerr << "GraphicsEngineCookingDagTests failed at line " << location.line() << ": " << expression << std::endl;
+        std::cerr << "GraphicsEngineCookingDagTests failed at line " << location.line() << ": " << expression
+                  << std::endl;
         std::abort();
     }
 }
@@ -62,11 +63,13 @@ int main() {
     GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("source-b", {}, "content-b", "importer", 1, 2, log)).has_value());
     GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("left", {"source-a"}, "", "mesh", 1, 3, log)).has_value());
     GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("right", {"source-a"}, "", "mesh", 1, 4, log)).has_value());
-    GRAPHICS_ENGINE_CHECK(graph.AddNode(MakeNode("root", {"left", "right", "source-b"}, "", "package", 1, 5, log)).has_value());
+    GRAPHICS_ENGINE_CHECK(
+            graph.AddNode(MakeNode("root", {"left", "right", "source-b"}, "", "package", 1, 5, log)).has_value());
 
     const auto first = graph.Build();
     GRAPHICS_ENGINE_CHECK(first.has_value());
-    GRAPHICS_ENGINE_CHECK(first->BuildOrder == std::vector<std::string>({"source-a", "left", "right", "source-b", "root"}));
+    GRAPHICS_ENGINE_CHECK(first->BuildOrder ==
+                          std::vector<std::string>({"source-a", "left", "right", "source-b", "root"}));
     GRAPHICS_ENGINE_CHECK(first->Rebuilt.size() == 5 && first->Reused.empty());
     GRAPHICS_ENGINE_CHECK(first->Artifacts.size() == 5);
     log.clear();
@@ -86,7 +89,8 @@ int main() {
     GRAPHICS_ENGINE_CHECK(renamed.AddNode(MakeNode("old-name", {}, "same-content", "importer", 1, 7, log)).has_value());
     GRAPHICS_ENGINE_CHECK(renamed.Build().has_value());
     GRAPHICS_ENGINE_CHECK(renamed.RemoveNode("old-name").has_value());
-    GRAPHICS_ENGINE_CHECK(renamed.AddNode(MakeNode("new-name", {}, "same-content", "importer", 1, 99, log)).has_value());
+    GRAPHICS_ENGINE_CHECK(
+            renamed.AddNode(MakeNode("new-name", {}, "same-content", "importer", 1, 99, log)).has_value());
     const auto renamedResult = renamed.Build();
     GRAPHICS_ENGINE_CHECK(renamedResult.has_value());
     GRAPHICS_ENGINE_CHECK(renamedResult->Reused == std::vector<std::string>({"new-name"}));
@@ -127,10 +131,8 @@ int main() {
     GRAPHICS_ENGINE_CHECK(afterFailure.has_value());
     GRAPHICS_ENGINE_CHECK(afterFailure->Rebuilt.empty() && afterFailure->Reused.size() == 2);
 
-
     CookingGraph bounded;
-    GRAPHICS_ENGINE_CHECK(
-            bounded.AddNode(MakeNode("base", {}, "base-content", "tool", 1, 1, log)).has_value());
+    GRAPHICS_ENGINE_CHECK(bounded.AddNode(MakeNode("base", {}, "base-content", "tool", 1, 1, log)).has_value());
     const auto baseBuild = bounded.Build();
     GRAPHICS_ENGINE_CHECK(baseBuild.has_value());
     GRAPHICS_ENGINE_CHECK(baseBuild->Rebuilt == std::vector<std::string>({"base"}));
@@ -158,12 +160,10 @@ int main() {
     CookingGraph nodeLimit;
     for (std::size_t index = 0; index < NAssetPipeline::MAX_COOK_NODES; ++index) {
         const std::string id = "node-" + std::to_string(index);
-        GRAPHICS_ENGINE_CHECK(
-                nodeLimit.AddNode(MakeNode(id, {}, "source", "tool", 1, 1, log)).has_value());
+        GRAPHICS_ENGINE_CHECK(nodeLimit.AddNode(MakeNode(id, {}, "source", "tool", 1, 1, log)).has_value());
     }
     GRAPHICS_ENGINE_CHECK(nodeLimit.GetNodeCount() == NAssetPipeline::MAX_COOK_NODES);
-    const auto overLimit =
-            nodeLimit.AddNode(MakeNode("node-over-limit", {}, "source", "tool", 1, 1, log));
+    const auto overLimit = nodeLimit.AddNode(MakeNode("node-over-limit", {}, "source", "tool", 1, 1, log));
     GRAPHICS_ENGINE_CHECK(!overLimit && overLimit.error().Code == ECookError::LIMIT_EXCEEDED);
 
     CookingGraph invalid;
