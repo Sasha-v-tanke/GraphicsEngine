@@ -22,7 +22,7 @@ from performance_hub.api.contracts import (
 from performance_hub.api.dependencies import JobsDep
 from performance_hub.api.errors import ApiError
 from performance_hub.api.job_logs import FRAME_BYTES, POLL_SECONDS, SEND_SECONDS, JobLogTail
-from performance_hub.application.jobs import JobSort, JobsService
+from performance_hub.application.jobs import JobKindFilter, JobSort, JobsService
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
 _TERMINAL_STATUSES = get_args(TerminalJobStatus)
@@ -34,8 +34,9 @@ async def list_jobs(
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     sort: JobSort = "-created_at",
+    kind: JobKindFilter = "measurement",
 ) -> JobsPage:
-    snapshot = await jobs.list_jobs(offset, limit, sort)
+    snapshot = await jobs.list_jobs(offset, limit, sort, kind)
     return JobsPage(
         items=[Job.model_validate(record, from_attributes=True) for record in snapshot.items],
         total=snapshot.total,

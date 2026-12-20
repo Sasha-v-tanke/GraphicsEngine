@@ -7,18 +7,35 @@ import logging
 import os
 import sqlite3
 import stat
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 from uuid import UUID
 
 from performance_hub.api.errors import ApiError
 from performance_hub.application.import_service import JobImport, import_report
-from performance_hub.application.job_execution import StepFailed, UnsupportedJob, measure, prepare
+from performance_hub.application.job_execution import (
+    StepFailed,
+    UnsupportedJob,
+    build,
+    measure,
+    prepare,
+)
 from performance_hub.application.job_process import JobStopped, run_command
 from performance_hub.application.job_state import FailureStep, JobEvent, JobFailure, transition_job
 from performance_hub.application.job_store import JobStore
-from performance_hub.application.jobs import JobRecord, JobSort, JobsService, JobsSnapshot
+from performance_hub.application.jobs import (
+    JobKindFilter,
+    JobRecord,
+    JobSort,
+    JobsService,
+    JobsSnapshot,
+)
 from performance_hub.application.presets import PresetsService, RunConfig
+from performance_hub.application.run_read import list_runs, read_run
 from performance_hub.config import Settings
+
+T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
 _ACTIVE = ("preparing", "building", "running")
@@ -56,6 +73,7 @@ class JobRunner(JobsService):
         self._artifacts = settings.data_root / "jobs"
         self._wake = asyncio.Event()
         self._active_job: UUID | None = None
+        self._catalog_active = False
         self._stop = asyncio.Event()
         self._worker: asyncio.Task[None] | None = None
         self._lock_fd: int
@@ -118,13 +136,65 @@ class JobRunner(JobsService):
         self, job_id: UUID, event: JobEvent | JobFailure, run_id: str | None = None
     ) -> JobRecord:
         row = self._job(job_id)
-        next_state = transition_job(self._store.state(row), event)
+        next_state = transition_job(self._store.state(row), event, row["kind"])
         self._store.update(job_id, next_state, run_id)
         self._refresh()
         return self._store.record(self._job(job_id))
 
-    async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
-        return self._store.list_jobs(min(offset, (1 << 63) - 1), limit, sort)
+    async def _discover(self, operation: Callable[[], T]) -> T:
+        if self._active_job is not None or self._catalog_active:
+            raise ApiError(409, "runner_busy", "Benchmark execution domain is busy")
+        self._catalog_active = True
+        try:
+            task = asyncio.create_task(asyncio.to_thread(operation))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        finally:
+            self._catalog_active = False
+            self._wake.set()
+
+    async def run_catalog_operation(self, operation: Callable[[], T]) -> T:
+        return await self._discover(operation)
+
+    async def catalog(self, build_profile: str) -> dict:
+        return await self._discover(lambda: self._presets.catalog(build_profile))
+
+    async def build_profiles(self) -> list[dict]:
+        return await self._discover(self._presets.build_profiles)
+
+    async def list_runs(self, limit: int, cursor: str | None) -> dict:
+        try:
+            return await asyncio.to_thread(list_runs, self._settings.data_root, limit, cursor)
+        except ApiError:
+            raise
+        except OSError as error:
+            raise ApiError(503, "storage_unavailable", "Run storage is unavailable") from error
+
+    async def get_run(self, run_id: UUID, case_limit: int, case_cursor: str | None) -> dict:
+        try:
+            return await asyncio.to_thread(
+                read_run, self._settings.data_root, run_id, case_limit, case_cursor
+            )
+        except LookupError as error:
+            raise ApiError(404, "run_not_found", "Run does not exist") from error
+        except ApiError:
+            raise
+        except OSError as error:
+            raise ApiError(503, "storage_unavailable", "Run storage is unavailable") from error
+
+    async def create_build(self, build_profile: str) -> JobRecord:
+        record = self._store.create_build(build_profile)
+        self._wake.set()
+        self._refresh()
+        return record
+
+    async def list_jobs(
+        self, offset: int, limit: int, sort: JobSort, kind: JobKindFilter = "measurement"
+    ) -> JobsSnapshot:
+        return self._store.list_jobs(min(offset, (1 << 63) - 1), limit, sort, kind)
 
     async def get_job(self, job_id: UUID) -> JobRecord:
         return self._store.record(self._job(job_id))
@@ -154,6 +224,10 @@ class JobRunner(JobsService):
 
     async def _work(self) -> None:
         while not self._closed.is_set():
+            if self._catalog_active:
+                self._wake.clear()
+                await self._wake.wait()
+                continue
             row = self._store.next()
             if row is None:
                 self._wake.clear()
@@ -186,8 +260,17 @@ class JobRunner(JobsService):
         try:
             if row["status"] == "queued":
                 self._advance(job_id, JobEvent.START_PREPARING)
-                config = RunConfig.model_validate_json(row["snapshot"])
                 artifacts.mkdir(mode=0o700)
+                if row["kind"] == "build":
+                    await build(
+                        self._settings.repository_root,
+                        json.loads(row["snapshot"])["build_profile"],
+                        command,
+                        lambda: self._advance(job_id, JobEvent.START_BUILDING),
+                    )
+                    self._advance(job_id, JobEvent.BUILD_SUCCEEDED)
+                    return
+                config = RunConfig.model_validate_json(row["snapshot"])
                 executable = await prepare(
                     self._settings.repository_root,
                     config,

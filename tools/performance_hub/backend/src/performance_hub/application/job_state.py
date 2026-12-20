@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-from performance_hub.application.jobs import JobStatus
+from performance_hub.application.jobs import JobKind, JobStatus
 
 
 class JobEvent(StrEnum):
@@ -9,6 +9,7 @@ class JobEvent(StrEnum):
     START_BUILDING = "start_building"
     START_RUNNING = "start_running"
     START_IMPORTING = "start_importing"
+    BUILD_SUCCEEDED = "build_succeeded"
     IMPORT_SUCCEEDED = "import_succeeded"
     CANCELLED = "cancelled"
     INTERRUPTED = "interrupted"
@@ -58,7 +59,9 @@ _FAILURE_STEPS: dict[JobStatus, tuple[FailureStep, ...]] = {
 }
 
 
-def transition_job(state: JobState, event: JobEvent | JobFailure) -> JobState:
+def transition_job(
+    state: JobState, event: JobEvent | JobFailure, kind: JobKind = "measurement"
+) -> JobState:
     """Apply an observed event to a job snapshot.
 
     Cancellation and interruption events report settled outcomes. A request to
@@ -76,6 +79,11 @@ def transition_job(state: JobState, event: JobEvent | JobFailure) -> JobState:
         return JobState("cancelled")
     if event == JobEvent.INTERRUPTED:
         return JobState("interrupted")
+    if kind == "build":
+        if state.status == "building" and event == JobEvent.BUILD_SUCCEEDED:
+            return JobState("completed")
+        if event == JobEvent.START_RUNNING:
+            raise InvalidJobTransition("Build jobs cannot measure")
     next_status = transitions.get(event)
     if next_status is None:
         raise InvalidJobTransition(f"{event} is invalid during {state.status}")
