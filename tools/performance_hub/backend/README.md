@@ -108,7 +108,7 @@ identity to null. Failed jobs expose a structured `failure` with a safe step
 and message, never raw command lines or host paths. Create a measurement job
 with `preset_id` and `revision`.
 
-GET /api/v1/runs lists published Performance Hub measurement Runs only. It
+GET /api/v1/runs lists published completed imports. It
 uses `limit` 1–100 (default 50) and an opaque version-1 keyset `cursor`,
 ordered by `started_at` descending then `run_id` descending. A cursor is
 specific to this order and must be treated as opaque. Only published completed imports are listed; staged/failed Runs are excluded.
@@ -121,10 +121,13 @@ revision, recorded Git commit, build profile and case count.
 GET /api/v1/runs/{run_id} returns the immutable stored RunConfig projection and
 a bounded page of canonical cases. `case_limit` is 1–100 (default 50);
 `case_cursor` is an opaque version-1 keyset cursor ordered by canonical
-`case_key`. Each case includes its outcome and at most eight stored metric
-observations; `metrics_truncated` indicates additional observations.
-Samples and aggregates remain distinct, retain canonical and original units,
-and missing observations are not represented as zero. Invalid, malformed or
+`case_key`. Each case includes its outcome and an overview of at most eight
+distinct metrics; `metrics_truncated` indicates additional metric identities.
+For each metric, a stored mean aggregate is preferred; otherwise the first
+stored repetition is labelled as a sample. If no sample exists, a stored
+aggregate is labelled by its aggregate name. No aggregate is calculated by
+the API. Values retain canonical and original units, and missing observations
+are not represented as zero. Invalid, malformed or
 unsupported cursors and out-of-range limits return typed HTTP 422 errors.
 Run reads use the canonical native SQLite repository and do not query current
 preset state, so editing or deleting a preset does not alter historical Runs.
