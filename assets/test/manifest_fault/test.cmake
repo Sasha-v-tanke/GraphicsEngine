@@ -1,0 +1,5 @@
+TEST_SUITE(AssetsManifestFault)
+SOURCES(allocation.cpp)
+PRIVATE_DEPENDS(Assets)
+TEST_LABELS(small cpp assets)
+set_tests_properties(${GRAPHICS_ENGINE_CURRENT_TARGET} PROPERTIES TIMEOUT 30)

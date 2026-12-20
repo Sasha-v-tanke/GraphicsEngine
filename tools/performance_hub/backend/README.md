@@ -102,35 +102,7 @@ as a separate artifact.
 Versioned routes use /api/v1. Jobs pages use zero-based offset, limit 1–100
 (default 50), and sort created_at or -created_at (default descending).
 Errors use a single ErrorResponse object with error.code and error.message.
-Timestamps are UTC; IDs are UUIDs. Job DTOs include `kind`, `build_profile`,
-`preset_id` and `revision` for measurement provenance; Build jobs set preset
-identity to null. Failed jobs expose a structured `failure` with a safe step
-and message, never raw command lines or host paths. Create a measurement job
-with `preset_id` and `revision`.
-
-GET /api/v1/runs lists published completed imports. It
-uses `limit` 1–100 (default 50) and an opaque version-1 keyset `cursor`,
-ordered by `started_at` descending then `run_id` descending. A cursor is
-specific to this order and must be treated as opaque. Only published completed imports are listed; staged/failed Runs are excluded.
-Offline imports without a runner snapshot remain visible with null JobId, preset
-identity, revision and build profile, and their detail has a null RunConfig.
-No JobId or provenance is inferred from an offline import digest. Each immutable
-summary contains RunId, JobId when available, source/status, timestamps, preset
-revision, recorded Git commit, build profile and case count.
-
-GET /api/v1/runs/{run_id} returns the immutable stored RunConfig projection and
-a bounded page of canonical cases. `case_limit` is 1–100 (default 50);
-`case_cursor` is an opaque version-1 keyset cursor ordered by canonical
-`case_key`. Each case includes its outcome and an overview of at most eight
-distinct metrics; `metrics_truncated` indicates additional metric identities.
-For each metric, a stored mean aggregate is preferred; otherwise the first
-stored repetition is labelled as a sample. If no sample exists, a stored
-aggregate is labelled by its aggregate name. No aggregate is calculated by
-the API. Values retain canonical and original units, and missing observations
-are not represented as zero. Invalid, malformed or
-unsupported cursors and out-of-range limits return typed HTTP 422 errors.
-Run reads use the canonical native SQLite repository and do not query current
-preset state, so editing or deleting a preset does not alter historical Runs.
+Timestamps are UTC; IDs are UUIDs. Create a job with `preset_id` and `revision`.
 
 GET /api/v1/jobs/events uses SSE. Each new connection, including one carrying
 Last-Event-ID, receives a refresh event; the client then retrieves a fresh jobs

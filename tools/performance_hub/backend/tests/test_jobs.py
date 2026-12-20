@@ -13,21 +13,9 @@ from starlette.types import Message, Scope
 from performance_hub.api.contracts import Job
 from performance_hub.api.dependencies import get_jobs
 from performance_hub.api.routes.jobs import EventResponse, event_stream
-from performance_hub.application.jobs import (
-    JobKindFilter,
-    JobRecord,
-    JobSort,
-    JobsService,
-    JobsSnapshot,
-)
+from performance_hub.application.jobs import JobRecord, JobSort, JobsService, JobsSnapshot
 
 FIXTURES = Path(__file__).parents[1] / "contracts" / "fixtures.json"
-
-
-def test_catalog_unavailable(client: TestClient) -> None:
-    response = client.get("/api/v1/catalog?build_profile=benchmark")
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "catalog_unavailable"
 
 
 def test_stub_list_and_pagination(client: TestClient) -> None:
@@ -64,14 +52,6 @@ def test_job_input_rejects_paths_and_commands(client: TestClient) -> None:
             "/api/v1/jobs", json={"preset_id": str(uuid4()), "revision": 1, field: "../outside"}
         )
         assert response.status_code == 422
-
-
-def test_completed_job_contract() -> None:
-    fixture = json.loads(FIXTURES.read_text())["job_completed"]
-    assert Job.model_validate(fixture).model_dump(mode="json") == fixture
-    assert fixture["preset_id"] is not None
-    assert fixture["revision"] == 3
-    assert fixture["failure"] is None
 
 
 def test_job_timestamps_are_utc() -> None:
@@ -180,21 +160,12 @@ def test_asgi_reconnect_refreshes_snapshot(app: FastAPI) -> None:
 
 
 def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
-    record = JobRecord(
-        id=uuid4(),
-        status="completed",
-        created_at=datetime.now(UTC),
-        preset_id=uuid4(),
-        revision=3,
-    )
+    record = JobRecord(id=uuid4(), status="completed", created_at=datetime.now(UTC))
 
     class FakeJobs(JobsService):
         available = True
 
-        async def list_jobs(
-            self, offset: int, limit: int, sort: JobSort, kind: JobKindFilter = "measurement"
-        ) -> JobsSnapshot:
-            assert kind == "measurement"
+        async def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
             assert (offset, limit, sort) == (3, 5, "created_at")
             return JobsSnapshot(items=(record,), total=4)
 
@@ -204,30 +175,4 @@ def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
     assert response.status_code == 200
     assert response.json()["available"] is True
     assert response.json()["items"][0]["id"] == str(record.id)
-    assert response.json()["items"][0]["preset_id"] == str(record.preset_id)
-    assert response.json()["items"][0]["revision"] == 3
-    assert response.json()["items"][0]["failure"] is None
     assert response.json()["total"] == 4
-
-
-def test_failed_job_has_structured_safe_failure() -> None:
-    fixture = json.loads(FIXTURES.read_text())["job_failed"]
-    job = Job.model_validate(fixture)
-    assert job.failure is not None
-    assert job.failure.step == "build"
-    assert job.failure.message == "Benchmark build failed"
-    assert job.preset_id is not None
-    assert job.revision == 3
-
-
-def test_build_job_has_no_preset_identity() -> None:
-    job = Job(
-        id=uuid4(),
-        status="completed",
-        created_at=datetime.now(UTC),
-        kind="build",
-        build_profile="benchmark",
-    )
-    assert job.preset_id is None
-    assert job.revision is None
-    assert job.failure is None

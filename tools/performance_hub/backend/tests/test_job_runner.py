@@ -19,7 +19,6 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
-from performance_hub.api.errors import ApiError
 from performance_hub.api.job_logs import CHUNK_BYTES, FRAME_BYTES, TAIL_BYTES
 from performance_hub.api.routes.jobs import event_stream
 from performance_hub.application.job_process import supported
@@ -125,7 +124,6 @@ def _create(client: TestClient, preset_id: UUID, revision: int) -> str:
     response = client.post("/api/v1/jobs", json={"preset_id": str(preset_id), "revision": revision})
     assert response.status_code == 202
     assert response.json()["status"] == "queued"
-    assert response.json()["run_id"] is None
     return response.json()["id"]
 
 
@@ -160,92 +158,6 @@ def _running_process(pid: int) -> bool:
     return True
 
 
-def test_http_catalog_without_build(runner_settings: Settings) -> None:
-    settings = runner_settings
-    with TestClient(create_app(settings), base_url="http://localhost") as client:
-        endpoint = "/api/v1/catalog?build_profile=benchmark"
-        response = client.get(endpoint)
-        assert response.status_code == 200
-        catalog = response.json()
-        assert catalog["status"] == "ready"
-        assert {case["name"] for case in catalog["cases"]} == {*CASES, "BM_Case[10]"}
-        assert catalog["binary_fingerprint"]
-        (settings.repository_root / "build/GraphicsEngineBenchmarks").unlink()
-        profiles = client.get("/api/v1/build-profiles")
-        assert profiles.status_code == 200
-        assert any(
-            item["id"] == "benchmark" and item["supported"] for item in profiles.json()["items"]
-        )
-        missing = client.get(endpoint).json()
-        assert missing["status"] == "not_built"
-        assert missing["cases"] == []
-        assert missing["binary_fingerprint"] is None
-        assert client.get("/api/v1/catalog?build_profile=unknown").json()["status"] == "unsupported"
-        assert client.get("/api/v1/jobs").json()["total"] == 0
-
-
-def test_catalog_validation_shares_admission_with_running_job(runner_settings: Settings) -> None:
-    settings = runner_settings
-    preset_id, revision = _preset(settings)
-    (settings.repository_root / "slow").touch()
-    with TestClient(create_app(settings), base_url="http://localhost") as client:
-        job_id = _create(client, preset_id, revision)
-        _wait((settings.repository_root / "benchmark-started").is_file)
-        payload = PresetInput(name="Concurrent", cases=CASES, build_profile="benchmark").model_dump(
-            mode="json"
-        )
-        assert client.get(f"/api/v1/presets/{preset_id}").status_code == 200
-        busy_responses = [
-            client.get("/api/v1/catalog?build_profile=benchmark"),
-            client.get("/api/v1/build-profiles"),
-            client.post("/api/v1/presets/validate", json=payload),
-            client.post("/api/v1/presets", json=payload),
-            client.put(f"/api/v1/presets/{preset_id}", json=payload, headers={"If-Match": '"1"'}),
-            client.post(f"/api/v1/presets/{preset_id}/clone"),
-        ]
-        assert all(response.status_code == 409 for response in busy_responses)
-        assert all(response.json()["error"]["code"] == "runner_busy" for response in busy_responses)
-        assert client.post(f"/api/v1/jobs/{job_id}/cancel").status_code == 200
-        _wait(lambda: _status(client, job_id) == "cancelled")
-        accepted = client.post(
-            "/api/v1/presets",
-            json=PresetInput(
-                name="After execution", cases=CASES, build_profile="benchmark"
-            ).model_dump(mode="json"),
-        )
-        assert accepted.status_code == 201
-
-
-def test_catalog_admission_is_single_and_released_after_exception(
-    runner_settings: Settings,
-) -> None:
-    settings = runner_settings
-
-    async def scenario() -> None:
-        app = create_app(settings)
-        async with app.router.lifespan_context(app):
-            runner = app.state.jobs
-            entered = threading.Event()
-            release = threading.Event()
-
-            def blocked() -> str:
-                entered.set()
-                assert release.wait(timeout=5)
-                raise RuntimeError("catalog probe failed")
-
-            first = asyncio.create_task(runner.run_catalog_operation(blocked))
-            assert await asyncio.to_thread(entered.wait, 5)
-            with pytest.raises(ApiError) as busy:
-                await runner.run_catalog_operation(lambda: "second admission")
-            assert getattr(busy.value, "code", None) == "runner_busy"
-            release.set()
-            with pytest.raises(RuntimeError, match="catalog probe failed"):
-                await first
-            assert await runner.run_catalog_operation(lambda: "released") == "released"
-
-    asyncio.run(asyncio.wait_for(scenario(), 10))
-
-
 def test_exact_selection_snapshot_and_unique_artifacts(runner_settings: Settings) -> None:
     settings = runner_settings
     preset_id, revision = _preset(settings, build=True)
@@ -275,11 +187,6 @@ def test_exact_selection_snapshot_and_unique_artifacts(runner_settings: Settings
     with TestClient(create_app(settings), base_url="http://localhost") as client:
         assert _status(client, first) == "completed"
         assert _status(client, second) == "completed"
-        expected = {first: rows[0]["run_id"], second: rows[1]["run_id"]}
-        for job_id, run_id in expected.items():
-            assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] == run_id
-        items = client.get("/api/v1/jobs").json()["items"]
-        assert {item["id"]: item["run_id"] for item in items} == expected
 
 
 @pytest.mark.parametrize(
@@ -297,7 +204,6 @@ def test_failures_never_complete(runner_settings: Settings, failure: str, step: 
         assert row["failure_step"] == step
         assert row["failure_message"]
         assert row["run_id"] is None
-        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] is None
 
 
 @pytest.mark.parametrize("cancel", [True, False])
@@ -923,145 +829,3 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
             sort_keys=True,
         )
     )
-
-    _real_http_build_measurement_and_run_survive_restart(tmp_path / "http-acceptance")
-
-
-def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None:
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    settings = Settings(
-        repository_root=REPOSITORY,
-        data_root=tmp_path / "data",
-        native_import=Path(os.environ["HUB_TEST_RUNNER_IMPORT"]),
-    )
-    cases = json.loads(os.environ["HUB_TEST_RUNNER_CASES"])
-    assert len(cases) == 2 and len(set(cases)) == 2
-    binary = REPOSITORY / "cmake-build-benchmark" / "GraphicsEngineBenchmarks"
-    assert binary.is_file()
-    backup = tmp_path / "GraphicsEngineBenchmarks.backup"
-    shutil.copy2(binary, backup)
-    run_id: str | None = None
-    try:
-        with TestClient(create_app(settings), base_url="http://localhost") as client:
-            catalog = client.get("/api/v1/catalog?build_profile=benchmark")
-            assert catalog.status_code == 200
-            assert catalog.json()["status"] == "ready"
-            payload = PresetInput(
-                name="HTTP native acceptance",
-                cases=cases,
-                build_profile="benchmark",
-                build_if_needed=False,
-            ).model_dump(mode="json")
-            created = client.post("/api/v1/presets", json=payload)
-            assert created.status_code == 201
-
-            # A saved measurement preset must not silently compile a missing binary.
-            binary.unlink()
-            no_build = _create(
-                client, UUID(created.json()["preset_id"]), created.json()["revision"]
-            )
-            _wait(lambda: _status(client, no_build) == "unsupported", timeout=30)
-            assert not binary.exists()
-            assert not (settings.data_root / "jobs" / no_build / "build.stdout.log").exists()
-
-            build_response = client.post("/api/v1/builds", json={"build_profile": "benchmark"})
-            assert build_response.status_code == 202
-            build_job_id = build_response.json()["id"]
-            assert build_response.json()["kind"] == "build"
-            _wait(lambda: _status(client, build_job_id) == "completed", timeout=180)
-            build_job = client.get(f"/api/v1/jobs/{build_job_id}").json()
-            assert build_job["run_id"] is None
-            assert build_job["preset_id"] is None
-            assert build_job["revision"] is None
-            assert build_job["failure"] is None
-            assert (settings.data_root / "jobs" / build_job_id / "build.stdout.log").is_file()
-            assert client.get("/api/v1/catalog?build_profile=benchmark").json()["status"] == "ready"
-
-            refreshed = client.post("/api/v1/presets", json=payload)
-            assert refreshed.status_code == 201
-            job_id = _create(
-                client, UUID(refreshed.json()["preset_id"]), refreshed.json()["revision"]
-            )
-            _wait(lambda: _status(client, job_id) == "completed", timeout=120)
-            completed = client.get(f"/api/v1/jobs/{job_id}").json()
-            assert completed["preset_id"] == refreshed.json()["preset_id"]
-            assert completed["revision"] == refreshed.json()["revision"]
-            assert completed["failure"] is None
-            assert completed["run_id"]
-            run_id = completed["run_id"]
-            directory = settings.data_root / "jobs" / job_id
-            assert sorted((directory / "selection.stdout.log").read_text().splitlines()) == sorted(
-                cases
-            )
-            report = json.loads((directory / "report.json").read_bytes())
-            assert {row.get("run_name", row.get("name")) for row in report["benchmarks"]} == set(
-                cases
-            )
-
-        # Recreate the application against the same data_root and read only via HTTP.
-        with TestClient(create_app(settings), base_url="http://localhost") as restarted:
-            response = restarted.get(f"/api/v1/runs/{run_id}")
-            assert response.status_code == 200
-            saved = response.json()
-            assert saved["summary"]["run_id"] == run_id
-            assert saved["summary"]["job_id"] == job_id
-            assert saved["summary"]["case_count"] == len(cases)
-            assert saved["config"]["cases"] == cases
-            assert {case["name"] for case in saved["cases"]} == set(cases)
-            assert all(case["outcome"] == "measured" for case in saved["cases"])
-            assert all(case["metrics"] for case in saved["cases"])
-            assert all(
-                metric["kind"] in ("sample", "aggregate")
-                for case in saved["cases"]
-                for metric in case["metrics"]
-            )
-            print(
-                json.dumps(
-                    {
-                        "cases": sorted(cases),
-                        "build_job_id": build_job_id,
-                        "measurement_job_id": job_id,
-                        "run_id": run_id,
-                        "no_implicit_build_status": "unsupported",
-                        "restart_get_run_status": response.status_code,
-                    },
-                    sort_keys=True,
-                )
-            )
-    finally:
-        if not binary.exists():
-            shutil.copy2(backup, binary)
-
-
-def test_explicit_build(runner_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = runner_settings
-    root = settings.repository_root
-    binary = root / "build/GraphicsEngineBenchmarks"
-    binary.rename(root / "cached-binary")
-    _script(
-        root / "cmake",
-        "import shutil, sys\n"
-        "if sys.argv[1] == '--build':\n"
-        "    shutil.copy('cached-binary', 'build/GraphicsEngineBenchmarks')\n",
-    )
-    monkeypatch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
-    with TestClient(create_app(settings), base_url="http://localhost") as client:
-        response = client.post("/api/v1/builds", json={"build_profile": "benchmark"})
-        assert response.status_code == 202
-        job = response.json()
-        job_id = job["id"]
-        assert job["kind"] == "build"
-        _wait(lambda: _status(client, job_id) == "completed")
-        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] is None
-        assert client.get("/api/v1/jobs").json()["total"] == 0
-        assert client.get("/api/v1/jobs?kind=all").json()["total"] == 1
-        assert client.get("/api/v1/jobs?kind=build").json()["total"] == 1
-        assert client.get("/api/v1/catalog?build_profile=benchmark").json()["status"] == "ready"
-        assert not (settings.data_root / "jobs" / job_id / "report.json").exists()
-        invalid = client.post("/api/v1/builds", json={"build_profile": "benchmark", "args": []})
-        assert invalid.status_code == 422
-    with TestClient(create_app(settings), base_url="http://localhost") as client:
-        saved = client.get(f"/api/v1/jobs/{job_id}").json()
-        assert saved["kind"] == "build"
-        assert saved["status"] == "completed"
-        assert saved["run_id"] is None

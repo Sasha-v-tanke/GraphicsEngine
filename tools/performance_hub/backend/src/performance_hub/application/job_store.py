@@ -1,19 +1,12 @@
 """Versioned runner state in its own SQLite database."""
 
-import json
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from performance_hub.application.job_state import FailureStep, JobFailure, JobState
-from performance_hub.application.jobs import (
-    JobFailureRecord,
-    JobKindFilter,
-    JobRecord,
-    JobSort,
-    JobsSnapshot,
-)
+from performance_hub.application.jobs import JobRecord, JobSort, JobsSnapshot
 from performance_hub.application.presets import RunConfig
 
 
@@ -28,9 +21,7 @@ class JobStore:
             with self._db:
                 self._db.execute("BEGIN IMMEDIATE")
                 version = self._db.execute("PRAGMA user_version").fetchone()[0]
-                if version == 1:
-                    self._db.execute("ALTER TABLE jobs RENAME TO jobs_v1")
-                if version in (0, 1):
+                if version == 0:
                     self._db.execute(
                         """
                         CREATE TABLE jobs (
@@ -38,29 +29,17 @@ class JobStore:
                             created_at TEXT NOT NULL,
                             status TEXT NOT NULL,
                             snapshot TEXT NOT NULL,
-                            kind TEXT NOT NULL DEFAULT 'measurement',
                             failure_step TEXT,
                             failure_message TEXT,
                             cancel_requested INTEGER NOT NULL DEFAULT 0,
                             run_id TEXT,
-                            CHECK (kind IN ('measurement', 'build')),
-                            CHECK ((status = 'completed' AND kind = 'measurement')
-                                   = (run_id IS NOT NULL)),
-                            CHECK (kind != 'build' OR status NOT IN ('running', 'importing')),
+                            CHECK ((status = 'completed') = (run_id IS NOT NULL)),
                             CHECK ((status = 'failed') = (failure_step IS NOT NULL))
                         )
                         """
                     )
-                    if version == 1:
-                        self._db.execute(
-                            "INSERT INTO jobs(rowid, id, created_at, status, snapshot, "
-                            "failure_step, failure_message, cancel_requested, run_id) "
-                            "SELECT rowid, id, created_at, status, snapshot, failure_step, "
-                            "failure_message, cancel_requested, run_id FROM jobs_v1"
-                        )
-                        self._db.execute("DROP TABLE jobs_v1")
-                    self._db.execute("PRAGMA user_version = 2")
-                elif version != 2:
+                    self._db.execute("PRAGMA user_version = 1")
+                elif version != 1:
                     raise RuntimeError("Unsupported job database schema")
         except BaseException:
             self.close()
@@ -71,35 +50,7 @@ class JobStore:
 
     @staticmethod
     def record(row: sqlite3.Row) -> JobRecord:
-        snapshot = json.loads(row["snapshot"])
-        is_measurement = row["kind"] == "measurement"
-        failure_step = row["failure_step"]
-        failure_messages = {
-            "configure": "Benchmark configuration failed",
-            "build": "Benchmark build failed",
-            "execution": "Benchmark execution failed",
-            "import": "Run import failed",
-        }
-        failure = (
-            JobFailureRecord(failure_step, failure_messages[failure_step])
-            if failure_step is not None
-            else None
-        )
-        return JobRecord(
-            id=UUID(row["id"]),
-            status=row["status"],
-            created_at=datetime.fromisoformat(row["created_at"]),
-            run_id=UUID(row["run_id"]) if row["run_id"] is not None else None,
-            kind=row["kind"],
-            build_profile=snapshot["build_profile"],
-            preset_id=(
-                UUID(snapshot["preset_id"])
-                if is_measurement and snapshot.get("preset_id")
-                else None
-            ),
-            revision=snapshot.get("revision") if is_measurement else None,
-            failure=failure,
-        )
+        return JobRecord(UUID(row["id"]), row["status"], datetime.fromisoformat(row["created_at"]))
 
     @staticmethod
     def state(row: sqlite3.Row) -> JobState:
@@ -108,14 +59,7 @@ class JobStore:
         return JobState(row["status"], failure)
 
     def create(self, snapshot: RunConfig) -> JobRecord:
-        record = JobRecord(
-            uuid4(),
-            "queued",
-            datetime.now(UTC),
-            build_profile=snapshot.build_profile,
-            preset_id=snapshot.preset_id,
-            revision=snapshot.revision,
-        )
+        record = JobRecord(uuid4(), "queued", datetime.now(UTC))
         with self._db:
             self._db.execute(
                 "INSERT INTO jobs(id, created_at, status, snapshot) VALUES (?, ?, ?, ?)",
@@ -128,37 +72,15 @@ class JobStore:
             )
         return record
 
-    def create_build(self, build_profile: str) -> JobRecord:
-        record = JobRecord(
-            uuid4(), "queued", datetime.now(UTC), kind="build", build_profile=build_profile
-        )
-        with self._db:
-            self._db.execute(
-                "INSERT INTO jobs(id, created_at, status, snapshot, kind) VALUES (?, ?, ?, ?, ?)",
-                (
-                    str(record.id),
-                    record.created_at.isoformat(),
-                    record.status,
-                    json.dumps({"build_profile": build_profile}),
-                    record.kind,
-                ),
-            )
-        return record
-
     def get(self, job_id: UUID) -> sqlite3.Row | None:
         return self._db.execute("SELECT * FROM jobs WHERE id=?", (str(job_id),)).fetchone()
 
-    def list_jobs(
-        self, offset: int, limit: int, sort: JobSort, kind: JobKindFilter = "measurement"
-    ) -> JobsSnapshot:
+    def list_jobs(self, offset: int, limit: int, sort: JobSort) -> JobsSnapshot:
         order = "DESC" if sort == "-created_at" else "ASC"
-        where = " WHERE kind=?" if kind != "all" else ""
-        params = (kind,) if kind != "all" else ()
-        total = self._db.execute("SELECT COUNT(*) FROM jobs" + where, params).fetchone()[0]
+        total = self._db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         rows = self._db.execute(
-            f"SELECT * FROM jobs{where} ORDER BY created_at {order}, "
-            f"rowid {order} LIMIT ? OFFSET ?",
-            (*params, limit, offset),
+            f"SELECT * FROM jobs ORDER BY created_at {order}, rowid {order} LIMIT ? OFFSET ?",
+            (limit, offset),
         )
         return JobsSnapshot(tuple(self.record(row) for row in rows), total)
 
