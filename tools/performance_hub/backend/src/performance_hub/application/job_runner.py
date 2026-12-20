@@ -156,6 +156,9 @@ class JobRunner(JobsService):
             self._catalog_active = False
             self._wake.set()
 
+    async def run_catalog_operation(self, operation: Callable[[], T]) -> T:
+        return await self._discover(operation)
+
     async def catalog(self, build_profile: str) -> dict:
         return await self._discover(lambda: self._presets.catalog(build_profile))
 

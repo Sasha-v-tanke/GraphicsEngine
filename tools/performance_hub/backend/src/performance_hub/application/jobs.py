@@ -3,7 +3,8 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from collections.abc import Callable
+from typing import Literal, TypeVar
 from uuid import UUID
 
 JobStatus = Literal[
@@ -21,6 +22,8 @@ JobStatus = Literal[
 JobKind = Literal["measurement", "build"]
 JobKindFilter = Literal["measurement", "build", "all"]
 JobSort = Literal["created_at", "-created_at"]
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,10 @@ class JobsService:
         self._active = 0
         self._closed = asyncio.Event()
         self._changed = asyncio.Event()
+
+    async def run_catalog_operation(self, operation: Callable[[], T]) -> T:
+        """Run preset validation without blocking the event loop."""
+        return await asyncio.to_thread(operation)
 
     async def get_run(self, run_id: UUID) -> dict:
         raise RunnerUnavailable

@@ -183,6 +183,62 @@ def test_http_catalog_without_build(runner_settings: Settings) -> None:
         assert client.get("/api/v1/jobs").json()["total"] == 0
 
 
+def test_catalog_validation_shares_admission_with_running_job(runner_settings: Settings) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    (settings.repository_root / "slow").touch()
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        job_id = _create(client, preset_id, revision)
+        _wait((settings.repository_root / "benchmark-started").is_file)
+        response = client.post(
+            "/api/v1/presets/validate",
+            json=PresetInput(
+                name="Concurrent", cases=CASES, build_profile="benchmark"
+            ).model_dump(mode="json"),
+        )
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "runner_busy"
+        assert client.post(f"/api/v1/jobs/{job_id}/cancel").status_code == 200
+        _wait(lambda: _status(client, job_id) == "cancelled")
+        accepted = client.post(
+            "/api/v1/presets",
+            json=PresetInput(
+                name="After execution", cases=CASES, build_profile="benchmark"
+            ).model_dump(mode="json"),
+        )
+        assert accepted.status_code == 201
+
+
+def test_catalog_admission_is_single_and_released_after_exception(
+    runner_settings: Settings,
+) -> None:
+    settings = runner_settings
+
+    async def scenario() -> None:
+        app = create_app(settings)
+        async with app.router.lifespan_context(app):
+            runner = app.state.jobs
+            entered = threading.Event()
+            release = threading.Event()
+
+            def blocked() -> str:
+                entered.set()
+                assert release.wait(timeout=5)
+                raise RuntimeError("catalog probe failed")
+
+            first = asyncio.create_task(runner.run_catalog_operation(blocked))
+            assert await asyncio.to_thread(entered.wait, 5)
+            with pytest.raises(Exception) as busy:
+                await runner.run_catalog_operation(lambda: "second admission")
+            assert getattr(busy.value, "code", None) == "runner_busy"
+            release.set()
+            with pytest.raises(RuntimeError, match="catalog probe failed"):
+                await first
+            assert await runner.run_catalog_operation(lambda: "released") == "released"
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
 def test_exact_selection_snapshot_and_unique_artifacts(runner_settings: Settings) -> None:
     settings = runner_settings
     preset_id, revision = _preset(settings, build=True)
