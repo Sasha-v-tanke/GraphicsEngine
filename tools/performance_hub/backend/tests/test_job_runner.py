@@ -927,6 +927,35 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
     _real_http_build_measurement_and_run_survive_restart(tmp_path / "http-acceptance")
 
 
+def _assert_native_sse(
+    client: TestClient, job_id: str, expected_status: str, expected_source: str
+) -> None:
+    for _ in range(2):
+        response = client.get(f"/api/v1/jobs/events?job_id={job_id}")
+        assert response.status_code == 200
+        frames = []
+        for block in response.text.split("\\n\\n"):
+            event_name = None
+            payload = None
+            for line in block.splitlines():
+                if line.startswith("event: "):
+                    event_name = line.removeprefix("event: ")
+                elif line.startswith("data: "):
+                    payload = json.loads(line.removeprefix("data: "))
+            if event_name is not None and payload is not None:
+                assert event_name == payload["type"]
+                frames.append(payload)
+        assert any(
+            frame["type"] == "log_reset" and frame["reason"] == "reconnect"
+            for frame in frames
+        )
+        log_frames = [frame for frame in frames if frame["type"] == "log"]
+        assert any(frame["source"] == expected_source for frame in log_frames)
+        assert frames[-1]["type"] == "log_end"
+        assert frames[-1]["job_id"] == job_id
+        assert frames[-1]["status"] == expected_status
+
+
 def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None:
     tmp_path.mkdir(parents=True, exist_ok=True)
     settings = Settings(
@@ -940,7 +969,6 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
     assert binary.is_file()
     backup = tmp_path / "GraphicsEngineBenchmarks.backup"
     shutil.copy2(binary, backup)
-    run_id: str | None = None
     try:
         with TestClient(create_app(settings), base_url="http://localhost") as client:
             catalog = client.get("/api/v1/catalog?build_profile=benchmark")
@@ -954,21 +982,22 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
             ).model_dump(mode="json")
             created = client.post("/api/v1/presets", json=payload)
             assert created.status_code == 201
+            preset_id = created.json()["preset_id"]
 
             # A saved measurement preset must not silently compile a missing binary.
             binary.unlink()
-            no_build = _create(
-                client, UUID(created.json()["preset_id"]), created.json()["revision"]
-            )
+            no_build = _create(client, UUID(preset_id), created.json()["revision"])
             _wait(lambda: _status(client, no_build) == "unsupported", timeout=30)
             assert not binary.exists()
             assert not (settings.data_root / "jobs" / no_build / "build.stdout.log").exists()
 
-            build_response = client.post("/api/v1/builds", json={"build_profile": "benchmark"})
+            build_response = client.post(
+                "/api/v1/builds", json={"build_profile": "benchmark"}
+            )
             assert build_response.status_code == 202
             build_job_id = build_response.json()["id"]
             assert build_response.json()["kind"] == "build"
-            _wait(lambda: _status(client, build_job_id) == "completed", timeout=180)
+            _assert_native_sse(client, build_job_id, "completed", "build")
             build_job = client.get(f"/api/v1/jobs/{build_job_id}").json()
             assert build_job["run_id"] is None
             assert build_job["preset_id"] is None
@@ -979,51 +1008,96 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
 
             refreshed = client.post("/api/v1/presets", json=payload)
             assert refreshed.status_code == 201
-            job_id = _create(
-                client, UUID(refreshed.json()["preset_id"]), refreshed.json()["revision"]
+            preset_id = refreshed.json()["preset_id"]
+            first_revision = refreshed.json()["revision"]
+            first_job_id = _create(client, UUID(preset_id), first_revision)
+            _assert_native_sse(client, first_job_id, "completed", "benchmark")
+            first_job = client.get(f"/api/v1/jobs/{first_job_id}").json()
+            assert first_job["status"] == "completed"
+            assert first_job["preset_id"] == preset_id
+            assert first_job["revision"] == first_revision
+            assert first_job["failure"] is None
+            first_run_id = first_job["run_id"]
+            assert first_run_id
+
+            edited_payload = payload | {"name": "HTTP native acceptance edited"}
+            edited = client.put(
+                f"/api/v1/presets/{preset_id}",
+                json=edited_payload,
+                headers={"If-Match": f'"{first_revision}"'},
             )
-            _wait(lambda: _status(client, job_id) == "completed", timeout=120)
-            completed = client.get(f"/api/v1/jobs/{job_id}").json()
-            assert completed["preset_id"] == refreshed.json()["preset_id"]
-            assert completed["revision"] == refreshed.json()["revision"]
-            assert completed["failure"] is None
-            assert completed["run_id"]
-            run_id = completed["run_id"]
-            directory = settings.data_root / "jobs" / job_id
-            assert sorted((directory / "selection.stdout.log").read_text().splitlines()) == sorted(
-                cases
+            assert edited.status_code == 200
+            second_revision = edited.json()["revision"]
+            assert second_revision == first_revision + 1
+            second_job_id = _create(client, UUID(preset_id), second_revision)
+            _assert_native_sse(client, second_job_id, "completed", "benchmark")
+            second_job = client.get(f"/api/v1/jobs/{second_job_id}").json()
+            assert second_job["status"] == "completed"
+            assert second_job["preset_id"] == preset_id
+            assert second_job["revision"] == second_revision
+            assert second_job["failure"] is None
+            second_run_id = second_job["run_id"]
+            assert second_run_id
+            assert first_job_id != second_job_id
+            assert first_run_id != second_run_id
+
+            # Delete the live preset only after both immutable snapshots exist.
+            deleted = client.delete(
+                f"/api/v1/presets/{preset_id}",
+                headers={"If-Match": f'"{second_revision}"'},
             )
-            report = json.loads((directory / "report.json").read_bytes())
-            assert {row.get("run_name", row.get("name")) for row in report["benchmarks"]} == set(
-                cases
-            )
+            assert deleted.status_code == 204
 
         # Recreate the application against the same data_root and read only via HTTP.
         with TestClient(create_app(settings), base_url="http://localhost") as restarted:
-            response = restarted.get(f"/api/v1/runs/{run_id}")
-            assert response.status_code == 200
-            saved = response.json()
-            assert saved["summary"]["run_id"] == run_id
-            assert saved["summary"]["job_id"] == job_id
-            assert saved["summary"]["case_count"] == len(cases)
-            assert saved["config"]["cases"] == cases
-            assert {case["name"] for case in saved["cases"]} == set(cases)
-            assert all(case["outcome"] == "measured" for case in saved["cases"])
-            assert all(case["metrics"] for case in saved["cases"])
-            assert all(
-                metric["kind"] in ("sample", "aggregate")
-                for case in saved["cases"]
-                for metric in case["metrics"]
-            )
+            listing = restarted.get("/api/v1/runs?limit=100")
+            assert listing.status_code == 200
+            listed = {item["run_id"]: item for item in listing.json()["items"]}
+            assert {first_run_id, second_run_id} <= set(listed)
+            assert listed[first_run_id]["job_id"] == first_job_id
+            assert listed[second_run_id]["job_id"] == second_job_id
+            assert listed[first_run_id]["revision"] == first_revision
+            assert listed[second_run_id]["revision"] == second_revision
+
+            for run_id, job_id, revision in (
+                (first_run_id, first_job_id, first_revision),
+                (second_run_id, second_job_id, second_revision),
+            ):
+                response = restarted.get(f"/api/v1/runs/{run_id}")
+                assert response.status_code == 200
+                saved = response.json()
+                assert saved["summary"]["run_id"] == run_id
+                assert saved["summary"]["job_id"] == job_id
+                assert saved["summary"]["preset_id"] == preset_id
+                assert saved["summary"]["revision"] == revision
+                assert saved["summary"]["case_count"] == len(cases)
+                assert saved["config"]["preset_id"] == preset_id
+                assert saved["config"]["revision"] == revision
+                assert saved["config"]["cases"] == cases
+                assert {case["name"] for case in saved["cases"]} == set(cases)
+                assert all(case["outcome"] == "measured" for case in saved["cases"])
+                assert all(case["metrics"] for case in saved["cases"])
+                assert all(
+                    metric["kind"] in ("sample", "aggregate")
+                    for case in saved["cases"]
+                    for metric in case["metrics"]
+                )
+
+            assert restarted.get(f"/api/v1/presets/{preset_id}").status_code == 404
             print(
                 json.dumps(
                     {
                         "cases": sorted(cases),
                         "build_job_id": build_job_id,
-                        "measurement_job_id": job_id,
-                        "run_id": run_id,
+                        "measurement_job_ids": [first_job_id, second_job_id],
+                        "run_ids": [first_run_id, second_run_id],
+                        "preset_id": preset_id,
+                        "preset_revisions": [first_revision, second_revision],
                         "no_implicit_build_status": "unsupported",
-                        "restart_get_run_status": response.status_code,
+                        "restart_list_status": listing.status_code,
+                        "restart_run_statuses": [200, 200],
+                        "preset_deleted": True,
+                        "sse": "live terminal drain and reconnect verified",
                     },
                     sort_keys=True,
                 )
