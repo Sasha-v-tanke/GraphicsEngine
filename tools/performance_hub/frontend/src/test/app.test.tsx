@@ -27,7 +27,8 @@ describe('Performance Hub shell', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => new Response(JSON.stringify(
       url === '/health'
         ? { status: 'ok', version: '0.1.0', detail: 'Storage available' }
-        : { items: [], available: false, total: 0, offset: 0, limit: 20 },
+        : url === '/api/v1/build-profiles' ? { items: [] }
+          : { items: [], available: false, total: 0, offset: 0, limit: 20 },
     )))
     const { root } = render(<App />)
     await act(async () => { root.render(<App />) })
@@ -79,7 +80,7 @@ describe('Performance Hub shell', () => {
     expect(host.querySelector('main h2')?.textContent).toBe('Benchmarks')
   })
 
-  it('synchronizes benchmark and run filters after browser history navigation', async () => {
+  it('preserves benchmark search and routes to Run details after browser history navigation', async () => {
     window.history.replaceState({}, '', '/benchmarks?q=renderer')
     const api: PerformanceHubApi = { health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }) }
     const { host } = render(<App api={api} />)
@@ -91,9 +92,10 @@ describe('Performance Hub shell', () => {
     })
     expect((host.querySelector('input[type="search"]') as HTMLInputElement).value).toBe('ecs')
     await act(async () => {
-      window.history.pushState({}, '', '/runs?range=all')
+      window.history.pushState({}, '', '/runs?run=bc8e9ca9-597d-4c7c-a04b-c5dd851d6827')
       window.dispatchEvent(new PopStateEvent('popstate'))
     })
-    expect((host.querySelector('select') as HTMLSelectElement).value).toBe('all')
+    expect(host.querySelector('a[href="/runs"]')?.textContent).toBe('Runs')
+    expect(host.textContent).toContain('All saved Runs')
   })
 })

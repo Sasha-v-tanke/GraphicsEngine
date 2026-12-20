@@ -5,7 +5,7 @@ import { createApi, type ServiceHealth, type PerformanceHubApi } from '../api/cl
 import { useHealth } from '../useHealth'
 import { CheckboxTree } from '../components/controls'
 import { DataTable } from '../components/DataTable'
-import { App } from '../main'
+import { Runs } from '../components/Runs'
 
 let root: Root
 let host: HTMLDivElement
@@ -87,15 +87,14 @@ it('paginates table rows and handles a shrinking dataset and empty state', async
   expect(host.querySelector('tbody')!.textContent).toBe('No records')
 })
 
-it('normalizes invalid URL ranges on mount and history navigation', async () => {
-  window.history.replaceState({}, '', '/runs?range=invalid&keep=yes')
-  await mount(<App api={{ health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }) }} />)
-  expect((host.querySelector('select') as HTMLSelectElement).value).toBe('7d')
-  expect(window.location.search).toBe('?range=7d&keep=yes')
-  await act(async () => {
-    window.history.pushState({}, '', '/runs?range=bad')
-    window.dispatchEvent(new PopStateEvent('popstate'))
-  })
-  expect((host.querySelector('select') as HTMLSelectElement).value).toBe('7d')
-  expect(window.location.search).toBe('?range=7d')
+it('paginates saved Runs using the opaque cursor returned by the API', async () => {
+  const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => new Response(JSON.stringify({
+    items: [], next_cursor: String(url).includes('cursor=') ? null : 'cursor+/=',
+  })))
+  await mount(<Runs id="" />)
+  const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Next page')!
+  await act(async () => next.click())
+  expect(request.mock.calls.map(([url]) => url)).toEqual([
+    '/api/v1/runs?limit=20', '/api/v1/runs?limit=20&cursor=cursor%2B%2F%3D',
+  ])
 })

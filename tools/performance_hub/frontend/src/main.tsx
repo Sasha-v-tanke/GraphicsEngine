@@ -2,11 +2,11 @@ import { StrictMode, useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createApi, type PerformanceHubApi } from './api/client'
 import { useHealth } from './useHealth'
-import { DateRangePicker } from './components/controls'
-import { BenchmarkLauncher } from './components/BenchmarkLauncher'
+import { CatalogPicker, type CaseSelection } from './components/CatalogPicker'
+import { Runs } from './components/Runs'
 import { JobsPanel } from './components/JobsPanel'
 import { RunPresets } from './components/RunPresets'
-import { EmptyState, ErrorState, LoadingState } from './components/states'
+import { ErrorState, LoadingState } from './components/states'
 import { normalizeRoute, routes } from './routes'
 import './styles.css'
 
@@ -26,12 +26,6 @@ function App({ api }: { api?: PerformanceHubApi }) {
     const canonicalize = () => {
       const normalized = normalizeRoute(window.location.pathname)
       if (normalized !== window.location.pathname) window.history.replaceState({}, '', normalized)
-      const params = new URLSearchParams(window.location.search)
-      const range = params.get('range')
-      if (normalized === '/runs' && range !== null && !['7d', '30d', 'all'].includes(range)) {
-        params.set('range', '7d')
-        window.history.replaceState({}, '', `${normalized}?${params}`)
-      }
       return normalized
     }
     const listener = () => {
@@ -54,12 +48,10 @@ function App({ api }: { api?: PerformanceHubApi }) {
     replaceSearch(params)
   }, [replaceSearch])
 
-  const setRunRange = useCallback((range: string) => {
-    const params = new URLSearchParams(window.location.search)
-    params.set('range', range)
-    replaceSearch(params)
-  }, [replaceSearch])
-
+  const [selection, setSelection] = useState<CaseSelection>({ profile: '', cases: [] })
+  const [presetSelection, setPresetSelection] = useState<CaseSelection>()
+  const [completedBuild, setCompletedBuild] = useState('')
+  const handleBuildCompleted = useCallback((id: string) => setCompletedBuild(id), [])
   const params = new URLSearchParams(urlSearch)
   const selectJob = (id: string) => {
     const next = new URLSearchParams(window.location.pathname === '/benchmarks' ? window.location.search : '')
@@ -72,30 +64,30 @@ function App({ api }: { api?: PerformanceHubApi }) {
     <aside>
       <h1>Performance Hub</h1>
       <nav aria-label="Main navigation"><ul>{routes.map((item) => <li key={item.path}>{item.enabled
-        ? <a aria-current={route === item.path ? 'page' : undefined} href={item.path} onClick={(event) => { event.preventDefault(); navigate(item.path) }}>{item.label}</a>
+        ? <a aria-current={route === item.path ? 'page' : undefined} href={item.path} onClick={(event) => {
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+          if (item.path === '/run-presets') setPresetSelection(undefined)
+          event.preventDefault()
+          navigate(item.path)
+        }}>{item.label}</a>
         : <span aria-disabled="true" title="Available in a later stage">{item.label}</span>
       }</li>)}</ul></nav>
       <button className="status-link" type="button" onClick={() => navigate('/status')}>Backend: {loading ? 'checking' : health?.status ?? 'unavailable'}</button>
     </aside>
-    <main id="content">
+    <main id="content" tabIndex={-1}>
       <header><p className="eyebrow">Performance measurements</p><h2>{currentRoute?.label}</h2></header>
       {route === '/benchmarks' && <>
-        <BenchmarkLauncher query={params.get('q') ?? ''} onQueryChange={setBenchmarkQuery}
-          catalog={{ state: 'unavailable', detail: 'The web API does not expose case discovery or manual build. Select a saved preset to run benchmarks.' }} />
-        <JobsPanel jobId={params.get('job') ?? ''} selectJob={selectJob} />
+        <CatalogPicker key={completedBuild} selection={selection} onChange={setSelection}
+          query={params.get('q') ?? ''} onQueryChange={setBenchmarkQuery} onBuild={selectJob}
+          onContinue={(cases) => { setPresetSelection(cases); navigate('/run-presets') }} />
+        <JobsPanel jobId={params.get('job') ?? ''} selectJob={selectJob} onBuildCompleted={handleBuildCompleted} />
       </>}
-      {route === '/run-presets' && <RunPresets onStarted={(id) => { if (window.location.pathname === '/run-presets') selectJob(id) }} />}
-      {route === '/runs' && <Runs range={params.get('range') ?? '7d'} onRangeChange={setRunRange} />}
+      {route === '/run-presets' && <RunPresets initial={presetSelection}
+        onStarted={(id) => { if (window.location.pathname === '/run-presets') selectJob(id) }} />}
+      {route === '/runs' && <Runs id={params.get('run') ?? ''} />}
       {route === '/status' && <section className="health"><h2>Backend health</h2>{loading && <LoadingState label="Checking /health…" />}{healthError && <ErrorState error={healthError} retry={loadHealth} />}{health && <p role="status"><strong>{health.status}</strong>{health.version ? ` · ${health.version}` : ''}{health.detail ? ` · ${health.detail}` : ''}</p>}</section>}
     </main>
   </div>
-}
-
-function Runs({ range, onRangeChange }: { range: string; onRangeChange(range: string): void }) {
-  const validRange = ['7d', '30d', 'all'].includes(range) ? range : '7d'
-  return <section><DateRangePicker value={validRange} onChange={onRangeChange} />
-    <EmptyState title="Saved Runs unavailable" detail="The web API does not expose the Runs list or individual Run results." />
-  </section>
 }
 
 const rootElement = document.getElementById('root')

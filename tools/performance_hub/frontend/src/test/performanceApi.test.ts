@@ -47,7 +47,7 @@ it('scopes log subscriptions to the job and uses REST for exact revision, status
 
   expect(jobsEventsUrl(id)).toBe(`/api/v1/jobs/events?job_id=${id}`)
   expect(fetcher.mock.calls.map(([url, options]) => [options?.method ?? 'GET', url])).toEqual([
-    ['GET', '/api/v1/jobs?offset=0&limit=20'],
+    ['GET', '/api/v1/jobs?offset=0&limit=20&kind=all'],
     ['GET', `/api/v1/jobs/${id}`],
     ['POST', '/api/v1/jobs'],
     ['POST', `/api/v1/jobs/${id}/cancel`],
@@ -60,4 +60,20 @@ it('retains typed API error context', async () => {
   await expect(performanceApi.deletePreset({ preset_id: fixtures.log.job_id, revision: 1 })).rejects.toMatchObject({
     code: 'revision_conflict', status: 409, message: 'Preset revision has changed',
   })
+})
+
+it('uses explicit build and published Run routes without adding build options to measurement jobs', async () => {
+  const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+    new Response(JSON.stringify(fixtures.job_completed)))
+  const job = await performanceApi.build('benchmark')
+  await performanceApi.buildProfiles()
+  await performanceApi.catalog('desktop profile')
+  await performanceApi.getRun(job.run_id!, 'more/+')
+  expect(request.mock.calls.map(([url, options]) => [options?.method ?? 'GET', url])).toEqual([
+    ['POST', '/api/v1/builds'],
+    ['GET', '/api/v1/build-profiles'],
+    ['GET', '/api/v1/catalog?build_profile=desktop+profile'],
+    ['GET', `/api/v1/runs/${job.run_id}?case_limit=20&case_cursor=more%2F%2B`],
+  ])
+  expect(JSON.parse(request.mock.calls[0][1]?.body as string)).toEqual({ build_profile: 'benchmark' })
 })

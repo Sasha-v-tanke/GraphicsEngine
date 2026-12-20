@@ -22,6 +22,7 @@ export type BenchmarkCatalogView =
     selected: ReadonlySet<string>
     onSelectionChange(selected: Set<string>): void
   }
+  | { state: 'loading' }
   | { state: 'unavailable' | 'not_built' | 'stale'; detail: string }
   | { state: 'error'; error: Error; retry?: () => void }
 
@@ -42,7 +43,7 @@ export function BenchmarkLauncher({ catalog, query, onQueryChange }: {
       ? <BenchmarkSelection catalog={catalog} query={query} />
       : catalog.state === 'error'
         ? <ErrorState error={catalog.error} retry={catalog.retry} />
-        : <EmptyState title={unavailableTitles[catalog.state]} detail={catalog.detail} />}
+        : catalog.state === 'loading' ? null : <EmptyState title={unavailableTitles[catalog.state]} detail={catalog.detail} />}
   </section>
 }
 
