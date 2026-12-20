@@ -971,6 +971,9 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
             _wait(lambda: _status(client, build_job_id) == "completed", timeout=180)
             build_job = client.get(f"/api/v1/jobs/{build_job_id}").json()
             assert build_job["run_id"] is None
+            assert build_job["preset_id"] is None
+            assert build_job["revision"] is None
+            assert build_job["failure"] is None
             assert (settings.data_root / "jobs" / build_job_id / "build.stdout.log").is_file()
             assert client.get("/api/v1/catalog?build_profile=benchmark").json()["status"] == "ready"
 
@@ -981,6 +984,9 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
             )
             _wait(lambda: _status(client, job_id) == "completed", timeout=120)
             completed = client.get(f"/api/v1/jobs/{job_id}").json()
+            assert completed["preset_id"] == refreshed.json()["preset_id"]
+            assert completed["revision"] == refreshed.json()["revision"]
+            assert completed["failure"] is None
             assert completed["run_id"]
             run_id = completed["run_id"]
             directory = settings.data_root / "jobs" / job_id
@@ -1003,6 +1009,7 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
             assert saved["config"]["cases"] == cases
             assert {case["name"] for case in saved["cases"]} == set(cases)
             assert all(case["outcome"] == "measured" for case in saved["cases"])
+            assert all(case["metrics"] for case in saved["cases"])
             assert all(
                 metric["kind"] in ("sample", "aggregate")
                 for case in saved["cases"]
