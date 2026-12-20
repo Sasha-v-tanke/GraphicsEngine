@@ -1,8 +1,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <expected>
-#include <source_location>
 #include <iostream>
+#include <source_location>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,7 +21,7 @@ void Check(bool condition,
     }
 }
 
-#define GRAPHICS_ENGINE_CHECK(condition) GRAPHICS_ENGINE_CHECK((condition), #condition)
+#define GRAPHICS_ENGINE_CHECK(condition) Check((condition), #condition)
 
 NAssetPipeline::CookNode MakeNode(std::string id,
                                   std::vector<std::string> inputs,
