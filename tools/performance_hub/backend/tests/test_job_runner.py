@@ -925,11 +925,11 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.skipif(
-    not os.environ.get("HUB_TEST_RUNNER_IMPORT") or not os.environ.get("HUB_TEST_RUNNER_CASES"),
-    reason="Set HUB_TEST_RUNNER_IMPORT and HUB_TEST_RUNNER_CASES to real native inputs",
-)
-def test_real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None:
+    _real_http_build_measurement_and_run_survive_restart(tmp_path / "http-acceptance")
+
+
+def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     settings = Settings(
         repository_root=REPOSITORY,
         data_root=tmp_path / "data",
