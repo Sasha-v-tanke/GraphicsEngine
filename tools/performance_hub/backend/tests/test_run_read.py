@@ -218,7 +218,8 @@ def test_run_detail_keyset_cases_and_bounded_metric_overview(tmp_path: Path) -> 
     "cursor",
     [
         "not-a-cursor",
-        "eyJjYXNlX2tleSI6Im5vdC1qc29uIiwidiI6MX0",
+        "eyJjYXNlX2tleSI6Im5vdC1qc29uIiwicnVuX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwidiI6MX0",
+    "eyJjYXNlX2tleSI6WyJCTSIsImNwdSJdLCJydW5faWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJ2IjoxfQ",
     ],
 )
 def test_run_detail_rejects_invalid_case_cursor(tmp_path: Path, cursor: str) -> None:

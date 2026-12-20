@@ -42,7 +42,7 @@ def _decode_cursor(cursor: str | None, expected: set[str]) -> dict[str, object] 
         if base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != cursor:
             raise ValueError("non-canonical cursor")
         value = json.loads(raw)
-        if not isinstance(value, dict) or set(value) != expected | {"v"} or value["v"] != 1:
+        if not isinstance(value, dict) or set(value) != expected | {"v"} or type(value["v"]) is not int or value["v"] != 1:
             raise ValueError("cursor version or shape")
         return value
     except (binascii.Error, UnicodeDecodeError, ValueError, TypeError):
@@ -120,11 +120,14 @@ def list_runs(root: Path, limit: int, cursor: str | None) -> dict[str, object]:
         raise OSError("Run storage is unavailable") from error
 
 
-def _case_cursor(cursor: str | None) -> str | None:
-    value = _decode_cursor(cursor, {"case_key"})
+def _case_cursor(cursor: str | None, run_id: UUID) -> str | None:
+    value = _decode_cursor(cursor, {"case_key", "run_id"})
     if value is None:
         return None
     case_key = value["case_key"]
+    cursor_run_id = value["run_id"]
+    if not isinstance(cursor_run_id, str) or cursor_run_id != str(run_id):
+        raise ApiError(422, "invalid_cursor", "Case cursor belongs to a different Run")
     if not isinstance(case_key, str) or len(case_key) > 1024:
         raise ApiError(422, "invalid_cursor", "Case cursor is invalid")
     try:
@@ -182,7 +185,7 @@ def _case_metrics(
 def read_run(
     root: Path, run_id: UUID, case_limit: int = 50, case_cursor: str | None = None
 ) -> dict[str, object]:
-    after = _case_cursor(case_cursor)
+    after = _case_cursor(case_cursor, run_id)
     try:
         with closing(_connect(root)) as db:
             db.execute("BEGIN")
@@ -229,7 +232,7 @@ def read_run(
                 )
             next_case_cursor = None
             if has_more and selected:
-                next_case_cursor = _encode_cursor({"v": 1, "case_key": selected[-1]["case_key"]})
+                next_case_cursor = _encode_cursor({"v": 1, "case_key": selected[-1]["case_key"], "run_id": str(run_id)})
         return {
             "summary": summary,
             "config": config,
