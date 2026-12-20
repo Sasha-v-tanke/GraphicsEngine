@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <functional>
 #include <map>
@@ -29,7 +28,7 @@ struct CookNode final {
     std::string SourceFingerprint;
     std::string SettingsFingerprint;
     std::string Tool;
-    std::uint32_t ToolVersion = 0;
+    std::size_t ToolVersion = 0;
     std::function<std::expected<std::vector<std::byte>, std::string>(std::span<const CookArtifact>)> Run;
 };
 

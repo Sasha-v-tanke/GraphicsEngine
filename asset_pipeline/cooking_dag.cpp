@@ -152,7 +152,9 @@ std::expected<CookBuildResult, CookDiagnostic> CookingGraph::Build() {
         try {
             std::expected<std::vector<std::byte>, std::string> built = node.Run(inputs);
             if (!built) {
-                return std::unexpected(CookDiagnostic{ECookError::BUILD_FAILED, id, built.error().substr(0, 256)});
+                return std::unexpected(CookDiagnostic{ECookError::BUILD_FAILED,
+                                                      id,
+                                                      built.error().substr(0, 256)});
             }
             if (built->empty() || built->size() > MAX_COOK_ARTIFACT_BYTES ||
                 built->size() > MAX_COOK_CACHE_BYTES - cacheBytes) {
