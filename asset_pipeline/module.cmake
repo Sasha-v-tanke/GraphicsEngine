@@ -4,9 +4,10 @@ API(
     importer.h
     cli.h
     processing.h
+    cooking_dag.h
 )
 
-SOURCES(importer.cpp cli.cpp processing.cpp)
+SOURCES(importer.cpp cli.cpp processing.cpp cooking_dag.cpp)
 set_target_properties(GraphicsEngineAssetPipeline PROPERTIES EXPORT_NAME AssetPipeline)
 
 add_executable(GraphicsEngineAssetPipelineCli "${CMAKE_CURRENT_LIST_DIR}/main.cpp")
