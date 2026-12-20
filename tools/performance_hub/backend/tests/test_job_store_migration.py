@@ -80,7 +80,6 @@ def test_failed_v1_migration_rolls_back_rename_and_version(tmp_path: Path) -> No
         assert db.execute("SELECT sentinel FROM jobs_v1").fetchone() == ("keep",)
 
 
-
 def test_job_record_exposes_preset_identity_and_safe_structured_failure(tmp_path: Path) -> None:
     from performance_hub.application.job_state import FailureStep, JobFailure, JobState
     from performance_hub.application.presets import RunConfig

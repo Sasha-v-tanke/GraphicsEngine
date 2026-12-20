@@ -93,10 +93,7 @@ def list_runs(root: Path, limit: int, cursor: str | None) -> dict[str, object]:
         try:
             timestamp = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
             parsed_id = UUID(run_id)
-            if (
-                timestamp.utcoffset() != UTC.utcoffset(timestamp)
-                or str(parsed_id) != run_id
-            ):
+            if timestamp.utcoffset() != UTC.utcoffset(timestamp) or str(parsed_id) != run_id:
                 raise ValueError("invalid cursor key")
         except ValueError:
             raise ApiError(422, "invalid_cursor", "Cursor is invalid") from None
@@ -242,7 +239,8 @@ def read_run(
             seek = " AND case_key > ?" if after is not None else ""
             parameters = (str(run_id), after) if after is not None else (str(run_id),)
             cases = db.execute(
-                "SELECT case_key,outcome FROM run_cases WHERE run_id=?" + seek
+                "SELECT case_key,outcome FROM run_cases WHERE run_id=?"
+                + seek
                 + " ORDER BY case_key LIMIT ?",
                 (*parameters, case_limit + 1),
             ).fetchall()

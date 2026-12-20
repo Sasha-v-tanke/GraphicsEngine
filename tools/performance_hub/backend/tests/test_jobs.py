@@ -210,7 +210,6 @@ def test_jobs_route_uses_injected_service(app: FastAPI) -> None:
     assert response.json()["total"] == 4
 
 
-
 def test_failed_job_has_structured_safe_failure() -> None:
     fixture = json.loads(FIXTURES.read_text())["job_failed"]
     job = Job.model_validate(fixture)

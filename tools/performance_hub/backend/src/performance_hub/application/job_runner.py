@@ -173,9 +173,7 @@ class JobRunner(JobsService):
         except OSError as error:
             raise ApiError(503, "storage_unavailable", "Run storage is unavailable") from error
 
-    async def get_run(
-        self, run_id: UUID, case_limit: int, case_cursor: str | None
-    ) -> dict:
+    async def get_run(self, run_id: UUID, case_limit: int, case_cursor: str | None) -> dict:
         try:
             return await asyncio.to_thread(
                 read_run, self._settings.data_root, run_id, case_limit, case_cursor
