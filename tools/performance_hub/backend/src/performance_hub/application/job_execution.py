@@ -33,24 +33,54 @@ def _read_log(path: Path) -> str:
     return content
 
 
-async def _catalog(repository: Path, config: RunConfig, command: RunCommand, label: str) -> dict:
+async def _catalog(repository: Path, build_profile: str, command: RunCommand, label: str) -> dict:
     path = await command(
         [
             sys.executable,
             str(repository / "tools/performance_hub/benchmark_catalog.py"),
             "--repo",
             str(repository),
-            "--build-preset=" + config.build_profile,
+            "--build-preset=" + build_profile,
         ],
         label,
     )
     return json.loads(_read_log(path))
 
 
+async def build(
+    repository: Path, build_profile: str, command: RunCommand, begin_build: BeginBuild
+) -> None:
+    catalog = await _catalog(repository, build_profile, command, "catalog")
+    if catalog["status"]["state"] not in ("ready", "not_built", "stale"):
+        raise UnsupportedJob("Build profile is unavailable")
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        raise UnsupportedJob("CMake is unavailable on this host")
+    profile = catalog["profile"]
+    begin_build()
+    await command([cmake, "--preset=" + profile["configurePreset"]], "configure")
+    try:
+        await command(
+            [
+                cmake,
+                "--build",
+                "--preset=" + profile["buildPreset"],
+                "--target",
+                "GraphicsEngineBenchmarks",
+            ],
+            "build",
+        )
+        catalog = await _catalog(repository, build_profile, command, "catalog-after-build")
+        if catalog["status"]["state"] != "ready":
+            raise RuntimeError("Built benchmark catalog is not ready")
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        raise StepFailed(FailureStep.BUILD, str(error)) from error
+
+
 async def prepare(
     repository: Path, config: RunConfig, command: RunCommand, begin_build: BeginBuild
 ) -> Path:
-    catalog = await _catalog(repository, config, command, "catalog")
+    catalog = await _catalog(repository, config.build_profile, command, "catalog")
     status = catalog["status"]
     if status["state"] == "unsupported":
         raise UnsupportedJob(status["diagnostic"]["message"])
@@ -75,7 +105,9 @@ async def prepare(
                 ],
                 "build",
             )
-            catalog = await _catalog(repository, config, command, "catalog-after-build")
+            catalog = await _catalog(
+                repository, config.build_profile, command, "catalog-after-build"
+            )
             return await _validated_binary(repository, config, command, catalog)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
             raise StepFailed(FailureStep.BUILD, str(error)) from error
