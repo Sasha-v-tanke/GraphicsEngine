@@ -1,0 +1,29 @@
+name: CI infrastructure
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/ci/**'
+      - '.github/workflows/ci-infrastructure.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/ci/**'
+      - '.github/workflows/ci-infrastructure.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: CI infrastructure / unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test admission policy
+        run: python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
