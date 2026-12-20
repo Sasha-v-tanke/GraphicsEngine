@@ -94,8 +94,7 @@ int main() {
     GRAPHICS_ENGINE_CHECK(renamed.AddNode(MakeNode("old-name", {}, "same-content", "importer", 1, 7, log)).has_value());
     GRAPHICS_ENGINE_CHECK(renamed.Build().has_value());
     GRAPHICS_ENGINE_CHECK(renamed.RemoveNode("old-name").has_value());
-    GRAPHICS_ENGINE_CHECK(
-            renamed.AddNode(MakeNode("new-name", {}, "same-content", "importer", 1, 7, log)).has_value());
+    GRAPHICS_ENGINE_CHECK(renamed.AddNode(MakeNode("new-name", {}, "same-content", "importer", 1, 7, log)).has_value());
     const auto renamedResult = renamed.Build();
     GRAPHICS_ENGINE_CHECK(renamedResult.has_value());
     GRAPHICS_ENGINE_CHECK(renamedResult->Reused == std::vector<std::string>({"new-name"}));
@@ -111,8 +110,7 @@ int main() {
     GRAPHICS_ENGINE_CHECK(sharedResult->Reused == std::vector<std::string>({"shared-b"}));
     GRAPHICS_ENGINE_CHECK(sharedResult->Artifacts.at("shared-a").Fingerprint ==
                           sharedResult->Artifacts.at("shared-b").Fingerprint);
-    GRAPHICS_ENGINE_CHECK(sharedResult->Artifacts.at("shared-a").Bytes ==
-                          sharedResult->Artifacts.at("shared-b").Bytes);
+    GRAPHICS_ENGINE_CHECK(sharedResult->Artifacts.at("shared-a").Bytes == sharedResult->Artifacts.at("shared-b").Bytes);
     GRAPHICS_ENGINE_CHECK(log == std::vector<std::string>({"42"}));
 
     CookingGraph toolVersion;
