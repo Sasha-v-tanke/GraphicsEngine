@@ -1015,8 +1015,10 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
                 with connection.getresponse() as response:
                     assert response.status == 200
                     events = _sse(response)
-                    assert next(events)[0] == "refresh"
-                    assert next(events) == (
+                    live_refresh = next(events)
+                    assert live_refresh[0] == "refresh"
+                    live_reset = next(events)
+                    assert live_reset == (
                         "log_reset",
                         {"type": "log_reset", "job_id": build_job_id, "reason": "reconnect"},
                     )
@@ -1043,8 +1045,10 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
                 with connection.getresponse() as response:
                     assert response.status == 200
                     events = _sse(response)
-                    assert next(events)[0] == "refresh"
-                    assert next(events) == (
+                    reconnect_refresh = next(events)
+                    assert reconnect_refresh[0] == "refresh"
+                    reconnect_reset = next(events)
+                    assert reconnect_reset == (
                         "log_reset",
                         {"type": "log_reset", "job_id": build_job_id, "reason": "reconnect"},
                     )
@@ -1171,7 +1175,18 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
                         "restart_list_status": listing.status_code,
                         "restart_run_statuses": [200, 200],
                         "preset_deleted": True,
-                        "sse": "live terminal drain and reconnect verified",
+                        "build_sse": {
+                            "job_id": build_job_id,
+                            "run_id": build_job["run_id"],
+                            "connected_while": active_status,
+                            "refresh": live_refresh[0],
+                            "reconnect_refresh": reconnect_refresh[0],
+                            "reconnect_reset": reconnect_reset[1]["reason"],
+                            "log_sources": sorted({frame["source"] for frame in log_frames}),
+                            "terminal": terminal["type"],
+                            "terminal_status": terminal["status"],
+                        },
+                        "measurement_sse": "live terminal drain and reconnect verified",
                     },
                     sort_keys=True,
                 )
