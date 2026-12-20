@@ -970,9 +970,7 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
     shutil.copy2(binary, backup)
     try:
         with _live_http(settings) as (port, server):
-            catalog_status, catalog = _http(
-                port, "GET", "/api/v1/catalog?build_profile=benchmark"
-            )
+            catalog_status, catalog = _http(port, "GET", "/api/v1/catalog?build_profile=benchmark")
             assert catalog_status == 200
             assert catalog["status"] == "ready"
             payload = PresetInput(
@@ -996,8 +994,9 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
             assert no_build_status == 202
             no_build_id = no_build["id"]
             _wait(
-                lambda: _http(port, "GET", f"/api/v1/jobs/{no_build_id}")[1]["status"]
-                == "unsupported",
+                lambda: (
+                    _http(port, "GET", f"/api/v1/jobs/{no_build_id}")[1]["status"] == "unsupported"
+                ),
                 timeout=30,
             )
             assert not binary.exists()
@@ -1025,9 +1024,9 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
                         lambda: (
                             status
                             if (
-                                status := _http(
-                                    port, "GET", f"/api/v1/jobs/{build_job_id}"
-                                )[1]["status"]
+                                status := _http(port, "GET", f"/api/v1/jobs/{build_job_id}")[1][
+                                    "status"
+                                ]
                             )
                             in {"preparing", "building"}
                             else None
@@ -1066,9 +1065,7 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
                     assert log_frames
                     assert {frame["source"] for frame in log_frames} >= {"configure", "build"}
                     assert all(frame["text"] for frame in log_frames)
-            build_job_status, build_job = _http(
-                port, "GET", f"/api/v1/jobs/{build_job_id}"
-            )
+            build_job_status, build_job = _http(port, "GET", f"/api/v1/jobs/{build_job_id}")
             assert build_job_status == 200
             assert build_job["status"] == "completed"
             assert build_job["kind"] == "build"
@@ -1077,9 +1074,7 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
             assert build_job["revision"] is None
             assert build_job["failure"] is None
             assert (settings.data_root / "jobs" / build_job_id / "build.stdout.log").is_file()
-            catalog_status, catalog = _http(
-                port, "GET", "/api/v1/catalog?build_profile=benchmark"
-            )
+            catalog_status, catalog = _http(port, "GET", "/api/v1/catalog?build_profile=benchmark")
             assert catalog_status == 200
             assert catalog["status"] == "ready"
 
