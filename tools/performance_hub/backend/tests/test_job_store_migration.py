@@ -46,7 +46,10 @@ def test_v1_jobs_migrate_as_measurements_and_preserve_rowid(tmp_path: Path) -> N
         row = store.get(UUID(job_id))
         assert row is not None
         assert row["kind"] == "measurement"
-        assert store.record(row).build_profile == "benchmark"
+        migrated_record = store.record(row)
+        assert migrated_record.build_profile == "benchmark"
+        assert migrated_record.preset_id is None
+        assert migrated_record.revision is None
     finally:
         store.close()
 

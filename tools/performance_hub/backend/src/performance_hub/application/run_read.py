@@ -24,7 +24,9 @@ def _database(root: Path) -> Path:
 
 
 def _connect(root: Path) -> sqlite3.Connection:
-    return sqlite3.connect(_database(root).as_uri() + "?mode=ro", uri=True, timeout=1)
+    connection = sqlite3.connect(_database(root).as_uri() + "?mode=ro", uri=True, timeout=1)
+    connection.row_factory = sqlite3.Row
+    return connection
 
 
 def _encode_cursor(value: dict[str, object]) -> str:

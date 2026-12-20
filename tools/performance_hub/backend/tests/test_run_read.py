@@ -180,9 +180,7 @@ def test_run_listing_rejects_invalid_limits_and_cursors(tmp_path: Path, query: s
         response = client.get(f"/api/v1/runs?{query}")
     assert response.status_code == 422
     if "cursor=" in query:
-        assert response.json()["error"]["code"] == (
-            "validation_error" if query.startswith("cursor=not") else "invalid_cursor"
-        )
+        assert response.json()["error"]["code"] == "invalid_cursor"
 
 
 def test_run_detail_keyset_cases_and_bounded_metric_overview(tmp_path: Path) -> None:
@@ -225,9 +223,7 @@ def test_run_detail_rejects_invalid_case_cursor(tmp_path: Path, cursor: str) -> 
     with client:
         response = client.get(f"/api/v1/runs/{run_ids[0]}?case_cursor={cursor}")
     assert response.status_code == 422
-    assert response.json()["error"]["code"] == (
-        "validation_error" if cursor == "not-a-cursor" else "invalid_cursor"
-    )
+    assert response.json()["error"]["code"] == "invalid_cursor"
 
 
 def test_run_config_remains_immutable_after_preset_edit_and_delete(tmp_path: Path) -> None:
