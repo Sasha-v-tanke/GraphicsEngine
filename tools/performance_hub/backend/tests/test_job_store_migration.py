@@ -56,9 +56,12 @@ def test_v1_jobs_migrate_as_measurements_and_preserve_rowid(tmp_path: Path) -> N
             "SELECT rowid, id, status, run_id, kind FROM jobs WHERE id=?", (job_id,)
         ).fetchone()
         assert migrated == (original_rowid, job_id, "queued", None, "measurement")
-        assert db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='jobs_v1'"
-        ).fetchone() is None
+        assert (
+            db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='jobs_v1'"
+            ).fetchone()
+            is None
+        )
 
 
 def test_failed_v1_migration_rolls_back_rename_and_version(tmp_path: Path) -> None:

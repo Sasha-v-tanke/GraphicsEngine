@@ -43,23 +43,23 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
         )
         db.execute(
             "INSERT INTO runs VALUES (?, 'import', 'completed', ?)",
-            (str(run_id), json.dumps({
-                "origin": "google-benchmark-json",
-                "runner_snapshot": config,
-                "metric_snapshot": {
-                    "version": 1,
-                    "descriptors": {"time": ["benchmark", "time"]},
-                    "original_units": [
-                        ['["BM_Case[1]","cpu"]', "time", 0, "ns"]
-                    ],
-                },
-            })),
+            (
+                str(run_id),
+                json.dumps(
+                    {
+                        "origin": "google-benchmark-json",
+                        "runner_snapshot": config,
+                        "metric_snapshot": {
+                            "version": 1,
+                            "descriptors": {"time": ["benchmark", "time"]},
+                            "original_units": [['["BM_Case[1]","cpu"]', "time", 0, "ns"]],
+                        },
+                    }
+                ),
+            ),
         )
         db.execute("CREATE TABLE metric_samples (run_id, case_key, metric_id, repetition, value)")
-        db.execute(
-            "CREATE TABLE metric_aggregates "
-            "(run_id, case_key, metric_id, aggregate_name, value)"
-        )
+        db.execute("CREATE TABLE metric_aggregates (run_id, case_key, metric_id, aggregate_name, value)")
         db.execute(
             "CREATE TABLE metric_descriptors "
             "(metric_id, group_path, unit, optimization, allowed_aggregates)"
@@ -68,14 +68,13 @@ def test_read_saved_run_by_exact_id(tmp_path: Path) -> None:
             "INSERT INTO metric_samples VALUES (?, ?, ?, 0, 12.5)",
             (str(run_id), '["BM_Case[1]","cpu"]', "time"),
         )
-        db.execute(
-            "INSERT INTO metric_descriptors VALUES ('time', '[]', 'ns', 'minimize', 'mean')"
-        )
+        db.execute("INSERT INTO metric_descriptors VALUES ('time', '[]', 'ns', 'minimize', 'mean')")
     result = read_run(data_root, run_id)
     assert result["run_id"] == run_id
     assert result["config"].model_dump(mode="json") == config
     assert len(result["metrics"]["samples"]) == 1
     assert result["metrics"]["samples"][0].value == 12.5
+
     class RunReader:
         async def get_run(self, value):
             return await asyncio.to_thread(read_run, data_root, value)
