@@ -73,6 +73,8 @@ int main() {
                           std::vector<std::string>({"source-a", "left", "right", "source-b", "root"}));
     GRAPHICS_ENGINE_CHECK(first->Rebuilt.size() == 5 && first->Reused.empty());
     GRAPHICS_ENGINE_CHECK(first->Artifacts.size() == 5);
+    GRAPHICS_ENGINE_CHECK(first->Artifacts.at("left").Fingerprint != first->Artifacts.at("right").Fingerprint);
+    GRAPHICS_ENGINE_CHECK(first->Artifacts.at("left").Bytes != first->Artifacts.at("right").Bytes);
     log.clear();
 
     const auto warm = graph.Build();
