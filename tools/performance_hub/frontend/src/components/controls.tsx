@@ -14,7 +14,7 @@ export function Pagination({ page, pageCount, onPage }: { page: number; pageCoun
   return <nav aria-label="Pagination" className="pagination"><button type="button" disabled={page === 1} onClick={() => onPage(page - 1)}>Previous</button><span>Page {page} of {pageCount}</span><button type="button" disabled={page === pageCount} onClick={() => onPage(page + 1)}>Next</button></nav>
 }
 
-export type TreeItem = { id: string; label: string; children?: TreeItem[] }
+export type TreeItem = { id: string; label: string; groupLabel?: string; children?: TreeItem[] }
 
 export function CheckboxTree({ items, selected, onChange, showBulkAction = true }: {
   items: TreeItem[]
@@ -42,7 +42,7 @@ function TreeNode({ item, selected, onChange }: { item: TreeItem; selected: Read
       }
       onChange(next)
     }
-    return <li><label><input type="checkbox" checked={descendants.length > 0 && count === descendants.length} ref={(input) => { if (input) input.indeterminate = count > 0 && count < descendants.length }} onChange={toggle} />{item.label}</label><ul>{item.children.map((child) => <TreeNode key={child.id} item={child} selected={selected} onChange={onChange} />)}</ul></li>
+    return <li><label><input type="checkbox" aria-label={item.groupLabel} checked={descendants.length > 0 && count === descendants.length} ref={(input) => { if (input) input.indeterminate = count > 0 && count < descendants.length }} onChange={toggle} />{item.label}</label><ul>{item.children.map((child) => <TreeNode key={child.id} item={child} selected={selected} onChange={onChange} />)}</ul></li>
   }
   return <li><label><input type="checkbox" checked={selected.has(item.id)} onChange={() => { const next = new Set(selected); if (next.has(item.id)) next.delete(item.id); else next.add(item.id); onChange(next) }} />{item.label}</label></li>
 }

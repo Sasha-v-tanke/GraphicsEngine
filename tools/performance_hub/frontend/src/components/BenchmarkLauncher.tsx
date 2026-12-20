@@ -73,9 +73,9 @@ function BenchmarkSelection({ catalog, query }: {
           matches.push({ id: item.id, label: item.name })
         }
       }
-      if (matches.length > 0) benchmarks.push({ id: benchmark.name, label: benchmark.name, children: matches })
+      if (matches.length > 0) benchmarks.push({ id: benchmark.name, label: benchmark.name, groupLabel: `${benchmark.name} group`, children: matches })
     }
-    if (benchmarks.length > 0) items.push({ id: subsystem.name, label: subsystem.name, children: benchmarks })
+    if (benchmarks.length > 0) items.push({ id: subsystem.name, label: subsystem.name, groupLabel: `${subsystem.name} subsystem`, children: benchmarks })
   }
 
   return <>

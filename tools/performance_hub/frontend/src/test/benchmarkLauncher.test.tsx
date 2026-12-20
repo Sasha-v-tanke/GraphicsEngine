@@ -42,6 +42,8 @@ it('offers native focusable checkboxes and tracks selection at all levels', asyn
   const first = checkbox('ECS_Query/64')!
   const benchmark = checkbox('Query entities')!
   const subsystem = checkbox('ECS')!
+  expect(benchmark.getAttribute('aria-label')).toBe('Query entities group')
+  expect(subsystem.getAttribute('aria-label')).toBe('ECS subsystem')
   first.focus()
   expect(document.activeElement).toBe(first)
   expect(first.tabIndex).toBe(0)

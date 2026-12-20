@@ -84,6 +84,7 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
     build_if_needed: false, workload: null,
   })
   const [query, setQuery] = useState('')
+  const [selectionReady, setSelectionReady] = useState(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<Error>()
   const [message, setMessage] = useState('')
@@ -92,7 +93,7 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
   const loadConfig = useCallback((signal: AbortSignal) => preset ? performanceApi.resolvePreset(preset, signal) : Promise.resolve(undefined), [preset])
   const config = useResource(loadConfig)
   const dirty = !preset || JSON.stringify(draft) !== JSON.stringify(inputOf(preset))
-  const canStart = preset && !dirty && config.value && !config.value.build_if_needed && !config.error
+  const canStart = selectionReady && preset && !dirty && config.value && !config.value.build_if_needed && !config.error
 
   function edit(patch: Partial<PresetInput>) {
     setConfirmation(undefined)
@@ -115,6 +116,7 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
 
   function validateDraft(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!selectionReady || pending || confirmation) return
     const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value')
     void execute(async () => {
       if (action === 'validate') {
@@ -157,7 +159,7 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
           <textarea maxLength={1000} value={draft.description} onChange={(event) => edit({ description: event.target.value })} />
         </label>
         <CatalogPicker selection={{ profile: draft.build_profile, cases: draft.cases }} query={query} onQueryChange={setQuery}
-          onChange={({ profile, cases }) => edit({ build_profile: profile, cases })} />
+          onChange={({ profile, cases }) => edit({ build_profile: profile, cases })} onSelectionReady={setSelectionReady} />
         <label className="control"><span>Warm-up seconds</span>
           <input type="number" required min={0} max={3600} step="any" value={Number.isNaN(draft.measurement.warmup_seconds) ? '' : draft.measurement.warmup_seconds}
             onChange={(event) => edit({ measurement: { ...draft.measurement, warmup_seconds: event.target.valueAsNumber } })} />
@@ -175,8 +177,8 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
           <button type="button" onClick={() => edit({ build_if_needed: false })}>Disable automatic build</button>
         </Notice>}
         <div className="panel-actions">
-          <button type="submit" value="validate" disabled={!draft.cases.length || draft.cases.length > 200 || !(draft.measurement.min_time_seconds > 0)}>Validate</button>
-          <button type="submit" value="save" disabled={(!dirty && !needsResave) || !draft.cases.length || draft.cases.length > 200 || !(draft.measurement.min_time_seconds > 0)}>
+          <button type="submit" value="validate" disabled={!selectionReady || !(draft.measurement.min_time_seconds > 0)}>Validate</button>
+          <button type="submit" value="save" disabled={(!dirty && !needsResave) || !selectionReady || !(draft.measurement.min_time_seconds > 0)}>
             {!preset ? 'Create preset' : 'Save revision'}
           </button>
         </div>

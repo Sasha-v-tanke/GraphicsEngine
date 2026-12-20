@@ -21,7 +21,7 @@ function groupCases(cases: readonly CatalogCase[]): BenchmarkSubsystem[] {
   }))
 }
 
-export function CatalogPicker({ selection, onChange, query, onQueryChange, onBuild, buildVersion, onContinue }: {
+export function CatalogPicker({ selection, onChange, query, onQueryChange, onBuild, buildVersion, onContinue, onSelectionReady }: {
   selection: CaseSelection
   onChange(selection: CaseSelection): void
   query: string
@@ -29,6 +29,7 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
   onBuild?(id: string): void
   buildVersion?: string
   onContinue?(selection: CaseSelection): void
+  onSelectionReady?(ready: boolean): void
 }) {
   const profiles = useResource(performanceApi.buildProfiles)
   const items = profiles.value?.items ?? []
@@ -55,6 +56,8 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
     : []
   const invalidCases = snapshot?.status === 'ready' && validCases.length !== selected.size
   const error = profiles.error ?? catalog.error
+  const selectionReady = !error && !invalidCases && validCases.length > 0 && validCases.length <= 200
+  useEffect(() => { onSelectionReady?.(selectionReady) }, [selectionReady, onSelectionReady])
   let view: BenchmarkCatalogView
   if (error instanceof PerformanceApiError && error.code === 'catalog_unavailable') {
     view = { state: 'unavailable', detail: error.message }
@@ -112,7 +115,7 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
       Some selected cases are no longer registered in this profile.
       <button type="button" onClick={() => onChange({ profile: profileId, cases: validCases })}>Remove unavailable cases</button>
     </Notice>}
-    {onContinue && <button type="button" disabled={!!error || !!invalidCases || validCases.length === 0 || validCases.length > 200}
+    {onContinue && <button type="button" disabled={!selectionReady}
       onClick={() => onContinue({ profile: profileId, cases: validCases })}>Create preset from selection</button>}
   </>
 }
