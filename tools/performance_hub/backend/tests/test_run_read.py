@@ -237,14 +237,6 @@ def test_run_detail_keyset_cases_and_bounded_metric_overview(tmp_path: Path) -> 
         }
 
 
-@pytest.mark.parametrize(
-    "cursor",
-    [
-        "not-a-cursor",
-        "eyJjYXNlX2tleSI6Im5vdC1qc29uIiwicnVuX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwidiI6MX0",
-    "eyJjYXNlX2tleSI6WyJCTSIsImNwdSJdLCJydW5faWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJ2IjoxfQ",
-    ],
-)
 @pytest.mark.parametrize("query", ["case_limit=0", "case_limit=101"])
 def test_run_detail_rejects_out_of_range_case_limits(tmp_path: Path, query: str) -> None:
     client, run_ids = _client(tmp_path)
@@ -254,6 +246,14 @@ def test_run_detail_rejects_out_of_range_case_limits(tmp_path: Path, query: str)
     assert response.json()["error"]["code"] == "validation_error"
 
 
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "not-a-cursor",
+        "eyJjYXNlX2tleSI6Im5vdC1qc29uIiwicnVuX2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwidiI6MX0",
+        "eyJjYXNlX2tleSI6WyJCTSIsImNwdSJdLCJydW5faWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJ2IjoxfQ",
+    ],
+)
 def test_run_detail_rejects_invalid_case_cursor(tmp_path: Path, cursor: str) -> None:
     client, run_ids = _client(tmp_path)
     with client:
