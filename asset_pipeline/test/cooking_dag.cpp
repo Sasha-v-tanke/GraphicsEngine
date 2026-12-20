@@ -16,7 +16,7 @@ void Check(bool condition,
            std::string_view expression,
            const std::source_location& location = std::source_location::current()) {
     if (!condition) {
-        std::cerr << "GraphicsEngineCookingDagTests failed at line " << location.line() << ": " << expression << '\\n';
+        std::cerr << "GraphicsEngineCookingDagTests failed at line " << location.line() << ": " << expression << std::endl;
         std::abort();
     }
 }
