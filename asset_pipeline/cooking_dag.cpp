@@ -11,20 +11,29 @@ bool IsValidName(const std::string& value) {
     return !value.empty() && value.size() <= 256;
 }
 
-void AppendField(std::string& destination, const std::string& value) {
-    destination += std::to_string(value.size());
-    destination += ':';
+bool AppendField(std::string& destination, const std::string& value) {
+    const std::string prefix = std::to_string(value.size()) + ':';
+    if (prefix.size() > MAX_COOK_KEY_BYTES - destination.size() ||
+        value.size() > MAX_COOK_KEY_BYTES - destination.size() - prefix.size()) {
+        return false;
+    }
+    destination += prefix;
     destination += value;
+    return true;
 }
 
-std::string MakeFingerprint(const CookNode& node, const std::vector<CookArtifact>& inputs) {
+std::expected<std::string, CookDiagnostic> MakeFingerprint(const CookNode& node,
+                                                           const std::vector<CookArtifact>& inputs) {
     std::string fingerprint;
-    AppendField(fingerprint, node.SourceFingerprint);
-    AppendField(fingerprint, node.Tool);
-    AppendField(fingerprint, std::to_string(node.ToolVersion));
-    AppendField(fingerprint, node.SettingsFingerprint);
+    if (!AppendField(fingerprint, node.SourceFingerprint) || !AppendField(fingerprint, node.Tool) ||
+        !AppendField(fingerprint, std::to_string(node.ToolVersion)) ||
+        !AppendField(fingerprint, node.SettingsFingerprint)) {
+        return std::unexpected(CookDiagnostic{ECookError::LIMIT_EXCEEDED, node.Id, "cook key exceeds limit"});
+    }
     for (const CookArtifact& input: inputs) {
-        AppendField(fingerprint, input.Fingerprint);
+        if (!AppendField(fingerprint, input.Fingerprint)) {
+            return std::unexpected(CookDiagnostic{ECookError::LIMIT_EXCEEDED, node.Id, "cook key exceeds limit"});
+        }
     }
     return fingerprint;
 }
@@ -112,6 +121,13 @@ std::expected<CookBuildResult, CookDiagnostic> CookingGraph::Build() {
     CookBuildResult result;
     result.BuildOrder = order;
     std::map<std::string, CookArtifact> stagedCache = m_cache;
+    std::size_t cacheBytes = 0;
+    for (const auto& [key, artifact]: stagedCache) {
+        if (artifact.Bytes.size() > MAX_COOK_CACHE_BYTES - cacheBytes) {
+            return std::unexpected(CookDiagnostic{ECookError::LIMIT_EXCEEDED, {}, "cook cache byte limit exceeded"});
+        }
+        cacheBytes += artifact.Bytes.size();
+    }
     for (const std::string& id: order) {
         const CookNode& node = m_nodes.at(id);
         std::vector<CookArtifact> inputs;
@@ -122,8 +138,11 @@ std::expected<CookBuildResult, CookDiagnostic> CookingGraph::Build() {
         std::sort(inputs.begin(), inputs.end(), [](const CookArtifact& left, const CookArtifact& right) {
             return left.Fingerprint < right.Fingerprint;
         });
-        const std::string fingerprint = MakeFingerprint(node, inputs);
-        const auto cached = stagedCache.find(fingerprint);
+        const std::expected<std::string, CookDiagnostic> fingerprint = MakeFingerprint(node, inputs);
+        if (!fingerprint) {
+            return std::unexpected(fingerprint.error());
+        }
+        const auto cached = stagedCache.find(*fingerprint);
         if (cached != stagedCache.end()) {
             result.Artifacts.emplace(id, cached->second);
             result.Reused.push_back(id);
@@ -137,11 +156,13 @@ std::expected<CookBuildResult, CookDiagnostic> CookingGraph::Build() {
                                                       id,
                                                       built.error().substr(0, 256)});
             }
-            if (built->empty() || built->size() > MAX_COOK_ARTIFACT_BYTES) {
+            if (built->empty() || built->size() > MAX_COOK_ARTIFACT_BYTES ||
+                built->size() > MAX_COOK_CACHE_BYTES - cacheBytes) {
                 return std::unexpected(CookDiagnostic{ECookError::LIMIT_EXCEEDED, id, "invalid artifact size"});
             }
-            CookArtifact artifact{fingerprint, std::move(*built)};
-            stagedCache.emplace(fingerprint, artifact);
+            CookArtifact artifact{*fingerprint, std::move(*built)};
+            cacheBytes += artifact.Bytes.size();
+            stagedCache.emplace(*fingerprint, artifact);
             result.Artifacts.emplace(id, std::move(artifact));
             result.Rebuilt.push_back(id);
         } catch (...) {

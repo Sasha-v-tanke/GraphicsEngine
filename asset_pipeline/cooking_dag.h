@@ -13,7 +13,9 @@ namespace NAssetPipeline {
 inline constexpr std::size_t MAX_COOK_NODES = 4096;
 inline constexpr std::size_t MAX_COOK_EDGES = 16384;
 inline constexpr std::size_t MAX_COOK_ARTIFACT_BYTES = 256ULL * 1024 * 1024;
+inline constexpr std::size_t MAX_COOK_CACHE_BYTES = 256ULL * 1024 * 1024;
 inline constexpr std::size_t MAX_COOK_CACHE_ENTRIES = 4096;
+inline constexpr std::size_t MAX_COOK_KEY_BYTES = 64ULL * 1024;
 
 struct CookArtifact final {
     std::string Fingerprint;
@@ -32,7 +34,6 @@ struct CookNode final {
 
 enum class ECookError {
     INVALID_NODE,
-    DUPLICATE_NODE,
     MISSING_INPUT,
     CYCLIC_GRAPH,
     LIMIT_EXCEEDED,
