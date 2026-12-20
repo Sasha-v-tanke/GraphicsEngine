@@ -924,7 +924,6 @@ def test_real_graphicsengine_runner_and_native_import(tmp_path: Path) -> None:
         )
     )
 
-
     _real_http_build_measurement_and_run_survive_restart(tmp_path / "http-acceptance")
 
 
