@@ -1076,6 +1076,7 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
                 assert saved["config"]["cases"] == cases
                 assert {case["name"] for case in saved["cases"]} == set(cases)
                 assert all(case["outcome"] == "measured" for case in saved["cases"])
+                assert all(case["time_source"] == "cpu" for case in saved["cases"])
                 assert all(case["metrics"] for case in saved["cases"])
                 assert all(
                     metric["kind"] in ("sample", "aggregate")
