@@ -288,10 +288,12 @@ def test_run_config_remains_immutable_after_preset_edit_and_delete(tmp_path: Pat
         db.execute(
             "CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, source TEXT, "
             "started_at_utc TEXT, ended_at_utc TEXT, job_id TEXT, git_revision TEXT, "
-            "environment_fingerprint TEXT, build_fingerprint TEXT, run_config_json TEXT, failure_reason TEXT)"
+            "environment_fingerprint TEXT, build_fingerprint TEXT, run_config_json TEXT, "
+            "failure_reason TEXT)"
         )
         db.execute(
-            "CREATE TABLE run_cases (run_id TEXT, case_key TEXT, outcome TEXT, PRIMARY KEY(run_id,case_key))"
+            "CREATE TABLE run_cases (run_id TEXT, case_key TEXT, outcome TEXT, "
+            "PRIMARY KEY(run_id,case_key))"
         )
         db.execute(
             "INSERT INTO runs VALUES (?, 'completed', 'import', '2026-01-01T00:00:00Z', "
