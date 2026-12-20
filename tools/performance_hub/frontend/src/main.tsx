@@ -77,8 +77,8 @@ function App({ api }: { api?: PerformanceHubApi }) {
     <main id="content" tabIndex={-1}>
       <header><p className="eyebrow">Performance measurements</p><h2>{currentRoute?.label}</h2></header>
       {route === '/benchmarks' && <>
-        <CatalogPicker key={completedBuild} selection={selection} onChange={setSelection}
-          query={params.get('q') ?? ''} onQueryChange={setBenchmarkQuery} onBuild={selectJob}
+        <CatalogPicker selection={selection} onChange={setSelection}
+          query={params.get('q') ?? ''} onQueryChange={setBenchmarkQuery} onBuild={selectJob} buildVersion={completedBuild}
           onContinue={(cases) => { setPresetSelection(cases); navigate('/run-presets') }} />
         <JobsPanel jobId={params.get('job') ?? ''} selectJob={selectJob} onBuildCompleted={handleBuildCompleted} />
       </>}

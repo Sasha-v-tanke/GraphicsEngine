@@ -108,6 +108,20 @@ async function request<Result>(path: string, options: RequestInit = {}): Promise
   return response.status === 204 ? undefined as Result : response.json()
 }
 
+async function readCatalog<Result>(path: string, signal?: AbortSignal): Promise<Result> {
+  const retryDelays = [300, 600, 1200, 2400]
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      return await request<Result>(path, { signal })
+    } catch (error) {
+      // The runner releases exclusive access shortly after publishing a completed build.
+      if (!(error instanceof PerformanceApiError) || error.code !== 'runner_busy' || attempt >= retryDelays.length) throw error
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
+    }
+  }
+}
+
 function page(offset: number) {
   return new URLSearchParams({ offset: String(offset), limit: '20' })
 }
@@ -117,9 +131,9 @@ function presetPath(id: string) { return '/presets/' + encodeURIComponent(id) }
 function ifMatch(revision: number) { return { 'If-Match': `"${revision}"` } }
 
 export const performanceApi = {
-  buildProfiles: (signal?: AbortSignal) => request<{ items: BuildProfile[] }>('/build-profiles', { signal }),
+  buildProfiles: (signal?: AbortSignal) => readCatalog<{ items: BuildProfile[] }>('/build-profiles', signal),
   catalog: (profile: string, signal?: AbortSignal) =>
-    request<Catalog>('/catalog?' + new URLSearchParams({ build_profile: profile }), { signal }),
+    readCatalog<Catalog>('/catalog?' + new URLSearchParams({ build_profile: profile }), signal),
   build: (build_profile: string) => request<Job>('/builds', { method: 'POST', body: JSON.stringify({ build_profile }) }),
   listRuns: (cursor: string | null, signal?: AbortSignal) => request<{ items: RunSummary[]; next_cursor: string | null }>(
     '/runs?' + new URLSearchParams(cursor === null ? { limit: '20' } : { limit: '20', cursor }), { signal }),

@@ -77,3 +77,13 @@ it('uses explicit build and published Run routes without adding build options to
   ])
   expect(JSON.parse(request.mock.calls[0][1]?.body as string)).toEqual({ build_profile: 'benchmark' })
 })
+
+it('retries a transient runner_busy catalog read after a build releases the execution domain', async () => {
+  const fetcher = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(JSON.stringify({
+      error: { code: 'runner_busy', message: 'Benchmark execution domain is busy' },
+    }), { status: 409 }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ items: [] })))
+  await expect(performanceApi.buildProfiles()).resolves.toEqual({ items: [] })
+  expect(fetcher).toHaveBeenCalledTimes(2)
+})

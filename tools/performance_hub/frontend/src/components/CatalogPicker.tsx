@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { performanceApi, PerformanceApiError, type CatalogCase } from '../api/performance'
 import { useResource } from '../useResource'
 import { BenchmarkLauncher, type BenchmarkCatalogView, type BenchmarkSubsystem } from './BenchmarkLauncher'
@@ -21,12 +21,13 @@ function groupCases(cases: readonly CatalogCase[]): BenchmarkSubsystem[] {
   }))
 }
 
-export function CatalogPicker({ selection, onChange, query, onQueryChange, onBuild, onContinue }: {
+export function CatalogPicker({ selection, onChange, query, onQueryChange, onBuild, buildVersion, onContinue }: {
   selection: CaseSelection
   onChange(selection: CaseSelection): void
   query: string
   onQueryChange(query: string): void
   onBuild?(id: string): void
+  buildVersion?: string
   onContinue?(selection: CaseSelection): void
 }) {
   const profiles = useResource(performanceApi.buildProfiles)
@@ -37,6 +38,13 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
     return profile?.supported ? performanceApi.catalog(profileId, signal) : Promise.resolve(undefined)
   }, [profile?.supported, profileId])
   const catalog = useResource(loadCatalog)
+  const refreshCatalog = catalog.refresh
+  const lastBuild = useRef(buildVersion)
+  useEffect(() => {
+    if (lastBuild.current === buildVersion) return
+    lastBuild.current = buildVersion
+    if (profile?.supported) refreshCatalog()
+  }, [buildVersion, profile?.supported, refreshCatalog])
   const [building, setBuilding] = useState(false)
   const [buildError, setBuildError] = useState<Error>()
   const snapshot = catalog.value
