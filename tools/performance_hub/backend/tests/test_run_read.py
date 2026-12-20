@@ -75,7 +75,8 @@ def _create_database(root: Path) -> list[UUID]:
                         ([f"BM_Case[{case_index}]", "cpu"], f"metric-{metric_index:02d}", 0, "ns")
                         for case_index in range(1, 5)
                         for metric_index in range(10)
-                    ],
+                    ]
+                    + [(["BM_Case[1]", "cpu"], "metric-00", "mean", "ns")],
                 },
             }
             db.execute(
@@ -92,6 +93,11 @@ def _create_database(root: Path) -> list[UUID]:
                     db.execute(
                         "INSERT INTO metric_samples VALUES (?, ?, ?, 0, ?)",
                         (str(run_id), case_key, f"metric-{metric_index:02d}", metric_index + 0.5),
+                    )
+                if case_index == 1:
+                    db.execute(
+                        "INSERT INTO metric_aggregates VALUES (?, ?, 'metric-00', 'mean', 0.25)",
+                        (str(run_id), case_key),
                     )
         # Offline imports without a runner snapshot are deliberately outside this R1 listing.
         db.execute(
@@ -195,8 +201,11 @@ def test_run_detail_keyset_cases_and_bounded_metric_overview(tmp_path: Path) -> 
         assert [case["name"] for case in detail["cases"]] == ["BM_Case[1]", "BM_Case[2]"]
         assert len(detail["cases"][0]["metrics"]) == 8
         assert detail["cases"][0]["metrics_truncated"] is True
-        assert detail["cases"][0]["metrics"][0]["value"] == 0.5
+        assert detail["cases"][0]["metrics"][0]["value"] == 0.25
+        assert detail["cases"][0]["metrics"][0]["kind"] == "aggregate"
+        assert detail["cases"][0]["metrics"][0]["aggregate_name"] == "mean"
         assert detail["cases"][0]["metrics"][0]["original_unit"] == "ns"
+        assert len({metric["metric_id"] for metric in detail["cases"][0]["metrics"]}) == 8
         assert detail["next_case_cursor"]
 
         second = client.get(

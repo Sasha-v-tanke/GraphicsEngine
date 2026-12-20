@@ -151,20 +151,43 @@ def _case_metrics(
     db: sqlite3.Connection, run_id: str, case_key: str, original_units: dict
 ) -> tuple[list[dict[str, object]], bool]:
     count = db.execute(
-        "SELECT (SELECT COUNT(*) FROM metric_samples WHERE run_id=? AND case_key=?) + "
-        "(SELECT COUNT(*) FROM metric_aggregates WHERE run_id=? AND case_key=?)",
+        "SELECT COUNT(*) FROM ("
+        "SELECT metric_id FROM metric_samples WHERE run_id=? AND case_key=? "
+        "UNION SELECT metric_id FROM metric_aggregates WHERE run_id=? AND case_key=?)",
         (run_id, case_key, run_id, case_key),
     ).fetchone()[0]
     rows = db.execute(
-        "SELECT metric_id,value,unit,kind,detail FROM ("
-        "SELECT s.metric_id,s.value,d.unit,'sample' AS kind,CAST(s.repetition AS TEXT) AS detail "
-        "FROM metric_samples s JOIN metric_descriptors d USING(metric_id) "
-        "WHERE s.run_id=? AND s.case_key=? UNION ALL "
-        "SELECT a.metric_id,a.value,d.unit,'aggregate' AS kind,a.aggregate_name AS detail "
-        "FROM metric_aggregates a JOIN metric_descriptors d USING(metric_id) "
-        "WHERE a.run_id=? AND a.case_key=?) "
-        "ORDER BY metric_id,kind,detail LIMIT ?",
-        (run_id, case_key, run_id, case_key, _MAX_CASE_METRICS),
+        "WITH metric_ids AS ("
+        "SELECT metric_id FROM ("
+        "SELECT metric_id FROM metric_samples WHERE run_id=? AND case_key=? "
+        "UNION SELECT metric_id FROM metric_aggregates WHERE run_id=? AND case_key=?) "
+        "ORDER BY metric_id LIMIT ?), "
+        "observations AS ("
+        "SELECT s.metric_id,s.value,d.unit,'sample' AS kind,CAST(s.repetition AS TEXT) AS detail,"
+        "1 AS preference,s.repetition AS sort_order "
+        "FROM metric_samples s JOIN metric_ids USING(metric_id) "
+        "JOIN metric_descriptors d USING(metric_id) WHERE s.run_id=? AND s.case_key=? "
+        "UNION ALL "
+        "SELECT a.metric_id,a.value,d.unit,'aggregate' AS kind,a.aggregate_name AS detail,"
+        "CASE WHEN a.aggregate_name='mean' THEN 0 ELSE 2 END AS preference,0 AS sort_order "
+        "FROM metric_aggregates a JOIN metric_ids USING(metric_id) "
+        "JOIN metric_descriptors d USING(metric_id) WHERE a.run_id=? AND a.case_key=?), "
+        "ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY metric_id "
+        "ORDER BY preference,sort_order,detail) AS rank FROM observations) "
+        "SELECT metric_id,value,unit,kind,detail FROM ranked WHERE rank=1 "
+        "ORDER BY metric_id LIMIT ?",
+        (
+            run_id,
+            case_key,
+            run_id,
+            case_key,
+            _MAX_CASE_METRICS + 1,
+            run_id,
+            case_key,
+            run_id,
+            case_key,
+            _MAX_CASE_METRICS,
+        ),
     ).fetchall()
     metrics = []
     for row in rows:
