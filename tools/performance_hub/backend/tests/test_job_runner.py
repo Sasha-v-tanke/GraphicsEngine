@@ -996,6 +996,19 @@ def test_real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> 
             assert saved["config"]["cases"] == cases
             sample_names = {json.loads(sample["case_key"])[0] for sample in saved["metrics"]["samples"]}
             assert sample_names == set(cases)
+            print(
+                json.dumps(
+                    {
+                        "cases": sorted(cases),
+                        "build_job_id": build_job_id,
+                        "measurement_job_id": job_id,
+                        "run_id": run_id,
+                        "no_implicit_build_status": "unsupported",
+                        "restart_get_run_status": response.status_code,
+                    },
+                    sort_keys=True,
+                )
+            )
     finally:
         if not binary.exists():
             shutil.copy2(backup, binary)

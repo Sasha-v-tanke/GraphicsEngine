@@ -64,7 +64,7 @@ class JobsService:
         self._changed = asyncio.Event()
 
     async def run_catalog_operation(self, operation: Callable[[], T]) -> T:
-        """Run preset validation without blocking the event loop."""
+        """Run catalog-dependent work off the event loop."""
         return await asyncio.to_thread(operation)
 
     async def get_run(self, run_id: UUID) -> dict:
