@@ -167,19 +167,30 @@ def _case_metrics(
         "SELECT metric_id FROM metric_samples WHERE run_id=? AND case_key=? "
         "UNION SELECT metric_id FROM metric_aggregates WHERE run_id=? AND case_key=?) "
         "ORDER BY metric_id LIMIT ?), "
-        "observations AS ("
-        "SELECT s.metric_id,s.value,d.unit,'sample' AS kind,CAST(s.repetition AS TEXT) AS detail,"
-        "1 AS preference,s.repetition AS sort_order "
-        "FROM metric_samples s JOIN metric_ids USING(metric_id) "
-        "JOIN metric_descriptors d USING(metric_id) WHERE s.run_id=? AND s.case_key=? "
+        "chosen AS ("
+        "SELECT d.metric_id,a.value,d.unit,'aggregate' AS kind,a.aggregate_name AS detail "
+        "FROM metric_ids m JOIN metric_descriptors d USING(metric_id) "
+        "JOIN metric_aggregates a ON a.metric_id=m.metric_id AND a.run_id=? "
+        "AND a.case_key=? AND a.aggregate_name='mean' "
         "UNION ALL "
-        "SELECT a.metric_id,a.value,d.unit,'aggregate' AS kind,a.aggregate_name AS detail,"
-        "CASE WHEN a.aggregate_name='mean' THEN 0 ELSE 2 END AS preference,0 AS sort_order "
-        "FROM metric_aggregates a JOIN metric_ids USING(metric_id) "
-        "JOIN metric_descriptors d USING(metric_id) WHERE a.run_id=? AND a.case_key=?), "
-        "ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY metric_id "
-        "ORDER BY preference,sort_order,detail) AS rank FROM observations) "
-        "SELECT metric_id,value,unit,kind,detail FROM ranked WHERE rank=1 "
+        "SELECT d.metric_id,s.value,d.unit,'sample' AS kind,CAST(s.repetition AS TEXT) AS detail "
+        "FROM metric_ids m JOIN metric_descriptors d USING(metric_id) "
+        "JOIN metric_samples s ON s.metric_id=m.metric_id AND s.run_id=? AND s.case_key=? "
+        "AND s.repetition=(SELECT MIN(s2.repetition) FROM metric_samples s2 "
+        "WHERE s2.run_id=? AND s2.case_key=? AND s2.metric_id=m.metric_id) "
+        "WHERE NOT EXISTS (SELECT 1 FROM metric_aggregates a WHERE a.run_id=? "
+        "AND a.case_key=? AND a.metric_id=m.metric_id AND a.aggregate_name='mean') "
+        "UNION ALL "
+        "SELECT d.metric_id,a.value,d.unit,'aggregate' AS kind,a.aggregate_name AS detail "
+        "FROM metric_ids m JOIN metric_descriptors d USING(metric_id) "
+        "JOIN metric_aggregates a ON a.metric_id=m.metric_id AND a.run_id=? AND a.case_key=? "
+        "AND a.aggregate_name=(SELECT MIN(a2.aggregate_name) FROM metric_aggregates a2 "
+        "WHERE a2.run_id=? AND a2.case_key=? AND a2.metric_id=m.metric_id) "
+        "WHERE NOT EXISTS (SELECT 1 FROM metric_aggregates a WHERE a.run_id=? "
+        "AND a.case_key=? AND a.metric_id=m.metric_id AND a.aggregate_name='mean') "
+        "AND NOT EXISTS (SELECT 1 FROM metric_samples s WHERE s.run_id=? "
+        "AND s.case_key=? AND s.metric_id=m.metric_id)) "
+        "SELECT metric_id,value,unit,kind,detail FROM chosen "
         "ORDER BY metric_id LIMIT ?",
         (
             run_id,
@@ -187,6 +198,14 @@ def _case_metrics(
             run_id,
             case_key,
             _MAX_CASE_METRICS + 1,
+            run_id,
+            case_key,
+            run_id,
+            case_key,
+            run_id,
+            case_key,
+            run_id,
+            case_key,
             run_id,
             case_key,
             run_id,
