@@ -997,12 +997,17 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
             response = restarted.get(f"/api/v1/runs/{run_id}")
             assert response.status_code == 200
             saved = response.json()
-            assert saved["run_id"] == run_id
+            assert saved["summary"]["run_id"] == run_id
+            assert saved["summary"]["job_id"] == job_id
+            assert saved["summary"]["case_count"] == len(cases)
             assert saved["config"]["cases"] == cases
-            sample_names = {
-                json.loads(sample["case_key"])[0] for sample in saved["metrics"]["samples"]
-            }
-            assert sample_names == set(cases)
+            assert {case["name"] for case in saved["cases"]} == set(cases)
+            assert all(case["outcome"] == "measured" for case in saved["cases"])
+            assert all(
+                metric["kind"] in ("sample", "aggregate")
+                for case in saved["cases"]
+                for metric in case["metrics"]
+            )
             print(
                 json.dumps(
                     {
