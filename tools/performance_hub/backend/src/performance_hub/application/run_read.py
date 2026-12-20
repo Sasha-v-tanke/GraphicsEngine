@@ -5,7 +5,7 @@ import binascii
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -44,7 +44,12 @@ def _decode_cursor(cursor: str | None, expected: set[str]) -> dict[str, object] 
         if base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != cursor:
             raise ValueError("non-canonical cursor")
         value = json.loads(raw)
-        if not isinstance(value, dict) or set(value) != expected | {"v"} or type(value["v"]) is not int or value["v"] != 1:
+        if (
+            not isinstance(value, dict)
+            or set(value) != expected | {"v"}
+            or type(value["v"]) is not int
+            or value["v"] != 1
+        ):
             raise ValueError("cursor version or shape")
         return value
     except (binascii.Error, UnicodeDecodeError, ValueError, TypeError):
@@ -88,7 +93,10 @@ def list_runs(root: Path, limit: int, cursor: str | None) -> dict[str, object]:
         try:
             timestamp = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
             parsed_id = UUID(run_id)
-            if timestamp.utcoffset() != timezone.utc.utcoffset(timestamp) or str(parsed_id) != run_id:
+            if (
+                timestamp.utcoffset() != UTC.utcoffset(timestamp)
+                or str(parsed_id) != run_id
+            ):
                 raise ValueError("invalid cursor key")
         except ValueError:
             raise ApiError(422, "invalid_cursor", "Cursor is invalid") from None
@@ -216,7 +224,8 @@ def read_run(
             db.execute("BEGIN")
             row = db.execute(
                 "SELECT run_id,source,status,started_at_utc,ended_at_utc,job_id,git_revision,"
-                "run_config_json,(SELECT COUNT(*) FROM run_cases c WHERE c.run_id=r.run_id) AS case_count "
+                "run_config_json,(SELECT COUNT(*) FROM run_cases c "
+                "WHERE c.run_id=r.run_id) AS case_count "
                 "FROM runs r WHERE run_id=? AND source='import' AND status='completed' "
                 "AND json_extract(run_config_json,'$.origin')='google-benchmark-json' "
                 "AND json_type(run_config_json,'$.runner_snapshot')='object'",
@@ -228,7 +237,9 @@ def read_run(
             config = RunConfig.model_validate(stored["runner_snapshot"])
             units = {
                 (case_key, metric_id, str(repetition)): unit
-                for case_key, metric_id, repetition, unit in stored["metric_snapshot"]["original_units"]
+                for case_key, metric_id, repetition, unit in stored["metric_snapshot"][
+                    "original_units"
+                ]
             }
             summary = _summary(row)
             seek = " AND case_key > ?" if after is not None else ""
@@ -257,7 +268,13 @@ def read_run(
                 )
             next_case_cursor = None
             if has_more and selected:
-                next_case_cursor = _encode_cursor({"v": 1, "case_key": selected[-1]["case_key"], "run_id": str(run_id)})
+                next_case_cursor = _encode_cursor(
+                    {
+                        "v": 1,
+                        "case_key": selected[-1]["case_key"],
+                        "run_id": str(run_id),
+                    }
+                )
         return {
             "summary": summary,
             "config": config.model_dump(mode="json"),

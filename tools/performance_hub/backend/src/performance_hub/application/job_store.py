@@ -92,7 +92,11 @@ class JobStore:
             run_id=UUID(row["run_id"]) if row["run_id"] is not None else None,
             kind=row["kind"],
             build_profile=snapshot["build_profile"],
-            preset_id=UUID(snapshot["preset_id"]) if is_measurement and snapshot.get("preset_id") else None,
+            preset_id=(
+                UUID(snapshot["preset_id"])
+                if is_measurement and snapshot.get("preset_id")
+                else None
+            ),
             revision=snapshot.get("revision") if is_measurement else None,
             failure=failure,
         )

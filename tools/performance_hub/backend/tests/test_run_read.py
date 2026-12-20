@@ -42,10 +42,12 @@ def _create_database(root: Path) -> list[UUID]:
         db.execute(
             "CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, source TEXT, "
             "started_at_utc TEXT, ended_at_utc TEXT, job_id TEXT, git_revision TEXT, "
-            "environment_fingerprint TEXT, build_fingerprint TEXT, run_config_json TEXT, failure_reason TEXT)"
+            "environment_fingerprint TEXT, build_fingerprint TEXT, run_config_json TEXT, "
+            "failure_reason TEXT)"
         )
         db.execute(
-            "CREATE TABLE run_cases (run_id TEXT, case_key TEXT, outcome TEXT, PRIMARY KEY(run_id,case_key))"
+            "CREATE TABLE run_cases (run_id TEXT, case_key TEXT, outcome TEXT, "
+            "PRIMARY KEY(run_id,case_key))"
         )
         db.execute(
             "CREATE TABLE metric_descriptors (metric_id TEXT PRIMARY KEY, group_path TEXT, "
@@ -57,7 +59,8 @@ def _create_database(root: Path) -> list[UUID]:
         )
         db.execute(
             "CREATE TABLE metric_aggregates (run_id TEXT, case_key TEXT, metric_id TEXT, "
-            "aggregate_name TEXT, value REAL, PRIMARY KEY(run_id,case_key,metric_id,aggregate_name))"
+            "aggregate_name TEXT, value REAL, "
+            "PRIMARY KEY(run_id,case_key,metric_id,aggregate_name))"
         )
         for metric_index in range(10):
             db.execute(
