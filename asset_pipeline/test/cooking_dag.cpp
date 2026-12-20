@@ -161,9 +161,9 @@ int main() {
                 nodeLimit.AddNode(MakeNode(id, {}, "source", "tool", 1, 1, log)).has_value());
     }
     GRAPHICS_ENGINE_CHECK(nodeLimit.GetNodeCount() == NAssetPipeline::MAX_COOK_NODES);
-    GRAPHICS_ENGINE_CHECK(
-            nodeLimit.AddNode(MakeNode("node-over-limit", {}, "source", "tool", 1, 1, log)).error().Code ==
-            ECookError::LIMIT_EXCEEDED);
+    const auto overLimit =
+            nodeLimit.AddNode(MakeNode("node-over-limit", {}, "source", "tool", 1, 1, log));
+    GRAPHICS_ENGINE_CHECK(!overLimit && overLimit.error().Code == ECookError::LIMIT_EXCEEDED);
 
     CookingGraph invalid;
     GRAPHICS_ENGINE_CHECK(!invalid.AddNode(MakeNode("self", {"self"}, "", "tool", 1, 1, log)).has_value());
