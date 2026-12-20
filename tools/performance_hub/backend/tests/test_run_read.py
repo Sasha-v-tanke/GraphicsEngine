@@ -249,6 +249,8 @@ def test_run_detail_keyset_cases_and_bounded_metric_overview(tmp_path: Path) -> 
         assert detail["cases"][0]["metrics"][0]["kind"] == "aggregate"
         assert detail["cases"][0]["metrics"][0]["aggregate_name"] == "mean"
         assert detail["cases"][0]["metrics"][0]["original_unit"] == "ns"
+        assert detail["cases"][0]["metrics"][1]["kind"] == "sample"
+        assert detail["cases"][0]["metrics"][1]["repetition"] == 0
         assert len({metric["metric_id"] for metric in detail["cases"][0]["metrics"]}) == 8
         assert detail["next_case_cursor"]
 
