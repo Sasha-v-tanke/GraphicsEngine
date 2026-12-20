@@ -116,6 +116,79 @@ TEST(ResourceManager, CoalescesDuplicateIdentity) {
     EXPECT_EQ(first, second);
 }
 
+TEST(ResourceManager, SeparatesAssetAndLegacyDomainsWithEqualText) {
+    ResourceManager resources;
+    const ResourceIdentity legacy{"shader", "asset/shared"};
+    const ResourceIdentity asset = ResourceIdentity::FromAsset("shader", "asset/shared");
+    const ResourceIdentity assetAgain = ResourceIdentity::FromAsset("shader", "asset/shared");
+
+    EXPECT_EQ(legacy, ResourceIdentity::FromPath("shader", "asset/./shared"));
+    EXPECT_EQ(NResources::ResourceIdentityHash{}(legacy),
+              NResources::ResourceIdentityHash{}(ResourceIdentity::FromPath("shader", "asset/./shared")));
+    EXPECT_EQ(legacy.GetDomain(), NResources::EResourceIdentityDomain::LEGACY);
+    EXPECT_EQ(asset.GetDomain(), NResources::EResourceIdentityDomain::ASSET);
+    EXPECT_EQ(asset.GetScope(), NResources::EResourceIdentityScope::GLOBAL);
+    EXPECT_NE(asset, legacy);
+    EXPECT_EQ(NResources::ResourceIdentityHash{}(asset), NResources::ResourceIdentityHash{}(assetAgain));
+
+    const auto legacyHandle = resources.Request<TestShaderArtifact>(legacy);
+    const auto assetHandle = resources.Request<TestShaderArtifact>(asset);
+    EXPECT_NE(legacyHandle, assetHandle);
+    EXPECT_EQ(resources.Request<TestShaderArtifact>(assetAgain), assetHandle);
+    EXPECT_EQ(resources.Request<TestShaderArtifact>(ResourceIdentity::FromPath("shader", "asset/shared")),
+              legacyHandle);
+
+    resources.PublishReady(resources.BeginLoading(legacyHandle),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "legacy"}));
+    resources.PublishReady(resources.BeginLoading(assetHandle),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "asset"}));
+    ASSERT_TRUE(resources.GetCpuResource(legacyHandle));
+    ASSERT_TRUE(resources.GetCpuResource(assetHandle));
+    EXPECT_EQ(resources.GetCpuResource(legacyHandle)->Name, "legacy");
+    EXPECT_EQ(resources.GetCpuResource(assetHandle)->Name, "asset");
+
+    ExpectError(NCommon::EError::INVALID_ARGUMENT, [&] {
+        static_cast<void>(resources.Request<TextureArtifact>(ResourceIdentity::FromAsset("shader", "asset/shared")));
+    });
+}
+
+TEST(ResourceManager, AssetAndLegacyLifecyclesAndLeasesRemainIndependent) {
+    ResourceManager resources;
+    const auto legacy = resources.Request<TestShaderArtifact>(ResourceIdentity{"shader", "asset/shared"});
+    const auto asset = resources.Request<TestShaderArtifact>(ResourceIdentity::FromAsset("shader", "asset/shared"));
+    ASSERT_NE(legacy, asset);
+
+    resources.PublishReady(resources.BeginLoading(legacy),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "legacy-first"}));
+    resources.PublishReady(resources.BeginLoading(asset),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "asset-first"}));
+    auto legacyLease = resources.TryAcquire(legacy);
+    auto assetLease = resources.TryAcquire(asset);
+    ASSERT_TRUE(legacyLease);
+    ASSERT_TRUE(assetLease);
+    EXPECT_EQ(legacyLease->GetVersion(), 1U);
+    EXPECT_EQ(assetLease->GetVersion(), 1U);
+
+    resources.RequestUnload(legacy);
+    EXPECT_EQ(resources.GetState(legacy), EResourceState::UNLOADING);
+    EXPECT_EQ(resources.GetState(asset), EResourceState::READY);
+    EXPECT_FALSE(resources.TryAcquire(legacy));
+    EXPECT_EQ(resources.TryAcquire(asset)->GetVersion(), 1U);
+    resources.CompleteUnload(legacy);
+    resources.PublishReady(resources.BeginLoading(legacy),
+                           std::make_shared<TestShaderArtifact>(TestShaderArtifact{.Name = "legacy-second"}));
+    EXPECT_EQ(resources.TryAcquire(legacy)->GetVersion(), 2U);
+    EXPECT_EQ(assetLease->GetVersion(), 1U);
+    EXPECT_EQ((*legacyLease)->Name, "legacy-first");
+    EXPECT_EQ((*assetLease)->Name, "asset-first");
+
+    resources.RequestUnload(asset);
+    resources.CompleteUnload(asset);
+    EXPECT_EQ(resources.GetState(legacy), EResourceState::READY);
+    EXPECT_EQ(resources.GetCpuResource(legacy)->Name, "legacy-second");
+    EXPECT_EQ((*assetLease)->Name, "asset-first");
+}
+
 TEST(ResourceManager, CoalescesNormalizedPathAliases) {
     ResourceManager resources;
 

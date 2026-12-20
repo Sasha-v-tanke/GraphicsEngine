@@ -14,6 +14,38 @@ The reserved `.meta` suffix is detected ASCII-case-insensitively on every filesy
 
 This module has no runtime resource, GPU, or Vulkan ownership.
 
+## Runtime manifest
+
+`RuntimeManifest::Build` accepts a complete table of typed asset/subasset records and a complete catalog of
+available `(ArtifactKey, variant)` pairs. Each record maps a stable `AssetId`, optional importer-owned subasset
+key and logical type to one artifact per profile. Keys are lowercase 64-character SHA-256 identifiers supplied
+by the cooker; this layer validates their syntax and catalog membership, but does not calculate content hashes
+or read artifact payloads. Profiles, variants and types use the `AssetRef` token grammar. A missing catalog key
+or variant, duplicate mapping, missing hard dependency or hard dependency profile, wrong dependency type or hard
+cycle rejects the candidate.
+Missing soft and optional dependencies remain in the returned dependency table for later fallback policy.
+
+`Resolve(AssetRef<T>, profile)` returns `ResourceIdentity::FromAsset(type, "asset/<AssetId>[/<subasset>]")` and the chosen
+artifact pair. The identity is independent of host source roots and stays the same across profiles; the selected
+artifact may differ. `ResourceIdentity::FromPath` remains available for legacy callers. This module never opens
+packages, calls `ResourceManager`, or prepares GPU resources.
+
+Manifest resolution constructs the `ASSET` domain of `ResourceIdentity`, including through `ResolveTyped`.
+The legacy constructor and `FromPath` construct the separate `LEGACY` domain. Equal class/key text therefore
+does not alias one ResourceManager entry. Both domains use the stable global scope; no mount-specific scope is
+introduced. Existing binary consumers of `ResourceIdentity` must be rebuilt.
+
+The canonical binary v1 format uses little-endian lengths, ordered records and catalog entries, an eight-byte
+magic, version, exact payload length and a 64-bit FNV-1a payload integrity hash. This hash detects accidental
+damage; it is not an authenticity check. Decoding rejects trailing data, noncanonical order, invalid fields,
+bad lengths and unsupported versions. Input and output are capped at 16 MiB, with at most 65,536 records,
+artifacts, variants and dependency edges each, plus 64 profiles per record. `Build` checks nested counts, string
+lengths and the exact encoded size before copying input tables; `Encode` reserves only a validated bounded size.
+Allocation failures during construction propagate.
+`RuntimeManifestStore::Publish`
+validates and allocates an entire candidate before swapping its `shared_ptr` under a mutex. Readers retaining
+`Snapshot()` see one complete generation, including after a failed publication.
+
 ## Authoring dependencies
 
 `DependencyGraph::Update` consumes a complete table of importer or metadata edges and a retained
