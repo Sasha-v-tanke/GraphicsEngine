@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include <GraphicsEngine/asset_pipeline/cooking_dag.h>
 #include <GraphicsEngine/asset_pipeline/importer.h>
 #include <GraphicsEngine/asset_pipeline/processing.h>
 
@@ -45,5 +46,23 @@ int main() {
     const std::vector<NAssetPipeline::ProcessorRequest> requests{{"increment", 1, {"settings", 1, {}}}};
     const std::expected<NAssetPipeline::IrArtifact, NAssetPipeline::ProcessorDiagnostic> processed =
             registry.ExecuteProcessors(initial, requests);
-    return processed && *processed->View<int>() == 5 && *initial.View<int>() == 4 ? 0 : 1;
+    if (!processed || *processed->View<int>() != 5 || *initial.View<int>() != 4) {
+        return 1;
+    }
+
+    NAssetPipeline::CookingGraph graph;
+    NAssetPipeline::CookNode node;
+    node.Id = "source";
+    node.SourceFingerprint = "source-content";
+    node.SettingsFingerprint = "settings-v1";
+    node.Tool = "consumer";
+    node.ToolVersion = 1;
+    node.Run = [](std::span<const NAssetPipeline::CookArtifact>) {
+        return std::expected<std::vector<std::byte>, std::string>{std::vector<std::byte>{std::byte{'x'}}};
+    };
+    if (!graph.AddNode(std::move(node))) {
+        return 1;
+    }
+    const std::expected<NAssetPipeline::CookBuildResult, NAssetPipeline::CookDiagnostic> cooked = graph.Build();
+    return cooked && cooked->Artifacts.contains("source") ? 0 : 1;
 }
