@@ -17,7 +17,7 @@ const streams = new Set()
 const cases = ['BM_Smoke', 'BM_LoggingRuntimeDisabledCategory']
 const buildDir = join(root, 'cmake-build-benchmark')
 const offlineReport = join(root, 'benchmarks/result/latest.json')
-const data = fs.mkdtempSync(join(tmpdir(), 'performance-hub-browser-'))
+const dataRoot = fs.mkdtempSync(join(tmpdir(), 'performance-hub-browser-'))
 let backend
 let log
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
@@ -69,7 +69,7 @@ async function start(timeout = '900') {
       ...process.env,
       PERFORMANCE_HUB_PORT: '18079',
       PERFORMANCE_HUB_REPOSITORY_ROOT: root,
-      PERFORMANCE_HUB_DATA_ROOT: data,
+      PERFORMANCE_HUB_DATA_ROOT: dataRoot,
       PERFORMANCE_HUB_STORAGE_PROBE: join(native, 'performance-hub-storage-probe'),
       PERFORMANCE_HUB_NATIVE_IMPORT: join(native, 'GraphicsEngineBenchmarkImport'),
       PERFORMANCE_HUB_ALLOWED_ORIGINS: JSON.stringify([base]),
@@ -77,7 +77,7 @@ async function start(timeout = '900') {
     },
   })
   await ready()
-  console.log(previous ? 'RESTART backend' : 'START backend', JSON.stringify({ previous, pid: backend.pid, data, timeout }))
+  console.log(previous ? 'RESTART backend' : 'START backend', JSON.stringify({ previous, pid: backend.pid, dataRoot, timeout }))
 }
 async function status(page, expected) {
   await page.getByText('Job status: ' + expected,{exact:true}).waitFor({timeout:45000})
@@ -119,10 +119,10 @@ async function detail(page, id) {
   assert.equal(git('status', '--porcelain'), '', 'Use a clean checkout')
   assert(!fs.existsSync(buildDir), 'Use a clean checkout with no cmake-build-benchmark directory')
   assert(!fs.existsSync(offlineReport), 'Use a checkout without a previous offline report')
-  assert.deepEqual(fs.readdirSync(data), [])
+  assert.deepEqual(fs.readdirSync(dataRoot), [])
   assert(fs.existsSync(join(__dirname, '../dist/index.html')), 'Run npm run build first')
   console.log('CHECKOUT', head, 'dirty=false', 'benchmark build absent', 'data directory empty')
-  log = fs.openSync(join(data, 'backend.log'), 'w')
+  log = fs.openSync(join(dataRoot, 'backend.log'), 'w')
   await new Promise(ok=>proxy.listen(18080,'127.0.0.1',ok))
   await start()
   const browser=await chromium.launch({executablePath:process.env.HUB_E2E_CHROMIUM || undefined})
@@ -191,16 +191,16 @@ async function detail(page, id) {
       await page.getByText('Log stream finished.',{exact:true}).waitFor()
       const link=page.getByRole('link',{name:'Run Details'})
       const id=new URL(await link.getAttribute('href'),base).searchParams.get('run')
-      const data=page.waitForResponse(r=>r.url().includes('/api/v1/runs/'+id+'?'))
+      const savedRunResponse=page.waitForResponse(r=>r.url().includes('/api/v1/runs/'+id+'?'))
       await link.press('Enter')
       await detail(page,id)
-      const res=await data
+      const res=await savedRunResponse
       const result=await res.json()
       assert.equal(result.summary.job_id,job)
       assert.equal(result.summary.case_count,2)
       assert.equal(result.config.binary_fingerprint, 'sha256:'+binaryHash)
       assert.equal(result.summary.git_commit,null)
-      const raw=reportContext(join(data,'jobs',job,'report.json'))
+      const raw=reportContext(join(dataRoot,'jobs',job,'report.json'))
       assert.equal(raw.performance_hub_job_id,job)
       assert(!('git_commit' in raw) && !('git' in raw))
       const context=await mainCommit(page)
@@ -293,14 +293,14 @@ async function detail(page, id) {
     const names=JSON.parse(fs.readFileSync(offlineReport,'utf8')).benchmarks.map(row=>row.run_name)
     assert.deepEqual([...new Set(names)].sort(),[...cases].sort())
     const offlineRun=execFileSync(python,['-m','performance_hub.application.import_service',offlineReport,
-      '--storage-root',data,'--native-import',join(native,'GraphicsEngineBenchmarkImport')],{cwd:root,encoding:'utf8'}).trim()
+      '--storage-root',dataRoot,'--native-import',join(native,'GraphicsEngineBenchmarkImport')],{cwd:root,encoding:'utf8'}).trim()
     const listed=page.waitForResponse(r=>r.url().includes('/api/v1/runs?') && r.ok())
     await page.goto(base+'/runs')
     const listing=(await (await listed).json()).items.find(run=>run.run_id===offlineRun)
     assert.equal(listing.git_commit,head)
     const link=page.getByRole('link',{name:offlineRun,exact:true})
     const row=page.locator('tr').filter({has:link})
-    assert(await row.getByText(head.slice(0,12),{exact:true}).isVisible())
+    await row.getByText(head.slice(0,12),{exact:true}).waitFor()
     const provenanceResponse=page.waitForResponse(r=>r.url().includes('/api/v1/runs/'+offlineRun+'?') && r.ok())
     await link.press('Enter')
     await detail(page,offlineRun)
