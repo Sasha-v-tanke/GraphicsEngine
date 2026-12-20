@@ -24,20 +24,20 @@ export function RunPresets({ initial, onStarted }: { initial?: CaseSelection; on
     presets.refresh()
   }
 
-  return <section aria-label="Saved run presets">
-    <button type="button" onClick={() => setEditor('new')} disabled={editor === 'new'}>New preset</button>
-    {presets.loading && <LoadingState label="Loading presets…" />}
+  return <section aria-label="Сохранённые пресеты">
+    <button type="button" onClick={() => setEditor('new')} disabled={editor === 'new'}>Новый пресет</button>
+    {presets.loading && <LoadingState label="Загружаем пресеты…" />}
     {presets.error && <ErrorState error={presets.error} retry={presets.refresh} />}
     {presets.value && (presets.value.total === 0
-      ? <EmptyState title="No saved presets" detail="Choose New preset to select registered benchmark cases." />
+      ? <EmptyState title="Нет сохранённых пресетов" detail="Нажмите «Новый пресет», чтобы выбрать кейсы." />
       : <>
-        <label className="control"><span>Saved preset</span>
+        <label className="control"><span>Сохранённый пресет</span>
           <select value={editor === 'new' ? '' : editor} onChange={(event) => setEditor(event.target.value)}>
-            <option value="">Select a preset</option>
+            <option value="">Выберите пресет</option>
             {editor && editor !== 'new' && !presets.value.items.some((preset) => preset.preset_id === editor) &&
-              <option value={editor}>Current preset</option>}
+              <option value={editor}>Текущий пресет</option>}
             {presets.value.items.map((preset) => <option key={preset.preset_id} value={preset.preset_id}>
-              {preset.name} · revision {preset.revision} · {preset.preset_id.slice(0, 8)}
+              {preset.name} · версия {preset.revision} · {preset.preset_id.slice(0, 8)}
             </option>)}
           </select>
         </label>
@@ -58,7 +58,7 @@ function SelectedPreset({ id, onStarted, onChanged }: {
   const loadPreset = useCallback((signal: AbortSignal) => performanceApi.getPreset(id, signal), [id])
   const preset = useResource(loadPreset)
   return <>
-    {preset.loading && <LoadingState label="Loading saved preset…" />}
+    {preset.loading && <LoadingState label="Загружаем сохранённый пресет…" />}
     {preset.error && <ErrorState error={preset.error} retry={preset.refresh} />}
     {preset.value && <PresetEditor key={preset.value.revision} preset={preset.value} onStarted={onStarted} onChanged={(id) => {
       if (id === preset.value?.preset_id) preset.refresh()
@@ -121,7 +121,7 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
     void execute(async () => {
       if (action === 'validate') {
         await performanceApi.validatePreset(draft)
-        setMessage('The server validated this selection and measurement configuration.')
+        setMessage('Сервер подтвердил выбор кейсов и параметры замера.')
         return
       }
       const saved = !preset
@@ -140,46 +140,46 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
         current.binary_fingerprint !== savedConfig.binary_fingerprint ||
         current.exact_filter !== savedConfig.exact_filter) {
         setNeedsResave(true)
-        throw new Error('The benchmark build or catalog changed. Save a new preset revision before starting.')
+        throw new Error('Сборка или каталог изменились. Перед запуском сохраните новую версию пресета.')
       }
       setConfirmation(savedConfig)
     })
   }
 
-  return <section className="preset-editor" aria-label={!preset ? 'New preset' : 'Edit preset'}>
-    <h3>{!preset ? 'New preset' : 'Edit preset'}</h3>
+  return <section className="preset-editor" aria-label={!preset ? 'Новый пресет' : 'Редактирование пресета'}>
+    <h3>{!preset ? 'Новый пресет' : 'Редактирование пресета'}</h3>
     <form onSubmit={validateDraft}>
       <fieldset disabled={pending || !!confirmation}>
-        <legend>Configuration</legend>
-        <label className="control"><span>Preset name</span>
+        <legend>Конфигурация</legend>
+        <label className="control"><span>Имя пресета</span>
           <input required minLength={1} maxLength={120} value={draft.name}
             onChange={(event) => edit({ name: event.target.value })} />
         </label>
-        <label className="control"><span>Description</span>
+        <label className="control"><span>Описание</span>
           <textarea maxLength={1000} value={draft.description} onChange={(event) => edit({ description: event.target.value })} />
         </label>
         <CatalogPicker selection={{ profile: draft.build_profile, cases: draft.cases }} query={query} onQueryChange={setQuery}
           onChange={({ profile, cases }) => edit({ build_profile: profile, cases })} onSelectionReady={setSelectionReady} />
-        <label className="control"><span>Warm-up seconds</span>
+        <label className="control"><span>Прогрев, с</span>
           <input type="number" required min={0} max={3600} step="any" value={Number.isNaN(draft.measurement.warmup_seconds) ? '' : draft.measurement.warmup_seconds}
             onChange={(event) => edit({ measurement: { ...draft.measurement, warmup_seconds: event.target.valueAsNumber } })} />
         </label>
-        <label className="control"><span>Repetitions</span>
+        <label className="control"><span>Повторения</span>
           <input type="number" required min={1} max={100} value={Number.isNaN(draft.measurement.repetitions) ? '' : draft.measurement.repetitions}
             onChange={(event) => edit({ measurement: { ...draft.measurement, repetitions: event.target.valueAsNumber } })} />
         </label>
-        <label className="control"><span>Minimum measurement seconds</span>
+        <label className="control"><span>Минимальное время замера, с</span>
           <input type="number" required min={0} max={3600} step="any" value={Number.isNaN(draft.measurement.min_time_seconds) ? '' : draft.measurement.min_time_seconds}
             onChange={(event) => edit({ measurement: { ...draft.measurement, min_time_seconds: event.target.valueAsNumber } })} />
         </label>
         {draft.build_if_needed && <Notice>
-          This revision allows rebuilding as part of a run. Disable automatic build and save before starting.
-          <button type="button" onClick={() => edit({ build_if_needed: false })}>Disable automatic build</button>
+          Эта версия разрешает сборку во время запуска. Отключите автоматическую сборку и сохраните пресет.
+          <button type="button" onClick={() => edit({ build_if_needed: false })}>Отключить автоматическую сборку</button>
         </Notice>}
         <div className="panel-actions">
-          <button type="submit" value="validate" disabled={!selectionReady || !(draft.measurement.min_time_seconds > 0)}>Validate</button>
+          <button type="submit" value="validate" disabled={!selectionReady || !(draft.measurement.min_time_seconds > 0)}>Проверить</button>
           <button type="submit" value="save" disabled={(!dirty && !needsResave) || !selectionReady || !(draft.measurement.min_time_seconds > 0)}>
-            {!preset ? 'Create preset' : 'Save revision'}
+            {!preset ? 'Создать пресет' : 'Сохранить версию'}
           </button>
         </div>
       </fieldset>
@@ -188,33 +188,33 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
     {error && <ErrorState error={error} />}
     {preset && <div className="panel-actions">
       <button type="button" disabled={pending || !!confirmation || dirty}
-        onClick={() => void execute(async () => { onChanged((await performanceApi.clonePreset(preset.preset_id)).preset_id) })}>Clone saved preset</button>
+        onClick={() => void execute(async () => { onChanged((await performanceApi.clonePreset(preset.preset_id)).preset_id) })}>Дублировать пресет</button>
       <button type="button" disabled={pending || !!confirmation}
         onClick={() => {
-          if (window.confirm(`Delete "${preset.name}" revision ${preset.revision}?`)) {
+          if (window.confirm(`Удалить пресет «${preset.name}», версия ${preset.revision}?`)) {
             void execute(async () => { await performanceApi.deletePreset(preset); onChanged('') })
           }
-        }}>Delete saved preset</button>
-      {error && <button type="button" disabled={pending} onClick={reload}>Reload saved preset</button>}
+        }}>Удалить пресет</button>
+      {error && <button type="button" disabled={pending} onClick={reload}>Перезагрузить пресет</button>}
     </div>}
-    {preset && config.loading && <LoadingState label="Loading saved RunConfig…" />}
+    {preset && config.loading && <LoadingState label="Загружаем конфигурацию запуска…" />}
     {config.error && <ErrorState error={config.error} retry={config.refresh} />}
     {preset && config.value && <details>
-      <summary>Saved RunConfig · revision {preset.revision}</summary>
-      <pre className="job-log" tabIndex={0} aria-label="Saved RunConfig">{JSON.stringify(config.value, null, 2)}</pre>
+      <summary>Сохранённая конфигурация запуска · версия {preset.revision}</summary>
+      <pre className="job-log" tabIndex={0} aria-label="Сохранённая конфигурация запуска">{JSON.stringify(config.value, null, 2)}</pre>
     </details>}
     {preset && <div className="panel-actions">
-      <button type="button" disabled={!canStart || pending || !!confirmation} onClick={prepareStart}>Review launch</button>
+      <button type="button" disabled={!canStart || pending || !!confirmation} onClick={prepareStart}>Проверить параметры запуска</button>
     </div>}
-    {confirmation && <section aria-label="Confirm benchmark launch">
-      <h4>Confirm benchmark launch</h4>
-      <p>Use saved revision {confirmation.revision} with {confirmation.cases.length} cases.</p>
+    {confirmation && <section aria-label="Подтверждение запуска">
+      <h4>Подтверждение запуска</h4>
+      <p>Версия пресета: {confirmation.revision}. Количество кейсов: {confirmation.cases.length}.</p>
       <ul>{confirmation.cases.map((name) => <li key={name}>{name}</li>)}</ul>
       <div className="panel-actions">
         <button type="button" disabled={pending} onClick={() => {
           void execute(async () => { onStarted((await performanceApi.startJob(confirmation)).id) })
-        }}>Start benchmark</button>
-        <button type="button" disabled={pending} onClick={() => setConfirmation(undefined)}>Back to preset</button>
+        }}>Запустить бенчмарк</button>
+        <button type="button" disabled={pending} onClick={() => setConfirmation(undefined)}>Вернуться к пресету</button>
       </div>
     </section>}
   </section>

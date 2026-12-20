@@ -30,7 +30,7 @@ it.each([
   { status: 'unknown', detail: 'Unknown' },
 ])('rejects malformed health DTO %j', async (payload) => {
   vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(payload)))
-  await expect(createApi().health()).rejects.toThrow('does not match')
+  await expect(createApi().health()).rejects.toThrow('не соответствует формату API')
 })
 
 it('ignores superseded health responses, errors and completion even when adapters ignore abort', async () => {
@@ -57,7 +57,7 @@ it('ignores superseded health responses, errors and completion even when adapter
 it('uses actual leaf IDs for Select All after the tree changes', async () => {
   const change = vi.fn()
   await mount(<CheckboxTree items={[{ id: 'new', label: 'New' }]} selected={new Set(['old'])} onChange={change} />)
-  expect(host.querySelector('button')!.textContent).toBe('Select all')
+  expect(host.querySelector('button')!.textContent).toBe('Выбрать все')
   await act(async () => host.querySelector('button')!.click())
   expect(change).toHaveBeenCalledWith(new Set(['new']))
 })
@@ -77,14 +77,14 @@ it('selects a group and reports partial selection after a child is cleared', asy
 
 it('paginates table rows and handles a shrinking dataset and empty state', async () => {
   const columns = [{ id: 'name', header: 'Name', cell: (row: string) => row }]
-  await mount(<DataTable caption="Runs" rows={['first', 'second', 'third']} columns={columns} rowKey={(row) => row} pageSize={2} />)
+  await mount(<DataTable caption="История запусков" rows={['first', 'second', 'third']} columns={columns} rowKey={(row) => row} pageSize={2} />)
   expect(host.querySelector('tbody')!.textContent).toBe('firstsecond')
   await act(async () => (host.querySelectorAll('button')[1] as HTMLButtonElement).click())
   expect(host.querySelector('tbody')!.textContent).toBe('third')
-  await act(async () => root.render(<DataTable caption="Runs" rows={['first']} columns={columns} rowKey={(row) => row} pageSize={2} />))
+  await act(async () => root.render(<DataTable caption="История запусков" rows={['first']} columns={columns} rowKey={(row) => row} pageSize={2} />))
   expect(host.querySelector('tbody')!.textContent).toBe('first')
-  await act(async () => root.render(<DataTable caption="Runs" rows={[]} columns={columns} rowKey={(row) => row} />))
-  expect(host.querySelector('tbody')!.textContent).toBe('No records')
+  await act(async () => root.render(<DataTable caption="История запусков" rows={[]} columns={columns} rowKey={(row) => row} />))
+  expect(host.querySelector('tbody')!.textContent).toBe('Нет записей')
 })
 
 it('paginates saved Runs using the opaque cursor returned by the API', async () => {
@@ -92,7 +92,7 @@ it('paginates saved Runs using the opaque cursor returned by the API', async () 
     items: [], next_cursor: String(url).includes('cursor=') ? null : 'cursor+/=',
   })))
   await mount(<Runs id="" />)
-  const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Next page')!
+  const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Следующая страница')!
   await act(async () => next.click())
   expect(request.mock.calls.map(([url]) => url)).toEqual([
     '/api/v1/runs?limit=20', '/api/v1/runs?limit=20&cursor=cursor%2B%2F%3D',

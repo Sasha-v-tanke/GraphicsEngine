@@ -38,6 +38,13 @@ def _signal_group(pid: int, sig: signal.Signals) -> None:
         os.killpg(pid, sig)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # Darwin reports EPERM when the process group contains only the
+        # unreaped leader. A still-running leader remains an error.
+        if sys.platform != "darwin" or not os.waitid(
+            os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+        ):
+            raise
 
 
 def _supervise(command: list[str], timeout: float, import_lock_fd: int | None = None) -> int:

@@ -9,7 +9,7 @@ export type CaseSelection = { profile: string; cases: string[] }
 function groupCases(cases: readonly CatalogCase[]): BenchmarkSubsystem[] {
   const subsystems = new Map<string, Map<string, { id: string; name: string; arguments?: string }[]>>()
   for (const item of cases) {
-    const subsystem = item.subsystem ?? 'Other benchmarks'
+    const subsystem = item.subsystem ?? 'Прочие бенчмарки'
     const groups = subsystems.get(subsystem) ?? new Map()
     const children = groups.get(item.group) ?? []
     children.push({ id: item.name, name: item.name, arguments: item.parameters ?? undefined })
@@ -49,7 +49,8 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
   const [building, setBuilding] = useState(false)
   const [buildError, setBuildError] = useState<Error>()
   const snapshot = catalog.value
-  const diagnostic = snapshot?.diagnostic ?? profile?.diagnostic ?? 'Choose a supported benchmark build profile.'
+  const diagnostic = snapshot ? 'Выбранный каталог пока недоступен.'
+    : profile?.diagnostic ? 'Профиль сборки недоступен.' : 'Выберите поддерживаемый профиль сборки.'
   const selected = new Set(selection.cases)
   const validCases = snapshot?.status === 'ready'
     ? snapshot.cases.filter((item) => selected.has(item.name)).map((item) => item.name)
@@ -60,7 +61,7 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
   useEffect(() => { onSelectionReady?.(selectionReady) }, [selectionReady, onSelectionReady])
   let view: BenchmarkCatalogView
   if (error instanceof PerformanceApiError && error.code === 'catalog_unavailable') {
-    view = { state: 'unavailable', detail: error.message }
+    view = { state: 'unavailable', detail: 'Проверьте, настроен ли runner бенчмарков.' }
   } else if (error) {
     view = { state: 'error', error, retry: profiles.error ? profiles.refresh : catalog.refresh }
   } else if (snapshot?.status === 'ready') {
@@ -91,31 +92,31 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
 
   const loading = profiles.loading || (profile?.supported && catalog.loading)
   return <>
-    <label className="control"><span>Build profile</span>
+    <label className="control"><span>Профиль сборки</span>
       <select value={profileId} disabled={building || !items.length} onChange={(event) => {
         setBuildError(undefined)
         onChange({ profile: event.target.value, cases: [] })
       }}>
-        {!profile && <option value={profileId}>{profileId || 'No build profiles'}</option>}
+        {!profile && <option value={profileId}>{profileId || 'Нет профилей сборки'}</option>}
         {items.map((item) => <option key={item.id} value={item.id}>
-          {item.id}{item.supported ? '' : ' (unavailable)'}
+          {item.id}{item.supported ? '' : ' (недоступен)'}
         </option>)}
       </select>
     </label>
     {onBuild && <div className="panel-actions">
-      <button type="button" disabled={building || !profile?.build_available} onClick={() => void build()}>Build benchmarks</button>
-      <button type="button" disabled={loading} onClick={profiles.error ? profiles.refresh : catalog.refresh}>Refresh catalog</button>
+      <button type="button" disabled={building || !profile?.build_available} onClick={() => void build()}>Собрать бенчмарки</button>
+      <button type="button" disabled={loading} onClick={profiles.error ? profiles.refresh : catalog.refresh}>Обновить каталог</button>
     </div>}
     {buildError && <ErrorState error={buildError} />}
     {loading
-      ? <><LoadingState label="Loading benchmark catalog…" />
+      ? <><LoadingState label="Загружаем каталог бенчмарков…" />
         <BenchmarkLauncher catalog={{ state: 'loading' }} query={query} onQueryChange={onQueryChange} /></>
       : <BenchmarkLauncher catalog={view} query={query} onQueryChange={onQueryChange} />}
     {invalidCases && <Notice>
       Some selected cases are no longer registered in this profile.
-      <button type="button" onClick={() => onChange({ profile: profileId, cases: validCases })}>Remove unavailable cases</button>
+      <button type="button" onClick={() => onChange({ profile: profileId, cases: validCases })}>Убрать недоступные кейсы</button>
     </Notice>}
     {onContinue && <button type="button" disabled={!selectionReady}
-      onClick={() => onContinue({ profile: profileId, cases: validCases })}>Create preset from selection</button>}
+      onClick={() => onContinue({ profile: profileId, cases: validCases })}>Создать пресет из выбранных кейсов</button>}
   </>
 }

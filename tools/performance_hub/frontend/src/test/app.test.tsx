@@ -43,7 +43,7 @@ describe('Performance Hub shell', () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('offline')
     await act(async () => { (host.querySelector('[role="alert"] button') as HTMLButtonElement).click() })
     expect(api.health).toHaveBeenCalledTimes(2)
-    expect(host.querySelector('[role="status"]')?.textContent).toContain('ok')
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('работает')
   })
 
   it('keeps keyboard-visible navigation limited to enabled routes', async () => {
@@ -54,7 +54,7 @@ describe('Performance Hub shell', () => {
     skip.focus()
     expect(document.activeElement).toBe(skip)
     expect(host.querySelector('a[href="/compare"]')).toBeNull()
-    expect(host.querySelector('[aria-disabled="true"]')?.textContent).toContain('Compare')
+    expect(host.querySelector('[aria-disabled="true"]')?.textContent).toContain('Сравнение')
   })
 
   it('opens the service status page from the backend indicator', async () => {
@@ -64,7 +64,7 @@ describe('Performance Hub shell', () => {
     await act(async () => {})
     await act(async () => (host.querySelector('.status-link') as HTMLButtonElement).click())
     expect(window.location.pathname).toBe('/status')
-    expect(host.querySelector('.health')?.textContent).toContain('Storage unavailable')
+    expect(host.querySelector('.health')?.textContent).toContain('Хранилище недоступно')
   })
 
   it.each(['/compare', '/metrics', '/dashboards', '/profiler'])('redirects disabled direct link %s to benchmarks', async (path) => {
@@ -77,7 +77,7 @@ describe('Performance Hub shell', () => {
     const { host } = render(<App api={api} />)
     await act(async () => {})
     expect(window.location.pathname).toBe('/benchmarks')
-    expect(host.querySelector('main h2')?.textContent).toBe('Benchmarks')
+    expect(host.querySelector('main h2')?.textContent).toBe('Бенчмарки')
   })
 
   it('preserves benchmark search and routes to Run details after browser history navigation', async () => {
@@ -95,7 +95,7 @@ describe('Performance Hub shell', () => {
       window.history.pushState({}, '', '/runs?run=bc8e9ca9-597d-4c7c-a04b-c5dd851d6827')
       window.dispatchEvent(new PopStateEvent('popstate'))
     })
-    expect(host.querySelector('a[href="/runs"]')?.textContent).toBe('Runs')
-    expect(host.textContent).toContain('All saved Runs')
+    expect(host.querySelector('a[href="/runs"]')?.textContent).toBe('История запусков')
+    expect(host.textContent).toContain('Все сохранённые запуски')
   })
 })

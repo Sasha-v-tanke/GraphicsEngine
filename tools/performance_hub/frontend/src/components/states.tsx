@@ -10,7 +10,7 @@ export function EmptyState({ title, detail }: { title: string; detail: string })
 }
 
 export function ErrorState({ error, retry }: { error: Error; retry?: () => void }) {
-  return <section className="state error" role="alert"><h2>Unable to load data</h2><p>{error.message}</p>{retry && <button type="button" onClick={retry}>Try again</button>}</section>
+  return <section className="state error" role="alert"><h2>Не удалось загрузить данные</h2><p>{error.message}</p>{retry && <button type="button" onClick={retry}>Повторить</button>}</section>
 }
 
 export function Notice({ children }: { children: ReactNode }) {

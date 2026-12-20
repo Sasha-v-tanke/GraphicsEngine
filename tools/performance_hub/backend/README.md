@@ -175,6 +175,17 @@ storage schema remains owned by the C++ storage module.
 
 ## Job Runner
 
+The runner requires a POSIX Python build that exposes `os.waitid`. On macOS,
+verify the interpreter before creating the virtual environment:
+
+```sh
+python3 -c 'import os; assert hasattr(os, "waitid")'
+```
+
+If the check fails, use a Python build with `waitid` (for example Homebrew
+Python 3.13). The backend can serve the UI and storage without this capability,
+but the benchmark catalog and runner need it.
+
 On a POSIX host with process-group supervision, set `PERFORMANCE_HUB_NATIVE_IMPORT`
 to the built `GraphicsEngineBenchmarkImport` executable. The runner uses the
 repository's ready benchmark binary. For a missing or stale binary, a preset with

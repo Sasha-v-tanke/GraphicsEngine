@@ -103,7 +103,7 @@ async function request<Result>(path: string, options: RequestInit = {}): Promise
       'message' in body.error && typeof body.error.message === 'string') {
       throw new PerformanceApiError(body.error.code, body.error.message, response.status)
     }
-    throw new ApiError(`Request failed (${response.status})`, response.status)
+    throw new ApiError(`Запрос завершился ошибкой (${response.status})`, response.status)
   }
   return response.status === 204 ? undefined as Result : response.json()
 }
