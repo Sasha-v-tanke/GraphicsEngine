@@ -58,6 +58,8 @@ def _decode_cursor(cursor: str | None, expected: set[str]) -> dict[str, object] 
 
 def _summary(row: sqlite3.Row) -> dict[str, object]:
     stored = json.loads(row["run_config_json"])
+    if not isinstance(stored, dict):
+        raise ValueError("Run metadata is invalid")
     snapshot = stored.get("runner_snapshot")
     config = RunConfig.model_validate(snapshot) if isinstance(snapshot, dict) else None
     job_id = None
@@ -227,13 +229,18 @@ def read_run(
             if row is None:
                 raise LookupError(run_id)
             stored = json.loads(row["run_config_json"])
+            if not isinstance(stored, dict):
+                raise ValueError("Run metadata is invalid")
             snapshot = stored.get("runner_snapshot")
             config = RunConfig.model_validate(snapshot) if isinstance(snapshot, dict) else None
+            metric_snapshot = stored.get("metric_snapshot", {})
+            if not isinstance(metric_snapshot, dict):
+                raise ValueError("Run metric metadata is invalid")
             units = {
                 (case_key, metric_id, str(repetition)): unit
-                for case_key, metric_id, repetition, unit in stored.get(
-                    "metric_snapshot", {}
-                ).get("original_units", [])
+                for case_key, metric_id, repetition, unit in metric_snapshot.get(
+                    "original_units", []
+                )
             }
             summary = _summary(row)
             seek = " AND case_key > ?" if after is not None else ""
