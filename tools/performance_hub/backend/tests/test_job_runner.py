@@ -1036,6 +1036,25 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
                         timeout=15,
                     )
                     assert active_status in {"preparing", "building"}
+                    live_log_frames = []
+                    live_terminal = None
+                    for event_name, event in events:
+                        if event_name == "log":
+                            live_log_frames.append(event)
+                        elif event_name == "log_end":
+                            live_terminal = event
+                            break
+                    assert live_terminal == {
+                        "type": "log_end",
+                        "job_id": build_job_id,
+                        "status": "completed",
+                        "skipped": False,
+                    }
+                    assert {frame["source"] for frame in live_log_frames} >= {
+                        "configure",
+                        "build",
+                    }
+                    assert all(frame["text"] for frame in live_log_frames)
 
             _wait(lambda: server._app.state.jobs.active_clients == 0)
 
@@ -1182,6 +1201,9 @@ def _real_http_build_measurement_and_run_survive_restart(tmp_path: Path) -> None
                             "refresh": live_refresh[0],
                             "reconnect_refresh": reconnect_refresh[0],
                             "reconnect_reset": reconnect_reset[1]["reason"],
+                            "live_log_sources": sorted(
+                                {frame["source"] for frame in live_log_frames}
+                            ),
                             "log_sources": sorted({frame["source"] for frame in log_frames}),
                             "terminal": terminal["type"],
                             "terminal_status": terminal["status"],
