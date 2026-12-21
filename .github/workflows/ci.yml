@@ -24,6 +24,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CMAKE_CXX_COMPILER_LAUNCHER: ccache
+  CCACHE_MAXSIZE: 500M
+
 
 jobs:
   small-linux:
@@ -46,6 +50,15 @@ jobs:
           mkdir -p ci-evidence
           git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
           printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
 
       - name: Install dependencies
         run: |
@@ -58,6 +71,7 @@ jobs:
           sudo apt-get update
 
           sudo apt-get install -y \
+            ccache \
             clang-23 \
             clang-tidy-23 \
             clang-format-23 \
@@ -103,7 +117,7 @@ jobs:
         with:
           name: ci-small-linux-evidence-${{ github.run_attempt }}
           path: |
-            ci-evidence/revision.txt
+            ci-evidence/
             tests/result/*.log
             tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
@@ -129,6 +143,15 @@ jobs:
           mkdir -p ci-evidence
           git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
           printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
 
       - name: Install dependencies
         run: |
@@ -141,6 +164,7 @@ jobs:
           sudo apt-get update
 
           sudo apt-get install -y \
+            ccache \
             clang-23 \
             libclang-rt-23-dev \
             libglm-dev \
@@ -162,7 +186,7 @@ jobs:
         with:
           name: ci-sanitizers-linux-evidence-${{ github.run_attempt }}
           path: |
-            ci-evidence/revision.txt
+            ci-evidence/
             tests/result/*.log
             tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
@@ -190,6 +214,15 @@ jobs:
           mkdir -p ci-evidence
           git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
           printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
 
       - name: Install dependencies
         run: |
@@ -200,7 +233,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm.list
 
           sudo apt-get update
-          sudo apt-get install -y clang-23 libbenchmark-dev libglm-dev libsqlite3-dev
+          sudo apt-get install -y ccache clang-23 libbenchmark-dev libglm-dev libsqlite3-dev
 
       - name: Run catalog unit tests
         run: python3 -m unittest tools.performance_hub.tests.test_benchmark_catalog -v
@@ -266,7 +299,9 @@ jobs:
             --benchmark_filter='^BM_TypedSystemQuery/' \
             --benchmark_min_time=0.05s \
             --benchmark_repetitions=3 \
-            --benchmark_report_aggregates_only=true
+            --benchmark_report_aggregates_only=true \
+            --benchmark_out=ci-evidence/typed-ecs-benchmarks.json \
+            --benchmark_out_format=json
 
       - name: Upload benchmark-catalog-linux evidence
         if: always()
@@ -274,7 +309,7 @@ jobs:
         with:
           name: ci-benchmark-catalog-linux-evidence-${{ github.run_attempt }}
           path: |
-            ci-evidence/revision.txt
+            ci-evidence/
             tests/result/*.log
             tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
@@ -302,6 +337,15 @@ jobs:
           mkdir -p ci-evidence
           git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
           printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
 
       - name: Install Vulkan software driver and build dependencies
         run: |
@@ -310,7 +354,7 @@ jobs:
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
-          sudo apt-get install -y clang-23 libglm-dev libgtest-dev libglfw3-dev \
+          sudo apt-get install -y ccache clang-23 libglm-dev libgtest-dev libglfw3-dev \
             libvulkan-dev libvulkan-volk-dev mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
           icd="$(dpkg -L mesa-vulkan-drivers | grep -E '/lvp_icd(\.[^.]+)?\.json$')"
           test -f "$icd"
@@ -330,7 +374,7 @@ jobs:
         with:
           name: ci-vulkan-compute-linux-evidence-${{ github.run_attempt }}
           path: |
-            ci-evidence/revision.txt
+            ci-evidence/
             tests/result/*.log
             tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
@@ -352,10 +396,20 @@ jobs:
           mkdir -p ci-evidence
           git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
           printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
 
       - name: Install dependencies
         run: |
           brew install \
+            ccache \
             glm \
             glfw \
             vulkan-volk \
@@ -377,7 +431,7 @@ jobs:
         with:
           name: ci-medium-macos-evidence-${{ github.run_attempt }}
           path: |
-            ci-evidence/revision.txt
+            ci-evidence/
             tests/result/*.log
             tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
@@ -399,10 +453,20 @@ jobs:
           mkdir -p ci-evidence
           git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
           printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
 
       - name: Install dependencies
         run: |
           brew install \
+            ccache \
             glm \
             glfw \
             molten-vk \
@@ -436,7 +500,7 @@ jobs:
         with:
           name: ci-heavy-macos-evidence-${{ github.run_attempt }}
           path: |
-            ci-evidence/revision.txt
+            ci-evidence/
             tests/result/*.log
             tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
