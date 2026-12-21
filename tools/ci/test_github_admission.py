@@ -3,7 +3,6 @@ import unittest
 from admission import Revision
 from github_admission import matches_run, parse_decision, policy_changed, report
 
-
 HEAD = "a" * 40
 BASE = "b" * 40
 REVISION = Revision(HEAD, BASE)

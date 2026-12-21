@@ -6,7 +6,6 @@ import math
 from pathlib import Path
 from typing import Any
 
-
 CONTEXT_KEYS = ("host_name", "num_cpus", "cpu_scaling_enabled", "caches", "library_build_type")
 UNIT_NS = {"ns": 1, "us": 1000, "ms": 1000000, "s": 1000000000}
 

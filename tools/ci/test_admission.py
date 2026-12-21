@@ -8,8 +8,8 @@ class AdmissionTests(unittest.TestCase):
         self.revision = Revision("a" * 40, "b" * 40)
 
     def decision(self, **changes):
-        values = dict(revision=self.revision, block="build", actor_id=42,
-                      reason="Known environment failure", operation="accept")
+        values = {"revision": self.revision, "block": "build", "actor_id": 42,
+                  "reason": "Known environment failure", "operation": "accept"}
         values.update(changes)
         return Decision(**values)
 
