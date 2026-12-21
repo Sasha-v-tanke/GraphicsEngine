@@ -3,14 +3,10 @@ name: CI infrastructure
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'tools/ci/**'
-      - '.github/workflows/ci-infrastructure.yml'
   push:
     branches: [main]
-    paths:
-      - 'tools/ci/**'
-      - '.github/workflows/ci-infrastructure.yml'
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
@@ -26,4 +22,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Test admission policy
-        run: python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
+        run: |
+          python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
+          python3 -m compileall -q tools/ci
