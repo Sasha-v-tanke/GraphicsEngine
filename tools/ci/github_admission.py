@@ -5,6 +5,8 @@ import json
 import os
 import re
 import urllib.request
+from collections.abc import Iterable, Iterator
+from typing import Any
 
 from admission import Decision, Revision, admitted, evaluate
 
@@ -24,13 +26,13 @@ STATUS_CONTEXT = "CI / admission (advisory)"
 
 
 class GitHub:
-    def __init__(self, repository, token):
+    def __init__(self, repository: str, token: str) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
             raise ValueError("Invalid repository")
         self.root = "https://api.github.com/repos/" + repository
         self.token = token
 
-    def request(self, path, payload=None):
+    def request(self, path: str, payload: dict[str, Any] | None = None) -> Any:
         data = json.dumps(payload).encode() if payload is not None else None
         request = urllib.request.Request(self.root + path, data=data, headers={
             "Authorization": "Bearer " + self.token,
@@ -41,10 +43,10 @@ class GitHub:
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
 
-    def get(self, path):
+    def get(self, path: str) -> Any:
         return self.request(path)
 
-    def pages(self, path, key=None):
+    def pages(self, path: str, key: str | None = None) -> Iterator[dict[str, Any]]:
         separator = "&" if "?" in path else "?"
         for page in range(1, 101):
             data = self.get(f"{path}{separator}per_page=100&page={page}")
@@ -55,7 +57,9 @@ class GitHub:
         raise RuntimeError("Pagination limit exceeded")
 
 
-def parse_decision(comment, revision, owner_id):
+def parse_decision(
+    comment: dict[str, Any], revision: Revision, owner_id: int
+) -> Decision | None:
     if (comment.get("user") or {}).get("id") != owner_id:
         return None
     if comment["created_at"] != comment["updated_at"]:
@@ -72,7 +76,9 @@ def parse_decision(comment, revision, owner_id):
     return Decision(revision, block.strip(), owner_id, reason.strip(), operation)
 
 
-def matches_run(run, revision, number, repository_id):
+def matches_run(
+    run: dict[str, Any], revision: Revision, number: int, repository_id: int
+) -> bool:
     return (
         run.get("path") in WORKFLOWS
         and run.get("head_sha") == revision.head
@@ -87,7 +93,7 @@ def matches_run(run, revision, number, repository_id):
     )
 
 
-def policy_changed(files):
+def policy_changed(files: Iterable[dict[str, Any]]) -> bool:
     return any(
         name.startswith((".github/", "tools/ci/"))
         or name in {"tests/common/common.sh", "CMakePresets.json"}
@@ -96,7 +102,7 @@ def policy_changed(files):
     )
 
 
-def report(api, number):
+def report(api: GitHub, number: int) -> dict[str, Any]:
     pr = api.get(f"/pulls/{number}")
     if pr["state"] != "open" or pr["base"]["ref"] != "main":
         raise ValueError("Only open PRs targeting main are supported")
@@ -154,7 +160,7 @@ def report(api, number):
             "blocks": result, "sources": sources, "decisions": audit}
 
 
-def publish(api, result):
+def publish(api: GitHub, result: dict[str, Any]) -> None:
     if os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise RuntimeError("Publication requires trusted main")
     api.request(f"/statuses/{result['head']}", {
@@ -167,7 +173,7 @@ def publish(api, result):
     })
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", type=int)
     parser.add_argument("--publish", action="store_true")
