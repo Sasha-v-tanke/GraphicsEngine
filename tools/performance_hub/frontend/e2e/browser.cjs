@@ -323,7 +323,7 @@ async function detail(page, id) {
       assert(!('git_commit' in raw) && !('git' in raw))
       const context=await mainCommit(page)
       assert.equal(context,'Unavailable')
-      console.log('GET',new URL(res.url()).pathname,res.status(),JSON.stringify(result.summary))
+      console.log('GET',new URL(res.url()).pathname,res.status(),JSON.stringify(result))
       console.log('RUNNER REPORT',JSON.stringify({job_id:job,run_id:id,binary_fingerprint:result.config.binary_fingerprint,
         git_commit_present:'git_commit' in raw,git_alias_present:'git' in raw,ui_commit:context}))
       runs.push(id)
@@ -490,7 +490,9 @@ async function saveRevision(page, id, current, seconds) {
   await page.getByLabel('Minimum measurement seconds').fill(seconds)
   const updated = page.waitForResponse((response) =>
     response.url().endsWith('/api/v1/presets/' + id) && response.request().method() === 'PUT')
-  await page.getByRole('button', { name: 'Save revision' }).press('Enter')
+  const save = page.getByRole('button', { name: 'Save revision' })
+  await waitUntil(() => save.isEnabled(), 'Wait for the current catalog to validate the edited preset')
+  await save.press('Enter')
   const response = await updated
   assert(response.ok())
   assert.equal(response.request().headers()['if-match'], `"${current}"`)
