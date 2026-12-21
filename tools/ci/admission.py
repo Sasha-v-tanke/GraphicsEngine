@@ -1,7 +1,8 @@
 """Evaluate CI evidence separately from owner decisions."""
 
-from dataclasses import dataclass
 import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -9,7 +10,7 @@ class Revision:
     head: str
     base: str
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         for sha in (self.head, self.base):
             if not re.fullmatch(r"[0-9a-f]{40}", sha):
                 raise ValueError("Full commit SHA required")
@@ -24,7 +25,13 @@ class Decision:
     operation: str
 
 
-def evaluate(revision, required, evidence, decisions, owner_id):
+def evaluate(
+    revision: Revision,
+    required: Iterable[str],
+    evidence: Mapping[str, str],
+    decisions: Iterable[Decision],
+    owner_id: int,
+) -> dict[str, dict[str, str | None]]:
     """Return factual and effective statuses; decisions are ordered audit events."""
     required = tuple(required)
     if not required or len(set(required)) != len(required):
@@ -55,7 +62,7 @@ def evaluate(revision, required, evidence, decisions, owner_id):
     return result
 
 
-def admitted(result):
+def admitted(result: Mapping[str, Mapping[str, str | None]]) -> bool:
     return bool(result) and all(
         block["admission"] in {"PASS", "WAIVED"} for block in result.values()
     )
