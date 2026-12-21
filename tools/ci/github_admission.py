@@ -1,4 +1,4 @@
-"""Read-only admission report from trusted GitHub API metadata."""
+"""Collect revision-bound CI evidence and publish an advisory admission status."""
 
 import argparse
 import json
@@ -9,14 +9,18 @@ import urllib.request
 from admission import Decision, Revision, admitted, evaluate
 
 WORKFLOWS = {
-    "CI": ("Small / Linux", "ASan + UBSan / Linux", "Benchmark catalog / Linux",
-           "Vulkan compute / Linux (lavapipe)", "Medium / MacOS", "Heavy / MacOS"),
-    "CodeQL": ("CodeQL / C++",),
-    "Performance Hub backend": ("backend",),
-    "Performance Hub frontend": ("frontend",),
+    ".github/workflows/ci.yml": ("CI", (
+        "Small / Linux", "ASan + UBSan / Linux", "Benchmark catalog / Linux",
+        "Vulkan compute / Linux (lavapipe)", "Medium / MacOS", "Heavy / MacOS",
+    )),
+    ".github/workflows/codeql.yml": ("CodeQL", ("CodeQL / C++",)),
+    ".github/workflows/performance-hub-backend.yml": ("Performance Hub backend", ("backend",)),
+    ".github/workflows/performance-hub-frontend.yml": ("Performance Hub frontend", ("frontend",)),
+    ".github/workflows/ci-infrastructure.yml": ("CI infrastructure", ("CI infrastructure / unit tests",)),
 }
 CONCLUSIONS = {"success": "PASS", "failure": "FAIL", "cancelled": "CANCELLED",
                "skipped": "NOT_RUN", "timed_out": "FAIL", "action_required": "BLOCKED"}
+STATUS_CONTEXT = "CI / admission (advisory)"
 
 
 class GitHub:
@@ -26,14 +30,19 @@ class GitHub:
         self.root = "https://api.github.com/repos/" + repository
         self.token = token
 
-    def get(self, path):
-        request = urllib.request.Request(self.root + path, headers={
+    def request(self, path, payload=None):
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = urllib.request.Request(self.root + path, data=data, headers={
             "Authorization": "Bearer " + self.token,
             "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
             "X-GitHub-Api-Version": "2022-11-28",
         })
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
+
+    def get(self, path):
+        return self.request(path)
 
     def pages(self, path, key=None):
         separator = "&" if "?" in path else "?"
@@ -47,7 +56,7 @@ class GitHub:
 
 
 def parse_decision(comment, revision, owner_id):
-    if comment["user"]["id"] != owner_id:
+    if (comment.get("user") or {}).get("id") != owner_id:
         return None
     if comment["created_at"] != comment["updated_at"]:
         return None
@@ -63,30 +72,60 @@ def parse_decision(comment, revision, owner_id):
     return Decision(revision, block.strip(), owner_id, reason.strip(), operation)
 
 
+def matches_run(run, revision, number, repository_id):
+    return (
+        run.get("path") in WORKFLOWS
+        and run.get("head_sha") == revision.head
+        and run.get("event") == "pull_request"
+        and any(
+            item.get("number") == number
+            and item.get("head", {}).get("sha") == revision.head
+            and item.get("base", {}).get("sha") == revision.base
+            and item.get("base", {}).get("repo", {}).get("id") == repository_id
+            for item in run.get("pull_requests", [])
+        )
+    )
+
+
+def policy_changed(files):
+    return any(
+        name.startswith((".github/", "tools/ci/"))
+        or name in {"tests/common/common.sh", "CMakePresets.json"}
+        for item in files
+        for name in (item["filename"], item.get("previous_filename", ""))
+    )
+
+
 def report(api, number):
     pr = api.get(f"/pulls/{number}")
+    if pr["state"] != "open" or pr["base"]["ref"] != "main":
+        raise ValueError("Only open PRs targeting main are supported")
     revision = Revision(pr["head"]["sha"], pr["base"]["sha"])
-    owner_id = api.get("")["owner"]["id"]
-    required = [f"{workflow}/{job}" for workflow, jobs in WORKFLOWS.items() for job in jobs]
+    repository = api.get("")
+    owner_id = repository["owner"]["id"]
+    required = [
+        f"{workflow}/{job}" for workflow, jobs in WORKFLOWS.values() for job in jobs
+    ]
     evidence = {}
     sources = {}
     runs = list(api.pages(f"/actions/runs?head_sha={revision.head}", "workflow_runs"))
+    seen = set()
     for run in sorted(runs, key=lambda item: item["id"], reverse=True):
-        if run["name"] not in WORKFLOWS or run["head_sha"] != revision.head:
+        if not matches_run(run, revision, number, repository["id"]):
             continue
-        if run["event"] != "pull_request":
+        path = run["path"]
+        if path in seen:
             continue
-        if not any(
-            item["number"] == number and item["base"]["sha"] == revision.base
-            for item in run.get("pull_requests", [])
-        ):
-            continue
+        seen.add(path)
+        workflow, expected = WORKFLOWS[path]
         for job in api.pages(
             f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs"
         ):
-            block = f"{run['name']}/{job['name']}"
-            if block not in required or block in evidence:
+            block = f"{workflow}/{job['name']}"
+            if job["name"] not in expected:
                 continue
+            if block in evidence:
+                raise RuntimeError("Duplicate expected job")
             evidence[block] = (
                 CONCLUSIONS.get(job["conclusion"], "BLOCKED")
                 if job["status"] == "completed" else "RUNNING"
@@ -97,23 +136,53 @@ def report(api, number):
     audit = []
     for comment in sorted(api.pages(f"/issues/{number}/comments"), key=lambda item: item["id"]):
         decision = parse_decision(comment, revision, owner_id)
-        if decision:
+        if decision and decision.block in required:
             decisions.append(decision)
             audit.append({"comment_id": comment["id"], "actor_id": owner_id,
                           "created_at": comment["created_at"], "block": decision.block,
                           "operation": decision.operation, "reason": decision.reason})
+    files = list(api.pages(f"/pulls/{number}/files"))
+    # GitHub's PR file API caps results at 3000 files.
+    integrity = len(files) == pr["changed_files"] and not policy_changed(files)
     result = evaluate(revision, required, evidence, decisions, owner_id)
+    current = api.get(f"/pulls/{number}")
+    if (current["state"] != "open" or current["head"]["sha"] != revision.head
+            or current["base"]["sha"] != revision.base):
+        raise RuntimeError("PR revision changed during report")
     return {"head": revision.head, "base": revision.base, "pr": number,
-            "admitted": admitted(result), "blocks": result, "sources": sources,
-            "decisions": audit}
+            "admitted": admitted(result) and integrity, "policy_integrity": integrity,
+            "blocks": result, "sources": sources, "decisions": audit}
+
+
+def publish(api, result):
+    if os.environ.get("GITHUB_REF") != "refs/heads/main":
+        raise RuntimeError("Publication requires trusted main")
+    api.request(f"/statuses/{result['head']}", {
+        "state": "success" if result["admitted"] else "failure",
+        "context": STATUS_CONTEXT,
+        "description": ("All blocks admitted" if result["admitted"]
+                        else "Pending blocks or CI policy changes"),
+        "target_url": (os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"]
+                       + "/actions/runs/" + os.environ["GITHUB_RUN_ID"]),
+    })
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pr", required=True, type=int)
+    parser.add_argument("--pr", type=int)
+    parser.add_argument("--publish", action="store_true")
     args = parser.parse_args()
     api = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
-    print(json.dumps(report(api, args.pr), indent=2))
+    numbers = [args.pr] if args.pr else [
+        pr["number"] for pr in api.pages("/pulls?state=open&base=main")
+    ]
+    reports = []
+    for number in numbers:
+        result = report(api, number)
+        if args.publish:
+            publish(api, result)
+        reports.append(result)
+    print(json.dumps(reports, indent=2))
 
 
 if __name__ == "__main__":
