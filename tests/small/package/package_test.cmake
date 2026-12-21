@@ -17,6 +17,10 @@ function(_GRAPHICS_ENGINE_RUN description)
             "${error}"
         )
     endif ()
+
+    if (description MATCHES " run$")
+        message(STATUS "${description}\n${output}")
+    endif ()
 endfunction()
 
 
@@ -387,6 +391,8 @@ _GRAPHICS_ENGINE_RUN(
     --test-dir
     "${consumerBuildDirectory}"
     --output-on-failure
+    --no-tests=error
+    --verbose
     ${consumerTestArguments}
 )
 
@@ -443,6 +449,8 @@ _GRAPHICS_ENGINE_RUN(
     --test-dir
     "${assetPipelineConsumerBuildDirectory}"
     --output-on-failure
+    --no-tests=error
+    --verbose
     ${consumerTestArguments}
 )
 
@@ -473,6 +481,8 @@ _GRAPHICS_ENGINE_RUN(
     --test-dir
     "${assetsConsumerBuildDirectory}"
     --output-on-failure
+    --no-tests=error
+    --verbose
     ${consumerTestArguments}
 )
 
