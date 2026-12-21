@@ -2,37 +2,51 @@ name: Admission report
 
 on:
   workflow_dispatch:
-    inputs:
-      pr:
-        description: Pull request number
-        required: true
-        type: number
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_run:
+    workflows: [CI, CodeQL, Performance Hub backend, Performance Hub frontend, CI infrastructure]
+    types: [completed]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
   actions: read
   pull-requests: read
   issues: read
+  statuses: write
+
+# Every automatic run recalculates all open PRs, including base changes and revocations.
+concurrency:
+  group: ci-admission-report
+  cancel-in-progress: false
 
 jobs:
   report:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'issue_comment' || github.event.issue.pull_request)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: refs/heads/main
           persist-credentials: false
       - name: Collect admission evidence
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr }}
         run: |
-          python3 tools/ci/github_admission.py --pr "$PR_NUMBER" > admission.json
-          python3 -m json.tool admission.json
+          python3 tools/ci/github_admission.py --publish > admission.json
+      - name: Summarize
+        run: |
+          python3 -m json.tool admission.json >> "$GITHUB_STEP_SUMMARY"
       - name: Upload report
+        if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: admission-report
+          name: admission-report-${{ github.run_attempt }}
           path: admission.json
           if-no-files-found: error
