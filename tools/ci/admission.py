@@ -54,9 +54,9 @@ def evaluate(
         decision = overrides.get(block)
         result[block] = {
             "execution": status,
-            "admission": "PASS" if status == "PASS" else (
-                "WAIVED" if decision else "PENDING"
-            ),
+            "admission": "PASS"
+            if status == "PASS"
+            else ("WAIVED" if decision else "PENDING"),
             "reason": decision.reason if decision else None,
         }
     return result

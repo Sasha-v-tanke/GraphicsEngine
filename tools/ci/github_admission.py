@@ -11,17 +11,39 @@ from typing import Any
 from admission import Decision, Revision, admitted, evaluate
 
 WORKFLOWS = {
-    ".github/workflows/ci.yml": ("CI", (
-        "Small / Linux", "ASan + UBSan / Linux", "Benchmark catalog / Linux",
-        "Vulkan compute / Linux (lavapipe)", "Medium / MacOS", "Heavy / MacOS",
-    )),
+    ".github/workflows/ci.yml": (
+        "CI",
+        (
+            "Small / Linux",
+            "ASan + UBSan / Linux",
+            "Benchmark catalog / Linux",
+            "Vulkan compute / Linux (lavapipe)",
+            "Medium / MacOS",
+            "Heavy / MacOS",
+        ),
+    ),
     ".github/workflows/codeql.yml": ("CodeQL", ("CodeQL / C++",)),
-    ".github/workflows/performance-hub-backend.yml": ("Performance Hub backend", ("backend",)),
-    ".github/workflows/performance-hub-frontend.yml": ("Performance Hub frontend", ("frontend",)),
-    ".github/workflows/ci-infrastructure.yml": ("CI infrastructure", ("CI infrastructure / unit tests",)),
+    ".github/workflows/performance-hub-backend.yml": (
+        "Performance Hub backend",
+        ("backend",),
+    ),
+    ".github/workflows/performance-hub-frontend.yml": (
+        "Performance Hub frontend",
+        ("frontend",),
+    ),
+    ".github/workflows/ci-infrastructure.yml": (
+        "CI infrastructure",
+        ("CI infrastructure / unit tests",),
+    ),
 }
-CONCLUSIONS = {"success": "PASS", "failure": "FAIL", "cancelled": "CANCELLED",
-               "skipped": "NOT_RUN", "timed_out": "FAIL", "action_required": "BLOCKED"}
+CONCLUSIONS = {
+    "success": "PASS",
+    "failure": "FAIL",
+    "cancelled": "CANCELLED",
+    "skipped": "NOT_RUN",
+    "timed_out": "FAIL",
+    "action_required": "BLOCKED",
+}
 STATUS_CONTEXT = "CI / admission (advisory)"
 
 
@@ -34,12 +56,16 @@ class GitHub:
 
     def request(self, path: str, payload: dict[str, Any] | None = None) -> Any:
         data = json.dumps(payload).encode() if payload is not None else None
-        request = urllib.request.Request(self.root + path, data=data, headers={
-            "Authorization": "Bearer " + self.token,
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        })
+        request = urllib.request.Request(
+            self.root + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + self.token,
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
 
@@ -66,7 +92,8 @@ def parse_decision(
         return None
     match = re.fullmatch(
         r"/ci (accept|revoke) ([^\n]+)\nhead: ([0-9a-f]{40})\nbase: ([0-9a-f]{40})\nreason: (.+)",
-        comment["body"].strip(), re.DOTALL,
+        comment["body"].strip(),
+        re.DOTALL,
     )
     if not match:
         return None
@@ -134,43 +161,78 @@ def report(api: GitHub, number: int) -> dict[str, Any]:
                 raise RuntimeError("Duplicate expected job")
             evidence[block] = (
                 CONCLUSIONS.get(job["conclusion"], "BLOCKED")
-                if job["status"] == "completed" else "RUNNING"
+                if job["status"] == "completed"
+                else "RUNNING"
             )
-            sources[block] = {"run_id": run["id"], "attempt": run["run_attempt"],
-                              "job_id": job["id"], "url": job["html_url"]}
+            sources[block] = {
+                "run_id": run["id"],
+                "attempt": run["run_attempt"],
+                "job_id": job["id"],
+                "url": job["html_url"],
+            }
     decisions = []
     audit = []
-    for comment in sorted(api.pages(f"/issues/{number}/comments"), key=lambda item: item["id"]):
+    for comment in sorted(
+        api.pages(f"/issues/{number}/comments"), key=lambda item: item["id"]
+    ):
         decision = parse_decision(comment, revision, owner_id)
         if decision and decision.block in required:
             decisions.append(decision)
-            audit.append({"comment_id": comment["id"], "actor_id": owner_id,
-                          "created_at": comment["created_at"], "block": decision.block,
-                          "operation": decision.operation, "reason": decision.reason})
+            audit.append(
+                {
+                    "comment_id": comment["id"],
+                    "actor_id": owner_id,
+                    "created_at": comment["created_at"],
+                    "block": decision.block,
+                    "operation": decision.operation,
+                    "reason": decision.reason,
+                }
+            )
     files = list(api.pages(f"/pulls/{number}/files"))
     # GitHub's PR file API caps results at 3000 files.
     integrity = len(files) == pr["changed_files"] and not policy_changed(files)
     result = evaluate(revision, required, evidence, decisions, owner_id)
     current = api.get(f"/pulls/{number}")
-    if (current["state"] != "open" or current["head"]["sha"] != revision.head
-            or current["base"]["sha"] != revision.base):
+    if (
+        current["state"] != "open"
+        or current["head"]["sha"] != revision.head
+        or current["base"]["sha"] != revision.base
+    ):
         raise RuntimeError("PR revision changed during report")
-    return {"head": revision.head, "base": revision.base, "pr": number,
-            "admitted": admitted(result) and integrity, "policy_integrity": integrity,
-            "blocks": result, "sources": sources, "decisions": audit}
+    return {
+        "head": revision.head,
+        "base": revision.base,
+        "pr": number,
+        "admitted": admitted(result) and integrity,
+        "policy_integrity": integrity,
+        "blocks": result,
+        "sources": sources,
+        "decisions": audit,
+    }
 
 
 def publish(api: GitHub, result: dict[str, Any]) -> None:
     if os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise RuntimeError("Publication requires trusted main")
-    api.request(f"/statuses/{result['head']}", {
-        "state": "success" if result["admitted"] else "failure",
-        "context": STATUS_CONTEXT,
-        "description": ("All blocks admitted" if result["admitted"]
-                        else "Pending blocks or CI policy changes"),
-        "target_url": (os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"]
-                       + "/actions/runs/" + os.environ["GITHUB_RUN_ID"]),
-    })
+    api.request(
+        f"/statuses/{result['head']}",
+        {
+            "state": "success" if result["admitted"] else "failure",
+            "context": STATUS_CONTEXT,
+            "description": (
+                "All blocks admitted"
+                if result["admitted"]
+                else "Pending blocks or CI policy changes"
+            ),
+            "target_url": (
+                os.environ["GITHUB_SERVER_URL"]
+                + "/"
+                + os.environ["GITHUB_REPOSITORY"]
+                + "/actions/runs/"
+                + os.environ["GITHUB_RUN_ID"]
+            ),
+        },
+    )
 
 
 def main() -> None:
@@ -179,9 +241,11 @@ def main() -> None:
     parser.add_argument("--publish", action="store_true")
     args = parser.parse_args()
     api = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
-    numbers = [args.pr] if args.pr else [
-        pr["number"] for pr in api.pages("/pulls?state=open&base=main")
-    ]
+    numbers = (
+        [args.pr]
+        if args.pr
+        else [pr["number"] for pr in api.pages("/pulls?state=open&base=main")]
+    )
     reports = []
     for number in numbers:
         result = report(api, number)

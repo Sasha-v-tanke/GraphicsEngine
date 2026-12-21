@@ -10,37 +10,54 @@ REVISION = Revision(HEAD, BASE)
 
 def run(run_id=10, path=".github/workflows/ci.yml", base=BASE):
     return {
-        "id": run_id, "path": path, "event": "pull_request",
-        "head_sha": HEAD, "run_attempt": 2,
-        "pull_requests": [{
-            "number": 7, "head": {"sha": HEAD},
-            "base": {"sha": base, "repo": {"id": 123}},
-        }],
+        "id": run_id,
+        "path": path,
+        "event": "pull_request",
+        "head_sha": HEAD,
+        "run_attempt": 2,
+        "pull_requests": [
+            {
+                "number": 7,
+                "head": {"sha": HEAD},
+                "base": {"sha": base, "repo": {"id": 123}},
+            }
+        ],
     }
 
 
 def comment(actor=42, operation="accept", base=BASE):
     return {
-        "id": 1, "user": {"id": actor},
+        "id": 1,
+        "user": {"id": actor},
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z",
-        "body": (f"/ci {operation} CI/Small / Linux\nhead: {HEAD}"
-                 f"\nbase: {base}\nreason: Known issue"),
+        "body": (
+            f"/ci {operation} CI/Small / Linux\nhead: {HEAD}"
+            f"\nbase: {base}\nreason: Known issue"
+        ),
     }
 
 
 class FakeGitHub:
     def __init__(self):
         self.pr = {
-            "state": "open", "head": {"sha": HEAD},
-            "base": {"sha": BASE, "ref": "main"}, "changed_files": 1,
+            "state": "open",
+            "head": {"sha": HEAD},
+            "base": {"sha": BASE, "ref": "main"},
+            "changed_files": 1,
         }
         self.runs = [run()]
         self.comments = [comment()]
         self.files = [{"filename": "math/matrix.cpp"}]
-        self.jobs = [{"name": "Small / Linux", "status": "completed",
-                      "conclusion": "failure", "id": 9,
-                      "html_url": "https://github.com/example/job/9"}]
+        self.jobs = [
+            {
+                "name": "Small / Linux",
+                "status": "completed",
+                "conclusion": "failure",
+                "id": 9,
+                "html_url": "https://github.com/example/job/9",
+            }
+        ]
 
     def get(self, path):
         if path == "":
@@ -67,7 +84,9 @@ class GitHubAdmissionTests(unittest.TestCase):
         self.assertFalse(matches_run(run(base="c" * 40), REVISION, 7, 123))
         self.assertFalse(matches_run(run(), REVISION, 8, 123))
         self.assertFalse(matches_run(run(), REVISION, 7, 456))
-        self.assertFalse(matches_run(run(path=".github/workflows/spoof.yml"), REVISION, 7, 123))
+        self.assertFalse(
+            matches_run(run(path=".github/workflows/spoof.yml"), REVISION, 7, 123)
+        )
 
     def test_owner_and_revision(self):
         self.assertIsNotNone(parse_decision(comment(), REVISION, 42))
@@ -80,10 +99,16 @@ class GitHubAdmissionTests(unittest.TestCase):
         self.assertIsNone(parse_decision(item, REVISION, 42))
 
     def test_policy_rename(self):
-        self.assertTrue(policy_changed([{
-            "filename": "unrelated.txt",
-            "previous_filename": ".github/workflows/ci.yml",
-        }]))
+        self.assertTrue(
+            policy_changed(
+                [
+                    {
+                        "filename": "unrelated.txt",
+                        "previous_filename": ".github/workflows/ci.yml",
+                    }
+                ]
+            )
+        )
 
     def test_failed_job_remains_failed(self):
         result = report(FakeGitHub(), 7)
@@ -103,7 +128,9 @@ class GitHubAdmissionTests(unittest.TestCase):
         revoked = comment(operation="revoke")
         revoked["id"] = 2
         api.comments.append(revoked)
-        self.assertEqual(report(api, 7)["blocks"]["CI/Small / Linux"]["admission"], "PENDING")
+        self.assertEqual(
+            report(api, 7)["blocks"]["CI/Small / Linux"]["admission"], "PENDING"
+        )
 
     def test_stale_evidence_not_admitted(self):
         api = FakeGitHub()

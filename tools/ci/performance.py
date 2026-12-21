@@ -6,7 +6,13 @@ import math
 from pathlib import Path
 from typing import Any
 
-CONTEXT_KEYS = ("host_name", "num_cpus", "cpu_scaling_enabled", "caches", "library_build_type")
+CONTEXT_KEYS = (
+    "host_name",
+    "num_cpus",
+    "cpu_scaling_enabled",
+    "caches",
+    "library_build_type",
+)
 UNIT_NS = {"ns": 1, "us": 1000, "ms": 1000000, "s": 1000000000}
 
 
@@ -48,11 +54,20 @@ def compare(
         delta = (new[case] - old[case]) / old[case] * 100
         if not math.isfinite(delta):
             raise ValueError(f"Invalid delta: {case}")
-        rows.append({"case": case, "baseline_ns": old[case],
-                     "candidate_ns": new[case], "delta_percent": delta,
-                     "status": "FAIL" if delta > threshold else "PASS"})
-    return {"threshold_percent": threshold, "cases": rows,
-            "status": "PASS" if all(row["status"] == "PASS" for row in rows) else "FAIL"}
+        rows.append(
+            {
+                "case": case,
+                "baseline_ns": old[case],
+                "candidate_ns": new[case],
+                "delta_percent": delta,
+                "status": "FAIL" if delta > threshold else "PASS",
+            }
+        )
+    return {
+        "threshold_percent": threshold,
+        "cases": rows,
+        "status": "PASS" if all(row["status"] == "PASS" for row in rows) else "FAIL",
+    }
 
 
 def main() -> int:

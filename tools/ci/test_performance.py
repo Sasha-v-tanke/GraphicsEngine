@@ -13,12 +13,14 @@ def report(value=10, unit="ns"):
             "caches": [],
             "library_build_type": "release",
         },
-        "benchmarks": [{
-            "run_name": "BM_Test/64",
-            "aggregate_name": "median",
-            "real_time": value,
-            "time_unit": unit,
-        }],
+        "benchmarks": [
+            {
+                "run_name": "BM_Test/64",
+                "aggregate_name": "median",
+                "real_time": value,
+                "time_unit": unit,
+            }
+        ],
     }
 
 

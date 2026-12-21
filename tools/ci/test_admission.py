@@ -8,8 +8,13 @@ class AdmissionTests(unittest.TestCase):
         self.revision = Revision("a" * 40, "b" * 40)
 
     def decision(self, **changes):
-        values = {"revision": self.revision, "block": "build", "actor_id": 42,
-                  "reason": "Known environment failure", "operation": "accept"}
+        values = {
+            "revision": self.revision,
+            "block": "build",
+            "actor_id": 42,
+            "reason": "Known environment failure",
+            "operation": "accept",
+        }
         values.update(changes)
         return Decision(**values)
 
@@ -29,19 +34,31 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(result["build"]["admission"], "WAIVED")
 
     def test_wrong_actor(self):
-        self.assertFalse(admitted(self.evaluate({"test": "PASS"}, self.decision(actor_id=7))))
+        self.assertFalse(
+            admitted(self.evaluate({"test": "PASS"}, self.decision(actor_id=7)))
+        )
 
     def test_stale_revision(self):
         for revision in (Revision("c" * 40, "b" * 40), Revision("a" * 40, "c" * 40)):
-            self.assertFalse(admitted(self.evaluate({"test": "PASS"}, self.decision(revision=revision))))
+            self.assertFalse(
+                admitted(
+                    self.evaluate({"test": "PASS"}, self.decision(revision=revision))
+                )
+            )
 
     def test_revoke(self):
-        self.assertFalse(admitted(self.evaluate(
-            {"test": "PASS"}, self.decision(), self.decision(operation="revoke")
-        )))
+        self.assertFalse(
+            admitted(
+                self.evaluate(
+                    {"test": "PASS"}, self.decision(), self.decision(operation="revoke")
+                )
+            )
+        )
 
     def test_blank_reason(self):
-        self.assertFalse(admitted(self.evaluate({"test": "PASS"}, self.decision(reason=" "))))
+        self.assertFalse(
+            admitted(self.evaluate({"test": "PASS"}, self.decision(reason=" ")))
+        )
 
     def test_other_block_still_required(self):
         self.assertFalse(admitted(self.evaluate({}, self.decision())))
