@@ -9,6 +9,10 @@ on:
     types: [checks_requested]
   workflow_dispatch:
 
+concurrency:
+  group: ci-infrastructure-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -25,3 +29,9 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
           python3 -m compileall -q tools/ci
+      - name: Install pinned Python linter
+        run: python3 -m pip install ruff==0.17.6
+      - name: Python lint
+        run: ruff check tools/ci
+      - name: Python formatting
+        run: ruff format --diff tools/ci

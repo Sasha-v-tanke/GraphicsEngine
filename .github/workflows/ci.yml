@@ -21,6 +21,10 @@ on:
         default: heavy-macos
         options: [fast, full, small-linux, sanitizers-linux, benchmark-catalog-linux, vulkan-compute-linux, medium-macos, heavy-macos]
 
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
