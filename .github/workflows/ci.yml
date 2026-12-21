@@ -8,8 +8,18 @@ on:
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+  merge_group:
+    types: [checks_requested]
 
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Checks to execute
+        type: choice
+        default: heavy-macos
+        options: [fast, full, small-linux, sanitizers-linux, benchmark-catalog-linux, vulkan-compute-linux, medium-macos, heavy-macos]
 
 permissions:
   contents: read
@@ -19,7 +29,7 @@ jobs:
   small-linux:
     name: Small / Linux
     runs-on: ubuntu-24.04
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'small-linux'
 
     env:
       CC: clang-23
@@ -30,6 +40,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Record checkout revision
+        run: git show -s --format='HEAD=%H%nParents=%P'
 
       - name: Install dependencies
         run: |
@@ -81,10 +94,22 @@ jobs:
             cat tests/result/test-small.log
           fi
 
+      - name: Upload small-linux evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-small-linux-evidence
+          path: |
+            tests/result/*.log
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
+
   sanitizers-linux:
     name: ASan + UBSan / Linux
     runs-on: ubuntu-24.04
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'sanitizers-linux'
 
     env:
       CC: clang-23
@@ -93,6 +118,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Record checkout revision
+        run: git show -s --format='HEAD=%H%nParents=%P'
 
       - name: Install dependencies
         run: |
@@ -120,10 +148,22 @@ jobs:
             cat tests/result/sanitizers.log
           fi
 
+      - name: Upload sanitizers-linux evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-sanitizers-linux-evidence
+          path: |
+            tests/result/*.log
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
+
   benchmark-catalog-linux:
     name: Benchmark catalog / Linux
     runs-on: ubuntu-24.04
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'benchmark-catalog-linux'
 
     env:
       CC: clang-23
@@ -134,6 +174,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Record checkout revision
+        run: git show -s --format='HEAD=%H%nParents=%P'
 
       - name: Install dependencies
         run: |
@@ -212,10 +255,22 @@ jobs:
             --benchmark_repetitions=3 \
             --benchmark_report_aggregates_only=true
 
+      - name: Upload benchmark-catalog-linux evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-benchmark-catalog-linux-evidence
+          path: |
+            tests/result/*.log
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
+
   vulkan-compute-linux:
     name: Vulkan compute / Linux (lavapipe)
     runs-on: ubuntu-24.04
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'vulkan-compute-linux'
 
     env:
       CC: clang-23
@@ -226,6 +281,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Record checkout revision
+        run: git show -s --format='HEAD=%H%nParents=%P'
 
       - name: Install Vulkan software driver and build dependencies
         run: |
@@ -248,14 +306,29 @@ jobs:
             ctest --test-dir cmake-build-ci-vulkan-glfw --no-tests=error --output-on-failure \
             -R '^GraphicsEngineVulkanComputeExecutionTests$'
 
+      - name: Upload vulkan-compute-linux evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-vulkan-compute-linux-evidence
+          path: |
+            tests/result/*.log
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
+
   medium-macos:
     name: Medium / MacOS
     runs-on: macos-26
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'medium-macos'
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Record checkout revision
+        run: git show -s --format='HEAD=%H%nParents=%P'
 
       - name: Install dependencies
         run: |
@@ -275,14 +348,29 @@ jobs:
             cat tests/result/test-medium.log
           fi
 
+      - name: Upload medium-macos evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-medium-macos-evidence
+          path: |
+            tests/result/*.log
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
+
   heavy-macos:
     name: Heavy / MacOS
     runs-on: macos-26
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full')) || (github.event_name == 'workflow_dispatch' && (inputs.profile == 'full' || inputs.profile == 'heavy-macos'))
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Record checkout revision
+        run: git show -s --format='HEAD=%H%nParents=%P'
 
       - name: Install dependencies
         run: |
@@ -313,3 +401,15 @@ jobs:
           if [ -f cmake-build-ci-vulkan-glfw/Testing/Temporary/LastTest.log ]; then
             cat cmake-build-ci-vulkan-glfw/Testing/Temporary/LastTest.log
           fi
+
+      - name: Upload heavy-macos evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-heavy-macos-evidence
+          path: |
+            tests/result/*.log
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
