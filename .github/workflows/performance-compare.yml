@@ -55,10 +55,25 @@ jobs:
           mkdir -p comparison
           gh run download "$BASELINE_RUN" --name "ci-benchmark-catalog-linux-evidence-$BASELINE_ATTEMPT" --dir comparison/baseline
           gh run download "$CANDIDATE_RUN" --name "ci-benchmark-catalog-linux-evidence-$CANDIDATE_ATTEMPT" --dir comparison/candidate
-          find comparison -name revision.txt -print -exec cat {} \;
+          for source in baseline candidate; do
+            mapfile -t reports < <(find "comparison/$source" -type f -name typed-ecs-benchmarks.json)
+            test "${#reports[@]}" -eq 1
+            revision="$(dirname "${reports[0]}")/revision.txt"
+            test -s "$revision"
+            if [[ "$source" == baseline ]]; then
+              run_id="$BASELINE_RUN"
+            else
+              run_id="$CANDIDATE_RUN"
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "comparison/$source/run.json"
+            expected="$(jq -er .head_sha "comparison/$source/run.json")"
+            actual="$(sed -n 's/^HEAD=//p' "$revision")"
+            test "$expected" = "$actual"
+            cp "${reports[0]}" "comparison/$source.json"
+          done
           python3 tools/ci/performance.py \
-            --baseline comparison/baseline/ci-evidence/typed-ecs-benchmarks.json \
-            --candidate comparison/candidate/ci-evidence/typed-ecs-benchmarks.json \
+            --baseline comparison/baseline.json \
+            --candidate comparison/candidate.json \
             --threshold-percent "$THRESHOLD" | tee comparison/result.json
       - name: Upload source reports and comparison
         if: always()
