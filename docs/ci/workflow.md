@@ -143,3 +143,93 @@ Specialized physical GPU runners and a dedicated performance baseline
 machine are outside the repository configuration. Their absence must be
 reported as unavailable coverage, not substituted with lavapipe or
 unrelated CPU tests.
+
+## Protected controller (administrative activation required)
+
+The separate `Protected admission controller` workflow is the enforcement
+path for a user-owned repository without a Merge Queue. It runs only on
+trusted main, serializes operations, checks the current synthetic candidate,
+and uses an independently installed GitHub App. Comments remain advisory
+and are never consulted by the protected controller. A signed owner decision
+is bound to the repository, PR, head, base, candidate, block, execution
+evidence and the previous decision for that block. It expires within 24
+hours; a rerun, changed candidate, revocation or key rotation invalidates an
+acceptance. The original execution result is never changed.
+
+Before provisioning, keep Protect main active. The owner must configure:
+
+1. A dedicated repository-only GitHub App, with Actions read, Administration
+   read, Contents write and Pull requests write. Do not share its key with
+   implementation agents. Do not grant the App administration write.
+2. A GitHub environment named `ci-admission-controller`, with deployment
+   branches restricted to **main only**, containing the environment secret
+   `CI_ADMISSION_APP_PRIVATE_KEY`. Configure the following environment
+   variables: `CI_ADMISSION_APP_ID`, `CI_OWNER_PUBLIC_KEY` (PEM public key),
+   `CI_MAIN_WRITER_RULESET`, `CI_MAIN_CORE_RULESET`,
+   `CI_LEDGER_WRITER_RULESET`, `CI_LEDGER_CORE_RULESET`.
+3. Initialize the separate branch `ci-admission-ledger` with an empty
+   `admission-ledger.jsonl`. Its core ruleset must prevent deletion and
+   non-fast-forward updates without bypass actors. Its separate writer
+   ruleset must restrict updates to the App alone (always bypass for that
+   rule). Never replace the audit file or reset the branch.
+4. Create a separate main writer ruleset that restricts updates to the App
+   alone, with PR-only bypass for that rule. Keep the existing main core
+   ruleset active with no bypass actors, including squash-only PRs, resolved
+   review threads, deletion and force-push protection. Do not grant the App
+   bypass of the core ruleset. Native CodeQL alert thresholds remain separate.
+5. Set repository variable `CI_ADMISSION_PROVISIONED=true`. Inspect the
+   controller on a disposable PR before enabling writes. Only after an
+   independently reviewed integration trial set environment variable
+   `CI_ADMISSION_ENABLED=true`. Existing required checks are still enforced
+   by GitHub until separately and explicitly reconfigured. Test all-pass,
+   failed/waived, revocation, unauthorized signature, stale head/base/attempt,
+   native merge denial and audit retention before replacing quality checks.
+
+For owner signing, generate a separate EC key locally, never in the
+controller or the agent's environment:
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out ci-owner.pem
+openssl pkey -in ci-owner.pem -pubout -out ci-owner-public.pem
+```
+
+Upload only the public key as the environment variable. Run the workflow
+with operation `inspect` and the PR number. From its output construct the
+decision JSON with fields `repository_id`, `pr`, `head`, `base`, `candidate`,
+`block`, `operation` (accept/revoke), `reason`, `previous` (null or the
+reported event ID), `evidence` (the block's reported digest), `issued_at`
+and `expires_at` (UTC ISO timestamps, at most 24 hours apart). Sign exactly
+the canonical JSON bytes:
+
+```sh
+python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin),sort_keys=True,separators=(",",":"),ensure_ascii=True),end="")' < decision.json > decision.canonical.json
+openssl dgst -sha256 -sign ci-owner.pem -out decision.sig decision.canonical.json
+base64 < decision.sig | tr -d '\n'
+```
+
+Dispatch `decision` with the canonical JSON and detached base64 signature.
+The controller validates the signature, expiry, current evidence and prior
+event before appending the audit record. A signed revoke is an additional
+record, not deletion. All decisions, signatures, key fingerprints, workflow
+run IDs and merge intents/results are retained in the protected Git history.
+A failed or ambiguous merge request must be investigated using the recorded
+intent and native GitHub PR merge event; never retry blindly. Ledger capacity
+is deliberately bounded; stop and perform an independently audited migration
+before the limit, rather than resetting or truncating history.
+
+An independent reviewer dispatches `merge` with the exact PR number, head,
+base and candidate after review. The controller rejects draft and
+policy-changing PRs, rechecks all blocks after persisting merge intent,
+verifies the protected rulesets again, and invokes GitHub's squash merge with
+an expected head. GitHub still enforces the native core rules. Because this App
+is the only normal main writer and all its operations are serialized, an old
+advisory status cannot authorize a merge. The controller never publishes a
+reusable protected success status. Dispatch requests that are canceled while
+pending have not been accepted; verify the audit entry before relying on a
+decision. A repository administrator can of course change rulesets or
+environment configuration; that is outside the normal agent threat model.
+Changes to controller policy require a separately reviewed administrative
+bootstrap, not a signed waiver of ordinary checks.
+
+The new workflow is disabled until provisioning. Neither deployment nor an
+end-to-end protected merge is established merely by merging this source code.

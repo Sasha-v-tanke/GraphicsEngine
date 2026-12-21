@@ -1,0 +1,71 @@
+name: Protected admission controller
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [inspect, decision, merge]
+        required: true
+      pr:
+        type: number
+        required: true
+      head:
+        type: string
+      base:
+        type: string
+      candidate:
+        type: string
+      decision:
+        description: Canonical owner-signed decision JSON
+        type: string
+      signature:
+        description: Base64 detached signature
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: protected-admission-controller
+  cancel-in-progress: false
+
+jobs:
+  controller:
+    if: github.ref == 'refs/heads/main' && vars.CI_ADMISSION_PROVISIONED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ci-admission-controller
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Obtain isolated controller identity
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
+        with:
+          app-id: ${{ vars.CI_ADMISSION_APP_ID }}
+          private-key: ${{ secrets.CI_ADMISSION_APP_PRIVATE_KEY }}
+          permission-administration: read
+          permission-actions: read
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Execute protected operation
+        env:
+          CI_APP_TOKEN: ${{ steps.app.outputs.token }}
+          CI_APP_ID: ${{ vars.CI_ADMISSION_APP_ID }}
+          CI_OWNER_PUBLIC_KEY: ${{ vars.CI_OWNER_PUBLIC_KEY }}
+          CI_MAIN_WRITER_RULESET: ${{ vars.CI_MAIN_WRITER_RULESET }}
+          CI_MAIN_CORE_RULESET: ${{ vars.CI_MAIN_CORE_RULESET }}
+          CI_LEDGER_WRITER_RULESET: ${{ vars.CI_LEDGER_WRITER_RULESET }}
+          CI_LEDGER_CORE_RULESET: ${{ vars.CI_LEDGER_CORE_RULESET }}
+          CI_ENABLED: ${{ vars.CI_ADMISSION_ENABLED }}
+          CI_OPERATION: ${{ inputs.operation }}
+          CI_PR: ${{ inputs.pr }}
+          CI_HEAD: ${{ inputs.head }}
+          CI_BASE: ${{ inputs.base }}
+          CI_CANDIDATE: ${{ inputs.candidate }}
+          CI_DECISION: ${{ inputs.decision }}
+          CI_SIGNATURE: ${{ inputs.signature }}
+        run: python3 tools/ci/protected_admission.py

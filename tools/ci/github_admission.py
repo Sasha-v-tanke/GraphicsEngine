@@ -70,11 +70,18 @@ class GitHub:
         self.root = "https://api.github.com/repos/" + repository
         self.token = token
 
-    def request(self, path: str, payload: dict[str, Any] | None = None) -> Any:
+    def request(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        method: str | None = None,
+    ) -> Any:
         data = json.dumps(payload).encode() if payload is not None else None
         request = urllib.request.Request(
             self.root + path,
             data=data,
+            method=method,
             headers={
                 "Authorization": "Bearer " + self.token,
                 "Accept": "application/vnd.github+json",
@@ -218,7 +225,9 @@ def verified_checkout(
     return values["Parents"] == f"{revision.base} {revision.head}"
 
 
-def report(api: GitHub, number: int) -> dict[str, Any]:
+def report(
+    api: GitHub, number: int, *, include_comments: bool = True
+) -> dict[str, Any]:
     pr = api.get(f"/pulls/{number}")
     if pr["state"] != "open" or pr["base"]["ref"] != "main":
         raise ValueError("Only open PRs targeting main are supported")
@@ -266,11 +275,7 @@ def report(api: GitHub, number: int) -> dict[str, Any]:
                 for artifact in artifacts
                 if artifact["name"] == name and not artifact["expired"]
             ]
-            raw = (
-                api.revision_artifact(matches[0]["id"])
-                if len(matches) == 1
-                else None
-            )
+            raw = api.revision_artifact(matches[0]["id"]) if len(matches) == 1 else None
             verified = verified_checkout(
                 raw, block, run, revision, candidate_sha, head_tree_matches
             )
@@ -288,9 +293,8 @@ def report(api: GitHub, number: int) -> dict[str, Any]:
             }
     decisions = []
     audit = []
-    for comment in sorted(
-        api.pages(f"/issues/{number}/comments"), key=lambda item: item["id"]
-    ):
+    comments = api.pages(f"/issues/{number}/comments") if include_comments else ()
+    for comment in sorted(comments, key=lambda item: item["id"]):
         decision = parse_decision(comment, revision, owner_id)
         if decision and decision.block in required:
             decisions.append(decision)

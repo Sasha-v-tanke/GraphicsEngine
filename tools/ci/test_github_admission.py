@@ -150,7 +150,9 @@ class GitHubAdmissionTests(unittest.TestCase):
         )
         block = "CI/Benchmark catalog / Linux"
         self.assertTrue(verified_checkout(raw, block, run(), REVISION, CANDIDATE, True))
-        self.assertFalse(verified_checkout(raw, block, run(), REVISION, CANDIDATE, False))
+        self.assertFalse(
+            verified_checkout(raw, block, run(), REVISION, CANDIDATE, False)
+        )
 
     def test_candidate_changed(self):
         api = FakeGitHub()
