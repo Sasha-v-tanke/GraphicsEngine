@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   report:
-    if: github.ref == 'refs/heads/main' && (github.event_name != 'issue_comment' || github.event.issue.pull_request)
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.user.id == github.event.repository.owner.id))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
