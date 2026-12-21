@@ -1,10 +1,18 @@
 import unittest
 
 from admission import Revision
-from github_admission import matches_run, parse_decision, policy_changed, report
+from github_admission import (
+    matches_run,
+    parse_decision,
+    policy_changed,
+    report,
+    verified_checkout,
+)
 
 HEAD = "a" * 40
 BASE = "b" * 40
+CANDIDATE = "c" * 40
+TREE = "d" * 40
 REVISION = Revision(HEAD, BASE)
 
 
@@ -45,10 +53,13 @@ class FakeGitHub:
             "head": {"sha": HEAD},
             "base": {"sha": BASE, "ref": "main"},
             "changed_files": 1,
+            "merge_commit_sha": CANDIDATE,
         }
         self.runs = [run()]
         self.comments = [comment()]
         self.files = [{"filename": "math/matrix.cpp"}]
+        self.artifacts = []
+        self.raw_revision = None
         self.jobs = [
             {
                 "name": "Small / Linux",
@@ -64,11 +75,26 @@ class FakeGitHub:
             return {"id": 123, "owner": {"id": 42}}
         if path == "/pulls/7":
             return self.pr
+        if path == f"/git/commits/{CANDIDATE}":
+            return {
+                "sha": CANDIDATE,
+                "tree": {"sha": TREE},
+                "parents": [{"sha": BASE}, {"sha": HEAD}],
+            }
+        if path == f"/git/commits/{HEAD}":
+            return {"tree": {"sha": TREE}}
+        if path == "/git/ref/heads/main":
+            return {"object": {"sha": BASE}}
         raise AssertionError(path)
+
+    def revision_artifact(self, artifact_id):
+        return self.raw_revision
 
     def pages(self, path, key=None):
         if path.startswith("/actions/runs?"):
             return iter(self.runs)
+        if path == "/actions/runs/10/artifacts":
+            return iter(self.artifacts)
         if path == "/actions/runs/10/attempts/2/jobs":
             return iter(self.jobs)
         if path == "/issues/7/comments":
@@ -87,6 +113,50 @@ class GitHubAdmissionTests(unittest.TestCase):
         self.assertFalse(
             matches_run(run(path=".github/workflows/spoof.yml"), REVISION, 7, 123)
         )
+
+    def test_success_without_exact_checkout_is_blocked(self):
+        api = FakeGitHub()
+        api.jobs[0]["conclusion"] = "success"
+        api.comments = []
+        result = report(api, 7)
+        block = "CI/Small / Linux"
+        self.assertEqual(result["blocks"][block]["execution"], "BLOCKED")
+        self.assertEqual(result["sources"][block]["raw_execution"], "PASS")
+        self.assertFalse(result["sources"][block]["checkout_verified"])
+
+    def test_exact_checkout_proof(self):
+        api = FakeGitHub()
+        api.jobs[0]["conclusion"] = "success"
+        api.comments = []
+        api.artifacts = [
+            {"id": 123, "name": "ci-revision-small-linux-2", "expired": False}
+        ]
+        api.raw_revision = (
+            f"HEAD={CANDIDATE}\nParents={BASE} {HEAD}\nEventSHA={CANDIDATE}\n"
+            "Run=10\nAttempt=2\nJob=small-linux\n"
+        )
+        result = report(api, 7)
+        block = "CI/Small / Linux"
+        self.assertEqual(result["candidate"], CANDIDATE)
+        self.assertEqual(result["blocks"][block]["execution"], "PASS")
+        self.assertTrue(result["sources"][block]["checkout_verified"])
+        api.raw_revision = api.raw_revision.replace("Attempt=2", "Attempt=1")
+        self.assertEqual(report(api, 7)["blocks"][block]["execution"], "BLOCKED")
+
+    def test_benchmark_head_tree_must_match_candidate(self):
+        raw = (
+            f"HEAD={HEAD}\nParents=\nEventSHA={CANDIDATE}\n"
+            "Run=10\nAttempt=2\nJob=benchmark-catalog-linux\n"
+        )
+        block = "CI/Benchmark catalog / Linux"
+        self.assertTrue(verified_checkout(raw, block, run(), REVISION, CANDIDATE, True))
+        self.assertFalse(verified_checkout(raw, block, run(), REVISION, CANDIDATE, False))
+
+    def test_candidate_changed(self):
+        api = FakeGitHub()
+        api.pr["base"]["sha"] = "e" * 40
+        with self.assertRaises(RuntimeError):
+            report(api, 7)
 
     def test_owner_and_revision(self):
         self.assertIsNotNone(parse_decision(comment(), REVISION, 42))

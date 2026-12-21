@@ -1,10 +1,13 @@
 """Collect revision-bound CI evidence and publish an advisory admission status."""
 
 import argparse
+import io
 import json
 import os
 import re
+import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Iterable, Iterator
 from typing import Any
 
@@ -45,6 +48,19 @@ CONCLUSIONS = {
     "action_required": "BLOCKED",
 }
 STATUS_CONTEXT = "CI / admission (advisory)"
+JOB_KEYS = {
+    "CI/Small / Linux": "small-linux",
+    "CI/ASan + UBSan / Linux": "sanitizers-linux",
+    "CI/Benchmark catalog / Linux": "benchmark-catalog-linux",
+    "CI/Vulkan compute / Linux (lavapipe)": "vulkan-compute-linux",
+    "CI/Medium / MacOS": "medium-macos",
+    "CI/Heavy / MacOS": "heavy-macos",
+    "CodeQL/CodeQL / C++": "analyze",
+    "Performance Hub backend/backend": "backend",
+    "Performance Hub frontend/frontend": "frontend",
+    "CI infrastructure/CI infrastructure / unit tests": "unit-tests",
+}
+BENCHMARK_BLOCK = "CI/Benchmark catalog / Linux"
 
 
 class GitHub:
@@ -68,6 +84,31 @@ class GitHub:
         )
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
+
+    def revision_artifact(self, artifact_id: int) -> str | None:
+        request = urllib.request.Request(
+            f"{self.root}/actions/artifacts/{artifact_id}/zip"
+        )
+        # The signed artifact URL is on another host. Do not forward the token.
+        request.add_unredirected_header("Authorization", "Bearer " + self.token)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                data = response.read(65537)
+            if len(data) > 65536:
+                return None
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                if archive.namelist() != ["revision.txt"]:
+                    return None
+                info = archive.getinfo("revision.txt")
+                if info.file_size > 2048:
+                    return None
+                return archive.read(info).decode("utf-8")
+        except urllib.error.HTTPError as error:
+            if error.code not in {404, 410}:
+                raise
+            return None
+        except (ValueError, RuntimeError, zipfile.BadZipFile):
+            return None
 
     def get(self, path: str) -> Any:
         return self.request(path)
@@ -129,11 +170,65 @@ def policy_changed(files: Iterable[dict[str, Any]]) -> bool:
     )
 
 
+def candidate_commit(
+    api: GitHub, pr: dict[str, Any], revision: Revision
+) -> dict[str, Any]:
+    candidate = pr.get("merge_commit_sha")
+    if not candidate or not re.fullmatch(r"[0-9a-f]{40}", candidate):
+        raise RuntimeError("Merge candidate unavailable")
+    commit = api.get(f"/git/commits/{candidate}")
+    if (
+        commit["sha"] != candidate
+        or [parent["sha"] for parent in commit["parents"]]
+        != [revision.base, revision.head]
+        or api.get("/git/ref/heads/main")["object"]["sha"] != revision.base
+    ):
+        raise RuntimeError("Merge candidate does not match current revision")
+    return commit
+
+
+def verified_checkout(
+    raw: str | None,
+    block: str,
+    run: dict[str, Any],
+    revision: Revision,
+    candidate: str,
+    head_tree_matches: bool,
+) -> bool:
+    if raw is None:
+        return False
+    expected = {
+        "HEAD": revision.head if block == BENCHMARK_BLOCK else candidate,
+        "EventSHA": candidate,
+        "Run": str(run["id"]),
+        "Attempt": str(run["run_attempt"]),
+        "Job": JOB_KEYS[block],
+    }
+    try:
+        pairs = [line.split("=", 1) for line in raw.splitlines()]
+        values = dict(pairs)
+    except ValueError:
+        return False
+    if len(pairs) != len(values) or set(values) != set(expected) | {"Parents"}:
+        return False
+    if any(values[key] != value for key, value in expected.items()):
+        return False
+    if block == BENCHMARK_BLOCK:
+        return head_tree_matches
+    return values["Parents"] == f"{revision.base} {revision.head}"
+
+
 def report(api: GitHub, number: int) -> dict[str, Any]:
     pr = api.get(f"/pulls/{number}")
     if pr["state"] != "open" or pr["base"]["ref"] != "main":
         raise ValueError("Only open PRs targeting main are supported")
     revision = Revision(pr["head"]["sha"], pr["base"]["sha"])
+    candidate = candidate_commit(api, pr, revision)
+    candidate_sha = candidate["sha"]
+    head_tree_matches = (
+        api.get(f"/git/commits/{revision.head}")["tree"]["sha"]
+        == candidate["tree"]["sha"]
+    )
     repository = api.get("")
     owner_id = repository["owner"]["id"]
     required = [
@@ -151,6 +246,7 @@ def report(api: GitHub, number: int) -> dict[str, Any]:
             continue
         seen.add(path)
         workflow, expected = WORKFLOWS[path]
+        artifacts = list(api.pages(f"/actions/runs/{run['id']}/artifacts", "artifacts"))
         for job in api.pages(
             f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs"
         ):
@@ -159,16 +255,36 @@ def report(api: GitHub, number: int) -> dict[str, Any]:
                 continue
             if block in evidence:
                 raise RuntimeError("Duplicate expected job")
-            evidence[block] = (
+            execution = (
                 CONCLUSIONS.get(job["conclusion"], "BLOCKED")
                 if job["status"] == "completed"
                 else "RUNNING"
+            )
+            name = f"ci-revision-{JOB_KEYS[block]}-{run['run_attempt']}"
+            matches = [
+                artifact
+                for artifact in artifacts
+                if artifact["name"] == name and not artifact["expired"]
+            ]
+            raw = (
+                api.revision_artifact(matches[0]["id"])
+                if len(matches) == 1
+                else None
+            )
+            verified = verified_checkout(
+                raw, block, run, revision, candidate_sha, head_tree_matches
+            )
+            evidence[block] = (
+                "BLOCKED" if execution == "PASS" and not verified else execution
             )
             sources[block] = {
                 "run_id": run["id"],
                 "attempt": run["run_attempt"],
                 "job_id": job["id"],
                 "url": job["html_url"],
+                "raw_execution": execution,
+                "checkout_verified": verified,
+                "artifact_id": matches[0]["id"] if len(matches) == 1 else None,
             }
     decisions = []
     audit = []
@@ -197,11 +313,14 @@ def report(api: GitHub, number: int) -> dict[str, Any]:
         current["state"] != "open"
         or current["head"]["sha"] != revision.head
         or current["base"]["sha"] != revision.base
+        or current.get("merge_commit_sha") != candidate_sha
+        or api.get("/git/ref/heads/main")["object"]["sha"] != revision.base
     ):
         raise RuntimeError("PR revision changed during report")
     return {
         "head": revision.head,
         "base": revision.base,
+        "candidate": candidate_sha,
         "pr": number,
         "admitted": admitted(result) and integrity,
         "policy_integrity": integrity,
@@ -214,8 +333,18 @@ def report(api: GitHub, number: int) -> dict[str, Any]:
 def publish(api: GitHub, result: dict[str, Any]) -> None:
     if os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise RuntimeError("Publication requires trusted main")
+    revision = Revision(result["head"], result["base"])
+    current = api.get(f"/pulls/{result['pr']}")
+    if (
+        current["state"] != "open"
+        or current["base"]["ref"] != "main"
+        or current["head"]["sha"] != revision.head
+        or current["base"]["sha"] != revision.base
+        or candidate_commit(api, current, revision)["sha"] != result["candidate"]
+    ):
+        raise RuntimeError("Admission report is stale")
     api.request(
-        f"/statuses/{result['head']}",
+        f"/statuses/{result['candidate']}",
         {
             "state": "success" if result["admitted"] else "failure",
             "context": STATUS_CONTEXT,

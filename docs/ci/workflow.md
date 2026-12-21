@@ -21,7 +21,8 @@ and integration candidates; their main-push path filters remain intact.
 CMake/CTest presets and the existing test commands remain authoritative.
 CTest selections fail if no tests are registered. Raw logs, JUnit XML,
 checkout SHA/parents and run identity are uploaded even on failure when
-available. Missing evidence is not a successful test. Compiler-object
+available. A small checkout identity artifact is uploaded before tests.
+Parents are read from the raw Git object, including in shallow clones. Missing evidence is not a successful test. Compiler-object
 caches are scoped by platform, job, build configuration and revision;
 entire build trees are not cached.
 
@@ -58,21 +59,27 @@ a dedicated approval service are needed for a technical separation.
 The reporter uses main's trusted code, never PR checkout or execution in
 its write-capable job. It accepts PR runs only with exact head, base and PR
 identity, expected workflow paths and latest run attempts. It records
-job URLs and owner decision IDs. Changes to CI policy paths are
+job URLs and owner decision IDs. Successful execution alone is not proof
+of the current integration: the reporter validates the exact synthetic merge
+commit's parents, run ID, attempt and job identity. The benchmark catalog
+intentionally checks out the PR head; its result can be credited to the
+candidate only if their Git trees match. Missing or mismatched checkout
+identity blocks a PASS; the raw job conclusion is retained separately. Changes to CI policy paths are
 flagged as policy integrity failures rather than accepted as an ordinary
 test failure. Such infrastructure changes need a separately reviewed
 bootstrap procedure.
 
 ## Admission status and rollout
 
-`CI / admission (advisory)` is an advisory commit status. It is
+`CI / admission (advisory)` is an advisory status on the exact synthetic
+merge candidate, never the PR head. It is
 automatically recomputed for open main-targeting PRs after relevant workflow
 runs, PR updates, owner comments and main pushes. It can also be refreshed
 manually. A missing or invalid report is not permission to merge.
 
-Do NOT configure this status as the sole required check yet. A commit
-status is attached to a head SHA rather than a (head, base) pair; it can
-become stale on a base update until the next report. The GitHub Actions
+Do NOT configure this status as the sole required check yet. Publishing only on a verified merge candidate avoids reusing a status on
+an unchanged PR head after the base changes. It does not make comment
+revocation atomic with merging. The GitHub Actions
 app identity is shared across workflows, and comments/artifacts are not
 immutable. A privileged independent integration or protected required
 workflow, plus integration-candidate enforcement and tested revocation,
@@ -93,9 +100,12 @@ Recommended rollout:
 4. Configure a protected admission mechanism and a narrowly scoped,
    owner-only quality-rule bypass if required. Preserve squash-only PRs,
    deletion/force-push protection and review-thread resolution.
-5. Enable Merge Queue only after testing the actual merge-group path and
-   required checks. Do not remove existing checks until the replacement
-   provides equivalent enforcement.
+5. Merge Queue requires an organization-owned repository. GraphicsEngine
+   is currently user-owned; merge-group triggers are future compatibility,
+   not a deployable queue here. For this repository, use an independently
+   authenticated merge controller as the exclusive normal merge actor,
+   serializing admission and merge, and validate it against the actual
+   strict current-base protection before replacing any existing checks.
 
 Changing repository rulesets requires administration access that the
 current GitHub connector cannot use. The main ruleset is visible at

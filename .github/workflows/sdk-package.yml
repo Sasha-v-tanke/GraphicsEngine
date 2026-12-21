@@ -60,7 +60,8 @@ jobs:
         run: |
           cmake --install cmake-build-release-vulkan-glfw --prefix "$RUNNER_TEMP/sdk"
           mkdir -p dist
-          git show -s --format='HEAD=%H%nParents=%P' > dist/revision.txt
+          python3 tools/ci/record_revision.py
+          cp ci-evidence/revision.txt dist/revision.txt
           tar -czf "dist/GraphicsEngine-${RUNNER_OS}-${RUNNER_ARCH}.tar.gz" -C "$RUNNER_TEMP/sdk" .
           python3 -c 'import hashlib,pathlib; p=next(pathlib.Path("dist").glob("*.tar.gz")); (p.parent / (p.name + ".sha256")).write_text(hashlib.file_digest(p.open("rb"), "sha256").hexdigest() + "  " + p.name + "\n")'
       - name: Upload SDK candidate

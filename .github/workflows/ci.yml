@@ -51,10 +51,14 @@ jobs:
 
       - name: Record checkout revision
         run: |
-          mkdir -p ci-evidence
-          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
-          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          python3 tools/ci/record_revision.py
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
 
       - name: Restore compiler cache
         uses: actions/cache@v6.1.0
@@ -145,10 +149,14 @@ jobs:
 
       - name: Record checkout revision
         run: |
-          mkdir -p ci-evidence
-          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
-          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          python3 tools/ci/record_revision.py
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
 
       - name: Restore compiler cache
         uses: actions/cache@v6.1.0
@@ -216,10 +224,14 @@ jobs:
 
       - name: Record checkout revision
         run: |
-          mkdir -p ci-evidence
-          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
-          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          python3 tools/ci/record_revision.py
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
 
       - name: Restore compiler cache
         uses: actions/cache@v6.1.0
@@ -340,10 +352,14 @@ jobs:
 
       - name: Record checkout revision
         run: |
-          mkdir -p ci-evidence
-          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
-          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          python3 tools/ci/record_revision.py
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
 
       - name: Restore compiler cache
         uses: actions/cache@v6.1.0
@@ -400,10 +416,14 @@ jobs:
 
       - name: Record checkout revision
         run: |
-          mkdir -p ci-evidence
-          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
-          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          python3 tools/ci/record_revision.py
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
 
       - name: Restore compiler cache
         uses: actions/cache@v6.1.0
@@ -457,10 +477,14 @@ jobs:
 
       - name: Record checkout revision
         run: |
-          mkdir -p ci-evidence
-          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
-          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
+          python3 tools/ci/record_revision.py
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
 
       - name: Restore compiler cache
         uses: actions/cache@v6.1.0
