@@ -90,6 +90,7 @@ jobs:
       - name: Run dynamic AABB tree benchmark
         run: |
           ctest --test-dir cmake-build-ci-lite --verbose --no-tests=error \
+            --output-junit "$GITHUB_WORKSPACE/ci-evidence/dynamic-aabb.xml" \
             -R '^GraphicsEngineDynamicAabbTreeScaleTests$'
 
       - name: Run Performance Hub storage tests
@@ -102,7 +103,7 @@ jobs:
             -DGRAPHICS_ENGINE_BUILD_VULKAN=OFF \
             -DGRAPHICS_ENGINE_BUILD_GLFW=OFF
           cmake --build build/performance-hub --target GraphicsEnginePerformanceHubStorageTests
-          ctest --test-dir build/performance-hub --no-tests=error -R '^GraphicsEnginePerformanceHubStorageTests$' --output-on-failure
+          ctest --test-dir build/performance-hub --no-tests=error --output-junit "$GITHUB_WORKSPACE/ci-evidence/hub-storage.xml" -R '^GraphicsEnginePerformanceHubStorageTests$' --output-on-failure
 
       - name: Show test log
         if: failure()
@@ -283,9 +284,10 @@ jobs:
           } 2>&1 | tee "$verification/runner-e2e.log"
 
       - name: Upload Job Runner evidence
+        if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: performance-hub-runner-e2e
+          name: performance-hub-runner-e2e-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/performance-hub-e2e/runner-e2e.log
             ${{ runner.temp }}/performance-hub-e2e/pytest/*0/data/jobs/*/benchmark.*.log
@@ -366,6 +368,7 @@ jobs:
           cmake --build --preset ci-vulkan-glfw --target GraphicsEngineVulkanComputeExecutionTests
           xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
             ctest --test-dir cmake-build-ci-vulkan-glfw --no-tests=error --output-on-failure \
+            --output-junit "$GITHUB_WORKSPACE/ci-evidence/vulkan-compute.xml" \
             -R '^GraphicsEngineVulkanComputeExecutionTests$'
 
       - name: Upload vulkan-compute-linux evidence
