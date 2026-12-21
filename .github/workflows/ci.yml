@@ -42,7 +42,10 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Record checkout revision
-        run: git show -s --format='HEAD=%H%nParents=%P'
+        run: |
+          mkdir -p ci-evidence
+          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
+          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
 
       - name: Install dependencies
         run: |
@@ -85,7 +88,7 @@ jobs:
             -DGRAPHICS_ENGINE_BUILD_VULKAN=OFF \
             -DGRAPHICS_ENGINE_BUILD_GLFW=OFF
           cmake --build build/performance-hub --target GraphicsEnginePerformanceHubStorageTests
-          ctest --test-dir build/performance-hub -R '^GraphicsEnginePerformanceHubStorageTests$' --output-on-failure
+          ctest --test-dir build/performance-hub --no-tests=error -R '^GraphicsEnginePerformanceHubStorageTests$' --output-on-failure
 
       - name: Show test log
         if: failure()
@@ -98,9 +101,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ci-small-linux-evidence
+          name: ci-small-linux-evidence-${{ github.run_attempt }}
           path: |
+            ci-evidence/revision.txt
             tests/result/*.log
+            tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
             cmake-build-*/**/Testing/Temporary/*.log
             build/performance-hub/Testing/Temporary/*.log
@@ -120,7 +125,10 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Record checkout revision
-        run: git show -s --format='HEAD=%H%nParents=%P'
+        run: |
+          mkdir -p ci-evidence
+          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
+          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
 
       - name: Install dependencies
         run: |
@@ -152,9 +160,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ci-sanitizers-linux-evidence
+          name: ci-sanitizers-linux-evidence-${{ github.run_attempt }}
           path: |
+            ci-evidence/revision.txt
             tests/result/*.log
+            tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
             cmake-build-*/**/Testing/Temporary/*.log
             build/performance-hub/Testing/Temporary/*.log
@@ -176,7 +186,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Record checkout revision
-        run: git show -s --format='HEAD=%H%nParents=%P'
+        run: |
+          mkdir -p ci-evidence
+          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
+          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
 
       - name: Install dependencies
         run: |
@@ -259,9 +272,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ci-benchmark-catalog-linux-evidence
+          name: ci-benchmark-catalog-linux-evidence-${{ github.run_attempt }}
           path: |
+            ci-evidence/revision.txt
             tests/result/*.log
+            tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
             cmake-build-*/**/Testing/Temporary/*.log
             build/performance-hub/Testing/Temporary/*.log
@@ -283,7 +298,10 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Record checkout revision
-        run: git show -s --format='HEAD=%H%nParents=%P'
+        run: |
+          mkdir -p ci-evidence
+          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
+          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
 
       - name: Install Vulkan software driver and build dependencies
         run: |
@@ -310,9 +328,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ci-vulkan-compute-linux-evidence
+          name: ci-vulkan-compute-linux-evidence-${{ github.run_attempt }}
           path: |
+            ci-evidence/revision.txt
             tests/result/*.log
+            tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
             cmake-build-*/**/Testing/Temporary/*.log
             build/performance-hub/Testing/Temporary/*.log
@@ -328,7 +348,10 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Record checkout revision
-        run: git show -s --format='HEAD=%H%nParents=%P'
+        run: |
+          mkdir -p ci-evidence
+          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
+          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
 
       - name: Install dependencies
         run: |
@@ -352,9 +375,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ci-medium-macos-evidence
+          name: ci-medium-macos-evidence-${{ github.run_attempt }}
           path: |
+            ci-evidence/revision.txt
             tests/result/*.log
+            tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
             cmake-build-*/**/Testing/Temporary/*.log
             build/performance-hub/Testing/Temporary/*.log
@@ -370,7 +395,10 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Record checkout revision
-        run: git show -s --format='HEAD=%H%nParents=%P'
+        run: |
+          mkdir -p ci-evidence
+          git show -s --format='HEAD=%H%nParents=%P' | tee ci-evidence/revision.txt
+          printf 'Run=%s\nAttempt=%s\nJob=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" >> ci-evidence/revision.txt
 
       - name: Install dependencies
         run: |
@@ -406,9 +434,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ci-heavy-macos-evidence
+          name: ci-heavy-macos-evidence-${{ github.run_attempt }}
           path: |
+            ci-evidence/revision.txt
             tests/result/*.log
+            tests/result/*.xml
             cmake-build-*/Testing/Temporary/*.log
             cmake-build-*/**/Testing/Temporary/*.log
             build/performance-hub/Testing/Temporary/*.log
