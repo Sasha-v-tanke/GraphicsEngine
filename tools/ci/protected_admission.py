@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +45,7 @@ def digest(value: Any) -> str:
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def timestamp(value: str) -> datetime:
@@ -275,15 +275,47 @@ def validate_ruleset(
     return rules
 
 
+def read_attested_ruleset(
+    api: GitHub, rule_id: int, attestation: dict[str, Any]
+) -> dict[str, Any]:
+    live = api.get(f"/rulesets/{rule_id}")
+    approved = attestation.get(str(rule_id))
+    # GitHub hides bypass_actors from read-only identities. Do not grant the
+    # controller admin write merely to read them. The administrator attests
+    # the exact configuration in the protected environment instead.
+    if approved is None:
+        raise RuntimeError("Administrator ruleset attestation is missing")
+    fields = (
+        "id",
+        "name",
+        "source",
+        "source_type",
+        "target",
+        "enforcement",
+        "conditions",
+        "rules",
+        "updated_at",
+    )
+    if any(field not in live or live[field] != approved.get(field) for field in fields):
+        raise RuntimeError("Ruleset changed after administrator attestation")
+    bypass = approved.get("bypass_actors")
+    if bypass is None or ("bypass_actors" in live and live["bypass_actors"] != bypass):
+        raise RuntimeError("Ruleset bypass actors are not attested")
+    return {**live, "bypass_actors": bypass}
+
+
 def verify_deployment(api: GitHub, repository: str, app_id: int) -> None:
-    """Fail closed unless the administrative separation is actually present."""
+    """Fail closed unless the administrative separation is attested and current."""
+    if api.get("")["default_branch"] != "main":
+        raise RuntimeError("Main is no longer the default branch")
+    attestation = json.loads(os.environ["CI_RULESET_ATTESTATION"])
     app = {"actor_type": "Integration", "actor_id": app_id}
     for branch, variable, mode in (
         ("main", "CI_MAIN_WRITER_RULESET", "pull_request"),
         (LEDGER_BRANCH, "CI_LEDGER_WRITER_RULESET", "always"),
     ):
         rules = validate_ruleset(
-            api.get(f"/rulesets/{int(os.environ[variable])}"),
+            read_attested_ruleset(api, int(os.environ[variable]), attestation),
             repository,
             branch,
             [{**app, "bypass_mode": mode}],
@@ -294,11 +326,19 @@ def verify_deployment(api: GitHub, repository: str, app_id: int) -> None:
         ):
             raise RuntimeError("Writer ruleset must restrict updates only")
     main_rules = validate_ruleset(
-        api.get(f"/rulesets/{int(os.environ['CI_MAIN_CORE_RULESET'])}"),
+        read_attested_ruleset(
+            api, int(os.environ["CI_MAIN_CORE_RULESET"]), attestation
+        ),
         repository,
         "main",
         [],
-        {"deletion", "non_fast_forward", "required_linear_history", "pull_request"},
+        {
+            "deletion",
+            "non_fast_forward",
+            "required_linear_history",
+            "pull_request",
+            "code_scanning",
+        },
     )
     pr_rule = main_rules["pull_request"]["parameters"]
     if (
@@ -306,8 +346,17 @@ def verify_deployment(api: GitHub, repository: str, app_id: int) -> None:
         or not pr_rule["required_review_thread_resolution"]
     ):
         raise RuntimeError("Native squash and review protections must remain")
+    tools = main_rules["code_scanning"]["parameters"]["code_scanning_tools"]
+    if {
+        "tool": "CodeQL",
+        "security_alerts_threshold": "high_or_higher",
+        "alerts_threshold": "errors",
+    } not in tools:
+        raise RuntimeError("Native CodeQL alert thresholds must remain")
     validate_ruleset(
-        api.get(f"/rulesets/{int(os.environ['CI_LEDGER_CORE_RULESET'])}"),
+        read_attested_ruleset(
+            api, int(os.environ["CI_LEDGER_CORE_RULESET"]), attestation
+        ),
         repository,
         LEDGER_BRANCH,
         [],
@@ -333,6 +382,13 @@ def merge_snapshot(
     pr = api.get(f"/pulls/{number}")
     if pr["draft"] or not snapshot["policy_integrity"]:
         raise RuntimeError("Draft or policy-changing PR requires separate review")
+    if (
+        pr["state"] != "open"
+        or pr["head"]["sha"] != expected["head"]
+        or pr["base"]["sha"] != expected["base"]
+        or pr.get("merge_commit_sha") != expected["candidate"]
+    ):
+        raise RuntimeError("PR revision changed after evidence collection")
     blocks = protected_blocks(snapshot, repository_id, ledger, public_key, utc_now())
     if not blocks or any(
         item["admission"] not in {"PASS", "WAIVED"} for item in blocks.values()

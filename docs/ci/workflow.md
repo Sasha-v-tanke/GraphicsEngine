@@ -166,7 +166,8 @@ Before provisioning, keep Protect main active. The owner must configure:
    `CI_ADMISSION_APP_PRIVATE_KEY`. Configure the following environment
    variables: `CI_ADMISSION_APP_ID`, `CI_OWNER_PUBLIC_KEY` (PEM public key),
    `CI_MAIN_WRITER_RULESET`, `CI_MAIN_CORE_RULESET`,
-   `CI_LEDGER_WRITER_RULESET`, `CI_LEDGER_CORE_RULESET`.
+   `CI_LEDGER_WRITER_RULESET`, `CI_LEDGER_CORE_RULESET`, and
+   `CI_RULESET_ATTESTATION` (see below).
 3. Initialize the separate branch `ci-admission-ledger` with an empty
    `admission-ledger.jsonl`. Its core ruleset must prevent deletion and
    non-fast-forward updates without bypass actors. Its separate writer
@@ -177,13 +178,36 @@ Before provisioning, keep Protect main active. The owner must configure:
    ruleset active with no bypass actors, including squash-only PRs, resolved
    review threads, deletion and force-push protection. Do not grant the App
    bypass of the core ruleset. Native CodeQL alert thresholds remain separate.
-5. Set repository variable `CI_ADMISSION_PROVISIONED=true`. Inspect the
-   controller on a disposable PR before enabling writes. Only after an
+5. Stage the initial activation in a maintenance window or a disposable
+   repository with equivalent rules; the exclusive writer rule blocks
+   ordinary merges immediately. Set repository variable
+   `CI_ADMISSION_PROVISIONED=true`. Inspect the controller on a disposable
+   PR before enabling writes. Only after an
    independently reviewed integration trial set environment variable
    `CI_ADMISSION_ENABLED=true`. Existing required checks are still enforced
    by GitHub until separately and explicitly reconfigured. Test all-pass,
    failed/waived, revocation, unauthorized signature, stale head/base/attempt,
    native merge denial and audit retention before replacing quality checks.
+
+GitHub's read-only ruleset API may hide bypass actors. Using the
+administrator's own authenticated CLI, fetch each of the four rulesets
+from `/repos/OWNER/REPO/rulesets/ID`, verify the full bypass lists, then
+store a JSON object mapping each numeric ID (as a string) to its full
+response in the protected environment variable `CI_RULESET_ATTESTATION`.
+For example, after exporting four responses to `ruleset-*.json`:
+
+```sh
+python3 -c 'import glob,json; r=[json.load(open(p)) for p in glob.glob("ruleset-*.json")]; print(json.dumps({str(x["id"]):x for x in r}))'
+```
+
+The controller compares the live rule IDs, names, conditions, rules,
+enforcement and update timestamps to that administrator attestation,
+and compares the actual bypass list whenever the API exposes it. If the
+list is hidden, the approved snapshot supplies the list; this is an
+explicit administrative trust boundary, not a direct observation of
+hidden actors. Refresh the attestation after any ruleset edit and verify
+the actual configuration before enabling writes. Do not grant the
+controller administration write just to reveal bypass actors.
 
 For owner signing, generate a separate EC key locally, never in the
 controller or the agent's environment:

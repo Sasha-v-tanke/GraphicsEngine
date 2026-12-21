@@ -56,6 +56,7 @@ jobs:
           CI_APP_TOKEN: ${{ steps.app.outputs.token }}
           CI_APP_ID: ${{ vars.CI_ADMISSION_APP_ID }}
           CI_OWNER_PUBLIC_KEY: ${{ vars.CI_OWNER_PUBLIC_KEY }}
+          CI_RULESET_ATTESTATION: ${{ vars.CI_RULESET_ATTESTATION }}
           CI_MAIN_WRITER_RULESET: ${{ vars.CI_MAIN_WRITER_RULESET }}
           CI_MAIN_CORE_RULESET: ${{ vars.CI_MAIN_CORE_RULESET }}
           CI_LEDGER_WRITER_RULESET: ${{ vars.CI_LEDGER_WRITER_RULESET }}

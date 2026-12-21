@@ -170,8 +170,9 @@ def matches_run(
 
 def policy_changed(files: Iterable[dict[str, Any]]) -> bool:
     return any(
-        name.startswith((".github/", "tools/ci/"))
-        or name in {"tests/common/common.sh", "CMakePresets.json"}
+        name.startswith((".github/", "tools/ci/", "tools/formatter/", "tests/common/"))
+        or name.startswith("tests/test_") and name.endswith(".sh")
+        or name in {"tests/run_sanitizers.sh", "CMakePresets.json"}
         for item in files
         for name in (item["filename"], item.get("previous_filename", ""))
     )

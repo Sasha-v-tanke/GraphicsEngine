@@ -3,7 +3,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from protected_admission import (
@@ -13,12 +13,13 @@ from protected_admission import (
     evidence_id,
     key_id,
     protected_blocks,
+    read_attested_ruleset,
     validate_decision,
     validate_ruleset,
     verify_signature,
 )
 
-NOW = datetime(2026, 12, 21, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 21, tzinfo=UTC)
 BLOCK = "CI/Small / Linux"
 
 
@@ -175,6 +176,34 @@ class ProtectedAdmissionTests(unittest.TestCase):
         self.record(self.event())
         with self.assertRaises(RuntimeError):
             old.append({"kind": "merge-intent"})
+
+    def test_read_only_ruleset_requires_current_attestation(self):
+        class ReadOnlyAPI:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self, path):
+                return self.value
+
+        live = {
+            "id": 1,
+            "name": "Exclusive writer",
+            "source": "owner/repo",
+            "source_type": "Repository",
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+            "rules": [{"type": "update"}],
+            "updated_at": "2026-12-21T00:00:00Z",
+        }
+        approved = {"1": {**live, "bypass_actors": []}}
+        api = ReadOnlyAPI(live)
+        self.assertEqual(read_attested_ruleset(api, 1, approved)["bypass_actors"], [])
+        with self.assertRaises(RuntimeError):
+            read_attested_ruleset(api, 1, {})
+        live["updated_at"] = "2026-12-21T01:00:00Z"
+        with self.assertRaises(RuntimeError):
+            read_attested_ruleset(api, 1, approved)
 
     def test_ruleset_must_have_exact_bypass(self):
         rule = {
