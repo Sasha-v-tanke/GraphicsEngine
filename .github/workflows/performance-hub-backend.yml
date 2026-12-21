@@ -3,11 +3,9 @@ name: Performance Hub backend
 on:
   workflow_dispatch:
   pull_request:
-    paths:
-      - 'tools/performance_hub/backend/**'
-      - 'tools/performance_hub/storage*'
-      - 'tools/performance_hub/import_cli.cpp'
-      - '.github/workflows/performance-hub-backend.yml'
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
     paths:
