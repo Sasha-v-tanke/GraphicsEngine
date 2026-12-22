@@ -137,7 +137,7 @@ async function audit(page, screen) {
   console.log('ACCESSIBILITY', screen, JSON.stringify(results))
   assert(!results.violations.some(({ impact }) => impact === 'critical' || impact === 'serious'))
 }
-async function selectCasesWithKeyboard(page) {
+async function selectCasesWithKeyboard(page, tabKey = 'Tab') {
   const search = page.getByRole('searchbox')
   for (const name of cases) {
     await search.fill(name)
@@ -145,7 +145,7 @@ async function selectCasesWithKeyboard(page) {
     await checkbox.waitFor()
     await search.focus()
     for (let tab = 0; tab < 9; tab++) {
-      await page.keyboard.press('Tab')
+      await page.keyboard.press(tabKey)
       if (await checkbox.evaluate((element) => document.activeElement === element)) break
     }
     assert(await checkbox.evaluate((element) => {
@@ -155,7 +155,7 @@ async function selectCasesWithKeyboard(page) {
     }))
     await page.keyboard.press('Space')
     assert(await checkbox.isChecked())
-    console.log('KEYBOARD Tab / focus-visible / Space', name)
+    console.log('KEYBOARD', tabKey, '/ focus-visible / Space', name)
   }
   await search.fill('')
   await page.getByText(/2 of \d+ cases selected/).waitFor()
@@ -402,7 +402,8 @@ async function detail(page, id) {
       const smoke = await secondContext.newPage()
       observePage(smoke, 'WebKit')
       await smoke.goto(base + '/benchmarks')
-      await selectCasesWithKeyboard(smoke)
+      // macOS WebKit uses Option+Tab to reach every control with its default preferences.
+      await selectCasesWithKeyboard(smoke, process.platform === 'darwin' ? 'Alt+Tab' : 'Tab')
       assert(await smoke.getByRole('button', { name: 'Build benchmarks' }).isEnabled())
       await audit(smoke, 'WebKit catalog')
       await smoke.getByRole('button', { name: 'Create preset from selection' }).press('Enter')
