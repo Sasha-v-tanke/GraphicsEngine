@@ -560,6 +560,93 @@ class ProtectedAdmissionTests(unittest.TestCase):
             self.merge(self.snapshot, self.snapshot)
         self.assertEqual(self.api.merge_requests, [])
 
+    def assert_retry_blocked(self):
+        self.ledger = Ledger(self.api)
+        with self.assertRaisesRegex(RuntimeError, "Unresolved merge intent"):
+            self.merge()
+        self.assertEqual(len(self.api.merge_requests), 1)
+
+    def test_merge_timeout_blocks_retry(self):
+        snapshot = self.passing_snapshot()
+        original = self.api.request
+
+        def timeout(path, payload, *, method):
+            if path == "/pulls/7/merge":
+                self.api.merge_requests.append(payload)
+                raise TimeoutError("Merge outcome unknown")
+            return original(path, payload, method=method)
+
+        with (
+            patch.object(self.api, "request", side_effect=timeout),
+            self.assertRaises(TimeoutError),
+        ):
+            self.merge(snapshot, snapshot, snapshot)
+        self.assertEqual(len(Ledger(self.api).records), 1)
+        self.assert_retry_blocked()
+
+    def test_ambiguous_merge_response_blocks_retry(self):
+        snapshot = self.passing_snapshot()
+        original = self.api.request
+
+        def ambiguous(path, payload, *, method):
+            if path == "/pulls/7/merge":
+                self.api.merge_requests.append(payload)
+                return {"merged": None}
+            return original(path, payload, method=method)
+
+        with (
+            patch.object(self.api, "request", side_effect=ambiguous),
+            self.assertRaisesRegex(RuntimeError, "Ambiguous merge response"),
+        ):
+            self.merge(snapshot, snapshot, snapshot)
+        self.assertEqual(len(Ledger(self.api).records), 2)
+        self.assert_retry_blocked()
+
+    def test_definitive_refusal_allows_fresh_attempt(self):
+        snapshot = self.passing_snapshot()
+        original = self.api.request
+
+        def refused(path, payload, *, method):
+            if path == "/pulls/7/merge":
+                self.api.merge_requests.append(payload)
+                return {"merged": False, "message": "Refused"}
+            return original(path, payload, method=method)
+
+        with (
+            patch.object(self.api, "request", side_effect=refused),
+            self.assertRaisesRegex(RuntimeError, "GitHub refused"),
+        ):
+            self.merge(snapshot, snapshot, snapshot)
+        self.ledger = Ledger(self.api)
+        self.merge(snapshot, snapshot, snapshot)
+        self.assertEqual(len(self.api.merge_requests), 2)
+        self.assertEqual(len(Ledger(self.api).records), 4)
+
+    def test_result_write_failure_blocks_retry(self):
+        snapshot = self.passing_snapshot()
+        original = self.api.request
+
+        def fail_result(path, payload, *, method):
+            if path != "/pulls/7/merge":
+                raw = base64.b64decode(payload["content"])
+                if json.loads(raw.splitlines()[-1])["payload"]["kind"] == "merge-result":
+                    raise OSError("Result write failed")
+            return original(path, payload, method=method)
+
+        with (
+            patch.object(self.api, "request", side_effect=fail_result),
+            self.assertRaisesRegex(OSError, "Result write failed"),
+        ):
+            self.merge(snapshot, snapshot, snapshot)
+        self.assertEqual(len(Ledger(self.api).records), 1)
+        self.assert_retry_blocked()
+
+    def test_unresolved_intent_is_scoped_to_pr(self):
+        self.ledger.append({"kind": "merge-intent", "repository_id": 123, "pr": 8})
+        self.ledger.require_resolved_intents(123, 7)
+        with self.assertRaisesRegex(RuntimeError, "Unresolved merge intent"):
+            self.ledger.require_resolved_intents(123, 8)
+
 
 if __name__ == "__main__":
     unittest.main()
