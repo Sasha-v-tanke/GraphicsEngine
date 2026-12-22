@@ -1,9 +1,9 @@
 # Reproduce the R1 browser verification
 
-Use a fresh checkout of the exact PR commit on Linux with the CI C++ compiler (Clang 23). The
+Use a fresh checkout of the exact PR commit on Linux or macOS. The
 test requires both loopback ports 18079 and 18080, the repository benchmark
 build dependencies, Node.js, Python 3.11+, CMake, GNU Make and SQLite development headers.
-Use a compiler supported by the repository. The test creates a fresh backend
+Use Clang 23 on Linux or the Xcode C++ compiler on macOS. The test creates a fresh backend
 data directory, builds the benchmark through the UI and writes a real offline
 report under the checkout's ignored benchmark output directory.
 
@@ -57,7 +57,4 @@ SHA in Google Benchmark context. The Web Job Runner's measurement command
 currently supplies the job identity as context, so those two Runs expose a
 null Git commit.
 
-On macOS, the current backend's process supervisor can fail with `EPERM` while
-signaling an exited process group leader. This prevents a clean UI Build on
-affected hosts. Linux avoids this platform issue without applying a backend
-patch to the tested checkout.
+On macOS, install the Playwright browsers without `--with-deps`.
