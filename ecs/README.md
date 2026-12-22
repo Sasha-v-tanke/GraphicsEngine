@@ -14,6 +14,8 @@
 - [AdaptiveBatchPlanner](#адаптивный-обход-иерархии).
 - [TransformResolver](#выборочный-world-transform-resolver).
 
+Практический сценарий фоновых вычислений и публикации результата: [асинхронная пользовательская система](../docs/how_to/custom_async_system.md).
+
 ## Границы реализации
 
 Публичные заголовки и зависимости заданы в [module.cmake](module.cmake): `Common`, `Thread`, `Math`. Внутренние coordinator, traversal, resolver и async run не являются установленным пользовательским API. Реализованный `Queue*` intake описан ниже отдельно от legacy immediate/`Defer*`. EntityRef/Scene facade уже реализован; range Query и typed systems остаются последующими задачами. Enabled API и фильтрация реализованы в FEATURE-0083. Пользовательская навигация находится в [docs](../docs/README.md); этот файл фиксирует механизмы и инварианты модуля.
