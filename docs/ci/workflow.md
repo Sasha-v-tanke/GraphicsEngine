@@ -289,8 +289,8 @@ A waiver cannot satisfy them or override native CodeQL enforcement.
 Merge intent records the exact revisions, block evidence and decision IDs,
 the approving review and the previous ledger blob. The controller compares
 fresh evidence before and after the intent write, re-reads the ledger and
-rulesets, and rechecks the PR, approval and waiver expiry before calling
-GitHub with the expected head. The Contents API rejects a stale ledger
+rulesets, and rechecks the PR, approval, latest run attempts and waiver
+expiry before calling GitHub with the expected head. The Contents API rejects a stale ledger
 blob on append. Merge and decision workflows share a concurrency group.
 A signed revocation becomes effective when its ledger append succeeds.
 Pending or cancelled dispatches do not record a decision.

@@ -11,7 +11,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from github_admission import GitHub, report
+from admission import Revision
+from github_admission import GitHub, latest_runs, report, run_attempts
 
 LEDGER_BRANCH = "ci-admission-ledger"
 LEDGER_PATH = "admission-ledger.jsonl"
@@ -454,7 +455,7 @@ def merge_snapshot(
     repository_id: int,
     ledger: Ledger,
     public_key: str,
-) -> tuple[dict[str, Any], dict[str, int]]:
+) -> dict[str, Any]:
     snapshot = report(api, number, include_comments=False)
     require_expected(snapshot, expected)
     if not snapshot["policy_integrity"]:
@@ -471,7 +472,11 @@ def merge_snapshot(
     ):
         raise RuntimeError("Native required checks must have verified passing evidence")
     approval = independent_approval(api, number, expected["head"], pr["user"]["id"])
-    return blocks, approval
+    return {
+        "blocks": blocks,
+        "approval": approval,
+        "run_attempts": snapshot["run_attempts"],
+    }
 
 
 def merge_admitted(
@@ -485,21 +490,18 @@ def merge_admitted(
     public_key: str,
     run_id: str,
 ) -> None:
-    blocks, approval = merge_snapshot(
-        api, number, expected, repository_id, ledger, public_key
-    )
+    admitted = merge_snapshot(api, number, expected, repository_id, ledger, public_key)
     before_intent = merge_snapshot(
         api, number, expected, repository_id, ledger, public_key
     )
-    if before_intent != (blocks, approval):
+    if before_intent != admitted:
         raise RuntimeError("Admission evidence or approval changed before merge intent")
     intent = {
         "kind": "merge-intent",
         "repository_id": repository_id,
         "pr": number,
         **expected,
-        "blocks": blocks,
-        "approval": approval,
+        **admitted,
         "prior_ledger_blob": ledger.blob,
         "run_id": run_id,
         "recorded_at": utc_now().isoformat(),
@@ -511,7 +513,7 @@ def merge_admitted(
     final = merge_snapshot(
         api, number, expected, repository_id, final_ledger, public_key
     )
-    if final != (blocks, approval):
+    if final != admitted:
         raise RuntimeError("Admission evidence or approval changed during merge")
     verify_deployment(api, repository, app_id)
     if Ledger(api).blob != ledger.blob:
@@ -519,13 +521,19 @@ def merge_admitted(
     pr = current_merge_pr(api, number, expected)
     if (
         independent_approval(api, number, expected["head"], pr["user"]["id"])
-        != approval
+        != admitted["approval"]
     ):
         raise RuntimeError("Independent approval changed during merge")
+    revision = Revision(expected["head"], expected["base"])
+    if (
+        run_attempts(latest_runs(api, revision, number, repository_id))
+        != admitted["run_attempts"]
+    ):
+        raise RuntimeError("CI run or attempt changed before merge request")
     now = utc_now()
     if any(
         item["admission"] == "WAIVED" and now >= timestamp(item["waiver_expires_at"])
-        for item in blocks.values()
+        for item in admitted["blocks"].values()
     ):
         raise RuntimeError("Signed waiver expired during merge")
     # GitHub enforces the expected HEAD and the native review, CI and scanning gates.

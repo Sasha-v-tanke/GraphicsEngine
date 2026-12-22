@@ -382,9 +382,8 @@ def report(
         or api.get("/git/ref/heads/main")["object"]["sha"] != revision.base
     ):
         raise ReportUnavailable("PR revision changed during report")
-    if run_attempts(
-        latest_runs(api, revision, number, repository["id"])
-    ) != run_attempts(runs):
+    attempts = run_attempts(runs)
+    if run_attempts(latest_runs(api, revision, number, repository["id"])) != attempts:
         raise ReportUnavailable("CI run or attempt changed during report")
     return {
         "head": revision.head,
@@ -395,6 +394,7 @@ def report(
         "policy_integrity": integrity,
         "blocks": result,
         "sources": sources,
+        "run_attempts": attempts,
         "decisions": audit,
     }
 

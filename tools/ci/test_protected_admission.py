@@ -25,8 +25,10 @@ from protected_admission import (
     validate_decision,
     validate_native_gates,
     validate_ruleset,
+    verify_deployment,
     verify_signature,
 )
+from test_github_admission import run
 
 NOW = datetime(2026, 12, 21, tzinfo=UTC)
 BLOCK = "CI/Small / Linux"
@@ -131,6 +133,7 @@ class FakeLedgerAPI:
         self.raw = b""
         self.blob = "initial"
         self.reviews = [review()]
+        self.runs = [run()]
         self.rulesets = deployment_rules()
         self.merge_requests = []
         self.on_intent = None
@@ -158,7 +161,9 @@ class FakeLedgerAPI:
             "sha": self.blob,
         }
 
-    def pages(self, path):
+    def pages(self, path, key=None):
+        if path.startswith("/actions/runs?") and key == "workflow_runs":
+            return iter(self.runs)
         if path != "/pulls/7/reviews":
             raise AssertionError(path)
         return iter(self.reviews)
@@ -365,11 +370,12 @@ class ProtectedAdmissionTests(unittest.TestCase):
 
     def passing_snapshot(self):
         self.snapshot["policy_integrity"] = True
+        self.snapshot["run_attempts"] = {".github/workflows/ci.yml": (10, 2)}
         self.snapshot["blocks"].update(
             {f"CI/{check}": {"execution": "PASS"} for check in NATIVE_REQUIRED_CHECKS}
         )
         self.snapshot["blocks"][OPTIONAL] = {"execution": "PASS"}
-        self.snapshot["sources"][OPTIONAL] = {"run_id": 11, "attempt": 1}
+        self.snapshot["sources"][OPTIONAL] = {"run_id": 10, "attempt": 2}
         return deepcopy(self.snapshot)
 
     def merge(self, *snapshots):
@@ -479,6 +485,25 @@ class ProtectedAdmissionTests(unittest.TestCase):
         changed["sources"][OPTIONAL]["attempt"] += 1
         with self.assertRaisesRegex(RuntimeError, "changed during merge"):
             self.merge(snapshot, snapshot, changed)
+        self.assertEqual(len(Ledger(self.api).records), 1)
+        self.assertEqual(self.api.merge_requests, [])
+
+    def test_new_attempt_after_final_evidence_blocks_squash_request(self):
+        snapshot = self.passing_snapshot()
+
+        def verify_then_rerun(api, repository, app_id):
+            verify_deployment(api, repository, app_id)
+            self.api.runs[0]["run_attempt"] += 1
+
+        with (
+            patch(
+                "protected_admission.verify_deployment", side_effect=verify_then_rerun
+            ),
+            self.assertRaisesRegex(
+                RuntimeError, "attempt changed before merge request"
+            ),
+        ):
+            self.merge(snapshot, snapshot, snapshot)
         self.assertEqual(len(Ledger(self.api).records), 1)
         self.assertEqual(self.api.merge_requests, [])
 
