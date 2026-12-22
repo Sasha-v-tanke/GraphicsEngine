@@ -144,9 +144,10 @@ class Ledger:
                     and payload["pr"] == number
                 ):
                     pending.add(digest(payload))
-            elif payload["kind"] == "merge-result":
-                if definitive_merge_response(payload.get("response")):
-                    pending.discard(payload["intent"])
+            elif payload["kind"] == "merge-result" and definitive_merge_response(
+                payload.get("response")
+            ):
+                pending.discard(payload["intent"])
         if pending:
             raise RuntimeError("Unresolved merge intent requires explicit reconciliation")
 
