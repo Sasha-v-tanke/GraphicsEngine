@@ -1,10 +1,19 @@
 """Validate benchmark evidence against independently retrieved GitHub metadata."""
 
+import argparse
+import os
 import re
+from pathlib import Path
 from typing import Any
 
 from admission import Revision
-from github_admission import BENCHMARK_BLOCK, JOB_KEYS, WORKFLOWS, verified_checkout
+from github_admission import (
+    BENCHMARK_BLOCK,
+    JOB_KEYS,
+    WORKFLOWS,
+    GitHub,
+    verified_checkout,
+)
 
 CI_PATH = ".github/workflows/ci.yml"
 
@@ -90,3 +99,61 @@ def validate_provenance(
         raise ValueError("Benchmark revision metadata mismatch")
     if JOB_KEYS[BENCHMARK_BLOCK] != "benchmark-catalog-linux":
         raise ValueError("Unexpected benchmark job key")
+
+
+def verify_download(
+    api: GitHub, raw: str, run_id: int, attempt: int, *, baseline: bool
+) -> None:
+    """Check downloaded metadata against the selected attempt and identity artifact."""
+    if run_id <= 0 or attempt <= 0:
+        raise ValueError("Invalid run or attempt")
+    repository_id = api.get("")["id"]
+    path = f"/actions/runs/{run_id}/attempts/{attempt}"
+    run = api.get(path)
+    jobs = list(api.pages(f"{path}/jobs", "jobs"))
+    name = f"ci-revision-{JOB_KEYS[BENCHMARK_BLOCK]}-{attempt}"
+    artifacts = [
+        item
+        for item in api.pages(f"/actions/runs/{run_id}/artifacts", "artifacts")
+        if item["name"] == name and not item["expired"]
+    ]
+    if len(artifacts) != 1:
+        raise ValueError("Expected exactly one revision identity artifact")
+    identity = api.revision_artifact(artifacts[0]["id"])
+    if identity is None or identity != raw:
+        raise ValueError("Downloaded revision differs from identity artifact")
+    event_shas = re.findall(r"^EventSHA=([0-9a-f]{40})$", identity, re.MULTILINE)
+    if len(event_shas) != 1:
+        raise ValueError("Missing or ambiguous event SHA")
+    event_commit = api.get(f"/git/commits/{event_shas[0]}")
+    validate_provenance(
+        raw,
+        run,
+        jobs,
+        event_commit,
+        run_id=run_id,
+        attempt=attempt,
+        repository_id=repository_id,
+        baseline=baseline,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", type=int, required=True)
+    parser.add_argument("--attempt", type=int, required=True)
+    parser.add_argument("--revision", type=Path, required=True)
+    parser.add_argument("--source", choices=("baseline", "candidate"), required=True)
+    args = parser.parse_args()
+    api = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])
+    verify_download(
+        api,
+        args.revision.read_text(encoding="utf-8"),
+        args.run,
+        args.attempt,
+        baseline=args.source == "baseline",
+    )
+
+
+if __name__ == "__main__":
+    main()
