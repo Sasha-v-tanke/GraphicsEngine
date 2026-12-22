@@ -1,3 +1,5 @@
+#include "../../samples/sample_10_ecs/scenario.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -158,6 +160,94 @@ TEST(SceneRuntime, InitialAndSystemCreatesAreCommittedBeforeExtraction) {
             EXPECT_FALSE(initial.IsPending());
             engine->Stop();
             EXPECT_FALSE(engine->GetLastError());
+        }
+    }
+}
+
+TEST(SceneRuntime, SharedEcsSampleAcrossWorkerAndSlotMatrix) {
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {1U, 2U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
+            NResources::ResourceManager resources;
+            NScene::SceneManager scenes;
+            const auto handle = scenes.CreateScene("ECS acceptance");
+            auto source = scenes.Acquire(handle);
+            const std::weak_ptr<NScene::Scene> lifetime = source;
+            NEcs::EntityRef mover;
+            NEcs::EntityRef stationary;
+            GpuConsumer gpu;
+            auto runtime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                    resources,
+                    [&](const auto& frame, const auto& publication, const auto& snapshot, const auto& plan) {
+                        gpu.Consume(frame, publication, snapshot, plan);
+                    },
+                    [&] { gpu.Drain(); });
+            auto* host = runtime.get();
+            auto engine = NEngine::NRuntime::EngineFactory::Create({slots, workers}, std::move(runtime));
+            engine->Start();
+            std::size_t count = 0;
+            const auto admit = [&](const auto& publish) {
+                std::optional<NEngine::FrameKey> frame;
+                NEcsSample::Require(Eventually([&] {
+                    frame = host->TryBeginFrame(*engine, scenes, publish);
+                    return frame.has_value() || engine->GetLastError().has_value();
+                }));
+                NEcsSample::Require(frame.has_value() && !engine->GetLastError());
+                NEcsSample::Require(engine->CompleteUserUpdate(*frame));
+                NEcsSample::Require(engine->Draw());
+                ++count;
+                NEcsSample::Require(Eventually([&] {
+                    return gpu.Count() == count || engine->GetLastError().has_value();
+                }));
+                NEcsSample::Require(!engine->GetLastError());
+            };
+            const auto checkViews = [&](bool expectMover, bool expectStationary) {
+                const auto held = gpu.Get(count - 1);
+                const auto& views = held->Snapshot->GetViews();
+                EXPECT_EQ(views.size(), static_cast<std::size_t>(expectMover) +
+                                                static_cast<std::size_t>(expectStationary));
+                bool foundMover = false;
+                bool foundStationary = false;
+                for (const auto& view: views) {
+                    const auto first = mover.GetReference().Identity;
+                    const auto second = stationary.GetReference().Identity;
+                    foundMover |= view.Id.Index == first.Index && view.Id.Generation == first.Generation;
+                    foundStationary |= view.Id.Index == second.Index && view.Id.Generation == second.Generation;
+                }
+                EXPECT_EQ(foundMover, expectMover);
+                EXPECT_EQ(foundStationary, expectStationary);
+            };
+            NEcsSample::RunScenario(
+                    *source,
+                    [&](NEcs::EntityRef& first, NEcs::EntityRef& second) {
+                        mover = first;
+                        stationary = second;
+                        for (auto* entity: {&first, &second}) {
+                            entity->AddComponent<NRenderer::TransformComponent>()
+                                    .AddComponent<NRenderer::CameraComponent>();
+                        }
+                    },
+                    [&] {
+                        if (count == 1) {
+                            mover.DisableComponent<NRenderer::CameraComponent>();
+                        } else if (count == 2) {
+                            mover.EnableComponent<NRenderer::CameraComponent>();
+                        }
+                        admit([&](auto& registry) { registry.Activate(handle); });
+                        checkViews(count != 2, count != 4);
+                        gpu.Complete(count - 1);
+                    });
+            admit([&](auto& registry) { registry.Activate(handle); });
+            checkViews(false, false);
+            source.reset();
+            scenes.Unload(handle);
+            EXPECT_FALSE(scenes.IsRegistered(handle));
+            EXPECT_TRUE(Eventually([&] { return lifetime.expired(); }));
+            EXPECT_FALSE(mover.IsAlive());
+            EXPECT_FALSE(stationary.IsAlive());
+            engine->Stop();
+            EXPECT_FALSE(engine->GetLastError());
+            EXPECT_EQ(engine->GetGpuRecycledFrameCount(), 5U);
         }
     }
 }
