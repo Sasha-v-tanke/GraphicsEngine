@@ -1,8 +1,10 @@
 """Regression tests for benchmark evidence provenance."""
 
 import unittest
+from unittest.mock import Mock
 
-from benchmark_provenance import validate_provenance
+from benchmark_provenance import validate_provenance, verify_download
+from github_admission import GitHub
 
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -152,6 +154,57 @@ class BenchmarkProvenanceTests(unittest.TestCase):
         self.run["head_repository"] = {"id": 43}
         with self.assertRaisesRegex(ValueError, "Baseline"):
             self.validate()
+
+    def download_api(self) -> Mock:
+        api = Mock(spec=GitHub)
+        api.get.side_effect = {
+            "": {"id": 42},
+            "/actions/runs/101/attempts/2": self.run,
+            f"/git/commits/{HEAD}": self.commit,
+        }.__getitem__
+        api.pages.side_effect = lambda path, key: {
+            ("/actions/runs/101/attempts/2/jobs", "jobs"): self.jobs,
+            ("/actions/runs/101/artifacts", "artifacts"): [
+                {
+                    "id": 601,
+                    "name": "ci-revision-benchmark-catalog-linux-2",
+                    "expired": False,
+                }
+            ],
+        }[path, key]
+        api.revision_artifact.return_value = self.raw
+        return api
+
+    def test_verify_download(self) -> None:
+        api = self.download_api()
+        verify_download(api, self.raw, 101, 2, baseline=True)
+        api.revision_artifact.assert_called_once_with(601)
+        api.get.assert_any_call("/actions/runs/101/attempts/2")
+        api.pages.assert_any_call("/actions/runs/101/attempts/2/jobs", "jobs")
+
+    def test_verify_download_rejects_mismatched_identity(self) -> None:
+        api = self.download_api()
+        api.revision_artifact.return_value = self.raw.replace("Attempt=2", "Attempt=1")
+        with self.assertRaisesRegex(ValueError, "differs from identity"):
+            verify_download(api, self.raw, 101, 2, baseline=True)
+
+    def test_verify_download_rejects_unavailable_identity(self) -> None:
+        api = self.download_api()
+        api.revision_artifact.return_value = None
+        with self.assertRaisesRegex(ValueError, "differs from identity"):
+            verify_download(api, self.raw, 101, 2, baseline=False)
+
+    def test_verify_download_rejects_missing_artifact(self) -> None:
+        api = self.download_api()
+        api.pages.side_effect = [self.jobs, []]
+        with self.assertRaisesRegex(ValueError, "exactly one revision"):
+            verify_download(api, self.raw, 101, 2, baseline=False)
+
+    def test_verify_download_propagates_api_failure(self) -> None:
+        api = self.download_api()
+        api.get.side_effect = OSError("API unavailable")
+        with self.assertRaisesRegex(OSError, "API unavailable"):
+            verify_download(api, self.raw, 101, 2, baseline=False)
 
 
 if __name__ == "__main__":
