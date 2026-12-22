@@ -74,7 +74,8 @@ public:
     }
 };
 
-inline void RunScenario(NScene::Scene& scene) {
+template<typename TSetup, typename TUpdate>
+void RunScenario(NScene::Scene& scene, TSetup setup, TUpdate update) {
     NEcs::EntityRef mover = scene.CreateEntity("mover")
                                     .AddComponent<Position>(Position{3})
                                     .AddComponent<Velocity>(Velocity{4})
@@ -85,6 +86,7 @@ inline void RunScenario(NScene::Scene& scene) {
     Require(mover.IsPending() && !mover.IsAlive() && !mover.HasComponent<Health>());
     Require(stationary.IsPending() && !stationary.IsAlive());
 
+    setup(mover, stationary);
     scene.AddSystem<MovementSystem>();
     scene.CommitPending();
     Require(mover.IsAlive() && stationary.IsAlive());
@@ -100,7 +102,7 @@ inline void RunScenario(NScene::Scene& scene) {
     mover.GetComponent<Health>().Damage(2);
     Require(mover.GetComponent<Health>().GetValue() == 8);
 
-    scene.GetWorld().RunSystems();
+    update();
     Require(mover.GetComponent<Position>().Value == 7);
     Require(stationary.GetComponent<Position>().Value == 20);
 
@@ -108,12 +110,12 @@ inline void RunScenario(NScene::Scene& scene) {
     Require(mover.IsComponentEnabled<Velocity>());
     scene.CommitPending();
     Require(!mover.IsComponentEnabled<Velocity>());
-    scene.GetWorld().RunSystems();
+    update();
     Require(mover.GetComponent<Position>().Value == 7);
 
     mover.EnableComponent<Velocity>();
     scene.CommitPending();
-    scene.GetWorld().RunSystems();
+    update();
     Require(mover.GetComponent<Position>().Value == 11);
 
     mover.RemoveComponent<Velocity>();
@@ -121,12 +123,18 @@ inline void RunScenario(NScene::Scene& scene) {
     Require(mover.HasComponent<Velocity>() && stationary.IsAlive());
     scene.CommitPending();
     Require(!mover.HasComponent<Velocity>() && !stationary.IsAlive());
-    scene.GetWorld().RunSystems();
+    update();
     Require(mover.GetComponent<Position>().Value == 11);
 
     mover.Destroy();
     scene.CommitPending();
     Require(!mover.IsAlive());
+}
+
+inline void RunScenario(NScene::Scene& scene) {
+    RunScenario(scene, [](NEcs::EntityRef&, NEcs::EntityRef&) {}, [&scene] {
+        scene.GetWorld().RunSystems();
+    });
 }
 
 } // namespace NEcsSample
