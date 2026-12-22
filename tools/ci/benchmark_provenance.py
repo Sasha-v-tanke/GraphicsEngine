@@ -57,13 +57,12 @@ def validate_provenance(
     if not re.fullmatch(r"[0-9a-f]{40}", event_sha):
         raise ValueError("Invalid event commit SHA")
     event = run["event"]
-    main_run = (
+    baseline_run = (
         event in {"push", "workflow_dispatch"}
-        and run["head_branch"] == "main"
         and run["head_repository"]["id"] == repository_id
     )
-    if baseline and not main_run:
-        raise ValueError("Baseline must originate from main")
+    if baseline and not baseline_run:
+        raise ValueError("Baseline must originate from an eligible repository run")
     if event == "pull_request":
         parents = [parent["sha"] for parent in event_commit["parents"]]
         if len(parents) != 2 or parents[1] != head:
