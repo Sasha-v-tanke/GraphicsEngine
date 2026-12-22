@@ -134,6 +134,22 @@ class Ledger:
             if payload["kind"] == "decision":
                 self._index_decision(payload)
 
+    def require_resolved_intents(self, repository_id: int, number: int) -> None:
+        pending = set()
+        for record in self.records:
+            payload = record["payload"]
+            if payload["kind"] == "merge-intent":
+                if (
+                    payload["repository_id"] == repository_id
+                    and payload["pr"] == number
+                ):
+                    pending.add(digest(payload))
+            elif payload["kind"] == "merge-result":
+                if definitive_merge_response(payload.get("response")):
+                    pending.discard(payload["intent"])
+        if pending:
+            raise RuntimeError("Unresolved merge intent requires explicit reconciliation")
+
     def _index_decision(self, payload: dict[str, Any]) -> None:
         event = payload["event"]
         identifier = digest(event)
@@ -479,6 +495,10 @@ def merge_snapshot(
     }
 
 
+def definitive_merge_response(response: Any) -> bool:
+    return isinstance(response, dict) and type(response.get("merged")) is bool
+
+
 def merge_admitted(
     api: GitHub,
     number: int,
@@ -490,6 +510,7 @@ def merge_admitted(
     public_key: str,
     run_id: str,
 ) -> None:
+    ledger.require_resolved_intents(repository_id, number)
     admitted = merge_snapshot(api, number, expected, repository_id, ledger, public_key)
     before_intent = merge_snapshot(
         api, number, expected, repository_id, ledger, public_key
@@ -552,7 +573,9 @@ def merge_admitted(
             "recorded_at": utc_now().isoformat(),
         }
     )
-    if not response.get("merged"):
+    if not definitive_merge_response(response):
+        raise RuntimeError("Ambiguous merge response requires explicit reconciliation")
+    if not response["merged"]:
         raise RuntimeError("GitHub refused to merge")
 
 
