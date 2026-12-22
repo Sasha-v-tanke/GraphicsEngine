@@ -66,9 +66,11 @@ class PerformanceTests(unittest.TestCase):
             (partial, complete),
             (partial, partial),
         ):
-            with self.subTest(baseline=baseline, candidate=candidate):
-                with self.assertRaisesRegex(ValueError, "Missing median: BM_Test/128"):
-                    compare(baseline, candidate, 10)
+            with (
+                self.subTest(baseline=baseline, candidate=candidate),
+                self.assertRaisesRegex(ValueError, "Missing median: BM_Test/128"),
+            ):
+                compare(baseline, candidate, 10)
         self.assertEqual(len(compare(complete, complete, 10)["cases"]), 2)
 
     def test_duplicate(self):
