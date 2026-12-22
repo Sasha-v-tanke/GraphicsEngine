@@ -64,10 +64,34 @@ of the current integration: the reporter validates the exact synthetic merge
 commit's parents, run ID, attempt and job identity. The benchmark catalog
 intentionally checks out the PR head; its result can be credited to the
 candidate only if their Git trees match. Missing or mismatched checkout
-identity blocks a PASS; the raw job conclusion is retained separately. Changes to CI policy paths are
-flagged as policy integrity failures rather than accepted as an ordinary
-test failure. Such infrastructure changes need a separately reviewed
-bootstrap procedure.
+identity blocks a PASS. The raw job conclusion is retained separately.
+The reporter rechecks selected run IDs and attempt numbers after collecting
+evidence. A new attempt supersedes the old one even before jobs or artifacts
+appear.
+
+Policy integrity checks both names of a renamed file and requires a complete
+PR file list. Changes to these paths require a separately reviewed bootstrap:
+
+- `.github/` and `tools/ci/` for workflows, actions, CodeQL, evidence and
+  admission.
+- `CMakeLists.txt`, CMake scripts and templates (`*.cmake`, `*.cmake.in`),
+  and CMake presets. This includes `tests/tests.cmake`, per-module test
+  registration, labels, CTest configuration, sanitizer flags, dependencies
+  and installed consumer builds.
+- Test shell scripts and `tests/common/` for CTest selection, exclusions
+  and skips, plus `tools/formatter/`, Clang, EditorConfig and ShellCheck
+  configuration.
+- Python tooling and test discovery configuration (`pyproject.toml`, Ruff
+  configuration, pytest configuration and `conftest.py`), the backend Python
+  dependency lock, and the Hub frontend package, npm, ESLint, TypeScript,
+  Vite and Vitest configuration.
+
+If a PR has an unavailable or stale candidate, an API failure or a failed
+status publication, its JSON entry records `BLOCKED`, the stage and the
+error. The reporter still processes the other PRs and exits unsuccessfully
+after writing the batch. A blocked entry does not publish a success or
+overwrite a status on an unverified candidate. Authentication failures and
+integrity errors such as duplicate expected jobs fail the run directly.
 
 ## Admission status and rollout
 
@@ -97,15 +121,14 @@ Recommended rollout:
 2. Merge the reviewed bootstrap using the existing protection.
 3. Exercise the reporter from main with a test PR, positive and negative
    owner decisions, unauthorized comments, revocation and base changes.
-4. Configure a protected admission mechanism and a narrowly scoped,
-   owner-only quality-rule bypass if required. Preserve squash-only PRs,
-   deletion/force-push protection and review-thread resolution.
+4. Configure the protected admission mechanism with independent native
+   reviews and the existing strict required checks and CodeQL thresholds.
 5. Merge Queue requires an organization-owned repository. GraphicsEngine
    is currently user-owned; merge-group triggers are future compatibility,
    not a deployable queue here. For this repository, use an independently
    authenticated merge controller as the exclusive normal merge actor,
-   serializing admission and merge, and validate it against the actual
-   strict current-base protection before replacing any existing checks.
+   serializing its own writes, and validate it against the actual strict
+   current-base protection before enabling protected merges.
 
 Changing repository rulesets requires administration access that the
 current GitHub connector cannot use. The main ruleset is visible at
@@ -174,20 +197,26 @@ Before provisioning, keep Protect main active. The owner must configure:
    ruleset must restrict updates to the App alone (always bypass for that
    rule). Never replace the audit file or reset the branch.
 4. Create a separate main writer ruleset that restricts updates to the App
-   alone, with PR-only bypass for that rule. Keep the existing main core
-   ruleset active with no bypass actors, including squash-only PRs, resolved
-   review threads, deletion and force-push protection. Do not grant the App
-   bypass of the core ruleset. Native CodeQL alert thresholds remain separate.
+   alone, with PR-only bypass for that rule. The active main core ruleset
+   must have an empty bypass list, squash-only PRs, resolved review threads,
+   linear history, and deletion and force-push protection. Require at least
+   one approving review, dismissal of stale approvals on push and approval
+   of the latest reviewable push by another person. Preserve strict
+   current-base checks for Small / Linux, ASan + UBSan / Linux and
+   Medium / MacOS, each sourced from GitHub Actions (App ID 15368), and the
+   existing CodeQL thresholds. The controller refuses to start without
+   these gates. The current Protect main rule has zero required approvals
+   and needs an owner configuration change before provisioning.
 5. Stage the initial activation in a maintenance window or a disposable
    repository with equivalent rules; the exclusive writer rule blocks
    ordinary merges immediately. Set repository variable
    `CI_ADMISSION_PROVISIONED=true`. Inspect the controller on a disposable
    PR before enabling writes. Only after an
    independently reviewed integration trial set environment variable
-   `CI_ADMISSION_ENABLED=true`. Existing required checks are still enforced
-   by GitHub until separately and explicitly reconfigured. Test all-pass,
-   failed/waived, revocation, unauthorized signature, stale head/base/attempt,
-   native merge denial and audit retention before replacing quality checks.
+   `CI_ADMISSION_ENABLED=true`. In the trial, use equivalent native
+   protections and test all-pass, optional failed/waived, revocation,
+   unauthorized signature, stale review/head/base/attempt, native merge
+   denial, API failure and audit retention. Keep the required checks active.
 
 GitHub's read-only ruleset API may hide bypass actors. Using the
 administrator's own authenticated CLI, fetch each of the four rulesets
@@ -241,19 +270,47 @@ intent and native GitHub PR merge event; never retry blindly. Ledger capacity
 is deliberately bounded; stop and perform an independently audited migration
 before the limit, rather than resetting or truncating history.
 
-An independent reviewer dispatches `merge` with the exact PR number, head,
-base and candidate after review. The controller rejects draft and
-policy-changing PRs, rechecks all blocks after persisting merge intent,
-verifies the protected rulesets again, and invokes GitHub's squash merge with
-an expected head. GitHub still enforces the native core rules. Because this App
-is the only normal main writer and all its operations are serialized, an old
-advisory status cannot authorize a merge. The controller never publishes a
-reusable protected success status. Dispatch requests that are canceled while
-pending have not been accepted; verify the audit entry before relying on a
-decision. A repository administrator can of course change rulesets or
-environment configuration; that is outside the normal agent threat model.
-Changes to controller policy require a separately reviewed administrative
-bootstrap, not a signed waiver of ordinary checks.
+Dispatch `merge` with the exact PR number, head, base and candidate. The
+controller uses the GitHub review API to find a submitted approval of that
+exact head by a human account with write access or higher. It compares
+numeric user IDs to exclude the PR author. Dismissed approvals, old
+commits and later changes-requested reviews by the same reviewer are
+ineligible. A change to the head requires fresh approval. Dispatching the
+workflow alone grants no approval. GitHub also enforces its native review
+rules when processing the squash request.
+
+The controller rejects draft and policy-changing PRs. Blocks have separate
+execution and admission states. Verified successful execution is `PASS`.
+A current signed acceptance can mark another execution result `WAIVED`
+without changing the original conclusion. Otherwise admission is `PENDING`.
+The three native required checks must each have verified passing evidence.
+A waiver cannot satisfy them or override native CodeQL enforcement.
+
+Merge intent records the exact revisions, block evidence and decision IDs,
+the approving review and the previous ledger blob. The controller compares
+fresh evidence before and after the intent write, re-reads the ledger and
+rulesets, and rechecks the PR, approval and waiver expiry before calling
+GitHub with the expected head. The Contents API rejects a stale ledger
+blob on append. Merge and decision workflows share a concurrency group.
+A signed revocation becomes effective when its ledger append succeeds.
+Pending or cancelled dispatches do not record a decision.
+
+GitHub's squash endpoint can enforce the head SHA and native rules at the
+merge itself. It has no conditional arguments for custom evidence, ledger
+state, base SHA or administrator attestation. External CI reruns, changes to
+artifacts or rulesets and administrative writes can occur after the final
+reads. The controller's additional evidence and waivers are checked at
+those reads. The mandatory native gates remain effective at merge as long
+as administrators keep the protections in place. The controller publishes
+no reusable protected success status. See the [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+and [ruleset parameters](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset).
+
+On API, ledger or configuration errors, inspect the run and durable audit
+record before retrying. If the merge call timed out or its result could not
+be appended, reconcile the intent against the GitHub PR merge event before
+starting a new operation. If attestation drifts, keep protected writes
+disabled until an administrator verifies the live rules. Controller policy
+changes require a separately reviewed administrative bootstrap.
 
 The new workflow is disabled until provisioning. Neither deployment nor an
 end-to-end protected merge is established merely by merging this source code.

@@ -1,34 +1,156 @@
 import base64
 import json
+import os
 import subprocess
 import tempfile
 import unittest
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from protected_admission import (
+    GITHUB_ACTIONS_APP_ID,
+    LEDGER_BRANCH,
+    NATIVE_REQUIRED_CHECKS,
+    REVISION_KEYS,
     Ledger,
     canonical,
     digest,
     evidence_id,
     key_id,
+    merge_admitted,
     protected_blocks,
     read_attested_ruleset,
     validate_decision,
+    validate_native_gates,
     validate_ruleset,
     verify_signature,
 )
 
 NOW = datetime(2026, 12, 21, tzinfo=UTC)
 BLOCK = "CI/Small / Linux"
+OPTIONAL = "CI/Heavy / MacOS"
+REPOSITORY = "owner/repo"
+APP = 456
+
+
+def review(reviewer=20, state="APPROVED", head="a" * 40, review_id=1):
+    return {
+        "id": review_id,
+        "user": {"id": reviewer, "type": "User", "login": f"user-{reviewer}"},
+        "state": state,
+        "commit_id": head,
+        "submitted_at": NOW.isoformat(),
+    }
+
+
+def deployment_rules():
+    def rule(rule_id, branch, types, bypass=None):
+        return {
+            "id": rule_id,
+            "name": f"ruleset-{rule_id}",
+            "source": REPOSITORY,
+            "source_type": "Repository",
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {
+                "ref_name": {"include": [f"refs/heads/{branch}"], "exclude": []}
+            },
+            "rules": [
+                {"type": kind} if isinstance(kind, str) else kind for kind in types
+            ],
+            "bypass_actors": [bypass] if bypass else [],
+            "updated_at": NOW.isoformat(),
+        }
+
+    return {
+        "1": rule(
+            1,
+            "main",
+            ["update"],
+            {
+                "actor_type": "Integration",
+                "actor_id": APP,
+                "bypass_mode": "pull_request",
+            },
+        ),
+        "2": rule(
+            2,
+            LEDGER_BRANCH,
+            ["update"],
+            {"actor_type": "Integration", "actor_id": APP, "bypass_mode": "always"},
+        ),
+        "3": rule(
+            3,
+            "main",
+            [
+                "deletion",
+                "non_fast_forward",
+                "required_linear_history",
+                {
+                    "type": "pull_request",
+                    "parameters": {
+                        "allowed_merge_methods": ["squash"],
+                        "required_review_thread_resolution": True,
+                        "required_approving_review_count": 1,
+                        "dismiss_stale_reviews_on_push": True,
+                        "require_last_push_approval": True,
+                    },
+                },
+                {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "strict_required_status_checks_policy": True,
+                        "required_status_checks": [
+                            {"context": check, "integration_id": GITHUB_ACTIONS_APP_ID}
+                            for check in sorted(NATIVE_REQUIRED_CHECKS)
+                        ],
+                    },
+                },
+                {
+                    "type": "code_scanning",
+                    "parameters": {
+                        "code_scanning_tools": [
+                            {
+                                "tool": "CodeQL",
+                                "security_alerts_threshold": "high_or_higher",
+                                "alerts_threshold": "errors",
+                            }
+                        ]
+                    },
+                },
+            ],
+        ),
+        "4": rule(4, LEDGER_BRANCH, ["deletion", "non_fast_forward"]),
+    }
 
 
 class FakeLedgerAPI:
     def __init__(self):
         self.raw = b""
         self.blob = "initial"
+        self.reviews = [review()]
+        self.rulesets = deployment_rules()
+        self.merge_requests = []
+        self.on_intent = None
 
     def get(self, path):
+        if path == "":
+            return {"default_branch": "main"}
+        if path.startswith("/rulesets/"):
+            return self.rulesets[path.rsplit("/", 1)[-1]]
+        if path == "/pulls/7":
+            return {
+                "state": "open",
+                "draft": False,
+                "user": {"id": 10},
+                "head": {"sha": "a" * 40},
+                "base": {"sha": "b" * 40, "ref": "main"},
+                "merge_commit_sha": "c" * 40,
+            }
+        if path == "/collaborators/user-20/permission":
+            return {"permission": "write", "user": {"id": 20}}
         return {
             "type": "file",
             "encoding": "base64",
@@ -36,12 +158,27 @@ class FakeLedgerAPI:
             "sha": self.blob,
         }
 
+    def pages(self, path):
+        if path != "/pulls/7/reviews":
+            raise AssertionError(path)
+        return iter(self.reviews)
+
     def request(self, path, payload, *, method):
+        if path == "/pulls/7/merge":
+            self.merge_requests.append(payload)
+            return {"merged": True}
         if method != "PUT" or payload["sha"] != self.blob:
             raise RuntimeError("Stale write")
         self.raw = base64.b64decode(payload["content"])
         self.blob = digest(self.raw.decode("ascii"))
-        return {"content": {"sha": self.blob}}
+        written = self.blob
+        if (
+            self.on_intent
+            and json.loads(self.raw.splitlines()[-1])["payload"]["kind"]
+            == "merge-intent"
+        ):
+            self.on_intent()
+        return {"content": {"sha": written}}
 
 
 class ProtectedAdmissionTests(unittest.TestCase):
@@ -51,7 +188,15 @@ class ProtectedAdmissionTests(unittest.TestCase):
         private = Path(cls.directory.name) / "private.pem"
         public = Path(cls.directory.name) / "public.pem"
         subprocess.run(
-            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-out", str(private)],
+            [
+                "openssl",
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-out",
+                str(private),
+            ],
             check=True,
             capture_output=True,
         )
@@ -120,9 +265,7 @@ class ProtectedAdmissionTests(unittest.TestCase):
         )
 
     def blocks(self, now=NOW):
-        return protected_blocks(
-            self.snapshot, 123, Ledger(self.api), self.public, now
-        )
+        return protected_blocks(self.snapshot, 123, Ledger(self.api), self.public, now)
 
     def test_signed_accept_and_revoke(self):
         accepted = self.event()
@@ -219,6 +362,178 @@ class ProtectedAdmissionTests(unittest.TestCase):
         rule["bypass_actors"] = [{"actor_type": "RepositoryRole"}]
         with self.assertRaises(RuntimeError):
             validate_ruleset(rule, "owner/repo", "main", [], {"update"})
+
+    def passing_snapshot(self):
+        self.snapshot["policy_integrity"] = True
+        self.snapshot["blocks"].update(
+            {f"CI/{check}": {"execution": "PASS"} for check in NATIVE_REQUIRED_CHECKS}
+        )
+        self.snapshot["blocks"][OPTIONAL] = {"execution": "PASS"}
+        self.snapshot["sources"][OPTIONAL] = {"run_id": 11, "attempt": 1}
+        return deepcopy(self.snapshot)
+
+    def merge(self, *snapshots):
+        env = {
+            "CI_RULESET_ATTESTATION": json.dumps(deployment_rules()),
+            "CI_MAIN_WRITER_RULESET": "1",
+            "CI_LEDGER_WRITER_RULESET": "2",
+            "CI_MAIN_CORE_RULESET": "3",
+            "CI_LEDGER_CORE_RULESET": "4",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("protected_admission.report", side_effect=snapshots),
+            patch("protected_admission.utc_now", return_value=NOW),
+        ):
+            merge_admitted(
+                self.api,
+                7,
+                {key: self.snapshot[key] for key in REVISION_KEYS},
+                REPOSITORY,
+                123,
+                APP,
+                self.ledger,
+                self.public,
+                "99",
+            )
+
+    def test_merge_requires_current_approval_by_independent_collaborator(self):
+        snapshot = self.passing_snapshot()
+        for reviews in (
+            [],
+            [review(reviewer=10)],
+            [review(state="DISMISSED")],
+            [review(head="e" * 40)],
+            [review(), review(state="CHANGES_REQUESTED", review_id=2)],
+        ):
+            with (
+                self.subTest(reviews=reviews),
+                self.assertRaisesRegex(RuntimeError, "current HEAD"),
+            ):
+                self.api.reviews = reviews
+                self.merge(snapshot)
+        self.assertEqual(self.api.merge_requests, [])
+        self.assertEqual(self.api.raw, b"")
+        self.api.reviews = [review(), review(state="COMMENTED", review_id=2)]
+        self.merge(snapshot, snapshot, snapshot)
+        self.assertEqual(
+            self.api.merge_requests,
+            [{"sha": snapshot["head"], "merge_method": "squash"}],
+        )
+        intent, result = [record["payload"] for record in Ledger(self.api).records]
+        self.assertEqual(intent["approval"], {"review_id": 1, "reviewer_id": 20})
+        self.assertEqual(intent["prior_ledger_blob"], "initial")
+        self.assertEqual(result["intent"], digest(intent))
+
+    def test_native_review_and_actions_configuration_required(self):
+        core = {rule["type"]: rule for rule in deployment_rules()["3"]["rules"]}
+        for field, value in (
+            ("required_approving_review_count", 0),
+            ("dismiss_stale_reviews_on_push", False),
+            ("require_last_push_approval", None),
+        ):
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(RuntimeError, "review gates"),
+            ):
+                rules = deepcopy(core)
+                rules["pull_request"]["parameters"][field] = value
+                validate_native_gates(rules)
+        rules = deepcopy(core)
+        del rules["required_status_checks"]
+        with self.assertRaisesRegex(RuntimeError, "Strict GitHub Actions"):
+            validate_native_gates(rules)
+        core["required_status_checks"]["parameters"]["required_status_checks"][0][
+            "integration_id"
+        ] = 1
+        with self.assertRaisesRegex(RuntimeError, "Strict GitHub Actions"):
+            validate_native_gates(core)
+
+    def test_pr_head_changes_after_intent(self):
+        snapshot = self.passing_snapshot()
+        changed = {**snapshot, "head": "e" * 40}
+        with self.assertRaisesRegex(RuntimeError, "revision is stale"):
+            self.merge(snapshot, snapshot, changed)
+        self.assertEqual(self.api.merge_requests, [])
+
+    def test_signed_waiver_cannot_satisfy_native_required_check(self):
+        self.passing_snapshot()
+        self.snapshot["blocks"][BLOCK]["execution"] = "FAIL"
+        self.record(self.event())
+        with self.assertRaisesRegex(RuntimeError, "Native required checks"):
+            self.merge(self.snapshot)
+        self.assertEqual(self.api.merge_requests, [])
+
+    def test_evidence_changes_before_intent(self):
+        snapshot = self.passing_snapshot()
+        changed = deepcopy(snapshot)
+        changed["sources"][OPTIONAL]["artifact_id"] = 99
+        with self.assertRaisesRegex(RuntimeError, "changed before merge intent"):
+            self.merge(snapshot, changed)
+        self.assertEqual(self.api.raw, b"")
+        self.assertEqual(self.api.merge_requests, [])
+
+    def test_new_attempt_after_intent_blocks_merge_even_if_checks_pass(self):
+        snapshot = self.passing_snapshot()
+        changed = deepcopy(snapshot)
+        changed["sources"][OPTIONAL]["attempt"] += 1
+        with self.assertRaisesRegex(RuntimeError, "changed during merge"):
+            self.merge(snapshot, snapshot, changed)
+        self.assertEqual(len(Ledger(self.api).records), 1)
+        self.assertEqual(self.api.merge_requests, [])
+
+    def test_dismissal_after_final_evidence_blocks_merge(self):
+        snapshot = self.passing_snapshot()
+        observations = [iter(self.api.reviews) for _ in range(3)]
+        observations.append(iter([review(state="DISMISSED")]))
+        with (
+            patch.object(self.api, "pages", side_effect=observations),
+            self.assertRaisesRegex(RuntimeError, "current HEAD"),
+        ):
+            self.merge(snapshot, snapshot, snapshot)
+        self.assertEqual(self.api.merge_requests, [])
+
+    def test_ruleset_change_after_intent_blocks_merge(self):
+        snapshot = self.passing_snapshot()
+        self.api.on_intent = lambda: self.api.rulesets["3"].update(updated_at="changed")
+        with self.assertRaisesRegex(RuntimeError, "Ruleset changed"):
+            self.merge(snapshot, snapshot, snapshot)
+        self.assertEqual(self.api.merge_requests, [])
+
+    def test_ledger_change_after_intent_blocks_merge(self):
+        snapshot = self.passing_snapshot()
+        self.api.on_intent = lambda: Ledger(self.api).append({"kind": "other-write"})
+        with self.assertRaisesRegex(RuntimeError, "ledger changed"):
+            self.merge(snapshot, snapshot)
+        self.assertEqual(self.api.merge_requests, [])
+
+    def test_signed_revocation_during_merge_preparation_blocks_merge(self):
+        self.passing_snapshot()
+        self.snapshot["blocks"][OPTIONAL]["execution"] = "FAIL"
+        evidence = evidence_id(self.snapshot, OPTIONAL)
+        accepted = self.event(block=OPTIONAL, evidence=evidence)
+        self.record(accepted)
+        revoke = self.event(
+            block=OPTIONAL,
+            evidence=evidence,
+            operation="revoke",
+            previous=digest(accepted),
+        )
+
+        def record_revoke():
+            Ledger(self.api).append(
+                {
+                    "kind": "decision",
+                    "event": revoke,
+                    "signature": self.sign(revoke),
+                    "key_id": key_id(self.public),
+                }
+            )
+
+        self.api.on_intent = record_revoke
+        with self.assertRaisesRegex(RuntimeError, "ledger changed"):
+            self.merge(self.snapshot, self.snapshot)
+        self.assertEqual(self.api.merge_requests, [])
 
 
 if __name__ == "__main__":

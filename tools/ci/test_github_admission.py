@@ -1,7 +1,13 @@
+import os
 import unittest
+from copy import deepcopy
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from admission import Revision
 from github_admission import (
+    ReportUnavailable,
+    collect_reports,
     matches_run,
     parse_decision,
     policy_changed,
@@ -182,6 +188,73 @@ class GitHubAdmissionTests(unittest.TestCase):
             )
         )
 
+    def test_test_registration_and_ci_configuration_require_separate_review(self):
+        for path in (
+            "CMakeLists.txt",
+            "tests/tests.cmake",
+            "cmake/utils/tests.cmake",
+            "graphics/test/tests.cmake",
+            "tests/small/package/consumer/CMakeLists.txt",
+            "CTestCustom.cmake.in",
+            "tests/common/common.sh",
+            "tests/medium/cpp/test_cpp.sh",
+            "cmake/sanitizers.cmake",
+            "CMakePresets.json",
+            ".github/codeql/codeql-config.yml",
+            ".clang-tidy",
+            "tests/small/shellcheck.sh",
+            "tools/formatter/format.sh",
+            "tools/performance_hub/backend/pyproject.toml",
+            "tools/performance_hub/backend/tests/conftest.py",
+            "tools/performance_hub/frontend/vite.config.ts",
+            "tools/performance_hub/frontend/eslint.config.js",
+            "tools/performance_hub/frontend/package-lock.json",
+        ):
+            with self.subTest(path=path):
+                api = FakeGitHub()
+                api.files = [{"filename": path}]
+                result = report(api, 7)
+                self.assertFalse(result["policy_integrity"])
+                self.assertFalse(result["admitted"])
+                self.assertTrue(
+                    policy_changed(
+                        [{"filename": "other.txt", "previous_filename": path}]
+                    )
+                )
+        self.assertTrue(report(FakeGitHub(), 7)["policy_integrity"])
+        self.assertFalse(
+            policy_changed([{"filename": "tests/small/metadata_codegen/test.cpp"}])
+        )
+
+    def test_new_attempt_with_no_jobs_supersedes_previous_evidence(self):
+        api = FakeGitHub()
+        block = "CI/Small / Linux"
+        api.runs[0]["run_attempt"] = 3
+        pages = api.pages
+        api.pages = lambda path, key=None: (
+            iter(()) if path == "/actions/runs/10/attempts/3/jobs" else pages(path, key)
+        )
+        result = report(api, 7)
+        self.assertEqual(result["blocks"][block]["execution"], "NOT_RUN")
+        self.assertEqual(result["sources"][block]["attempt"], 3)
+
+    def test_attempt_change_during_evidence_collection_blocks_report(self):
+        api = FakeGitHub()
+        original = deepcopy(api.runs)
+        newer = deepcopy(api.runs)
+        newer[0]["run_attempt"] = 3
+        with (
+            patch(
+                "github_admission.latest_runs",
+                side_effect=[
+                    {original[0]["path"]: original[0]},
+                    {newer[0]["path"]: newer[0]},
+                ],
+            ),
+            self.assertRaisesRegex(ReportUnavailable, "attempt changed"),
+        ):
+            report(api, 7)
+
     def test_failed_job_remains_failed(self):
         result = report(FakeGitHub(), 7)
         block = result["blocks"]["CI/Small / Linux"]
@@ -211,6 +284,76 @@ class GitHubAdmissionTests(unittest.TestCase):
         block = report(api, 7)["blocks"]["CI/Small / Linux"]
         self.assertEqual(block["execution"], "NOT_RUN")
         self.assertEqual(block["admission"], "PENDING")
+
+
+class BatchGitHub(FakeGitHub):
+    def __init__(self):
+        super().__init__()
+        self.published = []
+
+    def get(self, path):
+        if path == "/pulls/1":
+            return {**self.pr, "merge_commit_sha": None, "mergeable": False}
+        if path == "/pulls/2":
+            raise HTTPError(path, 404, "Candidate not found", {}, None)
+        if path == "/pulls/3":
+            raise HTTPError(path, 503, "API unavailable", {}, None)
+        if path == "/pulls/4":
+            return self.pr
+        if path == "/pulls/5":
+            return {**self.pr, "base": {**self.pr["base"], "sha": HEAD}}
+        return super().get(path)
+
+    def pages(self, path, key=None):
+        if path in {"/issues/4/comments", "/pulls/4/files"}:
+            return super().pages(path.replace("/4/", "/7/"), key)
+        return super().pages(path, key)
+
+    def request(self, path, payload, *, method=None):
+        if not self.published:
+            self.published.append("failed")
+            raise HTTPError(path, 502, "Publication failed", {}, None)
+        self.published.append(payload["state"])
+
+
+class ReportBatchTests(unittest.TestCase):
+    def test_pr_failures_leave_other_reports_and_publication_running(self):
+        api = BatchGitHub()
+        with patch.dict(
+            os.environ,
+            {
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_RUN_ID": "10",
+            },
+        ):
+            reports = collect_reports(api, [1, 2, 3, 4, 5, 7], publish_status=True)
+        self.assertEqual([result["pr"] for result in reports], [1, 2, 3, 4, 5, 7])
+        for result in reports[:5]:
+            self.assertFalse(result["admitted"])
+            self.assertEqual(result["state"], "BLOCKED")
+        self.assertEqual(
+            [result["error"]["stage"] for result in reports[:5]],
+            ["collect", "collect", "collect", "publish", "collect"],
+        )
+        self.assertIn("Merge candidate unavailable", reports[0]["error"]["message"])
+        self.assertIn("does not match current revision", reports[4]["error"]["message"])
+        self.assertNotIn("error", reports[5])
+        self.assertEqual(api.published, ["failed", "failure"])
+
+    def test_evidence_from_an_old_base_is_not_published_as_pass(self):
+        api = FakeGitHub()
+        api.runs = [run(base="e" * 40)]
+        (result,) = collect_reports(api, [7], publish_status=False)
+        self.assertFalse(result["admitted"])
+        self.assertEqual(result["blocks"]["CI/Small / Linux"]["execution"], "NOT_RUN")
+
+    def test_integrity_errors_are_not_caught(self):
+        api = FakeGitHub()
+        api.jobs *= 2
+        with self.assertRaisesRegex(RuntimeError, "Duplicate expected job"):
+            collect_reports(api, [7], publish_status=False)
 
 
 if __name__ == "__main__":

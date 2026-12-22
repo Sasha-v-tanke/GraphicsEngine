@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,8 @@ MAX_LEDGER_BYTES = 700000
 MAX_DECISION_BYTES = 8192
 MAX_VALIDITY = timedelta(hours=24)
 REVISION_KEYS = ("head", "base", "candidate")
+GITHUB_ACTIONS_APP_ID = 15368
+NATIVE_REQUIRED_CHECKS = {"Small / Linux", "ASan + UBSan / Linux", "Medium / MacOS"}
 EVENT_KEYS = {
     "repository_id",
     "pr",
@@ -73,9 +76,7 @@ def evidence_id(snapshot: dict[str, Any], block: str) -> str:
     )
 
 
-def verify_signature(
-    event: dict[str, Any], signature: str, public_key: str
-) -> None:
+def verify_signature(event: dict[str, Any], signature: str, public_key: str) -> None:
     message = canonical(event)
     if len(message) > MAX_DECISION_BYTES or len(signature) > 8192:
         raise ValueError("Decision exceeds size limit")
@@ -137,9 +138,8 @@ class Ledger:
         identifier = digest(event)
         scope = event_scope(event)
         previous = self.latest.get(scope)
-        if (
-            identifier in self.ids
-            or event["previous"] != (digest(previous["event"]) if previous else None)
+        if identifier in self.ids or event["previous"] != (
+            digest(previous["event"]) if previous else None
         ):
             raise RuntimeError("Decision chain is invalid")
         self.ids.add(identifier)
@@ -243,6 +243,7 @@ def protected_blocks(
             "evidence": evidence_id(snapshot, block),
             "previous": digest(decision["event"]) if decision else None,
             "reason": decision["event"]["reason"] if waived else None,
+            "waiver_expires_at": decision["event"]["expires_at"] if waived else None,
         }
     return result
 
@@ -337,22 +338,11 @@ def verify_deployment(api: GitHub, repository: str, app_id: int) -> None:
             "non_fast_forward",
             "required_linear_history",
             "pull_request",
+            "required_status_checks",
             "code_scanning",
         },
     )
-    pr_rule = main_rules["pull_request"]["parameters"]
-    if (
-        pr_rule["allowed_merge_methods"] != ["squash"]
-        or not pr_rule["required_review_thread_resolution"]
-    ):
-        raise RuntimeError("Native squash and review protections must remain")
-    tools = main_rules["code_scanning"]["parameters"]["code_scanning_tools"]
-    if {
-        "tool": "CodeQL",
-        "security_alerts_threshold": "high_or_higher",
-        "alerts_threshold": "errors",
-    } not in tools:
-        raise RuntimeError("Native CodeQL alert thresholds must remain")
+    validate_native_gates(main_rules)
     validate_ruleset(
         read_attested_ruleset(
             api, int(os.environ["CI_LEDGER_CORE_RULESET"]), attestation
@@ -364,9 +354,97 @@ def verify_deployment(api: GitHub, repository: str, app_id: int) -> None:
     )
 
 
+def validate_native_gates(main_rules: dict[str, Any]) -> None:
+    pr_rule = main_rules["pull_request"].get("parameters", {})
+    approvals = pr_rule.get("required_approving_review_count")
+    if (
+        pr_rule.get("allowed_merge_methods") != ["squash"]
+        or pr_rule.get("required_review_thread_resolution") is not True
+        or type(approvals) is not int
+        or approvals < 1
+        or pr_rule.get("dismiss_stale_reviews_on_push") is not True
+        or pr_rule.get("require_last_push_approval") is not True
+    ):
+        raise RuntimeError(
+            "Native squash and independent current-review gates are required"
+        )
+    status_rule = main_rules.get("required_status_checks", {}).get("parameters", {})
+    app_checks = {
+        check["context"]
+        for check in status_rule.get("required_status_checks", [])
+        if check.get("integration_id") == GITHUB_ACTIONS_APP_ID
+    }
+    if (
+        status_rule.get("strict_required_status_checks_policy") is not True
+        or not NATIVE_REQUIRED_CHECKS <= app_checks
+    ):
+        raise RuntimeError("Strict GitHub Actions checks are required on main")
+    tools = main_rules["code_scanning"]["parameters"]["code_scanning_tools"]
+    if {
+        "tool": "CodeQL",
+        "security_alerts_threshold": "high_or_higher",
+        "alerts_threshold": "errors",
+    } not in tools:
+        raise RuntimeError("Native CodeQL alert thresholds must remain")
+
+
 def require_expected(snapshot: dict[str, Any], expected: dict[str, str]) -> None:
     if any(snapshot[key] != expected[key] for key in REVISION_KEYS):
         raise RuntimeError("Requested PR revision is stale")
+
+
+def independent_approval(
+    api: GitHub, number: int, head: str, author_id: int
+) -> dict[str, int]:
+    if type(author_id) is not int:
+        raise RuntimeError("PR author identity is unavailable")
+    latest = {}
+    # GitHub returns reviews in chronological order. Comments and pending drafts
+    # do not change a reviewer's decision.
+    for review in api.pages(f"/pulls/{number}/reviews"):
+        reviewer = review.get("user") or {}
+        reviewer_id = reviewer.get("id")
+        if (
+            reviewer.get("type") == "User"
+            and type(reviewer_id) is int
+            and reviewer_id != author_id
+            and review["state"] not in {"COMMENTED", "PENDING"}
+        ):
+            latest[reviewer_id] = review
+    for reviewer_id, review in sorted(latest.items()):
+        if (
+            review["state"] != "APPROVED"
+            or review.get("commit_id") != head
+            or not review.get("submitted_at")
+        ):
+            continue
+        login = review["user"]["login"]
+        if not re.fullmatch(r"[A-Za-z0-9-]+", login):
+            raise RuntimeError("Invalid reviewer login")
+        collaborator = api.get(f"/collaborators/{login}/permission")
+        if (collaborator.get("user") or {}).get("id") == reviewer_id and collaborator[
+            "permission"
+        ] in {"write", "admin"}:
+            return {"review_id": review["id"], "reviewer_id": reviewer_id}
+    raise RuntimeError(
+        "An independent maintainer approval for the current HEAD is required"
+    )
+
+
+def current_merge_pr(
+    api: GitHub, number: int, expected: dict[str, str]
+) -> dict[str, Any]:
+    pr = api.get(f"/pulls/{number}")
+    if (
+        pr["state"] != "open"
+        or pr["draft"]
+        or pr["base"]["ref"] != "main"
+        or pr["head"]["sha"] != expected["head"]
+        or pr["base"]["sha"] != expected["base"]
+        or pr.get("merge_commit_sha") != expected["candidate"]
+    ):
+        raise RuntimeError("PR is no longer ready at the requested revision")
+    return pr
 
 
 def merge_snapshot(
@@ -376,103 +454,82 @@ def merge_snapshot(
     repository_id: int,
     ledger: Ledger,
     public_key: str,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, int]]:
     snapshot = report(api, number, include_comments=False)
     require_expected(snapshot, expected)
-    pr = api.get(f"/pulls/{number}")
-    if pr["draft"] or not snapshot["policy_integrity"]:
-        raise RuntimeError("Draft or policy-changing PR requires separate review")
-    if (
-        pr["state"] != "open"
-        or pr["head"]["sha"] != expected["head"]
-        or pr["base"]["sha"] != expected["base"]
-        or pr.get("merge_commit_sha") != expected["candidate"]
-    ):
-        raise RuntimeError("PR revision changed after evidence collection")
+    if not snapshot["policy_integrity"]:
+        raise RuntimeError("Policy-changing PR requires separate review")
+    pr = current_merge_pr(api, number, expected)
     blocks = protected_blocks(snapshot, repository_id, ledger, public_key, utc_now())
     if not blocks or any(
         item["admission"] not in {"PASS", "WAIVED"} for item in blocks.values()
     ):
         raise RuntimeError("Protected admission is incomplete")
-    return snapshot, blocks
+    if any(
+        blocks.get(f"CI/{check}", {}).get("admission") != "PASS"
+        for check in NATIVE_REQUIRED_CHECKS
+    ):
+        raise RuntimeError("Native required checks must have verified passing evidence")
+    approval = independent_approval(api, number, expected["head"], pr["user"]["id"])
+    return blocks, approval
 
 
-def main() -> None:
-    if os.environ.get("GITHUB_REF") != "refs/heads/main":
-        raise RuntimeError("Protected controller requires main")
-    repository = os.environ["GITHUB_REPOSITORY"]
-    api = GitHub(repository, os.environ["CI_APP_TOKEN"])
-    repository_id = api.get("")["id"]
-    if api.get("/git/ref/heads/main")["object"]["sha"] != os.environ["GITHUB_SHA"]:
-        raise RuntimeError("Controller checkout is not the current main")
-    verify_deployment(api, repository, int(os.environ["CI_APP_ID"]))
-    public_key = os.environ["CI_OWNER_PUBLIC_KEY"]
-    if not public_key.strip():
-        raise RuntimeError("Owner public key is not configured")
-    number = int(os.environ["CI_PR"])
-    operation = os.environ["CI_OPERATION"]
-    ledger = Ledger(api)
-    snapshot = report(api, number, include_comments=False)
-    blocks = protected_blocks(snapshot, repository_id, ledger, public_key, utc_now())
-    print(
-        json.dumps(
-            {
-                "repository_id": repository_id,
-                "pr": number,
-                **{key: snapshot[key] for key in REVISION_KEYS},
-                "policy_integrity": snapshot["policy_integrity"],
-                "blocks": blocks,
-            },
-            indent=2,
-        )
-    )
-    if operation == "inspect":
-        return
-    if os.environ.get("CI_ENABLED") != "true":
-        raise RuntimeError("Protected writes are not enabled")
-    run_id = os.environ["GITHUB_RUN_ID"]
-    if operation == "decision":
-        event = json.loads(os.environ["CI_DECISION"])
-        signature = os.environ["CI_SIGNATURE"]
-        verify_signature(event, signature, public_key)
-        validate_decision(event, snapshot, repository_id, ledger, utc_now())
-        ledger.append(
-            {
-                "kind": "decision",
-                "event": event,
-                "signature": signature,
-                "key_id": key_id(public_key),
-                "run_id": run_id,
-                "recorded_at": utc_now().isoformat(),
-            }
-        )
-        return
-    if operation != "merge":
-        raise ValueError("Unknown operation")
-    expected = {key: os.environ[f"CI_{key.upper()}"] for key in REVISION_KEYS}
-    snapshot, blocks = merge_snapshot(
+def merge_admitted(
+    api: GitHub,
+    number: int,
+    expected: dict[str, str],
+    repository: str,
+    repository_id: int,
+    app_id: int,
+    ledger: Ledger,
+    public_key: str,
+    run_id: str,
+) -> None:
+    blocks, approval = merge_snapshot(
         api, number, expected, repository_id, ledger, public_key
     )
+    before_intent = merge_snapshot(
+        api, number, expected, repository_id, ledger, public_key
+    )
+    if before_intent != (blocks, approval):
+        raise RuntimeError("Admission evidence or approval changed before merge intent")
     intent = {
         "kind": "merge-intent",
         "repository_id": repository_id,
         "pr": number,
         **expected,
         "blocks": blocks,
+        "approval": approval,
+        "prior_ledger_blob": ledger.blob,
         "run_id": run_id,
         "recorded_at": utc_now().isoformat(),
     }
     ledger.append(intent)
-    # Re-read everything after recording intent. Only this App may merge main.
     final_ledger = Ledger(api)
     if final_ledger.blob != ledger.blob:
         raise RuntimeError("Admission ledger changed during merge")
-    _, final_blocks = merge_snapshot(
+    final = merge_snapshot(
         api, number, expected, repository_id, final_ledger, public_key
     )
-    if final_blocks != blocks:
-        raise RuntimeError("Admission evidence changed during merge")
-    verify_deployment(api, repository, int(os.environ["CI_APP_ID"]))
+    if final != (blocks, approval):
+        raise RuntimeError("Admission evidence or approval changed during merge")
+    verify_deployment(api, repository, app_id)
+    if Ledger(api).blob != ledger.blob:
+        raise RuntimeError("Admission ledger changed during merge")
+    pr = current_merge_pr(api, number, expected)
+    if (
+        independent_approval(api, number, expected["head"], pr["user"]["id"])
+        != approval
+    ):
+        raise RuntimeError("Independent approval changed during merge")
+    now = utc_now()
+    if any(
+        item["admission"] == "WAIVED" and now >= timestamp(item["waiver_expires_at"])
+        for item in blocks.values()
+    ):
+        raise RuntimeError("Signed waiver expired during merge")
+    # GitHub enforces the expected HEAD and the native review, CI and scanning gates.
+    # The REST merge has no precondition for custom Actions evidence or ledger state.
     response = api.request(
         f"/pulls/{number}/merge",
         {"sha": expected["head"], "merge_method": "squash"},
@@ -489,6 +546,74 @@ def main() -> None:
     )
     if not response.get("merged"):
         raise RuntimeError("GitHub refused to merge")
+
+
+def main() -> None:
+    if os.environ.get("GITHUB_REF") != "refs/heads/main":
+        raise RuntimeError("Protected controller requires main")
+    repository = os.environ["GITHUB_REPOSITORY"]
+    api = GitHub(repository, os.environ["CI_APP_TOKEN"])
+    repository_id = api.get("")["id"]
+    if api.get("/git/ref/heads/main")["object"]["sha"] != os.environ["GITHUB_SHA"]:
+        raise RuntimeError("Controller checkout is not the current main")
+    app_id = int(os.environ["CI_APP_ID"])
+    verify_deployment(api, repository, app_id)
+    public_key = os.environ["CI_OWNER_PUBLIC_KEY"]
+    if not public_key.strip():
+        raise RuntimeError("Owner public key is not configured")
+    number = int(os.environ["CI_PR"])
+    operation = os.environ["CI_OPERATION"]
+    ledger = Ledger(api)
+    if operation != "inspect" and os.environ.get("CI_ENABLED") != "true":
+        raise RuntimeError("Protected writes are not enabled")
+    run_id = os.environ["GITHUB_RUN_ID"]
+    if operation == "merge":
+        expected = {key: os.environ[f"CI_{key.upper()}"] for key in REVISION_KEYS}
+        merge_admitted(
+            api,
+            number,
+            expected,
+            repository,
+            repository_id,
+            app_id,
+            ledger,
+            public_key,
+            run_id,
+        )
+        return
+    snapshot = report(api, number, include_comments=False)
+    blocks = protected_blocks(snapshot, repository_id, ledger, public_key, utc_now())
+    print(
+        json.dumps(
+            {
+                "repository_id": repository_id,
+                "pr": number,
+                **{key: snapshot[key] for key in REVISION_KEYS},
+                "policy_integrity": snapshot["policy_integrity"],
+                "blocks": blocks,
+            },
+            indent=2,
+        )
+    )
+    if operation == "inspect":
+        return
+    if operation == "decision":
+        event = json.loads(os.environ["CI_DECISION"])
+        signature = os.environ["CI_SIGNATURE"]
+        verify_signature(event, signature, public_key)
+        validate_decision(event, snapshot, repository_id, ledger, utc_now())
+        ledger.append(
+            {
+                "kind": "decision",
+                "event": event,
+                "signature": signature,
+                "key_id": key_id(public_key),
+                "run_id": run_id,
+                "recorded_at": utc_now().isoformat(),
+            }
+        )
+        return
+    raise ValueError("Unknown operation")
 
 
 if __name__ == "__main__":

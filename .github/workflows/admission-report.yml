@@ -41,6 +41,7 @@ jobs:
         run: |
           python3 tools/ci/github_admission.py --publish > admission.json
       - name: Summarize
+        if: always() && hashFiles('admission.json') != ''
         run: |
           python3 -m json.tool admission.json >> "$GITHUB_STEP_SUMMARY"
       - name: Upload report

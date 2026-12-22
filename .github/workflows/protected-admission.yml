@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
+        description: Merge requires a current independent GitHub review and native checks
         type: choice
         options: [inspect, decision, merge]
         required: true
@@ -27,6 +28,8 @@ permissions:
   contents: read
 
 concurrency:
+  # Serialize this App's ledger writes and squash requests. GitHub enforces
+  # native checks and reviews at the merge request.
   group: protected-admission-controller
   cancel-in-progress: false
 

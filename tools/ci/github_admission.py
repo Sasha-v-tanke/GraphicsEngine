@@ -1,6 +1,7 @@
 """Collect revision-bound CI evidence and publish an advisory admission status."""
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -61,6 +62,30 @@ JOB_KEYS = {
     "CI infrastructure/CI infrastructure / unit tests": "unit-tests",
 }
 BENCHMARK_BLOCK = "CI/Benchmark catalog / Linux"
+POLICY_FILENAMES = {
+    "CMakeLists.txt",
+    "CMakePresets.json",
+    "CMakeUserPresets.json",
+    "CTestCustom.cmake.in",
+    ".clang-format",
+    "_clang-format",
+    ".clang-tidy",
+    ".editorconfig",
+    ".shellcheckrc",
+    ".ruff.toml",
+    "ruff.toml",
+    "pyproject.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "setup.cfg",
+    "tox.ini",
+    "conftest.py",
+}
+HUB_FRONTEND = "tools/performance_hub/frontend/"
+
+
+class ReportUnavailable(RuntimeError):
+    """A PR has no current evidence that can be reported safely."""
 
 
 class GitHub:
@@ -168,11 +193,28 @@ def matches_run(
     )
 
 
+def is_policy_path(path: str) -> bool:
+    filename = path.rsplit("/", 1)[-1]
+    return (
+        path.startswith((".github/", "tools/ci/", "tools/formatter/", "tests/common/"))
+        or path.startswith("tests/")
+        and path.endswith(".sh")
+        or path.endswith((".cmake", ".cmake.in"))
+        or filename in POLICY_FILENAMES
+        or path == "tools/performance_hub/backend/requirements.lock"
+        or path.startswith(HUB_FRONTEND)
+        and (
+            filename in {"package.json", "package-lock.json", ".npmrc"}
+            or filename.startswith(
+                ("eslint.config.", "vite.config.", "vitest.config.", "tsconfig.")
+            )
+        )
+    )
+
+
 def policy_changed(files: Iterable[dict[str, Any]]) -> bool:
     return any(
-        name.startswith((".github/", "tools/ci/", "tools/formatter/", "tests/common/"))
-        or name.startswith("tests/test_") and name.endswith(".sh")
-        or name in {"tests/run_sanitizers.sh", "CMakePresets.json"}
+        is_policy_path(name)
         for item in files
         for name in (item["filename"], item.get("previous_filename", ""))
     )
@@ -183,7 +225,7 @@ def candidate_commit(
 ) -> dict[str, Any]:
     candidate = pr.get("merge_commit_sha")
     if not candidate or not re.fullmatch(r"[0-9a-f]{40}", candidate):
-        raise RuntimeError("Merge candidate unavailable")
+        raise ReportUnavailable("Merge candidate unavailable")
     commit = api.get(f"/git/commits/{candidate}")
     if (
         commit["sha"] != candidate
@@ -191,7 +233,7 @@ def candidate_commit(
         != [revision.base, revision.head]
         or api.get("/git/ref/heads/main")["object"]["sha"] != revision.base
     ):
-        raise RuntimeError("Merge candidate does not match current revision")
+        raise ReportUnavailable("Merge candidate does not match current revision")
     return commit
 
 
@@ -226,12 +268,27 @@ def verified_checkout(
     return values["Parents"] == f"{revision.base} {revision.head}"
 
 
+def latest_runs(
+    api: GitHub, revision: Revision, number: int, repository_id: int
+) -> dict[str, dict[str, Any]]:
+    runs = api.pages(f"/actions/runs?head_sha={revision.head}", "workflow_runs")
+    latest = {}
+    for run in sorted(runs, key=lambda item: item["id"], reverse=True):
+        if matches_run(run, revision, number, repository_id):
+            latest.setdefault(run["path"], run)
+    return latest
+
+
+def run_attempts(runs: dict[str, dict[str, Any]]) -> dict[str, tuple[int, int]]:
+    return {path: (run["id"], run["run_attempt"]) for path, run in runs.items()}
+
+
 def report(
     api: GitHub, number: int, *, include_comments: bool = True
 ) -> dict[str, Any]:
     pr = api.get(f"/pulls/{number}")
     if pr["state"] != "open" or pr["base"]["ref"] != "main":
-        raise ValueError("Only open PRs targeting main are supported")
+        raise ReportUnavailable("Only open PRs targeting main are supported")
     revision = Revision(pr["head"]["sha"], pr["base"]["sha"])
     candidate = candidate_commit(api, pr, revision)
     candidate_sha = candidate["sha"]
@@ -246,15 +303,8 @@ def report(
     ]
     evidence = {}
     sources = {}
-    runs = list(api.pages(f"/actions/runs?head_sha={revision.head}", "workflow_runs"))
-    seen = set()
-    for run in sorted(runs, key=lambda item: item["id"], reverse=True):
-        if not matches_run(run, revision, number, repository["id"]):
-            continue
-        path = run["path"]
-        if path in seen:
-            continue
-        seen.add(path)
+    runs = latest_runs(api, revision, number, repository["id"])
+    for path, run in runs.items():
         workflow, expected = WORKFLOWS[path]
         artifacts = list(api.pages(f"/actions/runs/{run['id']}/artifacts", "artifacts"))
         for job in api.pages(
@@ -292,6 +342,16 @@ def report(
                 "checkout_verified": verified,
                 "artifact_id": matches[0]["id"] if len(matches) == 1 else None,
             }
+        for name in expected:
+            sources.setdefault(
+                f"{workflow}/{name}",
+                {
+                    "run_id": run["id"],
+                    "attempt": run["run_attempt"],
+                    "raw_execution": "NOT_RUN",
+                    "checkout_verified": False,
+                },
+            )
     decisions = []
     audit = []
     comments = api.pages(f"/issues/{number}/comments") if include_comments else ()
@@ -321,7 +381,11 @@ def report(
         or current.get("merge_commit_sha") != candidate_sha
         or api.get("/git/ref/heads/main")["object"]["sha"] != revision.base
     ):
-        raise RuntimeError("PR revision changed during report")
+        raise ReportUnavailable("PR revision changed during report")
+    if run_attempts(
+        latest_runs(api, revision, number, repository["id"])
+    ) != run_attempts(runs):
+        raise ReportUnavailable("CI run or attempt changed during report")
     return {
         "head": revision.head,
         "base": revision.base,
@@ -347,7 +411,7 @@ def publish(api: GitHub, result: dict[str, Any]) -> None:
         or current["base"]["sha"] != revision.base
         or candidate_commit(api, current, revision)["sha"] != result["candidate"]
     ):
-        raise RuntimeError("Admission report is stale")
+        raise ReportUnavailable("Admission report is stale")
     api.request(
         f"/statuses/{result['candidate']}",
         {
@@ -369,6 +433,41 @@ def publish(api: GitHub, result: dict[str, Any]) -> None:
     )
 
 
+def collect_reports(
+    api: GitHub, numbers: Iterable[int], *, publish_status: bool
+) -> list[dict[str, Any]]:
+    reports = []
+    for number in numbers:
+        stage = "collect"
+        try:
+            result = report(api, number)
+            if publish_status:
+                stage = "publish"
+                publish(api, result)
+        except (
+            ReportUnavailable,
+            urllib.error.URLError,
+            TimeoutError,
+            http.client.HTTPException,
+        ) as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+                if error.code == 401:
+                    raise
+            result = {
+                "pr": number,
+                "admitted": False,
+                "state": "BLOCKED",
+                "error": {
+                    "stage": stage,
+                    "type": type(error).__name__,
+                    "message": str(error),
+                },
+            }
+        reports.append(result)
+    return reports
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pr", type=int)
@@ -380,13 +479,11 @@ def main() -> None:
         if args.pr
         else [pr["number"] for pr in api.pages("/pulls?state=open&base=main")]
     )
-    reports = []
-    for number in numbers:
-        result = report(api, number)
-        if args.publish:
-            publish(api, result)
-        reports.append(result)
+    # Finish enumerating PRs before isolating per-PR failures.
+    reports = collect_reports(api, numbers, publish_status=args.publish)
     print(json.dumps(reports, indent=2))
+    if any("error" in result for result in reports):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
