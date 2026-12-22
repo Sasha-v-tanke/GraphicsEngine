@@ -6,6 +6,8 @@
 
 #include <GraphicsEngine/ecs/entity_ref.h>
 #include <GraphicsEngine/ecs/system_context.h>
+#include <GraphicsEngine/lib/common/error/error.h>
+#include <GraphicsEngine/lib/common/error/exception.h>
 #include <GraphicsEngine/scene/scene.h>
 
 namespace NEcsSample {
@@ -42,6 +44,17 @@ inline void Require(bool condition) {
     }
 }
 
+template<typename TCallback>
+void RequireError(NCommon::EError expected, TCallback callback) {
+    try {
+        callback();
+    } catch (const NCommon::Exception& exception) {
+        Require(exception.code() == NCommon::make_error_code(expected));
+        return;
+    }
+    throw std::runtime_error("Expected ECS error was not thrown");
+}
+
 class MovementSystem {
 public:
     using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<Position>, NEcs::NSystem::Read<Velocity>>;
@@ -75,6 +88,15 @@ inline void RunScenario(NScene::Scene& scene) {
     scene.AddSystem<MovementSystem>();
     scene.CommitPending();
     Require(mover.IsAlive() && stationary.IsAlive());
+    RequireError(NCommon::EError::ALREADY_EXISTS, [&mover] {
+        mover.AddComponent<Health>(99);
+    });
+    RequireError(NCommon::EError::NOT_FOUND, [&stationary] {
+        (void)stationary.GetComponent<Velocity>();
+    });
+    RequireError(NCommon::EError::NOT_FOUND, [&stationary] {
+        stationary.RemoveComponent<Velocity>();
+    });
     mover.GetComponent<Health>().Damage(2);
     Require(mover.GetComponent<Health>().GetValue() == 8);
 
