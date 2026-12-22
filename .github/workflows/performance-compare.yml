@@ -62,13 +62,14 @@ jobs:
             test -s "$revision"
             if [[ "$source" == baseline ]]; then
               run_id="$BASELINE_RUN"
+              attempt="$BASELINE_ATTEMPT"
             else
               run_id="$CANDIDATE_RUN"
+              attempt="$CANDIDATE_ATTEMPT"
             fi
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "comparison/$source/run.json"
-            expected="$(jq -er .head_sha "comparison/$source/run.json")"
-            actual="$(sed -n 's/^HEAD=//p' "$revision")"
-            test "$expected" = "$actual"
+            python3 tools/ci/benchmark_provenance.py \
+              --run "$run_id" --attempt "$attempt" \
+              --source "$source" --revision "$revision"
             cp "${reports[0]}" "comparison/$source.json"
           done
           python3 tools/ci/performance.py \
