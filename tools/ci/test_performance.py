@@ -54,6 +54,23 @@ class PerformanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(report(), changed, 10)
 
+    def test_partial_median_inventory(self):
+        complete = report()
+        second = copy.deepcopy(complete["benchmarks"][0])
+        second["run_name"] = "BM_Test/128"
+        complete["benchmarks"].append(second)
+        partial = copy.deepcopy(complete)
+        partial["benchmarks"][1]["aggregate_name"] = "mean"
+        for baseline, candidate in (
+            (complete, partial),
+            (partial, complete),
+            (partial, partial),
+        ):
+            with self.subTest(baseline=baseline, candidate=candidate):
+                with self.assertRaisesRegex(ValueError, "Missing median: BM_Test/128"):
+                    compare(baseline, candidate, 10)
+        self.assertEqual(len(compare(complete, complete, 10)["cases"]), 2)
+
     def test_duplicate(self):
         changed = report()
         changed["benchmarks"].append(copy.deepcopy(changed["benchmarks"][0]))

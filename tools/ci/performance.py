@@ -17,13 +17,15 @@ UNIT_NS = {"ns": 1, "us": 1000, "ms": 1000000, "s": 1000000000}
 
 
 def medians(report: dict[str, Any]) -> dict[str, float]:
+    cases = set()
     result = {}
     for row in report["benchmarks"]:
         if row.get("error_occurred"):
             raise ValueError("Benchmark reported an error")
+        name = row["run_name"]
+        cases.add(name)
         if row.get("aggregate_name") != "median":
             continue
-        name = row["run_name"]
         if name in result:
             raise ValueError(f"Duplicate median: {name}")
         value = row["real_time"] * UNIT_NS[row["time_unit"]]
@@ -32,6 +34,8 @@ def medians(report: dict[str, Any]) -> dict[str, float]:
         result[name] = value
     if not result:
         raise ValueError("No median timings; use repeated benchmarks")
+    if missing := cases - result.keys():
+        raise ValueError(f"Missing median: {', '.join(sorted(missing))}")
     return result
 
 
