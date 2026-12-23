@@ -149,7 +149,9 @@ class Ledger:
             ):
                 pending.discard(payload["intent"])
         if pending:
-            raise RuntimeError("Unresolved merge intent requires explicit reconciliation")
+            raise RuntimeError(
+                "Unresolved merge intent requires explicit reconciliation"
+            )
 
     def _index_decision(self, payload: dict[str, Any]) -> None:
         event = payload["event"]
