@@ -14,3 +14,7 @@ export const routes: Route[] = [
 export function normalizeRoute(pathname: string) {
   return routes.some((route) => route.path === pathname && route.enabled) ? pathname : '/benchmarks'
 }
+
+export function runHref(id: string) {
+  return '/runs?' + new URLSearchParams({ run: id })
+}

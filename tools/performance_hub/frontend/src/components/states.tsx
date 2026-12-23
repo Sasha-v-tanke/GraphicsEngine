@@ -1,11 +1,12 @@
-import type { ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
 
 export function LoadingState({ label = 'Loading…' }: { label?: string }) {
   return <p className="state" role="status">{label}</p>
 }
 
 export function EmptyState({ title, detail }: { title: string; detail: string }) {
-  return <section className="state" aria-labelledby="empty-title"><h2 id="empty-title">{title}</h2><p>{detail}</p></section>
+  const titleId = useId()
+  return <section className="state" aria-labelledby={titleId}><h2 id={titleId}>{title}</h2><p>{detail}</p></section>
 }
 
 export function ErrorState({ error, retry }: { error: Error; retry?: () => void }) {
