@@ -266,7 +266,22 @@ event before appending the audit record. A signed revoke is an additional
 record, not deletion. All decisions, signatures, key fingerprints, workflow
 run IDs and merge intents/results are retained in the protected Git history.
 A failed or ambiguous merge request must be investigated using the recorded
-intent and native GitHub PR merge event; never retry blindly. Ledger capacity
+intent and native GitHub PR merge event; never retry blindly.
+
+Fixture-only reconciliation is a test harness, not a production recovery path.
+A fixture observation is independently supplied by the test and explicitly
+labelled as fixture evidence; it is not proof of a GitHub merge. The owner-signed
+reconciliation event binds the complete digest of the original merge intent,
+repository/PR/revision identity, result, evidence digest and previous ledger
+record. The verifier checks the existing owner-signature contract, exact
+intent uniqueness, evidence identity, fixture event identity, current ledger
+blob and replay/terminal-record constraints before appending to the existing
+hash-chained ledger. Unknown, contradictory, unavailable or stale evidence
+remains HOLD. A fixture reconciliation record never resolves a production
+merge intent in the controller and never enables retry, merge, provisioning
+or controller activation. Fixture keys and observations are restricted to
+unit tests.
+ Ledger capacity
 is deliberately bounded; stop and perform an independently audited migration
 before the limit, rather than resetting or truncating history.
 
