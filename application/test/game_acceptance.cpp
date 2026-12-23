@@ -12,6 +12,9 @@
 #include <gtest/gtest.h>
 
 // Keep this boundary because the repository formatter otherwise merges GoogleTest into project headers.
+#include "../../samples/sample_9_first_3d_game/consumer/temporary_assets.h"
+#include "../../samples/sample_9_first_3d_game/startup_assets.h"
+
 #include <application/application.h>
 #include <application/runtime/game_output.h>
 #include <application/service_manager.h>
@@ -21,9 +24,6 @@
 #include <resources/resource_manager.h>
 #include <window/engine/engine.h>
 #include <window/engine/factory.h>
-
-#include "../../samples/sample_9_first_3d_game/startup_assets.h"
-#include "../../samples/sample_9_first_3d_game/consumer/temporary_assets.h"
 
 namespace {
 

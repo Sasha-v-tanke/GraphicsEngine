@@ -12,8 +12,8 @@ template<typename T>
 bool IsMissing(NResources::ResourceManager& resources, NResources::ResourceHandle<T> handle) {
     const auto failure = resources.GetFailure(handle);
     return resources.GetState(handle) == NResources::EResourceState::FAILED && failure &&
-           failure->Code == NCommon::make_error_code(NCommon::EError::IO_ERROR) &&
-           !resources.GetCpuResource(handle) && !resources.TryAcquire(handle);
+           failure->Code == NCommon::make_error_code(NCommon::EError::IO_ERROR) && !resources.GetCpuResource(handle) &&
+           !resources.TryAcquire(handle);
 }
 
 template<typename T>
