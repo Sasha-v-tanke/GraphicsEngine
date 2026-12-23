@@ -5,6 +5,8 @@ SOURCES(
     adaptive.cpp
     transforms.cpp
     query.cpp
+    workload.cpp
+    workload.h
 )
 
 PRIVATE_DEPENDS(
