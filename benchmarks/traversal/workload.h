@@ -6,8 +6,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <GraphicsEngine/ecs/system_context.h>
 #include <GraphicsEngine/ecs/world.h>
-#include <GraphicsEngine/scene/scene.h>
 
 namespace NEcsWorkload {
 
