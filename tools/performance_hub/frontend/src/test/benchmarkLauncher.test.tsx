@@ -1,6 +1,8 @@
 import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { CatalogPicker, type CaseSelection } from '../components/CatalogPicker'
+import { performanceApi } from '../api/performance'
 import { BenchmarkLauncher, type BenchmarkCatalogView } from '../components/BenchmarkLauncher'
 import { benchmarkSubsystems } from './benchmarkFixtures'
 
@@ -16,6 +18,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount())
   host.remove()
+  vi.restoreAllMocks()
 })
 
 async function renderCatalog(catalog: BenchmarkCatalogView, query = '') {
@@ -125,4 +128,31 @@ it('announces a catalog error and exposes retry as a native button', async () =>
   expect(document.activeElement).toBe(retryButton)
   await act(async () => retryButton.click())
   expect(retry).toHaveBeenCalledOnce()
+})
+
+it('blocks stale selections and allows continuing after removing only unavailable cases', async () => {
+  vi.spyOn(performanceApi, 'buildProfiles').mockResolvedValue({
+    items: [{ id: 'release', supported: true, build_available: true, diagnostic: null }],
+  })
+  vi.spyOn(performanceApi, 'catalog').mockResolvedValue({
+    status: 'ready', diagnostic: null,
+    cases: [{ id: 'smoke', name: 'BM_Smoke', group: 'Smoke', parameters: null }],
+  })
+  const onContinue = vi.fn()
+  function Picker() {
+    const [selection, setSelection] = useState<CaseSelection>({ profile: 'release', cases: ['BM_Smoke', 'removed'] })
+    return <CatalogPicker selection={selection} onChange={setSelection} query="" onQueryChange={() => {}} onContinue={onContinue} />
+  }
+  await act(async () => root.render(<Picker />))
+  expect(host.textContent).toContain('Некоторые выбранные кейсы больше не зарегистрированы в этом профиле.')
+  expect(host.textContent).not.toContain('Some selected cases are no longer registered in this profile.')
+  const next = button('Создать пресет из выбранных кейсов')
+  expect(next.disabled).toBe(true)
+  await act(async () => next.click())
+  expect(onContinue).not.toHaveBeenCalled()
+  await act(async () => button('Убрать недоступные кейсы').click())
+  expect(host.textContent).not.toContain('Некоторые выбранные кейсы больше не зарегистрированы в этом профиле.')
+  expect(next.disabled).toBe(false)
+  await act(async () => next.click())
+  expect(onContinue).toHaveBeenCalledWith({ profile: 'release', cases: ['BM_Smoke'] })
 })

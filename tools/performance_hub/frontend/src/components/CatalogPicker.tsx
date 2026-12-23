@@ -113,7 +113,7 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
         <BenchmarkLauncher catalog={{ state: 'loading' }} query={query} onQueryChange={onQueryChange} /></>
       : <BenchmarkLauncher catalog={view} query={query} onQueryChange={onQueryChange} />}
     {invalidCases && <Notice>
-      Some selected cases are no longer registered in this profile.
+      Некоторые выбранные кейсы больше не зарегистрированы в этом профиле.
       <button type="button" onClick={() => onChange({ profile: profileId, cases: validCases })}>Убрать недоступные кейсы</button>
     </Notice>}
     {onContinue && <button type="button" disabled={!selectionReady}

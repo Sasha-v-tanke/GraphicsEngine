@@ -574,7 +574,7 @@ async function verifyCatalogErrors(page, preset) {
   } })
   await page.route(pattern, removed)
   await choose(page, preset)
-  await page.getByText('Some selected cases are no longer registered in this profile.').waitFor()
+  await page.getByText('Некоторые выбранные кейсы больше не зарегистрированы в этом профиле.').waitFor()
   assert(await page.getByRole('button', { name: 'Проверить параметры запуска' }).isDisabled())
   assert(await page.getByRole('button', { name: 'Сохранить версию' }).isDisabled())
   await page.unroute(pattern, removed)
