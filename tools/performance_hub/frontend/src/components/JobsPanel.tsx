@@ -3,6 +3,7 @@ import { performanceApi } from '../api/performance'
 import { runHref } from '../routes'
 import { useJobLogs } from '../useJobLogs'
 import { useResource } from '../useResource'
+import { jobStatusLabels } from '../jobStatusLabels'
 import { JobMonitor } from './JobMonitor'
 import { Pagination } from './controls'
 import { ErrorState, LoadingState, Notice } from './states'
@@ -21,12 +22,12 @@ export function JobsPanel({ jobId, selectJob, onBuildCompleted }: {
   const loadJobs = useCallback((signal: AbortSignal) => performanceApi.listJobs((page - 1) * pageSize, signal), [page])
   const jobs = useResource(loadJobs, pollMs)
   const snapshot = jobs.value
-  return <section aria-label="Benchmark jobs">
-    {jobs.loading && <LoadingState label="Loading jobs…" />}
+  return <section aria-label="Задачи бенчмарков">
+    {jobs.loading && <LoadingState label="Загружаем задачи…" />}
     {jobs.error && <ErrorState error={jobs.error} retry={jobs.refresh} />}
-    {snapshot?.available === false && <JobMonitor view={{ state: 'unavailable', detail: 'Job monitoring requires a configured benchmark runner.' }} />}
+    {snapshot?.available === false && <JobMonitor view={{ state: 'unavailable', detail: 'Для мониторинга задач настройте runner бенчмарков.' }} />}
     {snapshot?.available && <>
-      <JobMonitor view={{ state: 'ready', jobs: snapshot.items.map((job) => ({ ...job, detail: job.kind === 'build' ? `Build · ${job.build_profile ?? ''}` : job.failure?.message })) }} selectedId={jobId} onSelect={selectJob} />
+      <JobMonitor view={{ state: 'ready', jobs: snapshot.items.map((job) => ({ ...job, detail: job.kind === 'build' ? `Сборка · ${job.build_profile ?? ''}` : job.failure?.message })) }} selectedId={jobId} onSelect={selectJob} />
       {snapshot.total > pageSize &&
         <Pagination page={page} pageCount={Math.ceil(snapshot.total / pageSize)} onPage={setPage} />}
     </>}
@@ -66,7 +67,7 @@ function SelectedJob({ jobId, refreshJobs, selectJob, onBuildCompleted }: {
         if (new URLSearchParams(window.location.search).get('job') === jobId) selectJob(newJob.id)
       } else if (originalRevision) {
         const config = await performanceApi.resolvePreset(originalRevision)
-        if (config.build_if_needed) throw new Error('Save a preset with automatic build disabled before starting another job.')
+        if (config.build_if_needed) throw new Error('Перед повторным запуском сохраните пресет с отключённой автоматической сборкой.')
         const newJob = await performanceApi.startJob(config)
         if (new URLSearchParams(window.location.search).get('job') === jobId) selectJob(newJob.id)
       }
@@ -78,23 +79,23 @@ function SelectedJob({ jobId, refreshJobs, selectJob, onBuildCompleted }: {
     }
   }
 
-  return <section className="job-details" aria-label="Selected job">
-    <h3>{isBuild ? 'Build job' : 'Job'} <code>{jobId}</code></h3>
-    {loading && <LoadingState label="Loading selected job…" />}
+  return <section className="job-details" aria-label="Выбранная задача">
+    <h3>{isBuild ? 'Задача сборки' : 'Задача'} <code>{jobId}</code></h3>
+    {loading && <LoadingState label="Загружаем выбранную задачу…" />}
     {error && <ErrorState error={error} retry={refresh} />}
     {status && <>
-      <p role="status">Job status: {status}</p>
+      <p role="status">Статус задачи: {jobStatusLabels[status]}</p>
       {activeStatuses.has(status) && <button type="button" disabled={busy || !!error}
-        onClick={() => void act('cancel')}>Cancel job</button>}
-      {status === 'importing' && <Notice>The job is publishing its Run. Cancellation is unavailable during import.</Notice>}
+        onClick={() => void act('cancel')}>Отменить задачу</button>}
+      {status === 'importing' && <Notice>Задача сохраняет результат. При импорте отмена недоступна.</Notice>}
       {retryStatuses.has(status) && (originalRevision || (isBuild && value?.build_profile)
         ? <button type="button" disabled={busy || !!error} onClick={() => {
-          if (window.confirm(isBuild ? 'Start a new build for this profile?' : 'Start a new job using the original saved preset revision?')) void act('retry')
-        }}>Retry as new job</button>
-        : <Notice>This job has no saved preset revision. Select a saved preset to start another job.</Notice>)}
-      {value?.failure && <p role="alert">{value.failure.step}: {value.failure.message}</p>}
-      {status === 'completed' && value?.run_id && <a href={runHref(value.run_id)}>Run Details</a>}
-      {status === 'completed' && isBuild && <Notice>Build completed. The benchmark catalog has been refreshed.</Notice>}
+          if (window.confirm(isBuild ? 'Запустить новую сборку для этого профиля?' : 'Запустить новую задачу с исходной версией пресета?')) void act('retry')
+        }}>Запустить заново</button>
+        : <Notice>У задачи нет сохранённой версии пресета. Для нового запуска выберите сохранённый пресет.</Notice>)}
+      {value?.failure && <p role="alert">{{ configure: 'Конфигурация', build: 'Сборка', execution: 'Запуск', import: 'Импорт' }[value.failure.step]}: {value.failure.message}</p>}
+      {status === 'completed' && value?.run_id && <a href={runHref(value.run_id)}>Детали запуска</a>}
+      {status === 'completed' && isBuild && <Notice>Сборка завершена. Каталог бенчмарков обновлён.</Notice>}
       <SelectedJobLogs jobId={jobId} refresh={refresh} />
     </>}
     {actionError && <ErrorState error={actionError} />}
@@ -103,15 +104,15 @@ function SelectedJob({ jobId, refreshJobs, selectJob, onBuildCompleted }: {
 
 function SelectedJobLogs({ jobId, refresh }: { jobId: string; refresh(): void }) {
   const { tail, connection } = useJobLogs(jobId, refresh)
-  return <section aria-label="Job logs">
-    <h4>Job logs</h4>
+  return <section aria-label="Журнал задачи">
+    <h4>Журнал задачи</h4>
     <p role="status">{{
-      connecting: 'Connecting to job logs…',
-      connected: 'Showing the available log tail.',
-      reconnecting: 'Reconnecting to job logs. Any text shown is from the last connection.',
-      ended: 'Log stream finished.',
+      connecting: 'Подключаемся к журналу задачи…',
+      connected: 'Показаны последние доступные строки журнала.',
+      reconnecting: 'Восстанавливаем подключение к журналу. Показаны строки, полученные ранее.',
+      ended: 'Передача журнала завершена.',
     }[connection]}</p>
-    {tail.truncated && <Notice>Some log output was skipped or truncated. The displayed history is incomplete.</Notice>}
+    {tail.truncated && <Notice>Некоторые строки журнала пропущены или обрезаны.</Notice>}
     {Object.entries(tail.streams).map(([stream, data]) => data.text && <section key={stream}>
       <h5>{stream}</h5>
       <pre className="job-log" tabIndex={0} aria-label={stream}>{data.text}</pre>

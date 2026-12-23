@@ -1,19 +1,7 @@
 import { useId } from 'react'
 import type { JobStatus } from '../api/performance'
+import { jobStatusLabels } from '../jobStatusLabels'
 import { EmptyState, ErrorState, LoadingState, Notice } from './states'
-
-const jobStatusLabels = {
-  queued: 'Queued',
-  preparing: 'Preparing',
-  building: 'Building',
-  running: 'Running',
-  importing: 'Importing',
-  completed: 'Completed',
-  failed: 'Failed',
-  cancelled: 'Cancelled',
-  interrupted: 'Interrupted',
-  unsupported: 'Unsupported',
-} satisfies Record<JobStatus, string>
 
 export type JobSummary = {
   id: string
@@ -38,7 +26,7 @@ export function JobMonitor({ view, selectedId, onSelect }: {
 }) {
   const headingId = useId()
   return <section className="job-monitor" aria-labelledby={headingId}>
-    <h3 id={headingId}>Job Monitor</h3>
+    <h3 id={headingId}>Монитор задач</h3>
     {view.state === 'unavailable' && <Notice>{view.detail}</Notice>}
     {view.state === 'error' && <ErrorState error={view.error} retry={view.retry} />}
     {(view.state === 'ready' || view.state === 'reconnecting') && <JobSnapshot view={view} selectedId={selectedId} onSelect={onSelect} />}
@@ -52,12 +40,12 @@ function JobSnapshot({ view, selectedId, onSelect }: {
 }) {
   return <>
     {view.state === 'reconnecting' &&
-      <LoadingState label="Reconnecting to job updates. Any jobs shown reflect the last received status." />}
+      <LoadingState label="Восстанавливаем соединение. Показаны последние полученные статусы задач." />}
     {view.state === 'ready' && view.jobs.length === 0 &&
-      <EmptyState title="No benchmark jobs" detail="Benchmark jobs will appear here." />}
+      <EmptyState title="Нет задач" detail="Здесь появятся задачи по сборке и запуску бенчмарков." />}
     {view.jobs.length > 0 && <div className="table-scroll">
       <table>
-        <thead><tr><th scope="col">Job ID</th><th scope="col">Status</th><th scope="col">Details</th></tr></thead>
+        <thead><tr><th scope="col">ID задачи</th><th scope="col">Статус</th><th scope="col">Подробности</th></tr></thead>
         <tbody>{view.jobs.map((job) => <tr key={job.id}>
           <th scope="row">{onSelect
             ? <a href={`/benchmarks?job=${encodeURIComponent(job.id)}`} aria-current={selectedId === job.id ? 'true' : undefined}

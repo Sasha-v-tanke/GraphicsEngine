@@ -204,7 +204,7 @@ class JobRunner(JobsService):
         return self._settings.data_root
 
     async def create_job(self, preset_id: UUID, revision: int) -> JobRecord:
-        snapshot = self._presets.resolve(preset_id, revision)
+        snapshot = await self._presets.resolve_for_run(preset_id, revision, self)
         record = self._store.create(snapshot)
         self._wake.set()
         self._refresh()

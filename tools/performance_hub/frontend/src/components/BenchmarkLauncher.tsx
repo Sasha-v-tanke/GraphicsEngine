@@ -27,9 +27,9 @@ export type BenchmarkCatalogView =
   | { state: 'error'; error: Error; retry?: () => void }
 
 const unavailableTitles = {
-  unavailable: 'Benchmark catalog unavailable',
-  not_built: 'Benchmark build not found',
-  stale: 'Benchmark catalog is stale',
+  unavailable: 'Каталог бенчмарков недоступен',
+  not_built: 'Бенчмарки ещё не собраны',
+  stale: 'Сборка бенчмарков устарела',
 }
 
 export function BenchmarkLauncher({ catalog, query, onQueryChange }: {
@@ -37,8 +37,8 @@ export function BenchmarkLauncher({ catalog, query, onQueryChange }: {
   query: string
   onQueryChange(query: string): void
 }) {
-  return <section aria-label="Benchmark launcher">
-    <SearchField value={query} onChange={onQueryChange} label="Search benchmark catalog" />
+  return <section aria-label="Запуск бенчмарков">
+    <SearchField value={query} onChange={onQueryChange} label="Поиск по каталогу бенчмарков" />
     {catalog.state === 'ready'
       ? <BenchmarkSelection catalog={catalog} query={query} />
       : catalog.state === 'error'
@@ -54,7 +54,7 @@ function BenchmarkSelection({ catalog, query }: {
   const { subsystems, onSelectionChange } = catalog
   const cases = subsystems.flatMap((subsystem) => subsystem.benchmarks.flatMap((benchmark) => benchmark.cases))
   if (cases.length === 0) {
-    return <EmptyState title="No registered benchmark cases" detail="The current catalog is empty." />
+    return <EmptyState title="Нет зарегистрированных кейсов" detail="Каталог пуст." />
   }
 
   const selected = new Set(cases.filter((item) => catalog.selected.has(item.id)).map((item) => item.id))
@@ -73,23 +73,23 @@ function BenchmarkSelection({ catalog, query }: {
           matches.push({ id: item.id, label: item.name })
         }
       }
-      if (matches.length > 0) benchmarks.push({ id: benchmark.name, label: benchmark.name, groupLabel: `${benchmark.name} group`, children: matches })
+      if (matches.length > 0) benchmarks.push({ id: benchmark.name, label: benchmark.name, groupLabel: `Группа ${benchmark.name}`, children: matches })
     }
-    if (benchmarks.length > 0) items.push({ id: subsystem.name, label: subsystem.name, groupLabel: `${subsystem.name} subsystem`, children: benchmarks })
+    if (benchmarks.length > 0) items.push({ id: subsystem.name, label: subsystem.name, groupLabel: `Подсистема ${subsystem.name}`, children: benchmarks })
   }
 
   return <>
     <div className="benchmark-selection">
       <button type="button" disabled={visibleIds.every((id) => selected.has(id))}
-        onClick={() => onSelectionChange(new Set([...selected, ...visibleIds]))}>Select all shown</button>
+        onClick={() => onSelectionChange(new Set([...selected, ...visibleIds]))}>Выбрать все показанные</button>
       <button type="button" disabled={selected.size === 0}
-        onClick={() => onSelectionChange(new Set())}>Select none</button>
-      <output>{selected.size} of {cases.length} cases selected</output>
+        onClick={() => onSelectionChange(new Set())}>Снять выделение</button>
+      <output>Выбрано кейсов: {selected.size} из {cases.length}</output>
     </div>
     {visibleIds.length > 0
       ? <CheckboxTree items={items} selected={selected} onChange={onSelectionChange} showBulkAction={false} />
-      : <EmptyState title="No matching benchmark cases" detail="Change the search to find other registered cases." />}
+      : <EmptyState title="Кейсы не найдены" detail="Измените поисковый запрос." />}
     {terms.length > 0 && visibleIds.length > 0 &&
-      <Notice>Group checkboxes apply to the cases shown by the search.</Notice>}
+      <Notice>Выбор группы применяется к кейсам, видимым в результатах поиска.</Notice>}
   </>
 }
