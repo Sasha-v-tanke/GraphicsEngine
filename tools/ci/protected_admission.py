@@ -194,6 +194,79 @@ def key_id(public_key: str) -> str:
     return hashlib.sha256(public_key.strip().encode("utf-8")).hexdigest()
 
 
+def validate_fixture_reconciliation(
+    ledger: Ledger,
+    event: dict[str, Any],
+    signature: str,
+    public_key: str,
+    evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate a fixture audit record without authorizing production recovery.
+
+    Evidence is an independently supplied fixture observation, not a live API
+    contract. Only a positive, exact merge observation is supported.
+    """
+    verify_signature(event, signature, public_key)
+    matches = [
+        record["payload"]
+        for record in ledger.records
+        if record["payload"]["kind"] == "merge-intent"
+        and digest(record["payload"]) == event.get("intent")
+    ]
+    if len(matches) != 1:
+        raise ValueError("Unknown or ambiguous intent")
+    intent = matches[0]
+    identity = {
+        key: intent[key] for key in ("repository_id", "pr", *REVISION_KEYS)
+    }
+    expected = {
+        "operation": "fixture-reconciliation",
+        "intent": digest(intent),
+        **identity,
+        "result": "merged",
+        "evidence": digest(evidence),
+        "previous": ledger.records[-1]["id"],
+    }
+    if canonical(event) != canonical(expected):
+        raise ValueError("Reconciliation identity or evidence mismatch")
+    if any(
+        record["payload"].get("intent") == digest(intent)
+        and (
+            record["payload"]["kind"] == "fixture-reconciliation"
+            or (
+                record["payload"]["kind"] == "merge-result"
+                and definitive_merge_response(record["payload"].get("response"))
+            )
+        )
+        for record in ledger.records
+    ):
+        raise ValueError("Intent already has a terminal record")
+    if (
+        evidence.get("source") != "github-merge-event-fixture"
+        or evidence.get("merged") is not True
+        or canonical({key: evidence.get(key) for key in identity})
+        != canonical(identity)
+        or not re.fullmatch(r"[0-9a-f]{40}", evidence.get("merge_sha", ""))
+        or type(evidence.get("event_id")) is not int
+        or evidence["event_id"] <= 0
+    ):
+        raise ValueError("Unknown or inconsistent merge evidence")
+    if any(
+        record["payload"]["kind"] == "fixture-reconciliation"
+        and record["payload"]["evidence"]["event_id"] == evidence["event_id"]
+        for record in ledger.records
+    ):
+        raise ValueError("Merge event already recorded")
+    return {
+        "kind": "fixture-reconciliation",
+        "intent": digest(intent),
+        "event": event,
+        "signature": signature,
+        "key_id": key_id(public_key),
+        "evidence": evidence,
+    }
+
+
 def validate_decision(
     event: dict[str, Any],
     snapshot: dict[str, Any],
