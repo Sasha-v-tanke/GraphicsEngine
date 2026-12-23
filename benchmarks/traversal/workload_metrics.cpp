@@ -27,7 +27,7 @@ void* Allocate(std::size_t size, std::size_t alignment) {
             Count();
             return value;
         }
-        const auto handler = std::get_new_handler();
+        const std::new_handler handler = std::get_new_handler();
         if (handler == nullptr) {
             throw std::bad_alloc{};
         }
