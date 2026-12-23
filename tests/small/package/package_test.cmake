@@ -196,15 +196,23 @@ if (GRAPHICS_ENGINE_TEST_CONFIG)
     )
 endif ()
 
-_GRAPHICS_ENGINE_RUN(
-    "GraphicsEngine installation"
-    "${CMAKE_COMMAND}"
-    --install
-    "${GRAPHICS_ENGINE_BINARY_DIR}"
-    --prefix
-    "${installDirectory}"
-    ${installConfigurationArguments}
-)
+if (DEFINED ENV{GRAPHICS_ENGINE_PACKAGE_TEST_PREFIX})
+    set(installDirectory "$ENV{GRAPHICS_ENGINE_PACKAGE_TEST_PREFIX}")
+    if (NOT IS_ABSOLUTE "${installDirectory}"
+        OR NOT EXISTS "${installDirectory}/lib/cmake/GraphicsEngine/GraphicsEngineConfig.cmake")
+        message(FATAL_ERROR "Invalid external SDK test prefix")
+    endif ()
+else ()
+    _GRAPHICS_ENGINE_RUN(
+        "GraphicsEngine installation"
+        "${CMAKE_COMMAND}"
+        --install
+        "${GRAPHICS_ENGINE_BINARY_DIR}"
+        --prefix
+        "${installDirectory}"
+        ${installConfigurationArguments}
+    )
+endif ()
 
 
 # =============================================================================
@@ -264,6 +272,7 @@ _GRAPHICS_ENGINE_RUN(
     -B
     "${publicHeaderBuildDirectory}"
     "-DCMAKE_PREFIX_PATH=${installDirectory}"
+    "-DGraphicsEngine_DIR=${installDirectory}/lib/cmake/GraphicsEngine"
     ${consumerConfigureArguments}
 )
 
@@ -354,6 +363,7 @@ _GRAPHICS_ENGINE_RUN(
     -B
     "${consumerBuildDirectory}"
     "-DCMAKE_PREFIX_PATH=${installDirectory}"
+    "-DGraphicsEngine_DIR=${installDirectory}/lib/cmake/GraphicsEngine"
     ${consumerConfigureArguments}
 )
 
@@ -414,15 +424,19 @@ set(assetPipelineInstallDirectory "${assetPipelineTestDirectory}/install")
 set(assetPipelineConsumerBuildDirectory "${assetPipelineTestDirectory}/consumer")
 file(MAKE_DIRECTORY "${assetPipelineTestDirectory}")
 
-_GRAPHICS_ENGINE_RUN(
-    "Asset Pipeline temporary installation"
-    "${CMAKE_COMMAND}"
-    --install
-    "${GRAPHICS_ENGINE_BINARY_DIR}"
-    --prefix
-    "${assetPipelineInstallDirectory}"
-    ${installConfigurationArguments}
-)
+if (DEFINED ENV{GRAPHICS_ENGINE_PACKAGE_TEST_PREFIX})
+    set(assetPipelineInstallDirectory "${installDirectory}")
+else ()
+    _GRAPHICS_ENGINE_RUN(
+        "Asset Pipeline temporary installation"
+        "${CMAKE_COMMAND}"
+        --install
+        "${GRAPHICS_ENGINE_BINARY_DIR}"
+        --prefix
+        "${assetPipelineInstallDirectory}"
+        ${installConfigurationArguments}
+    )
+endif ()
 
 _GRAPHICS_ENGINE_RUN(
     "Asset Pipeline installed consumer configuration"
@@ -432,6 +446,7 @@ _GRAPHICS_ENGINE_RUN(
     -B
     "${assetPipelineConsumerBuildDirectory}"
     "-DCMAKE_PREFIX_PATH=${assetPipelineInstallDirectory}"
+    "-DGraphicsEngine_DIR=${assetPipelineInstallDirectory}/lib/cmake/GraphicsEngine"
     ${consumerConfigureArguments}
 )
 
@@ -464,6 +479,7 @@ _GRAPHICS_ENGINE_RUN(
     -B
     "${assetsConsumerBuildDirectory}"
     "-DCMAKE_PREFIX_PATH=${assetPipelineInstallDirectory}"
+    "-DGraphicsEngine_DIR=${assetPipelineInstallDirectory}/lib/cmake/GraphicsEngine"
     ${consumerConfigureArguments}
 )
 
@@ -528,6 +544,7 @@ execute_process(
     -B
     "${invalidComponentBuildDirectory}"
     "-DCMAKE_PREFIX_PATH=${installDirectory}"
+    "-DGraphicsEngine_DIR=${installDirectory}/lib/cmake/GraphicsEngine"
     "-DGRAPHICS_ENGINE_TEST_COMPONENTS=DefinitelyMissing"
     ${consumerConfigureArguments}
     RESULT_VARIABLE
