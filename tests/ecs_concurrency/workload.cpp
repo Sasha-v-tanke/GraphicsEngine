@@ -7,9 +7,8 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
-
 #include <GraphicsEngine/scene/scene.h>
+#include <gtest/gtest.h>
 #include <lib/thread/task/task_system.h>
 
 namespace NEcsWorkload {
