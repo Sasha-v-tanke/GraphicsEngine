@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <lib/thread/task/task_system.h>
 
 namespace NEcsWorkload {
 namespace {
@@ -68,6 +69,82 @@ TEST(EcsWorkload, RangeAndLegacyMatchReference) {
                 std::sort(legacy.begin(), legacy.end());
                 EXPECT_EQ(range, expected);
                 EXPECT_EQ(legacy, expected);
+            }
+        }
+    }
+}
+
+template<unsigned Index>
+void CheckPair(const NEcs::World& world, const std::vector<NEcs::Entity>& entities,
+               const std::vector<Row>& rows, unsigned iterations) {
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        const Row& row = rows[index];
+        const bool matches = row.Enabled && (row.Mask & (3U << Index)) == (3U << Index);
+        if ((row.Mask & (1U << Index)) != 0) {
+            EXPECT_EQ(world.GetComponent<Component<Index>>(entities[index]).Value,
+                      row.Values[Index] + (matches ? iterations * row.Values[Index + 1] : 0));
+        }
+        if ((row.Mask & (2U << Index)) != 0) {
+            EXPECT_EQ(world.GetComponent<Component<Index + 1>>(entities[index]).Value, row.Values[Index + 1]);
+        }
+    }
+}
+
+TEST(EcsWorkload, MixedWritesMatchEveryComponent) {
+    for (const EDensity density: {EDensity::EMPTY, EDensity::SPARSE, EDensity::DENSE}) {
+        for (const unsigned workers: {1U, 2U, 8U}) {
+            std::array<Reference, 4> actual{};
+            NScene::Scene scene;
+            auto& world = scene.GetWorld();
+            const auto rows = Generate(128, density, 8);
+            const auto entities = Populate(world, rows);
+            scene.AddSystem<MixedSystem<0>>(actual[0]);
+            scene.AddSystem<MixedSystem<2>>(actual[1]);
+            scene.AddSystem<MixedSystem<4>>(actual[2]);
+            scene.AddSystem<MixedSystem<6>>(actual[3]);
+            NCommon::TaskSystem tasks{workers};
+            for (unsigned iteration = 1; iteration <= 3; ++iteration) {
+                world.RunSystems(tasks);
+                CheckPair<0>(world, entities, rows, iteration);
+                CheckPair<2>(world, entities, rows, iteration);
+                CheckPair<4>(world, entities, rows, iteration);
+                CheckPair<6>(world, entities, rows, iteration);
+            }
+        }
+    }
+}
+
+TEST(EcsWorkload, StructuralRoundTripAndHierarchy) {
+    for (const EDensity density: {EDensity::EMPTY, EDensity::SPARSE, EDensity::DENSE}) {
+        NEcs::World world;
+        const auto rows = Generate(128, density, 8);
+        const auto entities = Populate(world, rows);
+        BuildHierarchy(world, entities);
+        {
+            const auto topology = world.AcquireTopologySnapshot();
+            for (std::size_t index = 1; index < entities.size(); ++index) {
+                EXPECT_EQ(topology.GetParent(world.GetEntityReference(entities[index])),
+                          world.GetEntityReference(entities[(index - 1) / 4]));
+            }
+        }
+        for (const bool reverse: {false, true}) {
+            Churn(world, entities, rows, reverse);
+            for (std::size_t index = 0; index < rows.size(); ++index) {
+                const bool present = ((rows[index].Mask & 1U) != 0) == reverse;
+                ASSERT_EQ(world.HasComponent<Component<0>>(entities[index]), present);
+                if (present) {
+                    EXPECT_EQ(world.GetComponent<Component<0>>(entities[index]).Value, rows[index].Values[0]);
+                }
+            }
+        }
+        for (const bool reverse: {false, true}) {
+            ToggleEnabled(world, entities, rows, reverse);
+            for (std::size_t index = 0; index < rows.size(); ++index) {
+                const auto entity = world.GetEntityReference(entities[index]);
+                EXPECT_EQ(world.IsEntityEnabled(entity), rows[index].Enabled == reverse);
+                if ((rows[index].Mask & 1U) != 0) {
+                    EXPECT_EQ(world.IsComponentEnabled<Component<0>>(entity), reverse);
+                }
             }
         }
     }
