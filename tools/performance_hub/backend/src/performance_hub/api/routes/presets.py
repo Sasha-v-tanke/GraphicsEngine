@@ -108,5 +108,7 @@ async def clone_preset(
 
 
 @router.get("/{preset_id}/revisions/{revision}/resolve", response_model=RunConfig)
-async def resolve_preset(preset_id: UUID, revision: int, presets: PresetsDep) -> RunConfig:
-    return await run_in_threadpool(presets.resolve, preset_id, revision)
+async def resolve_preset(
+    preset_id: UUID, revision: int, presets: PresetsDep, jobs: JobsDep
+) -> RunConfig:
+    return await presets.resolve_for_run(preset_id, revision, jobs)

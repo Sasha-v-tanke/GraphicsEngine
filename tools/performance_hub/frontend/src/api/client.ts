@@ -26,9 +26,9 @@ export function createApi(baseUrl = ''): PerformanceHubApi {
   return {
     async health(signal) {
       const response = await fetch(`${baseUrl}/health`, { headers: { Accept: 'application/json' }, signal })
-      if (!response.ok) throw new ApiError(`Health request failed (${response.status})`, response.status)
+      if (!response.ok) throw new ApiError(`Не удалось проверить состояние сервера (${response.status})`, response.status)
       const payload: unknown = await response.json()
-      if (!isHealth(payload)) throw new ApiError('Health response does not match the API contract')
+      if (!isHealth(payload)) throw new ApiError('Ответ о состоянии сервера не соответствует формату API')
       return payload
     },
   }

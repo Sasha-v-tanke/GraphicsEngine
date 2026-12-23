@@ -10,6 +10,12 @@ import { ErrorState, LoadingState } from './components/states'
 import { normalizeRoute, routes } from './routes'
 import './styles.css'
 
+const healthStatus = { ok: 'работает', degraded: 'ограниченная работа' }
+const storageStatus: Record<string, string> = {
+  'Storage available': 'Хранилище доступно',
+  'Storage unavailable': 'Хранилище недоступно',
+}
+
 function navigate(path: string) {
   window.history.pushState({}, '', path)
   window.dispatchEvent(new PopStateEvent('popstate'))
@@ -68,22 +74,22 @@ function App({ api }: { api?: PerformanceHubApi }) {
   }
   const currentRoute = routes.find((item) => item.path === route)
   return <div className="app-shell">
-    <a className="skip-link" href="#content">Skip to content</a>
+    <a className="skip-link" href="#content">Перейти к содержимому</a>
     <aside>
       <h1>Performance Hub</h1>
-      <nav aria-label="Main navigation"><ul>{routes.map((item) => <li key={item.path}>{item.enabled
+      <nav aria-label="Основная навигация"><ul>{routes.map((item) => <li key={item.path}>{item.enabled
         ? <a aria-current={route === item.path ? 'page' : undefined} href={item.path} onClick={(event) => {
           if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
           if (item.path === '/run-presets') setPresetSelection(undefined)
           event.preventDefault()
           navigate(item.path)
         }}>{item.label}</a>
-        : <span aria-disabled="true" title="Available in a later stage">{item.label}</span>
+        : <span aria-disabled="true" title="Раздел пока недоступен">{item.label}</span>
       }</li>)}</ul></nav>
-      <button className="status-link" type="button" onClick={() => navigate('/status')}>Backend: {loading ? 'checking' : health?.status ?? 'unavailable'}</button>
+      <button className="status-link" type="button" onClick={() => navigate('/status')}>Сервер: {loading ? 'проверка' : health ? healthStatus[health.status] : 'недоступен'}</button>
     </aside>
     <main id="content" tabIndex={-1}>
-      <header><p className="eyebrow">Performance measurements</p><h2 ref={routeHeading} tabIndex={-1}>{currentRoute?.label}</h2></header>
+      <header><p className="eyebrow">Замеры производительности</p><h2 ref={routeHeading} tabIndex={-1}>{currentRoute?.label}</h2></header>
       {route === '/benchmarks' && <>
         <CatalogPicker selection={selection} onChange={setSelection}
           query={params.get('q') ?? ''} onQueryChange={setBenchmarkQuery} onBuild={selectJob} buildVersion={completedBuild}
@@ -93,7 +99,7 @@ function App({ api }: { api?: PerformanceHubApi }) {
       {route === '/run-presets' && <RunPresets initial={presetSelection}
         onStarted={(id) => { if (window.location.pathname === '/run-presets') selectJob(id) }} />}
       {route === '/runs' && <Runs id={params.get('run') ?? ''} />}
-      {route === '/status' && <section className="health"><h2>Backend health</h2>{loading && <LoadingState label="Checking /health…" />}{healthError && <ErrorState error={healthError} retry={loadHealth} />}{health && <p role="status"><strong>{health.status}</strong>{health.version ? ` · ${health.version}` : ''}{health.detail ? ` · ${health.detail}` : ''}</p>}</section>}
+      {route === '/status' && <section className="health"><h2>Состояние сервера</h2>{loading && <LoadingState label="Проверяем состояние сервера…" />}{healthError && <ErrorState error={healthError} retry={loadHealth} />}{health && <p role="status"><strong>{healthStatus[health.status]}</strong>{health.version ? ` · ${health.version}` : ''}{health.detail ? ` · ${storageStatus[health.detail] ?? health.detail}` : ''}</p>}</section>}
     </main>
   </div>
 }
