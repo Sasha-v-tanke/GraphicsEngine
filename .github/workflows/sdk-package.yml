@@ -50,20 +50,39 @@ jobs:
           cmake --preset release-vulkan-glfw \
             -DGRAPHICS_ENGINE_BUILD_TESTS=ON -DGRAPHICS_ENGINE_INSTALL=ON
           cmake --build --preset release-vulkan-glfw
-      - name: Validate installed package and consumer
+      - name: Archive SDK candidate
         run: |
-          ctest --test-dir cmake-build-release-vulkan-glfw \
-            --no-tests=error --output-on-failure --verbose \
-            --output-junit "$GITHUB_WORKSPACE/package-tests.xml" \
-            -R '^GraphicsEnginePackage$'
-      - name: Archive validated SDK
-        run: |
+          mkdir -p "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/sdk-extracted"
           cmake --install cmake-build-release-vulkan-glfw --prefix "$RUNNER_TEMP/sdk"
           mkdir -p dist
           python3 tools/ci/record_revision.py
           cp ci-evidence/revision.txt dist/revision.txt
           tar -czf "dist/GraphicsEngine-${RUNNER_OS}-${RUNNER_ARCH}.tar.gz" -C "$RUNNER_TEMP/sdk" .
           python3 -c 'import hashlib,pathlib; p=next(pathlib.Path("dist").glob("*.tar.gz")); (p.parent / (p.name + ".sha256")).write_text(hashlib.file_digest(p.open("rb"), "sha256").hexdigest() + "  " + p.name + "\n")'
+      - name: Validate archived SDK and consumers
+        env:
+          GRAPHICS_ENGINE_PACKAGE_TEST_PREFIX: ${{ runner.temp }}/sdk-extracted
+        run: |
+          tar -xzf "dist/GraphicsEngine-${RUNNER_OS}-${RUNNER_ARCH}.tar.gz" -C "$GRAPHICS_ENGINE_PACKAGE_TEST_PREFIX"
+          ctest --test-dir cmake-build-release-vulkan-glfw \
+            --no-tests=error --output-on-failure --verbose \
+            --output-junit "$GITHUB_WORKSPACE/package-tests.xml" \
+            -R '^GraphicsEnginePackage      - name: Upload SDK candidate
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sdk-${{ matrix.os }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+      - name: Upload package test evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sdk-tests-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            package-tests.xml
+            cmake-build-release-vulkan-glfw/**/Testing/Temporary/*.log
+          if-no-files-found: warn
+
       - name: Upload SDK candidate
         uses: actions/upload-artifact@v7.0.2
         with:
