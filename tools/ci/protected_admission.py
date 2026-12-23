@@ -216,9 +216,7 @@ def validate_fixture_reconciliation(
     if len(matches) != 1:
         raise ValueError("Unknown or ambiguous intent")
     intent = matches[0]
-    identity = {
-        key: intent[key] for key in ("repository_id", "pr", *REVISION_KEYS)
-    }
+    identity = {key: intent[key] for key in ("repository_id", "pr", *REVISION_KEYS)}
     expected = {
         "operation": "fixture-reconciliation",
         "intent": digest(intent),
@@ -265,6 +263,25 @@ def validate_fixture_reconciliation(
         "key_id": key_id(public_key),
         "evidence": evidence,
     }
+
+
+def append_fixture_reconciliation(
+    ledger: Ledger,
+    event: dict[str, Any],
+    signature: str,
+    public_key: str,
+    evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """Append a signed fixture-only reconciliation after a fresh ledger read."""
+    current = Ledger(ledger.api)
+    if current.blob != ledger.blob or current.raw != ledger.raw:
+        raise RuntimeError("Ledger changed; reconciliation remains on HOLD")
+    payload = validate_fixture_reconciliation(
+        current, event, signature, public_key, evidence
+    )
+    current.append(payload)
+    return payload
+
 
 
 def validate_decision(
