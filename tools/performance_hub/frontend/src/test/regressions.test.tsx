@@ -5,6 +5,8 @@ import { createApi, type ServiceHealth, type PerformanceHubApi } from '../api/cl
 import { useHealth } from '../useHealth'
 import { CheckboxTree } from '../components/controls'
 import { DataTable } from '../components/DataTable'
+import { ErrorState } from '../components/states'
+import { performanceApi, PerformanceApiError } from '../api/performance'
 import { Runs } from '../components/Runs'
 
 let root: Root
@@ -97,4 +99,30 @@ it('paginates saved Runs using the opaque cursor returned by the API', async () 
   expect(request.mock.calls.map(([url]) => url)).toEqual([
     '/api/v1/runs?limit=20', '/api/v1/runs?limit=20&cursor=cursor%2B%2F%3D',
   ])
+})
+
+it.each([
+  ['revision_conflict', 'Preset revision has changed', 409, 'Ревизия пресета изменилась. Обновите данные.'],
+  ['invalid_selection', 'Build profile or benchmark cases are invalid', 422, 'Недопустимый профиль или набор кейсов.'],
+  ['runner_busy', 'Benchmark execution domain is busy', 409, 'Runner бенчмарков занят.'],
+  ['http_403', 'Request rejected', 403, 'Сервер отклонил запрос.'],
+] as const)('localizes structured API error %s without losing diagnostics', async (code, message, status, label) => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ error: { code, message } }), { status }))
+  const error = await performanceApi.getPreset('test').catch((reason: unknown) => reason)
+  expect(error).toBeInstanceOf(PerformanceApiError)
+  expect(error).toMatchObject({ code, message, status })
+  await mount(<ErrorState error={error as Error} />)
+  const alert = host.querySelector('[role="alert"]')!
+  expect(alert.querySelector('p')?.textContent).toBe(label)
+  expect(alert.querySelector('details p')?.textContent).toBe(message)
+})
+
+it.each([
+  new PerformanceApiError('future_code', 'Preset revision has changed', 409),
+  new PerformanceApiError('constructor', 'Raw diagnostic /tmp/example', 500),
+  new Error('Preset revision has changed'),
+])('preserves unrecognized errors without guessing from their message', async (error) => {
+  await mount(<ErrorState error={error} />)
+  expect(host.querySelector('[role="alert"] p')?.textContent).toBe(error.message)
+  expect(host.querySelector('details')).toBeNull()
 })
