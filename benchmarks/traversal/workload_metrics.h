@@ -3,7 +3,7 @@
 #include <benchmark/benchmark.h>
 
 #if defined(__linux__) || defined(__APPLE__)
-#include <sys/resource.h>
+    #include <sys/resource.h>
 #endif
 
 namespace NEcsWorkload {
@@ -14,12 +14,12 @@ inline void ReportMemory(benchmark::State& state) {
     state.counters["allocations_available"] = 0;
     state.counters["process_peak_rss_available"] = 0;
 #if defined(__linux__) || defined(__APPLE__)
-    struct rusage usage {};
+    struct rusage usage{};
     if (getrusage(RUSAGE_SELF, &usage) == 0) {
         double bytes = static_cast<double>(usage.ru_maxrss);
-#if defined(__linux__)
+    #if defined(__linux__)
         bytes *= 1024;
-#endif
+    #endif
         state.counters["process_peak_rss_bytes"] = bytes;
         state.counters["process_peak_rss_available"] = 1;
     }
