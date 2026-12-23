@@ -66,10 +66,9 @@ public:
             range.push_back(entity.GetReference());
             position.Value += velocity.Value;
         }
-        context.ForEach<Position, Velocity>(
-                [&callbacks](const NEcs::EntityRef& entity, Position&, const Velocity&) {
-                    callbacks.push_back(entity.GetReference());
-                });
+        context.ForEach<Position, Velocity>([&callbacks](const NEcs::EntityRef& entity, Position&, const Velocity&) {
+            callbacks.push_back(entity.GetReference());
+        });
         Require(std::is_permutation(range.begin(), range.end(), callbacks.begin(), callbacks.end()));
     }
 };
@@ -80,9 +79,8 @@ void RunScenario(NScene::Scene& scene, TSetup setup, TUpdate update) {
                                     .AddComponent<Position>(Position{3})
                                     .AddComponent<Velocity>(Velocity{4})
                                     .AddComponent<Health>(10);
-    NEcs::EntityRef stationary = scene.CreateEntity("stationary")
-                                         .AddComponent<Position>(Position{20})
-                                         .AddComponent<Health>(15);
+    NEcs::EntityRef stationary =
+            scene.CreateEntity("stationary").AddComponent<Position>(Position{20}).AddComponent<Health>(15);
     Require(mover.IsPending() && !mover.IsAlive() && !mover.HasComponent<Health>());
     Require(stationary.IsPending() && !stationary.IsAlive());
 
@@ -90,15 +88,9 @@ void RunScenario(NScene::Scene& scene, TSetup setup, TUpdate update) {
     scene.AddSystem<MovementSystem>();
     scene.CommitPending();
     Require(mover.IsAlive() && stationary.IsAlive());
-    RequireError(NCommon::EError::ALREADY_EXISTS, [&mover] {
-        mover.AddComponent<Health>(99);
-    });
-    RequireError(NCommon::EError::NOT_FOUND, [&stationary] {
-        (void)stationary.GetComponent<Velocity>();
-    });
-    RequireError(NCommon::EError::NOT_FOUND, [&stationary] {
-        stationary.RemoveComponent<Velocity>();
-    });
+    RequireError(NCommon::EError::ALREADY_EXISTS, [&mover] { mover.AddComponent<Health>(99); });
+    RequireError(NCommon::EError::NOT_FOUND, [&stationary] { (void)stationary.GetComponent<Velocity>(); });
+    RequireError(NCommon::EError::NOT_FOUND, [&stationary] { stationary.RemoveComponent<Velocity>(); });
     mover.GetComponent<Health>().Damage(2);
     Require(mover.GetComponent<Health>().GetValue() == 8);
 
@@ -132,9 +124,7 @@ void RunScenario(NScene::Scene& scene, TSetup setup, TUpdate update) {
 }
 
 inline void RunScenario(NScene::Scene& scene) {
-    RunScenario(scene, [](NEcs::EntityRef&, NEcs::EntityRef&) {}, [&scene] {
-        scene.GetWorld().RunSystems();
-    });
+    RunScenario(scene, [](NEcs::EntityRef&, NEcs::EntityRef&) {}, [&scene] { scene.GetWorld().RunSystems(); });
 }
 
 } // namespace NEcsSample
