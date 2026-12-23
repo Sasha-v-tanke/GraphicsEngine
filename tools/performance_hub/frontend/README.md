@@ -13,7 +13,7 @@ The Vite development server proxies `/health` and `/api` to the local Performanc
 
 ## API boundary
 
-Production code calls only `src/api/client.ts`; it does not contain demo data. Fixtures and mocked API implementations are limited to tests. The initial C/H01 contract surface is `GET /health`; endpoints introduced by later backend stages must extend this typed boundary rather than making ad-hoc `fetch` calls in components.
+Production requests go through `src/api/`; it does not contain demo data. Fixtures and mocked API implementations are limited to tests. The typed clients in `src/api/` cover health, saved presets and the job runner. See [Run benchmarks in the web UI](docs/run-benchmarks.md) for the workflow and current API coverage.
 
 ## Components
 
