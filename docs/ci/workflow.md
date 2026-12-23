@@ -281,7 +281,8 @@ remains HOLD. A fixture reconciliation record never resolves a production
 merge intent in the controller and never enables retry, merge, provisioning
 or controller activation. Fixture keys and observations are restricted to
 unit tests.
- Ledger capacity
+
+Ledger capacity
 is deliberately bounded; stop and perform an independently audited migration
 before the limit, rather than resetting or truncating history.
 
