@@ -283,7 +283,6 @@ def append_fixture_reconciliation(
     return payload
 
 
-
 def validate_decision(
     event: dict[str, Any],
     snapshot: dict[str, Any],
