@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
+
+#include <GraphicsEngine/scene/scene.h>
 #include <lib/thread/task/task_system.h>
 
 namespace NEcsWorkload {
@@ -36,7 +39,7 @@ TEST(EcsWorkload, StableGenerator) {
 }
 
 TEST(EcsWorkload, RangeAndLegacyMatchReference) {
-    using Entry = std::pair<std::uint32_t, std::uint64_t>;
+    using Entry = std::tuple<std::uint32_t, std::uint64_t, std::uint64_t>;
     for (const EDensity density: {EDensity::EMPTY, EDensity::SPARSE, EDensity::DENSE}) {
         for (const unsigned mix: {2U, 4U, 8U}) {
             NEcs::World world;
@@ -51,16 +54,16 @@ TEST(EcsWorkload, RangeAndLegacyMatchReference) {
                 for (std::size_t index = 0; index < rows.size(); ++index) {
                     const Row& row = rows[index];
                     if ((row.Mask & 3U) == 3U && (includeDisabled || row.Enabled)) {
-                        expected.emplace_back(entities[index].Index, row.Values[0] + row.Values[1]);
+                        expected.emplace_back(entities[index].Index, row.Values[0], row.Values[1]);
                     }
                 }
                 const auto query = readWorld.Query<Component<0>, Component<1>>();
                 for (auto [entity, first, second]: includeDisabled ? query.IncludeDisabled() : query.SkipDisabled()) {
-                    range.emplace_back(entity.GetReference().Identity.Index, first.Value + second.Value);
+                    range.emplace_back(entity.GetReference().Identity.Index, first.Value, second.Value);
                 }
                 readWorld.Query<Component<0>, Component<1>>(
                         [&legacy](NEcs::Entity entity, const Component<0>& first, const Component<1>& second) {
-                            legacy.emplace_back(entity.Index, first.Value + second.Value);
+                            legacy.emplace_back(entity.Index, first.Value, second.Value);
                         },
                         includeDisabled ? NEcs::EQueryEnabledPolicy::INCLUDE_DISABLED
                                         : NEcs::EQueryEnabledPolicy::SKIP_DISABLED);
