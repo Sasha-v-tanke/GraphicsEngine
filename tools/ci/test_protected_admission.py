@@ -486,15 +486,17 @@ class ProtectedAdmissionTests(unittest.TestCase):
             (event, {**evidence, "merged": None}),
             (event, {**evidence, "source": "untrusted"}),
         ):
-            with self.subTest(event=changed_event, evidence=changed_evidence):
-                with self.assertRaises(ValueError):
-                    append_fixture_reconciliation(
-                        self.ledger,
-                        changed_event,
-                        self.sign(changed_event),
-                        self.public,
-                        changed_evidence,
-                    )
+            with (
+                self.subTest(event=changed_event, evidence=changed_evidence),
+                self.assertRaises(ValueError),
+            ):
+                append_fixture_reconciliation(
+                    self.ledger,
+                    changed_event,
+                    self.sign(changed_event),
+                    self.public,
+                    changed_evidence,
+                )
 
     def test_fixture_reconciliation_rejects_stale_ledger(self):
         event, evidence = self.fixture_reconciliation()
