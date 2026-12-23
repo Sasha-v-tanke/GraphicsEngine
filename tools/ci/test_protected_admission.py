@@ -629,7 +629,10 @@ class ProtectedAdmissionTests(unittest.TestCase):
         def fail_result(path, payload, *, method):
             if path != "/pulls/7/merge":
                 raw = base64.b64decode(payload["content"])
-                if json.loads(raw.splitlines()[-1])["payload"]["kind"] == "merge-result":
+                if (
+                    json.loads(raw.splitlines()[-1])["payload"]["kind"]
+                    == "merge-result"
+                ):
                     raise OSError("Result write failed")
             return original(path, payload, method=method)
 
