@@ -4,6 +4,7 @@
     #include <atomic>
     #include <cstdlib>
     #include <new>
+    #include <thread>
 
 namespace {
 std::atomic<bool> active{false};
@@ -90,4 +91,59 @@ std::uint64_t EndAllocations() {
     return 0;
 #endif
 }
+#ifdef GE_WORKLOAD_COUNT_NEW
+namespace {
+void ProbeAllocations() {
+    void* scalar = ::operator new(32);
+    void* array = ::operator new[](32);
+    void* aligned = ::operator new(64, std::align_val_t{64});
+    void* nothrow = ::operator new(32, std::nothrow);
+    benchmark::DoNotOptimize(scalar);
+    benchmark::DoNotOptimize(array);
+    benchmark::DoNotOptimize(aligned);
+    benchmark::DoNotOptimize(nothrow);
+    ::operator delete(scalar);
+    ::operator delete[](array);
+    ::operator delete(aligned, std::align_val_t{64});
+    ::operator delete(nothrow);
+}
+
+void BM_EcsAllocationProbe(benchmark::State& state) {
+    for ([[maybe_unused]] auto _: state) {
+        ProbeAllocations();
+        BeginAllocations();
+        ProbeAllocations();
+        const std::uint64_t local = EndAllocations();
+        std::atomic<bool> ready{false};
+        std::atomic<bool> go{false};
+        std::atomic<bool> done{false};
+        std::thread worker{[&] {
+            ready.store(true, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            ProbeAllocations();
+            done.store(true, std::memory_order_release);
+        }};
+        while (!ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        BeginAllocations();
+        go.store(true, std::memory_order_release);
+        while (!done.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        const std::uint64_t remote = EndAllocations();
+        worker.join();
+        ProbeAllocations();
+        const std::uint64_t inactive = EndAllocations();
+        if (local != 4 || remote != 4 || inactive != remote) {
+            state.SkipWithError("Allocation probe failed");
+            break;
+        }
+    }
+}
+BENCHMARK(BM_EcsAllocationProbe);
+} // namespace
+#endif
 } // namespace NEcsWorkload
