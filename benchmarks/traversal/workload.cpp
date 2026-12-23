@@ -88,6 +88,76 @@ void BM_EcsWorkloadMixed(benchmark::State& state) {
     state.counters["matches"] = static_cast<double>(matches);
 }
 
+void BM_EcsWorkloadStructural(benchmark::State& state) {
+    NEcs::World world;
+    const auto count = static_cast<std::size_t>(state.range(0));
+    const auto rows = Generate(count, static_cast<EDensity>(state.range(1)), static_cast<unsigned>(state.range(2)));
+    const auto entities = Populate(world, rows);
+    const bool churn = state.range(3) == 0;
+    bool reverse = false;
+    for ([[maybe_unused]] auto _: state) {
+        if (churn) {
+            Churn(world, entities, rows, reverse);
+        } else {
+            ToggleEnabled(world, entities, rows, reverse);
+        }
+        state.PauseTiming();
+        bool valid = true;
+        for (std::size_t index = 0; index < count; ++index) {
+            const bool present = (rows[index].Mask & 1U) != 0;
+            const auto entity = world.GetEntityReference(entities[index]);
+            if (churn) {
+                valid = valid && world.HasComponent<Component<0>>(entities[index]) == (present == reverse);
+            } else {
+                valid = valid && world.IsEntityEnabled(entity) == (rows[index].Enabled == reverse);
+                if (present) {
+                    valid = valid && world.IsComponentEnabled<Component<0>>(entity) == reverse;
+                }
+            }
+        }
+        reverse = !reverse;
+        state.ResumeTiming();
+        if (!valid) {
+            state.SkipWithError("ECS workload structural mismatch");
+            break;
+        }
+    }
+    state.SetItemsProcessed(state.iterations() * count);
+}
+
+void BM_EcsWorkloadHierarchy(benchmark::State& state) {
+    NEcs::World world;
+    const auto count = static_cast<std::size_t>(state.range(0));
+    const auto rows = Generate(count, static_cast<EDensity>(state.range(1)), static_cast<unsigned>(state.range(2)));
+    const auto entities = Populate(world, rows);
+    BuildHierarchy(world, entities);
+    const auto topology = world.AcquireTopologySnapshot();
+    for ([[maybe_unused]] auto _: state) {
+        std::uint64_t matches = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            for (const auto child: topology.GetChildren(world.GetEntityReference(entities[index]))) {
+                benchmark::DoNotOptimize(child);
+                ++matches;
+            }
+        }
+        state.PauseTiming();
+        const bool valid = matches == count - 1;
+        state.ResumeTiming();
+        if (!valid) {
+            state.SkipWithError("ECS workload hierarchy mismatch");
+            break;
+        }
+    }
+    state.SetItemsProcessed(state.iterations() * count);
+}
+
+BENCHMARK(BM_EcsWorkloadStructural)
+        ->ArgsProduct({{1000, 10000, 100000, 1000000}, {0, 1, 2}, {2, 4, 8}, {0, 1}})
+        ->UseRealTime();
+BENCHMARK(BM_EcsWorkloadHierarchy)
+        ->ArgsProduct({{1000, 10000, 100000, 1000000}, {0, 1, 2}, {2, 4, 8}})
+        ->UseRealTime();
+
 BENCHMARK(BM_EcsWorkloadScan)
         ->ArgsProduct({{1000, 10000, 100000, 1000000}, {0, 1, 2}, {2, 4, 8}, {0, 1}})
         ->UseRealTime();
