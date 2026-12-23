@@ -462,7 +462,15 @@ class ProtectedAdmissionTests(unittest.TestCase):
             )
         other_key = Path(self.directory.name) / "other.pem"
         subprocess.run(
-            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-out", str(other_key)],
+            [
+                "openssl",
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-out",
+                str(other_key),
+            ],
             check=True,
             capture_output=True,
         )
