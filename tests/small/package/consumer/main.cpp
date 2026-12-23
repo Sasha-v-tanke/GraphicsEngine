@@ -1,3 +1,5 @@
+#include "../../../../samples/sample_10_ecs/scenario.h"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -135,6 +137,11 @@ private:
 };
 
 int main() {
+    {
+        NScene::Scene ecsSampleScene{"installed ECS sample"};
+        NEcsSample::RunScenario(ecsSampleScene);
+    }
+
     {
         NCommon::TypeRegistry metadata;
         metadata.Freeze();
