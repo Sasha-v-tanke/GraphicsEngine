@@ -1,5 +1,6 @@
 """Versioned presets and immutable resolved benchmark configurations."""
 
+import asyncio
 import json
 import shutil
 import sqlite3
@@ -9,9 +10,10 @@ from contextlib import closing
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from performance_hub.api.errors import ApiError
+from performance_hub.application.jobs import JobsService
 
 MAX_REVISION = (1 << 63) - 1
 
@@ -76,6 +78,7 @@ class PresetsService:
         self._database = data_root / "presets.sqlite3"
         self._repository_root = repository_root
         self._catalog = repository_root / "tools/performance_hub/benchmark_catalog.py"
+        self._starter_presets = self._catalog.with_name("starter_presets.json")
 
     def start(self) -> None:
         if self._database.is_symlink():
@@ -95,6 +98,21 @@ class PresetsService:
                     "snapshot TEXT, "
                     "deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (preset_id, revision))"
                 )
+
+                self._seed_starter_presets(db)
+
+    def _seed_starter_presets(self, db: sqlite3.Connection) -> None:
+        if (
+            db.execute("SELECT 1 FROM presets LIMIT 1").fetchone()
+            or not self._starter_presets.is_file()
+        ):
+            return
+        values = TypeAdapter(list[PresetInput]).validate_json(self._starter_presets.read_bytes())
+        presets = [Preset(**value.model_dump(), preset_id=uuid4(), revision=1) for value in values]
+        db.executemany(
+            "INSERT INTO presets VALUES (?, 1, ?, NULL, 0)",
+            [(str(preset.preset_id), preset.model_dump_json()) for preset in presets],
+        )
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self._database, timeout=5)
@@ -277,13 +295,54 @@ class PresetsService:
                     (str(preset_id), revision + 1, current["payload"]),
                 )
 
+    @staticmethod
+    def _revision(db: sqlite3.Connection, preset_id: UUID, revision: int) -> sqlite3.Row:
+        row = db.execute(
+            "SELECT payload, snapshot, deleted FROM presets WHERE preset_id=? AND revision=?",
+            (str(preset_id), revision),
+        ).fetchone()
+        if row is None or row["deleted"]:
+            raise ApiError(404, "preset_revision_not_found", "Preset revision does not exist")
+        return row
+
     def resolve(self, preset_id: UUID, revision: int) -> RunConfig:
         validate_revision(revision)
         with closing(self._connect()) as db:
-            row = db.execute(
-                "SELECT snapshot, deleted FROM presets WHERE preset_id=? AND revision=?",
-                (str(preset_id), revision),
-            ).fetchone()
-        if row is None or row["deleted"]:
-            raise ApiError(404, "preset_revision_not_found", "Preset revision does not exist")
+            row = self._revision(db, preset_id, revision)
+        if row["snapshot"] is None:
+            raise ApiError(
+                409, "starter_preset_unbound", "Starter preset requires a benchmark build"
+            )
         return RunConfig.model_validate_json(row["snapshot"])
+
+    def _bind_starter_preset(self, preset_id: UUID, revision: int) -> RunConfig:
+        with closing(self._connect()) as db:
+            row = self._revision(db, preset_id, revision)
+            if row["snapshot"] is not None:
+                return RunConfig.model_validate_json(row["snapshot"])
+
+            value = self._decode(row)
+            catalog = self.catalog(value.build_profile)
+            if catalog["status"]["state"] != "ready":
+                raise ApiError(422, "catalog_not_ready", "Build the benchmark profile first")
+            snapshot = self.validate(value).model_copy(
+                update={"preset_id": preset_id, "revision": revision}
+            )
+            # Commit the first resolved snapshot only; later readers reuse it.
+            with db:
+                db.execute(
+                    "UPDATE presets SET snapshot=? "
+                    "WHERE preset_id=? AND revision=? AND deleted=0 AND snapshot IS NULL",
+                    (snapshot.model_dump_json(), str(preset_id), revision),
+                )
+            return self.resolve(preset_id, revision)
+
+    async def resolve_for_run(self, preset_id: UUID, revision: int, jobs: JobsService) -> RunConfig:
+        try:
+            return await asyncio.to_thread(self.resolve, preset_id, revision)
+        except ApiError as error:
+            if error.code != "starter_preset_unbound":
+                raise
+        return await jobs.run_catalog_operation(
+            lambda: self._bind_starter_preset(preset_id, revision)
+        )
