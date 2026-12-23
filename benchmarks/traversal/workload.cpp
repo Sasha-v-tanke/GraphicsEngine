@@ -159,9 +159,7 @@ void BM_EcsWorkloadHierarchy(benchmark::State& state) {
 BENCHMARK(BM_EcsWorkloadStructural)
         ->ArgsProduct({{1000, 10000, 100000, 1000000}, {0, 1, 2}, {2, 4, 8}, {0, 1}})
         ->UseRealTime();
-BENCHMARK(BM_EcsWorkloadHierarchy)
-        ->ArgsProduct({{1000, 10000, 100000, 1000000}, {0, 1, 2}, {2, 4, 8}})
-        ->UseRealTime();
+BENCHMARK(BM_EcsWorkloadHierarchy)->ArgsProduct({{1000, 10000, 100000, 1000000}, {0, 1, 2}, {2, 4, 8}})->UseRealTime();
 
 BENCHMARK(BM_EcsWorkloadScan)
         ->ArgsProduct({{1000, 10000, 100000, 1000000}, {0, 1, 2}, {2, 4, 8}, {0, 1}})
