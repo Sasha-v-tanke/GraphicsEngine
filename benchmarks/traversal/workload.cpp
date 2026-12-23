@@ -10,24 +10,6 @@
 namespace NEcsWorkload {
 namespace {
 
-struct Reference {
-    std::uint64_t Count = 0;
-    std::uint64_t Sum = 0;
-    std::uint64_t Delta = 0;
-};
-
-Reference Expected(const std::vector<Row>& rows, unsigned index) {
-    Reference result;
-    for (const Row& row: rows) {
-        if (row.Enabled && (row.Mask & (3U << index)) == (3U << index)) {
-            ++result.Count;
-            result.Sum += row.Values[index];
-            result.Delta += row.Values[index + 1];
-        }
-    }
-    return result;
-}
-
 void BM_EcsWorkloadScan(benchmark::State& state) {
     NEcs::World world;
     const auto count = static_cast<std::size_t>(state.range(0));
@@ -62,32 +44,6 @@ void BM_EcsWorkloadScan(benchmark::State& state) {
     state.SetItemsProcessed(state.iterations() * count);
     state.counters["matches"] = static_cast<double>(expected.Count);
 }
-
-template<unsigned Index>
-class MixedSystem {
-public:
-    using Access =
-            NEcs::NSystem::Access<NEcs::NSystem::Write<Component<Index>>, NEcs::NSystem::Read<Component<Index + 1>>>;
-    using Context = NEcs::NSystem::SystemContext<Access>;
-
-    explicit MixedSystem(Reference& result)
-        : m_result(result) {
-    }
-
-    void Update(Context& context) {
-        Reference result;
-        for (auto [entity, first, second]: context.template Query<Component<Index>, Component<Index + 1>>()) {
-            first.Value += second.Value;
-            result.Sum += first.Value;
-            result.Delta += second.Value;
-            ++result.Count;
-        }
-        m_result = result;
-    }
-
-private:
-    Reference& m_result;
-};
 
 void BM_EcsWorkloadMixed(benchmark::State& state) {
     std::array<Reference, 4> actual{};
