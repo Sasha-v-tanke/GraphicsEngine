@@ -40,9 +40,13 @@ export function ErrorState({ error, retry }: { error: Error; retry?: () => void 
     ? errorLabels.get(error.code) ?? (/^http_[45]\d{2}$/.test(error.code) && error.code === `http_${error.status}`
       ? 'Сервер отклонил запрос.' : undefined)
     : undefined
-  return <section className="state error" role="alert"><h2>Не удалось загрузить данные</h2><p>{label ?? error.message}</p>{label && <details><summary>Диагностика</summary><p>{error.message}</p></details>}{retry && <button type="button" onClick={retry}>Повторить</button>}</section>
+  return <section className="state error" role="alert"><h2>Не удалось загрузить данные</h2><p>{label ?? error.message}</p>{label && <Diagnostic detail={error.message} />}{retry && <button type="button" onClick={retry}>Повторить</button>}</section>
 }
 
 export function Notice({ children }: { children: ReactNode }) {
   return <p className="notice">{children}</p>
+}
+
+export function Diagnostic({ detail }: { detail?: string | null }) {
+  return detail ? <details><summary>Диагностика</summary><p>{detail}</p></details> : null
 }

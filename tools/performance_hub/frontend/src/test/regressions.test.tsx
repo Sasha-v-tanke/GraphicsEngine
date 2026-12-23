@@ -7,6 +7,8 @@ import { CheckboxTree } from '../components/controls'
 import { DataTable } from '../components/DataTable'
 import { ErrorState } from '../components/states'
 import { performanceApi, PerformanceApiError } from '../api/performance'
+import { CatalogPicker } from '../components/CatalogPicker'
+import { RunPresets } from '../components/RunPresets'
 import { Runs } from '../components/Runs'
 
 let root: Root
@@ -125,4 +127,35 @@ it.each([
   await mount(<ErrorState error={error} />)
   expect(host.querySelector('[role="alert"] p')?.textContent).toBe(error.message)
   expect(host.querySelector('details')).toBeNull()
+})
+
+it.each(['stale', 'not_built', 'error', 'unsupported'] as const)('preserves catalog diagnostics for %s', async (status) => {
+  vi.spyOn(performanceApi, 'buildProfiles').mockResolvedValue({
+    items: [{ id: 'benchmark', supported: true, build_available: true, diagnostic: 'Profile diagnostic' }],
+  })
+  vi.spyOn(performanceApi, 'catalog').mockResolvedValue({ status, cases: [], diagnostic: 'Raw catalog diagnostic' })
+  await mount(<CatalogPicker selection={{ profile: 'benchmark', cases: ['BM_Smoke'] }} onChange={vi.fn()} query="" onQueryChange={vi.fn()} onContinue={vi.fn()} />)
+  expect([...host.querySelectorAll('details p')].map((item) => item.textContent)).toEqual(['Profile diagnostic', 'Raw catalog diagnostic'])
+  expect([...host.querySelectorAll('button')].find((item) => item.textContent === 'Создать пресет из выбранных кейсов')?.disabled).toBe(true)
+})
+
+it('preserves catalog unavailable API diagnostics', async () => {
+  vi.spyOn(performanceApi, 'buildProfiles').mockRejectedValue(new PerformanceApiError('catalog_unavailable', 'Raw API diagnostic', 503))
+  await mount(<CatalogPicker selection={{ profile: '', cases: [] }} onChange={vi.fn()} query="" onQueryChange={vi.fn()} />)
+  expect(host.textContent).toContain('Каталог бенчмарков недоступен')
+  expect(host.querySelector('details p')?.textContent).toBe('Raw API diagnostic')
+})
+
+it('preserves the preset configuration diagnostic when a build is required', async () => {
+  const preset = { preset_id: 'preset', revision: 1, name: 'Smoke', description: '', tags: [], cases: ['BM_Smoke'], build_profile: 'benchmark', measurement: { warmup_seconds: 0, repetitions: 1, min_time_seconds: 0.1, flags: [] }, build_if_needed: false, workload: null }
+  vi.spyOn(performanceApi, 'listPresets').mockResolvedValue({ items: [preset], total: 1, offset: 0, limit: 20 })
+  vi.spyOn(performanceApi, 'getPreset').mockResolvedValue(preset)
+  vi.spyOn(performanceApi, 'resolvePreset').mockRejectedValue(new PerformanceApiError('catalog_not_ready', 'Raw configuration diagnostic', 422))
+  vi.spyOn(performanceApi, 'buildProfiles').mockResolvedValue({ items: [] })
+  await mount(<RunPresets onStarted={vi.fn()} />)
+  const select = host.querySelector('select')!
+  await act(async () => { select.value = 'preset'; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(host.textContent).toContain('Для запуска пресета сначала соберите профиль')
+  expect(host.querySelector('details p')?.textContent).toBe('Raw configuration diagnostic')
+  expect([...host.querySelectorAll('button')].find((item) => item.textContent === 'Проверить параметры запуска')?.disabled).toBe(true)
 })

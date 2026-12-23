@@ -3,7 +3,7 @@ import { performanceApi, PerformanceApiError, type Preset, type PresetInput, typ
 import { CatalogPicker, type CaseSelection } from './CatalogPicker'
 import { useResource } from '../useResource'
 import { Pagination } from './controls'
-import { EmptyState, ErrorState, LoadingState, Notice } from './states'
+import { Diagnostic, EmptyState, ErrorState, LoadingState, Notice } from './states'
 
 const pageSize = 20
 
@@ -200,7 +200,7 @@ function PresetEditor({ preset, initial, onStarted, onChanged, reload }: {
     </div>}
     {preset && config.loading && <LoadingState label="Загружаем конфигурацию запуска…" />}
     {config.error instanceof PerformanceApiError && config.error.code === 'catalog_not_ready'
-      ? <Notice>Для запуска пресета сначала соберите профиль на странице <a href="/benchmarks">«Бенчмарки»</a>.</Notice>
+      ? <><Notice>Для запуска пресета сначала соберите профиль на странице <a href="/benchmarks">«Бенчмарки»</a>.</Notice><Diagnostic detail={config.error.message} /></>
       : config.error && <ErrorState error={config.error} retry={config.refresh} />}
     {preset && config.value && <details>
       <summary>Сохранённая конфигурация запуска · версия {preset.revision}</summary>

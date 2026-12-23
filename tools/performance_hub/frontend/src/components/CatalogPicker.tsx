@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { performanceApi, PerformanceApiError, type CatalogCase } from '../api/performance'
 import { useResource } from '../useResource'
 import { BenchmarkLauncher, type BenchmarkCatalogView, type BenchmarkSubsystem } from './BenchmarkLauncher'
-import { ErrorState, LoadingState, Notice } from './states'
+import { Diagnostic, ErrorState, LoadingState, Notice } from './states'
 
 export type CaseSelection = { profile: string; cases: string[] }
 
@@ -112,6 +112,11 @@ export function CatalogPicker({ selection, onChange, query, onQueryChange, onBui
       ? <><LoadingState label="Загружаем каталог бенчмарков…" />
         <BenchmarkLauncher catalog={{ state: 'loading' }} query={query} onQueryChange={onQueryChange} /></>
       : <BenchmarkLauncher catalog={view} query={query} onQueryChange={onQueryChange} />}
+    {!loading && <>
+      <Diagnostic detail={profile?.diagnostic} />
+      <Diagnostic detail={snapshot?.diagnostic} />
+      {error instanceof PerformanceApiError && error.code === 'catalog_unavailable' && <Diagnostic detail={error.message} />}
+    </>}
     {invalidCases && <Notice>
       Некоторые выбранные кейсы больше не зарегистрированы в этом профиле.
       <button type="button" onClick={() => onChange({ profile: profileId, cases: validCases })}>Убрать недоступные кейсы</button>
