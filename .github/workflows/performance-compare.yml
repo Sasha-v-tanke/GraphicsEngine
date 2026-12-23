@@ -1,0 +1,85 @@
+name: Performance comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_run:
+        description: Baseline GitHub Actions run ID
+        required: true
+        type: number
+      baseline_attempt:
+        description: Baseline run attempt
+        required: true
+        type: number
+        default: 1
+      candidate_run:
+        description: Candidate GitHub Actions run ID
+        required: true
+        type: number
+      candidate_attempt:
+        description: Candidate run attempt
+        required: true
+        type: number
+        default: 1
+      threshold_percent:
+        description: Maximum permitted median regression (%)
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch and compare exact reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_RUN: ${{ inputs.baseline_run }}
+          BASELINE_ATTEMPT: ${{ inputs.baseline_attempt }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          CANDIDATE_ATTEMPT: ${{ inputs.candidate_attempt }}
+          THRESHOLD: ${{ inputs.threshold_percent }}
+        run: |
+          set -euo pipefail
+          for value in "$BASELINE_RUN" "$BASELINE_ATTEMPT" "$CANDIDATE_RUN" "$CANDIDATE_ATTEMPT"; do
+            [[ "$value" =~ ^[1-9][0-9]*$ ]]
+          done
+          mkdir -p comparison
+          gh run download "$BASELINE_RUN" --name "ci-benchmark-catalog-linux-evidence-$BASELINE_ATTEMPT" --dir comparison/baseline
+          gh run download "$CANDIDATE_RUN" --name "ci-benchmark-catalog-linux-evidence-$CANDIDATE_ATTEMPT" --dir comparison/candidate
+          for source in baseline candidate; do
+            mapfile -t reports < <(find "comparison/$source" -type f -name typed-ecs-benchmarks.json)
+            test "${#reports[@]}" -eq 1
+            revision="$(dirname "${reports[0]}")/revision.txt"
+            test -s "$revision"
+            if [[ "$source" == baseline ]]; then
+              run_id="$BASELINE_RUN"
+              attempt="$BASELINE_ATTEMPT"
+            else
+              run_id="$CANDIDATE_RUN"
+              attempt="$CANDIDATE_ATTEMPT"
+            fi
+            python3 tools/ci/benchmark_provenance.py \
+              --run "$run_id" --attempt "$attempt" \
+              --source "$source" --revision "$revision"
+            cp "${reports[0]}" "comparison/$source.json"
+          done
+          python3 tools/ci/performance.py \
+            --baseline comparison/baseline.json \
+            --candidate comparison/candidate.json \
+            --threshold-percent "$THRESHOLD" | tee comparison/result.json
+      - name: Upload source reports and comparison
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: performance-comparison-${{ github.run_attempt }}
+          path: comparison/
+          if-no-files-found: warn
