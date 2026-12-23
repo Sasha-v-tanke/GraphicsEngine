@@ -4,9 +4,8 @@
 #include <array>
 #include <cstdint>
 
-#include <benchmark/benchmark.h>
-
 #include <GraphicsEngine/scene/scene.h>
+#include <benchmark/benchmark.h>
 #include <lib/thread/task/task_system.h>
 
 namespace NEcsWorkload {
