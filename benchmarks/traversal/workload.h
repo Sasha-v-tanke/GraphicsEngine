@@ -134,8 +134,8 @@ private:
 };
 
 // Each phase changes one component per entity and commits on the owner thread.
-inline void Churn(NEcs::World& world, const std::vector<NEcs::Entity>& entities,
-                  const std::vector<Row>& rows, bool reverse) {
+inline void
+Churn(NEcs::World& world, const std::vector<NEcs::Entity>& entities, const std::vector<Row>& rows, bool reverse) {
     for (std::size_t index = 0; index < entities.size(); ++index) {
         const auto entity = world.GetEntityReference(entities[index]);
         const bool present = (rows[index].Mask & 1U) != 0;
@@ -148,8 +148,10 @@ inline void Churn(NEcs::World& world, const std::vector<NEcs::Entity>& entities,
     world.CommitPending();
 }
 
-inline void ToggleEnabled(NEcs::World& world, const std::vector<NEcs::Entity>& entities,
-                          const std::vector<Row>& rows, bool reverse) {
+inline void ToggleEnabled(NEcs::World& world,
+                          const std::vector<NEcs::Entity>& entities,
+                          const std::vector<Row>& rows,
+                          bool reverse) {
     for (std::size_t index = 0; index < entities.size(); ++index) {
         const auto entity = world.GetEntityReference(entities[index]);
         world.QueueSetEnabled(entity, rows[index].Enabled == reverse);
