@@ -17,15 +17,10 @@ def run(command, **kwargs):
     return subprocess.check_output(command, text=True, **kwargs)
 
 
-def validate_record(document, case, instrumented):
+def validate_identity(document, case):
     def require(condition, field):
         if not condition:
             raise ValueError(f"{case}: invalid {field}")
-
-    def number(record, field, positive=False):
-        value = record.get(field)
-        require(type(value) in (int, float) and math.isfinite(value)
-                and (value > 0 if positive else value >= 0), field)
 
     require(isinstance(document, dict), "document")
     records = document.get("benchmarks")
@@ -36,6 +31,25 @@ def validate_record(document, case, instrumented):
     require(record.get("run_type") == "iteration", "run_type")
     require(record.get("error_occurred", False) is False, "error_occurred")
     require(type(record.get("iterations")) is int and record["iterations"] > 0, "iterations")
+    return record
+
+
+def validate_probe(document):
+    return validate_identity(document, "BM_EcsAllocationProbe")
+
+
+def validate_record(document, case, instrumented):
+    record = validate_identity(document, case)
+
+    def require(condition, field):
+        if not condition:
+            raise ValueError(f"{case}: invalid {field}")
+
+    def number(record, field, positive=False):
+        value = record.get(field)
+        require(type(value) in (int, float) and math.isfinite(value)
+                and (value > 0 if positive else value >= 0), field)
+
     require(record.get("time_unit") in ("ns", "us", "ms", "s"), "time_unit")
     number(record, "real_time", positive=True)
     number(record, "items_per_second", positive=True)
@@ -49,6 +63,21 @@ def validate_record(document, case, instrumented):
     else:
         require("cpp_new_calls_per_iteration" not in record, "unexpected allocation metric")
     return record
+
+
+def write_manifest(output, sha, smoke, expected, actual):
+    if not actual <= expected:
+        raise ValueError("unexpected completed record")
+    manifest = {
+        "sha": sha, "mode": "smoke" if smoke else "full",
+        "complete": actual == expected,
+        "expected_count": len(expected), "actual_count": len(actual),
+        "expected_records": sorted(expected), "actual_records": sorted(actual),
+    }
+    temporary = output / "completion.tmp"
+    temporary.write_text(json.dumps(manifest, indent=2))
+    temporary.replace(output / "completion.json")
+    return manifest["complete"]
 
 
 def machine_details(cache):
@@ -90,6 +119,29 @@ def main():
         ):
             values = [size, density, mix] + ([] if mode is None else [mode])
             expected.add("BM_EcsWorkload" + family + "/" + "/".join(map(str, values)) + "/real_time")
+    selected = expected
+    if args.smoke:
+        selected = {
+            "BM_EcsWorkloadScan/1000/2/8/0/real_time",
+            "BM_EcsWorkloadScan/1000/1/4/1/real_time",
+            "BM_EcsWorkloadScan/1000000/2/8/1/real_time",
+            "BM_EcsWorkloadMixed/1000/2/8/1/real_time",
+            "BM_EcsWorkloadMixed/1000/2/8/2/real_time",
+            "BM_EcsWorkloadMixed/1000/2/8/8/real_time",
+            "BM_EcsWorkloadStructural/1000/1/8/0/real_time",
+            "BM_EcsWorkloadStructural/1000/2/8/1/real_time",
+            "BM_EcsWorkloadHierarchy/1000/2/8/real_time",
+        }
+    planned = set()
+    completed = set()
+    for config, instrumented in itertools.product(("Debug", "Release"), (False, True)):
+        label = config + ("-alloc" if instrumented else "-timing")
+        if instrumented:
+            planned.add(label + "/allocation-probe.json")
+        for index, case in enumerate(sorted(selected)):
+            for repetition in range(args.repetitions):
+                planned.add(f"{label}/{index:03d}-{repetition:02d}.json")
+    write_manifest(output, sha, args.smoke, planned, completed)
     for config, instrumented in itertools.product(("Debug", "Release"), (False, True)):
         label = config + ("-alloc" if instrumented else "-timing")
         directory = output / label
@@ -129,21 +181,10 @@ def main():
                      "--benchmark_out=" + str(directory / "allocation-probe.json")]
             (directory / "allocation-probe-command.json").write_text(json.dumps(probe))
             subprocess.run(probe, check=True)
-            records = json.loads((directory / "allocation-probe.json").read_text())["benchmarks"]
-            if len(records) != 1 or records[0].get("name") != "BM_EcsAllocationProbe" or records[0].get("error_occurred"):
-                raise RuntimeError("allocation control probe failed")
-        if args.smoke:
-            cases = {
-                "BM_EcsWorkloadScan/1000/2/8/0/real_time",
-                "BM_EcsWorkloadScan/1000/1/4/1/real_time",
-                "BM_EcsWorkloadScan/1000000/2/8/1/real_time",
-                "BM_EcsWorkloadMixed/1000/2/8/1/real_time",
-                "BM_EcsWorkloadMixed/1000/2/8/2/real_time",
-                "BM_EcsWorkloadMixed/1000/2/8/8/real_time",
-                "BM_EcsWorkloadStructural/1000/1/8/0/real_time",
-                "BM_EcsWorkloadStructural/1000/2/8/1/real_time",
-                "BM_EcsWorkloadHierarchy/1000/2/8/real_time",
-            }
+            validate_probe(json.loads((directory / "allocation-probe.json").read_text()))
+            completed.add(label + "/allocation-probe.json")
+            write_manifest(output, sha, args.smoke, planned, completed)
+        cases = selected
         for index, case in enumerate(sorted(cases)):
             for repetition in range(args.repetitions):
                 stem = directory / f"{index:03d}-{repetition:02d}"
@@ -155,6 +196,10 @@ def main():
                     {"case": case, "repetition": repetition, "command": command}, indent=2))
                 subprocess.run(command, check=True)
                 validate_record(json.loads(raw.read_text()), case, instrumented)
+                completed.add(str(raw.relative_to(output)))
+                write_manifest(output, sha, args.smoke, planned, completed)
+    if not write_manifest(output, sha, args.smoke, planned, completed):
+        raise RuntimeError("incomplete baseline")
 
 
 if __name__ == "__main__":
