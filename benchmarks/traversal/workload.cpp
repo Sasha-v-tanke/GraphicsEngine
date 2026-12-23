@@ -18,7 +18,9 @@ void BM_EcsWorkloadScan(benchmark::State& state) {
     static_cast<void>(Populate(world, rows));
     const auto expected = Expected(rows, 0);
     const NEcs::World& readWorld = world;
+    std::uint64_t allocations = 0;
     for ([[maybe_unused]] auto _: state) {
+        BeginAllocations();
         std::uint64_t sum = 0;
         std::uint64_t matches = 0;
         if (state.range(3) == 0) {
@@ -34,6 +36,7 @@ void BM_EcsWorkloadScan(benchmark::State& state) {
             }
         }
         benchmark::DoNotOptimize(sum);
+        allocations += EndAllocations();
         state.PauseTiming();
         const bool valid = matches == expected.Count && sum == expected.Sum + expected.Delta;
         state.ResumeTiming();
@@ -42,6 +45,7 @@ void BM_EcsWorkloadScan(benchmark::State& state) {
             break;
         }
     }
+    ReportAllocations(state, allocations);
     ReportMemory(state);
     state.SetItemsProcessed(state.iterations() * count);
     state.counters["matches"] = static_cast<double>(expected.Count);
@@ -71,8 +75,11 @@ void BM_EcsWorkloadMixed(benchmark::State& state) {
         scene.AddSystem<MixedSystem<6>>(actual[3]);
     }
     NCommon::TaskSystem tasks{static_cast<std::size_t>(state.range(3))};
+    std::uint64_t allocations = 0;
     for ([[maybe_unused]] auto _: state) {
+        BeginAllocations();
         world.RunSystems(tasks);
+        allocations += EndAllocations();
         state.PauseTiming();
         bool valid = true;
         for (unsigned index = 0; index < mix / 2; ++index) {
@@ -86,6 +93,7 @@ void BM_EcsWorkloadMixed(benchmark::State& state) {
             break;
         }
     }
+    ReportAllocations(state, allocations);
     ReportMemory(state);
     state.SetItemsProcessed(state.iterations() * count * (mix / 2));
     state.counters["matches"] = static_cast<double>(matches);
@@ -98,12 +106,15 @@ void BM_EcsWorkloadStructural(benchmark::State& state) {
     const auto entities = Populate(world, rows);
     const bool churn = state.range(3) == 0;
     bool reverse = false;
+    std::uint64_t allocations = 0;
     for ([[maybe_unused]] auto _: state) {
+        BeginAllocations();
         if (churn) {
             Churn(world, entities, rows, reverse);
         } else {
             ToggleEnabled(world, entities, rows, reverse);
         }
+        allocations += EndAllocations();
         state.PauseTiming();
         bool valid = true;
         for (std::size_t index = 0; index < count; ++index) {
@@ -125,6 +136,7 @@ void BM_EcsWorkloadStructural(benchmark::State& state) {
             break;
         }
     }
+    ReportAllocations(state, allocations);
     ReportMemory(state);
     state.SetItemsProcessed(state.iterations() * count);
 }
@@ -136,7 +148,9 @@ void BM_EcsWorkloadHierarchy(benchmark::State& state) {
     const auto entities = Populate(world, rows);
     BuildHierarchy(world, entities);
     const auto topology = world.AcquireTopologySnapshot();
+    std::uint64_t allocations = 0;
     for ([[maybe_unused]] auto _: state) {
+        BeginAllocations();
         std::uint64_t matches = 0;
         for (std::size_t index = 0; index < count; ++index) {
             for (const auto child: topology.GetChildren(world.GetEntityReference(entities[index]))) {
@@ -144,6 +158,7 @@ void BM_EcsWorkloadHierarchy(benchmark::State& state) {
                 ++matches;
             }
         }
+        allocations += EndAllocations();
         state.PauseTiming();
         const bool valid = matches == count - 1;
         state.ResumeTiming();
@@ -152,6 +167,7 @@ void BM_EcsWorkloadHierarchy(benchmark::State& state) {
             break;
         }
     }
+    ReportAllocations(state, allocations);
     ReportMemory(state);
     state.SetItemsProcessed(state.iterations() * count);
 }
