@@ -5,6 +5,8 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
+import sys
 import platform
 import re
 import subprocess
@@ -15,13 +17,64 @@ def run(command, **kwargs):
     return subprocess.check_output(command, text=True, **kwargs)
 
 
+def validate_record(document, case, instrumented):
+    def require(condition, field):
+        if not condition:
+            raise ValueError(f"{case}: invalid {field}")
+
+    def number(record, field, positive=False):
+        value = record.get(field)
+        require(type(value) in (int, float) and math.isfinite(value)
+                and (value > 0 if positive else value >= 0), field)
+
+    require(isinstance(document, dict), "document")
+    records = document.get("benchmarks")
+    require(isinstance(records, list) and len(records) == 1, "benchmarks")
+    record = records[0]
+    require(isinstance(record, dict), "record")
+    require(record.get("name") == case and record.get("run_name") == case, "identity")
+    require(record.get("run_type") == "iteration", "run_type")
+    require(record.get("error_occurred", False) is False, "error_occurred")
+    require(type(record.get("iterations")) is int and record["iterations"] > 0, "iterations")
+    require(record.get("time_unit") in ("ns", "us", "ms", "s"), "time_unit")
+    number(record, "real_time", positive=True)
+    number(record, "items_per_second", positive=True)
+    number(record, "process_peak_rss_available")
+    require(record["process_peak_rss_available"] == 1, "RSS availability")
+    number(record, "process_peak_rss_bytes", positive=True)
+    number(record, "allocations_available")
+    require(record["allocations_available"] == int(instrumented), "allocation availability")
+    if instrumented:
+        number(record, "cpp_new_calls_per_iteration")
+    else:
+        require("cpp_new_calls_per_iteration" not in record, "unexpected allocation metric")
+    return record
+
+
+def machine_details(cache):
+    compiler = re.search(r"^CMAKE_CXX_COMPILER:[^=]+=(.+)$", cache, re.MULTILINE)
+    if compiler is None:
+        raise RuntimeError("C++ compiler missing from CMake cache")
+    commands = {"compiler": [compiler.group(1), "--version"]}
+    if sys.platform.startswith("linux"):
+        commands.update(cpu=["lscpu"], ram=["cat", "/proc/meminfo"])
+    elif sys.platform == "darwin":
+        commands.update(cpu=["sysctl", "hw.model", "hw.physicalcpu", "hw.logicalcpu"],
+                        ram=["sysctl", "hw.memsize"])
+    else:
+        raise RuntimeError("baseline supports Linux and macOS")
+    return {key: {"command": command, "output": run(command)}
+            for key, command in commands.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--min-time", default="0.1s")
+    parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
-    if args.repetitions < 2:
+    if args.repetitions < (1 if args.smoke else 2):
         parser.error("at least two repetitions required")
     root = Path(__file__).resolve().parents[3]
     output = args.output.resolve()
@@ -64,10 +117,24 @@ def main():
             "cmake": run(["cmake", "--version"]),
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "repetitions": args.repetitions, "min_time": args.min_time,
+            "smoke": args.smoke,
+            "hardware": machine_details((build / "CMakeCache.txt").read_text()),
         }
         for name in ("CMakeCache.txt", "compile_commands.json"):
             (directory / name).write_bytes((build / name).read_bytes())
         (directory / "metadata.json").write_text(json.dumps(metadata, indent=2))
+        if args.smoke:
+            cases = {
+                "BM_EcsWorkloadScan/1000/2/8/0/real_time",
+                "BM_EcsWorkloadScan/1000/1/4/1/real_time",
+                "BM_EcsWorkloadScan/1000000/2/8/1/real_time",
+                "BM_EcsWorkloadMixed/1000/2/8/1/real_time",
+                "BM_EcsWorkloadMixed/1000/2/8/2/real_time",
+                "BM_EcsWorkloadMixed/1000/2/8/8/real_time",
+                "BM_EcsWorkloadStructural/1000/1/8/0/real_time",
+                "BM_EcsWorkloadStructural/1000/2/8/1/real_time",
+                "BM_EcsWorkloadHierarchy/1000/2/8/real_time",
+            }
         for index, case in enumerate(sorted(cases)):
             for repetition in range(args.repetitions):
                 stem = directory / f"{index:03d}-{repetition:02d}"
@@ -78,11 +145,7 @@ def main():
                 stem.with_suffix(".command.json").write_text(json.dumps(
                     {"case": case, "repetition": repetition, "command": command}, indent=2))
                 subprocess.run(command, check=True)
-                records = json.loads(raw.read_text())["benchmarks"]
-                if len(records) != 1 or records[0].get("error_occurred"):
-                    raise RuntimeError(f"invalid benchmark result: {raw}")
-                if records[0].get("allocations_available") != int(instrumented):
-                    raise RuntimeError(f"allocation instrumentation mismatch: {raw}")
+                validate_record(json.loads(raw.read_text()), case, instrumented)
 
 
 if __name__ == "__main__":
