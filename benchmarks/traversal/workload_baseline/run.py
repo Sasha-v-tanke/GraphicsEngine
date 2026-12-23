@@ -123,6 +123,15 @@ def main():
         for name in ("CMakeCache.txt", "compile_commands.json"):
             (directory / name).write_bytes((build / name).read_bytes())
         (directory / "metadata.json").write_text(json.dumps(metadata, indent=2))
+        if instrumented:
+            probe = [str(binary), "--benchmark_filter=^BM_EcsAllocationProbe$",
+                     "--benchmark_min_time=0.01s", "--benchmark_out_format=json",
+                     "--benchmark_out=" + str(directory / "allocation-probe.json")]
+            (directory / "allocation-probe-command.json").write_text(json.dumps(probe))
+            subprocess.run(probe, check=True)
+            records = json.loads((directory / "allocation-probe.json").read_text())["benchmarks"]
+            if len(records) != 1 or records[0].get("name") != "BM_EcsAllocationProbe" or records[0].get("error_occurred"):
+                raise RuntimeError("allocation control probe failed")
         if args.smoke:
             cases = {
                 "BM_EcsWorkloadScan/1000/2/8/0/real_time",
