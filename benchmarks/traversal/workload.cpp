@@ -1,4 +1,5 @@
 #include "workload.h"
+#include "workload_metrics.h"
 
 #include <array>
 #include <cstdint>
@@ -41,6 +42,7 @@ void BM_EcsWorkloadScan(benchmark::State& state) {
             break;
         }
     }
+    ReportMemory(state);
     state.SetItemsProcessed(state.iterations() * count);
     state.counters["matches"] = static_cast<double>(expected.Count);
 }
@@ -84,6 +86,7 @@ void BM_EcsWorkloadMixed(benchmark::State& state) {
             break;
         }
     }
+    ReportMemory(state);
     state.SetItemsProcessed(state.iterations() * count * (mix / 2));
     state.counters["matches"] = static_cast<double>(matches);
 }
@@ -122,6 +125,7 @@ void BM_EcsWorkloadStructural(benchmark::State& state) {
             break;
         }
     }
+    ReportMemory(state);
     state.SetItemsProcessed(state.iterations() * count);
 }
 
@@ -148,6 +152,7 @@ void BM_EcsWorkloadHierarchy(benchmark::State& state) {
             break;
         }
     }
+    ReportMemory(state);
     state.SetItemsProcessed(state.iterations() * count);
 }
 
