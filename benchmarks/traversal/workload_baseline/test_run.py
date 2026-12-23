@@ -1,7 +1,10 @@
 import copy
+import json
+import tempfile
+from pathlib import Path
 import unittest
 
-from run import validate_record
+from run import validate_probe, validate_record, write_manifest
 
 
 CASE = "BM_EcsWorkloadScan/1000/2/8/0/real_time"
@@ -54,6 +57,46 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(document=document):
                 with self.assertRaises(ValueError):
                     validate_record(document, CASE, True)
+
+
+class ProbeTests(unittest.TestCase):
+    def test_identity(self):
+        record = {"name": "BM_EcsAllocationProbe", "run_name": "BM_EcsAllocationProbe",
+                  "run_type": "iteration", "iterations": 1}
+        self.assertEqual(validate_probe({"benchmarks": [record]}), record)
+        for key in record:
+            invalid = dict(record)
+            del invalid[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                validate_probe({"benchmarks": [invalid]})
+        for key, value in (("name", "wrong"), ("run_name", "wrong"),
+                           ("run_type", "aggregate"), ("iterations", 0),
+                           ("iterations", True), ("error_occurred", True)):
+            invalid = dict(record)
+            invalid[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_probe({"benchmarks": [invalid]})
+        for document in (None, {}, {"benchmarks": [None]}, {"benchmarks": [record, record]}):
+            with self.assertRaises(ValueError):
+                validate_probe(document)
+
+
+class ManifestTests(unittest.TestCase):
+    def test_partial_and_complete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            expected = {"a.json", "b.json"}
+            for actual in (set(), {"a.json"}, expected):
+                complete = write_manifest(output, "revision", True, expected, actual)
+                manifest = json.loads((output / "completion.json").read_text())
+                self.assertEqual(complete, actual == expected)
+                self.assertEqual(manifest["complete"], complete)
+                self.assertEqual(manifest["mode"], "smoke")
+                self.assertEqual(manifest["expected_count"], 2)
+                self.assertEqual(manifest["actual_count"], len(actual))
+                self.assertEqual(manifest["actual_records"], sorted(actual))
+            with self.assertRaises(ValueError):
+                write_manifest(output, "revision", False, expected, {"extra.json"})
 
 
 if __name__ == "__main__":
