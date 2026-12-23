@@ -75,8 +75,10 @@ TEST(EcsWorkload, RangeAndLegacyMatchReference) {
 }
 
 template<unsigned Index>
-void CheckPair(const NEcs::World& world, const std::vector<NEcs::Entity>& entities,
-               const std::vector<Row>& rows, unsigned iterations) {
+void CheckPair(const NEcs::World& world,
+               const std::vector<NEcs::Entity>& entities,
+               const std::vector<Row>& rows,
+               unsigned iterations) {
     for (std::size_t index = 0; index < rows.size(); ++index) {
         const Row& row = rows[index];
         const bool matches = row.Enabled && (row.Mask & (3U << Index)) == (3U << Index);
