@@ -5,9 +5,11 @@
 #include <string>
 #include <system_error>
 
+#include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
+
 namespace NFirst3DGame {
 
-class TemporaryAssets final {
+class TemporaryAssets final: public NCommon::NonTransferable {
 public:
     TemporaryAssets() {
         for (std::size_t index = 0;; ++index) {
@@ -22,9 +24,6 @@ public:
         std::error_code error;
         std::filesystem::remove_all(m_path, error);
     }
-
-    TemporaryAssets(const TemporaryAssets&) = delete;
-    TemporaryAssets& operator=(const TemporaryAssets&) = delete;
 
     [[nodiscard]] const std::filesystem::path& GetPath() const noexcept {
         return m_path;
