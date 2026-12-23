@@ -217,16 +217,6 @@ def validate_fixture_reconciliation(
         raise ValueError("Unknown or ambiguous intent")
     intent = matches[0]
     identity = {key: intent[key] for key in ("repository_id", "pr", *REVISION_KEYS)}
-    expected = {
-        "operation": "fixture-reconciliation",
-        "intent": digest(intent),
-        **identity,
-        "result": "merged",
-        "evidence": digest(evidence),
-        "previous": ledger.records[-1]["id"],
-    }
-    if canonical(event) != canonical(expected):
-        raise ValueError("Reconciliation identity or evidence mismatch")
     if any(
         record["payload"].get("intent") == digest(intent)
         and (
@@ -239,6 +229,16 @@ def validate_fixture_reconciliation(
         for record in ledger.records
     ):
         raise ValueError("Intent already has a terminal record")
+    expected = {
+        "operation": "fixture-reconciliation",
+        "intent": digest(intent),
+        **identity,
+        "result": "merged",
+        "evidence": digest(evidence),
+        "previous": ledger.records[-1]["id"],
+    }
+    if canonical(event) != canonical(expected):
+        raise ValueError("Reconciliation identity or evidence mismatch")
     if (
         evidence.get("source") != "github-merge-event-fixture"
         or evidence.get("merged") is not True
