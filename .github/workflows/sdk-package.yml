@@ -67,22 +67,7 @@ jobs:
           ctest --test-dir cmake-build-release-vulkan-glfw \
             --no-tests=error --output-on-failure --verbose \
             --output-junit "$GITHUB_WORKSPACE/package-tests.xml" \
-            -R '^GraphicsEnginePackage      - name: Upload SDK candidate
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: sdk-${{ matrix.os }}-${{ github.run_attempt }}
-          path: dist/
-          if-no-files-found: error
-      - name: Upload package test evidence
-        if: always()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: sdk-tests-${{ matrix.os }}-${{ github.run_attempt }}
-          path: |
-            package-tests.xml
-            cmake-build-release-vulkan-glfw/**/Testing/Temporary/*.log
-          if-no-files-found: warn
-
+            -R '^GraphicsEnginePackage$'
       - name: Upload SDK candidate
         uses: actions/upload-artifact@v7.0.2
         with:
