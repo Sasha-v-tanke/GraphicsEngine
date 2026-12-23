@@ -40,8 +40,7 @@ inline std::uint64_t Next(std::uint64_t& state) {
     return value ^ (value >> 31);
 }
 
-inline std::vector<Row> Generate(std::size_t count, EDensity density, unsigned mix,
-                                 std::uint64_t seed = DEFAULT_SEED) {
+inline std::vector<Row> Generate(std::size_t count, EDensity density, unsigned mix, std::uint64_t seed = DEFAULT_SEED) {
     if (mix != 2 && mix != 4 && mix != 8) {
         throw std::invalid_argument("Unsupported ECS workload component mix");
     }
