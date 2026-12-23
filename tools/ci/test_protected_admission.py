@@ -450,10 +450,8 @@ class ProtectedAdmissionTests(unittest.TestCase):
         )
         self.assertEqual(payload["kind"], "fixture-reconciliation")
         self.assertEqual(Ledger(self.api).records[-1]["payload"], payload)
-        self.assertEqual(
-            Ledger(self.api).require_resolved_intents(123, 7),
-            None,
-        )
+        with self.assertRaisesRegex(RuntimeError, "Unresolved merge intent"):
+            Ledger(self.api).require_resolved_intents(123, 7)
 
     def test_fixture_reconciliation_rejects_bad_signature_or_key(self):
         event, evidence = self.fixture_reconciliation()
