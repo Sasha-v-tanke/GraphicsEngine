@@ -4,8 +4,9 @@
 #include <array>
 #include <cstdint>
 
-#include <GraphicsEngine/scene/scene.h>
 #include <benchmark/benchmark.h>
+
+#include <GraphicsEngine/scene/scene.h>
 #include <lib/thread/task/task_system.h>
 
 namespace NEcsWorkload {
@@ -13,10 +14,10 @@ namespace {
 
 void BM_EcsWorkloadScan(benchmark::State& state) {
     NEcs::World world;
-    const auto count = static_cast<std::size_t>(state.range(0));
+    const std::size_t count = static_cast<std::size_t>(state.range(0));
     const auto rows = Generate(count, static_cast<EDensity>(state.range(1)), static_cast<unsigned>(state.range(2)));
     static_cast<void>(Populate(world, rows));
-    const auto expected = Expected(rows, 0);
+    const Reference expected = Expected(rows, 0);
     const NEcs::World& readWorld = world;
     std::uint64_t allocations = 0;
     for ([[maybe_unused]] auto _: state) {
@@ -54,9 +55,9 @@ void BM_EcsWorkloadScan(benchmark::State& state) {
 void BM_EcsWorkloadMixed(benchmark::State& state) {
     std::array<Reference, 4> actual{};
     NScene::Scene scene;
-    auto& world = scene.GetWorld();
-    const auto count = static_cast<std::size_t>(state.range(0));
-    const auto mix = static_cast<unsigned>(state.range(2));
+    NEcs::World& world = scene.GetWorld();
+    const std::size_t count = static_cast<std::size_t>(state.range(0));
+    const unsigned mix = static_cast<unsigned>(state.range(2));
     const auto rows = Generate(count, static_cast<EDensity>(state.range(1)), mix);
     static_cast<void>(Populate(world, rows));
     std::array<Reference, 4> expected{};
@@ -101,7 +102,7 @@ void BM_EcsWorkloadMixed(benchmark::State& state) {
 
 void BM_EcsWorkloadStructural(benchmark::State& state) {
     NEcs::World world;
-    const auto count = static_cast<std::size_t>(state.range(0));
+    const std::size_t count = static_cast<std::size_t>(state.range(0));
     const auto rows = Generate(count, static_cast<EDensity>(state.range(1)), static_cast<unsigned>(state.range(2)));
     const auto entities = Populate(world, rows);
     const bool churn = state.range(3) == 0;
@@ -143,7 +144,7 @@ void BM_EcsWorkloadStructural(benchmark::State& state) {
 
 void BM_EcsWorkloadHierarchy(benchmark::State& state) {
     NEcs::World world;
-    const auto count = static_cast<std::size_t>(state.range(0));
+    const std::size_t count = static_cast<std::size_t>(state.range(0));
     const auto rows = Generate(count, static_cast<EDensity>(state.range(1)), static_cast<unsigned>(state.range(2)));
     const auto entities = Populate(world, rows);
     BuildHierarchy(world, entities);
