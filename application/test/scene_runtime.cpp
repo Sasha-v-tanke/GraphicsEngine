@@ -196,16 +196,15 @@ TEST(SceneRuntime, SharedEcsSampleAcrossWorkerAndSlotMatrix) {
                 NEcsSample::Require(engine->CompleteUserUpdate(*frame));
                 NEcsSample::Require(engine->Draw());
                 ++count;
-                NEcsSample::Require(Eventually([&] {
-                    return gpu.Count() == count || engine->GetLastError().has_value();
-                }));
+                NEcsSample::Require(
+                        Eventually([&] { return gpu.Count() == count || engine->GetLastError().has_value(); }));
                 NEcsSample::Require(!engine->GetLastError());
             };
             const auto checkViews = [&](bool expectMover, bool expectStationary) {
                 const auto held = gpu.Get(count - 1);
                 const auto& views = held->Snapshot->GetViews();
-                EXPECT_EQ(views.size(), static_cast<std::size_t>(expectMover) +
-                                                static_cast<std::size_t>(expectStationary));
+                EXPECT_EQ(views.size(),
+                          static_cast<std::size_t>(expectMover) + static_cast<std::size_t>(expectStationary));
                 bool foundMover = false;
                 bool foundStationary = false;
                 for (const auto& view: views) {
