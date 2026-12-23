@@ -54,7 +54,7 @@ Keep this issue open until the CPU matrix, sanitizer/fault checks, installed con
 
 ## Installed consumer regression
 
-`GraphicsEngineFirst3DGameInstalled` installs into a separate prefix, builds the separate First3DGameAssets executable against the installed package and executes its CPU asset check. It does not create a window and is not GPU acceptance. Run with `ctest --preset ci-lite --no-tests=error -R '^GraphicsEngineFirst3DGameInstalled`. For the full GPU run use the executable and assets command above; a usable display, Vulkan 1.3 presentation device and validation layers are required. The compute-only CI job is not WSI evidence.
+`GraphicsEngineFirst3DGameInstalled` installs into a separate prefix, builds the separate First3DGameAssets executable against the installed package and executes its CPU asset check. It does not create a window and is not GPU acceptance. Run with `ctest --preset ci-lite --no-tests=error -R '^GraphicsEngineFirst3DGameInstalled$' --verbose`. For the full GPU run use the executable and assets command above; a usable display, Vulkan 1.3 presentation device and validation layers are required. The compute-only CI job is not WSI evidence.
 
 The CPU SDK intentionally excludes GraphPresentation. The isolated test configures `FIRST_3D_GAME_ASSETS_ONLY=ON`; the default consumer configuration still builds the full GPU sample.
 
