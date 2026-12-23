@@ -15,6 +15,7 @@ from protected_admission import (
     NATIVE_REQUIRED_CHECKS,
     REVISION_KEYS,
     Ledger,
+    append_fixture_reconciliation,
     canonical,
     digest,
     evidence_id,
@@ -402,6 +403,132 @@ class ProtectedAdmissionTests(unittest.TestCase):
                 self.public,
                 "99",
             )
+
+    def fixture_reconciliation(self):
+        intent = {
+            "kind": "merge-intent",
+            "repository_id": 123,
+            "pr": 7,
+            "head": "a" * 40,
+            "base": "b" * 40,
+            "candidate": "c" * 40,
+            "blocks": {"CI/Small / Linux": {"evidence": "d" * 64}},
+            "approval": {"review_id": 1, "reviewer_id": 20},
+            "run_attempts": {".github/workflows/ci.yml": (10, 2)},
+        }
+        self.ledger.append(intent)
+        evidence = {
+            "source": "github-merge-event-fixture",
+            "repository_id": 123,
+            "pr": 7,
+            "head": "a" * 40,
+            "base": "b" * 40,
+            "candidate": "c" * 40,
+            "merged": True,
+            "merge_sha": "e" * 40,
+            "event_id": 987,
+            "fixture_id": "merge-event-positive-001",
+        }
+        event = {
+            "operation": "fixture-reconciliation",
+            "intent": digest(intent),
+            "repository_id": 123,
+            "pr": 7,
+            "head": "a" * 40,
+            "base": "b" * 40,
+            "candidate": "c" * 40,
+            "result": "merged",
+            "evidence": digest(evidence),
+            "previous": self.ledger.records[-1]["id"],
+        }
+        return event, evidence
+
+    def test_fixture_reconciliation_appends_signed_audit_only(self):
+        event, evidence = self.fixture_reconciliation()
+        payload = append_fixture_reconciliation(
+            self.ledger, event, self.sign(event), self.public, evidence
+        )
+        self.assertEqual(payload["kind"], "fixture-reconciliation")
+        self.assertEqual(Ledger(self.api).records[-1]["payload"], payload)
+        self.assertEqual(
+            Ledger(self.api).require_resolved_intents(123, 7),
+            None,
+        )
+
+    def test_fixture_reconciliation_rejects_bad_signature_or_key(self):
+        event, evidence = self.fixture_reconciliation()
+        signature = self.sign(event)
+        with self.assertRaisesRegex(ValueError, "signature"):
+            append_fixture_reconciliation(
+                self.ledger, event, "AAAA", self.public, evidence
+            )
+        other_key = Path(self.directory.name) / "other.pem"
+        subprocess.run(
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-out", str(other_key)],
+            check=True,
+            capture_output=True,
+        )
+        other_public = subprocess.run(
+            ["openssl", "pkey", "-in", str(other_key), "-pubout"],
+            capture_output=True,
+            check=True,
+            text=True,
+        ).stdout
+        with self.assertRaisesRegex(ValueError, "signature"):
+            append_fixture_reconciliation(
+                self.ledger, event, signature, other_public, evidence
+            )
+
+    def test_fixture_reconciliation_rejects_identity_and_evidence_mismatch(self):
+        event, evidence = self.fixture_reconciliation()
+        for changed_event, changed_evidence in (
+            ({**event, "pr": 8}, evidence),
+            ({**event, "intent": "0" * 64}, evidence),
+            (event, {**evidence, "merge_sha": "f" * 40}),
+            (event, {**evidence, "merged": None}),
+            (event, {**evidence, "source": "untrusted"}),
+        ):
+            with self.subTest(event=changed_event, evidence=changed_evidence):
+                with self.assertRaises(ValueError):
+                    append_fixture_reconciliation(
+                        self.ledger,
+                        changed_event,
+                        self.sign(changed_event),
+                        self.public,
+                        changed_evidence,
+                    )
+
+    def test_fixture_reconciliation_rejects_stale_ledger(self):
+        event, evidence = self.fixture_reconciliation()
+        stale = Ledger(self.api)
+        Ledger(self.api).append({"kind": "concurrent-record"})
+        with self.assertRaisesRegex(RuntimeError, "Ledger changed"):
+            append_fixture_reconciliation(
+                stale, event, self.sign(event), self.public, evidence
+            )
+
+    def test_fixture_reconciliation_rejects_replay_and_duplicate_terminal(self):
+        event, evidence = self.fixture_reconciliation()
+        signature = self.sign(event)
+        append_fixture_reconciliation(
+            self.ledger, event, signature, self.public, evidence
+        )
+        with self.assertRaisesRegex(ValueError, "terminal record"):
+            append_fixture_reconciliation(
+                Ledger(self.api), event, signature, self.public, evidence
+            )
+
+    def test_unknown_merge_outcome_and_production_hold_remain_blocked(self):
+        event, evidence = self.fixture_reconciliation()
+        unknown = {**evidence, "merged": None}
+        event = {**event, "evidence": digest(unknown)}
+        with self.assertRaisesRegex(ValueError, "Unknown or inconsistent"):
+            append_fixture_reconciliation(
+                self.ledger, event, self.sign(event), self.public, unknown
+            )
+        with self.assertRaisesRegex(RuntimeError, "Unresolved merge intent"):
+            Ledger(self.api).require_resolved_intents(123, 7)
+        self.assertEqual(len(Ledger(self.api).records), 1)
 
     def test_merge_requires_current_approval_by_independent_collaborator(self):
         snapshot = self.passing_snapshot()
