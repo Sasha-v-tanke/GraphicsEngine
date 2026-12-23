@@ -1,6 +1,7 @@
 #include "../../benchmarks/traversal/workload.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <tuple>
@@ -99,7 +100,7 @@ TEST(EcsWorkload, MixedWritesMatchEveryComponent) {
         for (const unsigned workers: {1U, 2U, 8U}) {
             std::array<Reference, 4> actual{};
             NScene::Scene scene;
-            auto& world = scene.GetWorld();
+            NEcs::World& world = scene.GetWorld();
             const auto rows = Generate(128, density, 8);
             const auto entities = Populate(world, rows);
             scene.AddSystem<MixedSystem<0>>(actual[0]);
