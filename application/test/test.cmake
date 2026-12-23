@@ -42,6 +42,8 @@ TEST(GameAcceptance)
 SOURCES(game_acceptance.cpp)
 PRIVATE_DEPENDS(Application Engine)
 TEST_LABELS(small cpp application acceptance)
+target_compile_definitions(GraphicsEngineGameAcceptanceTests PRIVATE
+    GRAPHICS_ENGINE_FIRST_3D_GAME_ASSETS="${PROJECT_SOURCE_DIR}/samples/sample_9_first_3d_game/assets")
 set_tests_properties(GraphicsEngineGameAcceptanceTests PROPERTIES TIMEOUT 90)
 
 if (GRAPHICS_ENGINE_INSTALL)

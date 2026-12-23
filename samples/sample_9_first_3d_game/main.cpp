@@ -1,3 +1,5 @@
+#include "startup_assets.h"
+
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -53,11 +55,9 @@ public:
         , m_view(GetMainWindowView()) {
         NResources::ResourceManager& resources = GetResources();
         NRenderer::LoadStandardGraphShaders(resources);
-        m_mesh = NResources::LoadMesh(resources, {"mesh", "first_3d_game/cube"}, assets / "cube.obj");
-        m_image = NResources::LoadImage(resources, {"image", "first_3d_game/checker"}, assets / "checker.png");
-        if (!resources.TryAcquire(m_mesh) || !resources.TryAcquire(m_image)) {
-            throw std::runtime_error{"Mesh or image failed to load; check the assets directory"};
-        }
+        const NFirst3DGame::StartupAssets required = NFirst3DGame::LoadRequiredAssets(resources, assets);
+        m_mesh = required.Mesh;
+        m_image = required.Image;
 
         m_sampler = resources.Request<NGraphics::SamplerDescriptor>({"sampler", "first_3d_game/nearest"});
         resources.PublishReady(resources.BeginLoading(m_sampler),

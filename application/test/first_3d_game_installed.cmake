@@ -36,4 +36,4 @@ if (TEST_CONFIG)
     list(APPEND testArgs -C "${TEST_CONFIG}")
 endif ()
 run_checked("Run installed sample CPU asset check" "${TEST_CTEST}" --test-dir "${root}/consumer"
-    --no-tests=error --output-on-failure ${testArgs})
+    --no-tests=error --verbose ${testArgs})

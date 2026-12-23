@@ -18,3 +18,5 @@ target_link_libraries(First3DGameAssets PRIVATE GraphicsEngine::GraphicsEngine)
 
 enable_testing()
 add_test(NAME First3DGameAssets COMMAND First3DGameAssets "${CMAKE_CURRENT_SOURCE_DIR}/../assets")
+add_test(NAME First3DGameMissingObj COMMAND First3DGameAssets "${CMAKE_CURRENT_SOURCE_DIR}/../assets" missing-obj)
+add_test(NAME First3DGameMissingPng COMMAND First3DGameAssets "${CMAKE_CURRENT_SOURCE_DIR}/../assets" missing-png)

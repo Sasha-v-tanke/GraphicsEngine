@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -20,6 +21,9 @@
 #include <resources/resource_manager.h>
 #include <window/engine/engine.h>
 #include <window/engine/factory.h>
+
+#include "../../samples/sample_9_first_3d_game/startup_assets.h"
+#include "../../samples/sample_9_first_3d_game/consumer/temporary_assets.h"
 
 namespace {
 
@@ -260,6 +264,43 @@ TEST(GameAcceptance, ManualSceneSwitchAndCameraSelectionAcrossWorkerFrameMatrix)
             EXPECT_EQ(app.GetFrameDiagnostics().Completed, app.GetFrameDiagnostics().Recycled);
         }
     }
+}
+
+void CheckMissingAssetBeforeRun(const char* validFile) {
+    NFirst3DGame::TemporaryAssets assets;
+    std::filesystem::copy_file(std::filesystem::path{GRAPHICS_ENGINE_FIRST_3D_GAME_ASSETS} / validFile,
+                               assets.GetPath() / validFile);
+    Harness harness;
+    HarnessScope scope{harness};
+    {
+        NApplication::Application app{{.Window = NWindow::WindowConfig{NWindow::EWindowType::GLFW},
+                                       .MaxActiveFrames = 1,
+                                       .WorkerCount = 2,
+                                       .Game = NApplication::GameConfig{}}};
+        Session& session = app.GetServices().Register<Session>();
+        try {
+            (void)NFirst3DGame::LoadRequiredAssets(app.GetResources(), assets.GetPath());
+            FAIL() << "missing required asset accepted";
+        } catch (const std::runtime_error& error) {
+            EXPECT_STREQ(error.what(), "Mesh or image failed to load; check the assets directory");
+        }
+        EXPECT_FALSE(app.GetScenes().GetActiveHandle().has_value());
+        EXPECT_EQ(session.Starts, 0);
+        EXPECT_EQ(session.Stops, 0);
+        EXPECT_EQ(app.GetFrameDiagnostics().Submitted, 0U);
+        EXPECT_EQ(app.GetFrameDiagnostics().Completed, 0U);
+        EXPECT_EQ(app.GetFrameDiagnostics().Recycled, 0U);
+    }
+    EXPECT_EQ(harness.Submissions, 0U);
+    EXPECT_TRUE(harness.Worlds.empty());
+}
+
+TEST(GameAcceptance, MissingObjRejectsRequiredAssetsBeforeRun) {
+    CheckMissingAssetBeforeRun("checker.png");
+}
+
+TEST(GameAcceptance, MissingPngRejectsRequiredAssetsBeforeRun) {
+    CheckMissingAssetBeforeRun("cube.obj");
 }
 
 } // namespace
