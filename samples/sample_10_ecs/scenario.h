@@ -30,7 +30,7 @@ public:
         m_value -= amount;
     }
 
-    int GetValue() const {
+    [[nodiscard]] int GetValue() const {
         return m_value;
     }
 
@@ -59,7 +59,7 @@ class MovementSystem {
 public:
     using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<Position>, NEcs::NSystem::Read<Velocity>>;
 
-    void Update(NEcs::NSystem::SystemContext<Access>& context) {
+    static void Update(NEcs::NSystem::SystemContext<Access>& context) {
         std::vector<NEcs::EntityReference> range;
         std::vector<NEcs::EntityReference> callbacks;
         for (auto [entity, position, velocity]: context.Query<Position, Velocity>()) {
