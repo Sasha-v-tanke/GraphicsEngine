@@ -49,4 +49,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .case-checkbox { display: flex; gap: .5rem; overflow-wrap: anywhere; }
 .job-details h3 { overflow-wrap: anywhere; }
 .job-log { background: #fff; border: 1px solid #d5ddeb; border-radius: .35rem; max-height: 20rem; overflow: auto; padding: .75rem; }
-main textarea:focus-visible, main pre:focus-visible, main summary:focus-visible { outline: 3px solid #ffcc66; outline-offset: 3px; }
+main :is(a, button, input, select, textarea, pre, summary, h2):focus-visible {
+  outline: 3px solid #245bb8;
+  outline-offset: 3px;
+}

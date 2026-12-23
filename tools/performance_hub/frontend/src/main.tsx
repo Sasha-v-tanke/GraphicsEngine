@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useMemo, useState } from 'react'
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createApi, type PerformanceHubApi } from './api/client'
 import { useHealth } from './useHealth'
@@ -26,6 +26,14 @@ function App({ api }: { api?: PerformanceHubApi }) {
   const activeApi = api ?? defaultApi
   const [route, setRoute] = useState(() => normalizeRoute(window.location.pathname))
   const [urlSearch, setUrlSearch] = useState(() => window.location.search)
+  const previousRoute = useRef(route)
+  const routeHeading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    if (previousRoute.current !== route) {
+      previousRoute.current = route
+      routeHeading.current?.focus()
+    }
+  }, [route])
   const { health, error: healthError, loading, refresh: loadHealth } = useHealth(activeApi)
 
   useEffect(() => {
@@ -81,7 +89,7 @@ function App({ api }: { api?: PerformanceHubApi }) {
       <button className="status-link" type="button" onClick={() => navigate('/status')}>Сервер: {loading ? 'проверка' : health ? healthStatus[health.status] : 'недоступен'}</button>
     </aside>
     <main id="content" tabIndex={-1}>
-      <header><p className="eyebrow">Замеры производительности</p><h2>{currentRoute?.label}</h2></header>
+      <header><p className="eyebrow">Замеры производительности</p><h2 ref={routeHeading} tabIndex={-1}>{currentRoute?.label}</h2></header>
       {route === '/benchmarks' && <>
         <CatalogPicker selection={selection} onChange={setSelection}
           query={params.get('q') ?? ''} onQueryChange={setBenchmarkQuery} onBuild={selectJob} buildVersion={completedBuild}
