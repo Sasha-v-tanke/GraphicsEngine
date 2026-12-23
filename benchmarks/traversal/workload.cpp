@@ -66,8 +66,8 @@ void BM_EcsWorkloadScan(benchmark::State& state) {
 template<unsigned Index>
 class MixedSystem {
 public:
-    using Access = NEcs::NSystem::Access<NEcs::NSystem::Write<Component<Index>>,
-                                         NEcs::NSystem::Read<Component<Index + 1>>>;
+    using Access =
+            NEcs::NSystem::Access<NEcs::NSystem::Write<Component<Index>>, NEcs::NSystem::Read<Component<Index + 1>>>;
     using Context = NEcs::NSystem::SystemContext<Access>;
 
     explicit MixedSystem(Reference& result)
@@ -119,8 +119,8 @@ void BM_EcsWorkloadMixed(benchmark::State& state) {
         bool valid = true;
         for (unsigned index = 0; index < mix / 2; ++index) {
             expected[index].Sum += expected[index].Delta;
-            valid = valid && actual[index].Count == expected[index].Count &&
-                    actual[index].Sum == expected[index].Sum && actual[index].Delta == expected[index].Delta;
+            valid = valid && actual[index].Count == expected[index].Count && actual[index].Sum == expected[index].Sum &&
+                    actual[index].Delta == expected[index].Delta;
         }
         state.ResumeTiming();
         if (!valid) {
