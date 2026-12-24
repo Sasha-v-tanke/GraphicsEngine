@@ -5,14 +5,13 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
-
 #include <GraphicsEngine/ecs/entity_ref.h>
 #include <GraphicsEngine/ecs/world.h>
 #include <GraphicsEngine/lib/common/schema_codec.h>
 #include <GraphicsEngine/lib/common/type_registry.h>
 #include <GraphicsEngine/renderer/light_components.h>
 #include <ecs/internal/scoped_batch.h>
+#include <gtest/gtest.h>
 
 namespace {
 
@@ -227,8 +226,7 @@ SpotLightSettings MakeSpotSettings(const NCommon::CodecRecord& record) {
             static_cast<float>(std::get<double>(FindCodecValue(record, 4).Data)),
     };
     if (std::get<bool>(FindCodecValue(record, 5).Data)) {
-        settings.Common.ColorTemperatureKelvin =
-                static_cast<float>(std::get<double>(FindCodecValue(record, 6).Data));
+        settings.Common.ColorTemperatureKelvin = static_cast<float>(std::get<double>(FindCodecValue(record, 6).Data));
     }
     settings.LuminousIntensityCandela = static_cast<float>(std::get<double>(FindCodecValue(record, 7).Data));
     settings.Common.LightLayerMask = std::get<std::uint64_t>(FindCodecValue(record, 8).Data);
