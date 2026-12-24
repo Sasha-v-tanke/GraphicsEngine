@@ -104,7 +104,7 @@ cmake --build --preset ci-vulkan-glfw
 
 ## Использование установленной библиотеки
 
-После установки пакета CMake проект может подключить GraphicsEngine:
+Подключайте установленный SDK через CONFIG package и единственную публичную цель:
 
 ```cmake
 find_package(GraphicsEngine REQUIRED CONFIG)
@@ -115,13 +115,12 @@ target_link_libraries(
 )
 ```
 
-Для конфигурации, которой необходимы конкретные компоненты:
+Состав SDK выбирается при сборке, а не через `find_package` components:
 
-```cmake
-find_package(GraphicsEngine REQUIRED CONFIG COMPONENTS Vulkan GLFW)
-```
+- **CPU-only:** preset `ci-lite` выключает `GRAPHICS_ENGINE_BUILD_VULKAN` и `GRAPHICS_ENGINE_BUILD_GLFW`.
+- **Vulkan/GLFW:** preset `ci-vulkan-glfw` включает обе опции.
 
-`COMPONENTS` проверяет наличие компонентов в установленной сборке; отдельные библиотеки вместо `GraphicsEngine::GraphicsEngine` подключать не требуется. Совместимость двоичного интерфейса между версиями не гарантируется.
+Устанавливайте эти варианты в разные install prefixes и задавайте потребителю нужный префикс через `CMAKE_PREFIX_PATH`. Один и тот же CONFIG-only вызов выше работает для обоих вариантов. Пакет сейчас не объявляет `Vulkan` и `GLFW` как CMake package components; `COMPONENTS Vulkan GLFW` не является способом выбрать backend. Подробные команды установки и внешний пример приведены в [руководстве по первому приложению](docs/how_to/first_application.md). Совместимость двоичного интерфейса между версиями не гарантируется.
 
 ## Структура проекта и документация
 
