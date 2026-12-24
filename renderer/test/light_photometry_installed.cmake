@@ -15,6 +15,18 @@ if (TEST_CONFIG)
     list(APPEND buildArgs --config "${TEST_CONFIG}")
     list(APPEND testArgs -C "${TEST_CONFIG}")
 endif ()
+set(sanitizers)
+if (TEST_ASAN)
+    list(APPEND sanitizers address)
+endif ()
+if (TEST_UBSAN)
+    list(APPEND sanitizers undefined)
+endif ()
+if (sanitizers)
+    list(JOIN sanitizers "," flags)
+    list(APPEND configArgs "-DCMAKE_CXX_FLAGS=-fsanitize=${flags} -fno-omit-frame-pointer"
+        "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=${flags}")
+endif ()
 run_checked("Install GraphicsEngine SDK" "${CMAKE_COMMAND}" --install "${ENGINE_BINARY}"
     --prefix "${root}/sdk" ${buildArgs})
 run_checked("Configure public photometry consumer" "${CMAKE_COMMAND}"
