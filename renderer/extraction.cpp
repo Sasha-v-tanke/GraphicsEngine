@@ -507,8 +507,8 @@ NCommon::TaskHandle IncrementalExtraction::Schedule(NEcs::World& world,
                                                     NCommon::TaskSystem& tasks,
                                                     NCommon::TaskContext& task,
                                                     std::function<void(const RenderWorld&)> completion,
-                                                     std::optional<RenderFrameIdentity> expectedPreviousFrame,
-                                                     bool validateBaseline) {
+                                                    std::optional<RenderFrameIdentity> expectedPreviousFrame,
+                                                    bool validateBaseline) {
     if (!task.IsCurrentInvocation(tasks) || !completion ||
         storage.GetState() != NEngine::NController::EFrameState::FINALIZE) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Extraction requires its active task and finalize frame");
@@ -541,8 +541,8 @@ NCommon::TaskHandle IncrementalExtraction::Schedule(NEcs::World& world,
     const std::uint64_t topologyEpoch = topology.GetEpoch();
     const bool baselineMismatch = validateBaseline && m_state->LastFrame != expectedPreviousFrame;
     const bool full = baselineMismatch || !m_state->Inputs || m_state->WorldId != worldId ||
-                      m_state->TopologyEpoch != topologyEpoch || transformChanges.FullDirty || cameraChanges.FullDirty ||
-                      objectChanges.FullDirty;
+                      m_state->TopologyEpoch != topologyEpoch || transformChanges.FullDirty ||
+                      cameraChanges.FullDirty || objectChanges.FullDirty;
     const bool dirty =
             full || transformChanges.HasChanges() || cameraChanges.HasChanges() || objectChanges.HasChanges();
     std::shared_ptr<const ExtractionInputs> inputs = m_state->Inputs;
@@ -887,14 +887,15 @@ void RenderSceneRegistry::Reset() {
 }
 
 NCommon::TaskHandle RenderSceneRegistry::Schedule(NEcs::World& world,
-                                                 std::weak_ptr<const void> ownerLease,
-                                                 const NResources::ResourceManager& resources,
-                                                 const NEngine::NController::FrameStorage& storage,
-                                                 NCommon::TaskSystem& tasks,
-                                                 NCommon::TaskContext& task,
-                                                 std::function<void(const RenderWorld&)> completion) {
+                                                  std::weak_ptr<const void> ownerLease,
+                                                  const NResources::ResourceManager& resources,
+                                                  const NEngine::NController::FrameStorage& storage,
+                                                  NCommon::TaskSystem& tasks,
+                                                  NCommon::TaskContext& task,
+                                                  std::function<void(const RenderWorld&)> completion) {
     if (ownerLease.expired() || !completion) {
-        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Render scene requires a live owner lease and completion");
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT,
+                              "Render scene requires a live owner lease and completion");
     }
 
     const std::uint64_t worldId = world.GetEntityReference({}).WorldId;
@@ -928,9 +929,9 @@ NCommon::TaskHandle RenderSceneRegistry::Schedule(NEcs::World& world,
         }
 
         expectedPreviousFrame = entry->LastFrame;
-        if (expectedPreviousFrame &&
-            frame.ApplicationFrameIndex <= expectedPreviousFrame->ApplicationFrameIndex) {
-            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Stale render scene frame cannot replace a newer version");
+        if (expectedPreviousFrame && frame.ApplicationFrameIndex <= expectedPreviousFrame->ApplicationFrameIndex) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
+                                  "Stale render scene frame cannot replace a newer version");
         }
     }
     retired.clear();
@@ -945,9 +946,8 @@ NCommon::TaskHandle RenderSceneRegistry::Schedule(NEcs::World& world,
             [published, worldId, frame, expectedPreviousFrame](const RenderWorld& snapshot) {
                 const RenderWorldDelta& delta = snapshot.GetDelta();
                 const bool validBaseline =
-                        delta.FullRebuild
-                                ? (!delta.PreviousFrame || delta.PreviousFrame == expectedPreviousFrame)
-                                : expectedPreviousFrame && delta.PreviousFrame == expectedPreviousFrame;
+                        delta.FullRebuild ? (!delta.PreviousFrame || delta.PreviousFrame == expectedPreviousFrame)
+                                          : expectedPreviousFrame && delta.PreviousFrame == expectedPreviousFrame;
                 if (delta.WorldId != worldId || snapshot.GetFrame() != frame || !validBaseline) {
                     GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
                                           "Render scene extraction produced a stale or inconsistent baseline");

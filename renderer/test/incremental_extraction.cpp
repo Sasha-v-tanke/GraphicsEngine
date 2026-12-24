@@ -451,26 +451,26 @@ TEST_P(Incremental, EnabledCommitInvalidatesMembershipAndReenableRestoresPayload
     EXPECT_EQ(restored.GetObjects()[0].Id.Index, Objects[0].Index);
 }
 
-
 TEST_P(Incremental, ExplicitBaselineMismatchForcesFullRebuild) {
     (void)Extract();
     const auto frame = Begin();
     const NRenderer::RenderWorld* snapshot = nullptr;
     NCommon::TaskHandle join;
     const auto root = Tasks->Submit([&](NCommon::TaskContext& task) {
-        join = Cache.Schedule(World,
-                              Resources,
-                              Frames->GetFrameStorage(frame),
-                              *Tasks,
-                              task,
-                              [&](const auto& value) { snapshot = &value; },
-                              NRenderer::RenderFrameIdentity{
-                                      .ApplicationFrameIndex = 9999,
-                                      .SimulationIndex = 9999,
-                                      .FrameSlotIndex = 9999,
-                                      .Generation = 9999,
-                              },
-                              true);
+        join = Cache.Schedule(
+                World,
+                Resources,
+                Frames->GetFrameStorage(frame),
+                *Tasks,
+                task,
+                [&](const auto& value) { snapshot = &value; },
+                NRenderer::RenderFrameIdentity{
+                        .ApplicationFrameIndex = 9999,
+                        .SimulationIndex = 9999,
+                        .FrameSlotIndex = 9999,
+                        .Generation = 9999,
+                },
+                true);
     });
     Tasks->Wait(root);
     ASSERT_EQ(Tasks->GetStatus(root), NCommon::ETaskStatus::COMPLETED);
@@ -492,8 +492,7 @@ TEST(RenderSceneRegistry, PreservesPerWorldBaselinesAndRejectsStaleFrames) {
             SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
             NResources::ResourceManager resources;
             NCommon::TaskSystem tasks{workers};
-            NEngine::NController::FrameScheduler frames{
-                    NEngine::EngineConfig{.MaxActiveFrames = slots}};
+            NEngine::NController::FrameScheduler frames{NEngine::EngineConfig{.MaxActiveFrames = slots}};
             NEcs::World firstWorld;
             NEcs::World secondWorld;
             for (NEcs::World* world: {&firstWorld, &secondWorld}) {
@@ -592,12 +591,12 @@ TEST(RenderSceneRegistry, PreservesPerWorldBaselinesAndRejectsStaleFrames) {
             const auto staleRoot = tasks.Submit([&](NCommon::TaskContext& task) {
                 try {
                     unexpectedJoin = registry.Schedule(firstWorld,
-                                                        replacementLease,
-                                                        resources,
-                                                        staleFrames.GetFrameStorage(staleFrame),
-                                                        tasks,
-                                                        task,
-                                                        [](const auto&) {});
+                                                       replacementLease,
+                                                       resources,
+                                                       staleFrames.GetFrameStorage(staleFrame),
+                                                       tasks,
+                                                       task,
+                                                       [](const auto&) {});
                 } catch (const std::exception&) {
                     rejectedStale = true;
                 }

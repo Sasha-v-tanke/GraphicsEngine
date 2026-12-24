@@ -168,18 +168,17 @@ NCommon::TaskHandle SceneRuntime::ScheduleExtract(const NEngine::NRuntime::Frame
                 [binding](const NRenderer::RenderWorld& snapshot) { binding->Snapshot = &snapshot; });
     }
 
-    return m_renderScenes.Schedule(
-            world,
-            std::weak_ptr<const void>{source},
-            m_resources,
-            frame.GetStorage(),
-            *binding->Tasks,
-            task,
-            [binding, source](const NRenderer::RenderWorld& snapshot) {
-                binding->Snapshot = &snapshot;
-                // The closure pins the existing Scene owner through extraction publication.
-                binding->Source.reset();
-            });
+    return m_renderScenes.Schedule(world,
+                                   std::weak_ptr<const void>{source},
+                                   m_resources,
+                                   frame.GetStorage(),
+                                   *binding->Tasks,
+                                   task,
+                                   [binding, source](const NRenderer::RenderWorld& snapshot) {
+                                       binding->Snapshot = &snapshot;
+                                       // The closure pins the existing Scene owner through extraction publication.
+                                       binding->Source.reset();
+                                   });
 }
 
 void SceneRuntime::Draw(const NEngine::NRuntime::FrameContext& frame) {
