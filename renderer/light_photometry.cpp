@@ -5,8 +5,8 @@
 #include <cstddef>
 #include <limits>
 
-#include "cie_1931_2deg_data.h"
-#include "light_photometry_internal.h"
+#include <GraphicsEngine/renderer/cie_1931_2deg_data.h>
+#include <GraphicsEngine/renderer/light_photometry_internal.h>
 
 namespace NRenderer {
 
