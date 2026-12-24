@@ -167,7 +167,7 @@ TEST(LightPhotometry, SpotFalloffUsesCosineSpaceAndIncludesHardBoundary) {
     EXPECT_FALSE(CalculateSpotAngularFalloff({std::numeric_limits<float>::infinity()}, {0.0F}, {1.0F}));
 }
 
-TEST(LightPhotometry, Cie1931ReferenceDatasetMatchesPublishedCoverageAndChecksums) {
+TEST(LightPhotometry, Cie1931ReferenceDatasetMatchesPublishedSamplesAndColumnSums) {
     ASSERT_EQ(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.size(), 471U);
     EXPECT_NEAR(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.front().X, 0.0001299, 1.0e-15);
     EXPECT_NEAR(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.back().X, 0.000001251141, 1.0e-15);
