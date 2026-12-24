@@ -147,7 +147,8 @@ TEST(LightPhotometry, SpotFalloffUsesCosineSpaceAndIncludesHardBoundary) {
     EXPECT_FLOAT_EQ(*equalOutside, 0.0F);
 
     float previousFalloff = 1.0F;
-    for (float angle = 0.0F; angle <= 0.6F; angle += 0.025F) {
+    for (int step = 0; step <= 24; ++step) {
+        const float angle = static_cast<float>(step) * 0.025F;
         const auto falloff = CalculateSpotAngularFalloff({angle}, {0.2F}, {0.6F});
         ASSERT_TRUE(falloff);
         EXPECT_LE(*falloff, previousFalloff + 0.000001F);
@@ -194,8 +195,8 @@ TEST(LightPhotometry, PlanckianTintGoldenValuesAndGamutPolicy) {
     // Regression values from an independent double-precision integration of the official CIE table.
     // 1e-4 allows float/libm variation; it is not a universal chromaticity-accuracy claim.
     struct Golden {
-        float TemperatureKelvin;
-        NMath::Vec3 LinearRgb;
+        float TemperatureKelvin = 0.0F;
+        NMath::Vec3 LinearRgb{};
     };
     const Golden goldens[] = {
             {1000.0F, {1.0F, 0.008604323F, 0.0F}},
@@ -220,7 +221,8 @@ TEST(LightPhotometry, PlanckianTintGoldenValuesAndGamutPolicy) {
 TEST(LightPhotometry, PlanckianTintIsMonotonicAndRejectsInvalidTemperature) {
     float previousRed = 1.0F;
     float previousBlue = 0.0F;
-    for (float temperature = 1000.0F; temperature <= 40000.0F; temperature += 250.0F) {
+    for (int step = 0; step <= 156; ++step) {
+        const float temperature = 1000.0F + static_cast<float>(step) * 250.0F;
         const auto tint = ColorTemperatureToLinearRgbTint(temperature);
         ASSERT_TRUE(tint);
         EXPECT_LE(tint->X, previousRed + 0.00001F);
