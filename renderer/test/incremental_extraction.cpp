@@ -826,10 +826,10 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
                                          NCommon::TaskHandle& root,
                                          NCommon::TaskHandle& join) {
                 auto completion = makeCompletion(owner,
-                                                  gates[gateIndex],
-                                                  enteredPromises[gateIndex],
-                                                  snapshot,
-                                                  snapshotFrameIdentities[gateIndex]);
+                                                 gates[gateIndex],
+                                                 enteredPromises[gateIndex],
+                                                 snapshot,
+                                                 snapshotFrameIdentities[gateIndex]);
                 root = tasks.Submit(
                         [&, lease, frame, completion = std::move(completion)](NCommon::TaskContext& task) mutable {
                             join = registry.Schedule(world,
@@ -977,8 +977,7 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             };
             bool secondFirstWorldSnapshotValidBeforeRecycle = true;
             if (slots == 1) {
-                secondFirstWorldSnapshotValidBeforeRecycle =
-                        hasValidObject(snapshots[2], snapshotFrameIdentities[2]);
+                secondFirstWorldSnapshotValidBeforeRecycle = hasValidObject(snapshots[2], snapshotFrameIdentities[2]);
             }
             if (slots == 1 || workers == 1) {
                 if (slots == 1) {
@@ -1125,12 +1124,12 @@ TEST(RenderSceneRegistry, RejectsPendingSameWorldPublicationDeterministically) {
                                       [&](const NRenderer::RenderWorld& value) { snapshot = &value; });
         try {
             duplicateJoin = registry.Schedule(world,
-                                               lease,
-                                               resources,
-                                               frames.GetFrameStorage(secondFrame),
-                                               tasks,
-                                               task,
-                                               [](const NRenderer::RenderWorld&) {});
+                                              lease,
+                                              resources,
+                                              frames.GetFrameStorage(secondFrame),
+                                              tasks,
+                                              task,
+                                              [](const NRenderer::RenderWorld&) {});
         } catch (const std::exception& error) {
             rejectedPending = std::string_view{error.what()}.find("already pending") != std::string_view::npos;
         }
