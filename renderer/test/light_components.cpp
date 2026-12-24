@@ -31,10 +31,18 @@ static_assert(!std::is_aggregate_v<DirectionalLightComponent>);
 static_assert(!std::is_aggregate_v<PointLightComponent>);
 static_assert(!std::is_aggregate_v<SpotLightComponent>);
 static_assert(!std::is_aggregate_v<AreaLightComponent>);
-static_assert(std::is_nothrow_copy_constructible_v<SpotLightComponent>);
-static_assert(std::is_nothrow_move_constructible_v<SpotLightComponent>);
-static_assert(std::is_nothrow_copy_assignable_v<SpotLightComponent>);
-static_assert(std::is_nothrow_move_assignable_v<SpotLightComponent>);
+static_assert(std::is_trivially_copyable_v<DirectionalLightComponent>);
+static_assert(std::is_trivially_copyable_v<PointLightComponent>);
+static_assert(std::is_trivially_copyable_v<SpotLightComponent>);
+static_assert(std::is_trivially_copyable_v<AreaLightComponent>);
+static_assert(std::is_trivially_move_constructible_v<DirectionalLightComponent>);
+static_assert(std::is_trivially_move_constructible_v<PointLightComponent>);
+static_assert(std::is_trivially_move_constructible_v<SpotLightComponent>);
+static_assert(std::is_trivially_move_constructible_v<AreaLightComponent>);
+static_assert(std::is_trivially_move_assignable_v<DirectionalLightComponent>);
+static_assert(std::is_trivially_move_assignable_v<PointLightComponent>);
+static_assert(std::is_trivially_move_assignable_v<SpotLightComponent>);
+static_assert(std::is_trivially_move_assignable_v<AreaLightComponent>);
 
 template<typename T>
 concept HasWritablePrivateIntensity = requires(T value) {
@@ -49,42 +57,81 @@ static_assert(!HasWritablePrivateIntensity<SpotLightComponent>);
 static_assert(!HasWritablePrivateIntensity<AreaLightComponent>);
 
 TEST(LightComponents, DefaultsFactoriesAndCopyMovePreserveValidity) {
-    const DirectionalLightComponent directional;
-    const PointLightComponent point;
-    const SpotLightComponent spot;
-    const AreaLightComponent area;
-    EXPECT_TRUE(directional.GetSettings().Common.Enabled);
-    EXPECT_TRUE(point.GetSettings().Common.Enabled);
-    EXPECT_TRUE(spot.GetSettings().Common.Enabled);
-    EXPECT_TRUE(area.GetSettings().Common.Enabled);
-    EXPECT_TRUE(DirectionalLightComponent::Create({}));
-    EXPECT_TRUE(PointLightComponent::Create({}));
-    EXPECT_TRUE(SpotLightComponent::Create({}));
-    EXPECT_TRUE(AreaLightComponent::Create({}));
+    const DirectionalLightComponent directionalDefault;
+    const PointLightComponent pointDefault;
+    const SpotLightComponent spotDefault;
+    const AreaLightComponent areaDefault;
+    EXPECT_TRUE(directionalDefault.GetSettings().Common.Enabled);
+    EXPECT_TRUE(pointDefault.GetSettings().Common.Enabled);
+    EXPECT_TRUE(spotDefault.GetSettings().Common.Enabled);
+    EXPECT_TRUE(areaDefault.GetSettings().Common.Enabled);
 
-    DirectionalLightComponent directionalCopy{directional};
-    PointLightComponent pointCopy{point};
-    SpotLightComponent spotCopy{spot};
-    AreaLightComponent areaCopy{area};
-    EXPECT_EQ(directionalCopy.GetSettings().IlluminanceLux, 1.0F);
-    EXPECT_EQ(pointCopy.GetSettings().RangeMeters, 10.0F);
-    EXPECT_EQ(spotCopy.GetSettings().OuterAngleRadians, spot.GetSettings().OuterAngleRadians);
-    EXPECT_EQ(areaCopy.GetSettings().Shape, EAreaLightShape::RECTANGLE);
+    DirectionalLightSettings directionalSettings;
+    directionalSettings.Common.LinearColor = {0.2F, 0.4F, 0.6F};
+    directionalSettings.IlluminanceLux = 125.0F;
+    const auto directionalCreated = DirectionalLightComponent::Create(directionalSettings);
+    ASSERT_TRUE(directionalCreated);
 
-    DirectionalLightComponent directionalMoved{std::move(directionalCopy)};
-    PointLightComponent pointMoved{std::move(pointCopy)};
-    SpotLightComponent spotMoved{std::move(spotCopy)};
-    AreaLightComponent areaMoved{std::move(areaCopy)};
-    directionalMoved = directional;
-    pointMoved = point;
-    spotMoved = spot;
-    areaMoved = area;
-    EXPECT_EQ(directionalMoved.GetSettings().IlluminanceLux, 1.0F);
-    EXPECT_EQ(pointMoved.GetSettings().LuminousIntensityCandela, 1.0F);
-    EXPECT_EQ(spotMoved.GetSettings().InnerAngleRadians, spot.GetSettings().InnerAngleRadians);
-    EXPECT_EQ(areaMoved.GetSettings().WidthMeters, 1.0F);
+    PointLightSettings pointSettings;
+    pointSettings.Common.LinearColor = {0.3F, 0.5F, 0.7F};
+    pointSettings.LuminousIntensityCandela = 75.0F;
+    pointSettings.RangeMeters = 45.0F;
+    const auto pointCreated = PointLightComponent::Create(pointSettings);
+    ASSERT_TRUE(pointCreated);
+
+    SpotLightSettings spotSettings;
+    spotSettings.Common.LinearColor = {0.4F, 0.6F, 0.8F};
+    spotSettings.LuminousIntensityCandela = 90.0F;
+    spotSettings.RangeMeters = 60.0F;
+    spotSettings.InnerAngleRadians = 0.25F;
+    spotSettings.OuterAngleRadians = 0.5F;
+    const auto spotCreated = SpotLightComponent::Create(spotSettings);
+    ASSERT_TRUE(spotCreated);
+
+    AreaLightSettings areaSettings;
+    areaSettings.Common.LinearColor = {0.5F, 0.7F, 0.9F};
+    areaSettings.LuminanceNits = 150.0F;
+    areaSettings.Shape = EAreaLightShape::DISK;
+    areaSettings.WidthMeters = 4.0F;
+    areaSettings.HeightMeters = 4.0F;
+    const auto areaCreated = AreaLightComponent::Create(areaSettings);
+    ASSERT_TRUE(areaCreated);
+
+    const DirectionalLightComponent directionalCopy{*directionalCreated};
+    const PointLightComponent pointCopy{*pointCreated};
+    const SpotLightComponent spotCopy{*spotCreated};
+    const AreaLightComponent areaCopy{*areaCreated};
+
+    EXPECT_FLOAT_EQ(directionalCopy.GetSettings().IlluminanceLux, 125.0F);
+    EXPECT_FLOAT_EQ(directionalCopy.GetSettings().Common.LinearColor.Y, 0.4F);
+    EXPECT_FLOAT_EQ(pointCopy.GetSettings().LuminousIntensityCandela, 75.0F);
+    EXPECT_FLOAT_EQ(pointCopy.GetSettings().RangeMeters, 45.0F);
+    EXPECT_FLOAT_EQ(spotCopy.GetSettings().InnerAngleRadians, 0.25F);
+    EXPECT_FLOAT_EQ(spotCopy.GetSettings().OuterAngleRadians, 0.5F);
+    EXPECT_FLOAT_EQ(areaCopy.GetSettings().LuminanceNits, 150.0F);
+    EXPECT_EQ(areaCopy.GetSettings().Shape, EAreaLightShape::DISK);
+    EXPECT_FLOAT_EQ(areaCopy.GetSettings().WidthMeters, areaCopy.GetSettings().HeightMeters);
+
+    DirectionalLightComponent directionalAssigned;
+    PointLightComponent pointAssigned;
+    SpotLightComponent spotAssigned;
+    AreaLightComponent areaAssigned;
+    directionalAssigned = directionalCopy;
+    pointAssigned = pointCopy;
+    spotAssigned = spotCopy;
+    areaAssigned = areaCopy;
+
+    EXPECT_FLOAT_EQ(directionalAssigned.GetSettings().IlluminanceLux, 125.0F);
+    EXPECT_FLOAT_EQ(directionalAssigned.GetSettings().Common.LinearColor.Z, 0.6F);
+    EXPECT_FLOAT_EQ(pointAssigned.GetSettings().LuminousIntensityCandela, 75.0F);
+    EXPECT_FLOAT_EQ(pointAssigned.GetSettings().RangeMeters, 45.0F);
+    EXPECT_FLOAT_EQ(spotAssigned.GetSettings().InnerAngleRadians, 0.25F);
+    EXPECT_FLOAT_EQ(spotAssigned.GetSettings().OuterAngleRadians, 0.5F);
+    EXPECT_FLOAT_EQ(areaAssigned.GetSettings().LuminanceNits, 150.0F);
+    EXPECT_EQ(areaAssigned.GetSettings().Shape, EAreaLightShape::DISK);
+    EXPECT_FLOAT_EQ(areaAssigned.GetSettings().WidthMeters, 4.0F);
+    EXPECT_FLOAT_EQ(areaAssigned.GetSettings().HeightMeters, 4.0F);
 }
-
 TEST(LightComponents, FactoriesRejectNonFiniteAndOutOfRangeCandidates) {
     DirectionalLightSettings directional;
     directional.IlluminanceLux = -1.0F;
