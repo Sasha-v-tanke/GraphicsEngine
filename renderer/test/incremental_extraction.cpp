@@ -29,7 +29,6 @@ using NRenderer::TransformComponent;
 using NRenderer::NInternal::IncrementalExtraction;
 using NRenderer::NInternal::RenderSceneRegistry;
 
-
 class CallbackGate final {
 public:
     CallbackGate()
@@ -687,7 +686,6 @@ TEST(RenderSceneRegistry, PreservesPerWorldBaselinesAndRejectsStaleFrames) {
     }
 }
 
-
 TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
     for (const std::size_t workers: {1U, 2U, 8U}) {
         for (const std::size_t slots: {1U, 2U, 3U}) {
@@ -697,10 +695,9 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             const auto mesh = resources.Request<NResources::MeshData>({"mesh", "registry-concurrency"});
             resources.PublishReady(resources.BeginLoading(mesh), std::make_shared<NResources::MeshData>());
             const auto material = resources.Request<NGraphics::Material>({"material", "registry-concurrency"});
-            resources.PublishReady(
-                    resources.BeginLoading(material),
-                    std::make_shared<NGraphics::Material>(
-                            NResources::ResourceIdentity{"pipeline", "registry-concurrency"}));
+            resources.PublishReady(resources.BeginLoading(material),
+                                   std::make_shared<NGraphics::Material>(
+                                           NResources::ResourceIdentity{"pipeline", "registry-concurrency"}));
 
             NEcs::World firstWorld;
             NEcs::World secondWorld;
@@ -710,8 +707,8 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
                 world.AddComponent<CameraComponent>(camera);
                 const auto object = world.CreateEntity();
                 world.AddComponent<TransformComponent>(object, TransformComponent{{.Translation = {1, 0, 0}}});
-                world.AddComponent<RenderableComponent>(
-                        object, RenderableComponent{.Mesh = mesh, .Material = material});
+                world.AddComponent<RenderableComponent>(object,
+                                                        RenderableComponent{.Mesh = mesh, .Material = material});
             };
             populateWorld(firstWorld);
             populateWorld(secondWorld);
@@ -739,6 +736,7 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             }
 
             std::array<const NRenderer::RenderWorld*, 4> snapshots{};
+            std::array<NRenderer::RenderFrameIdentity, 4> snapshotFrameIdentities{};
             std::mutex callbackMutex;
             std::size_t activeCallbacks = 0;
             std::size_t maxConcurrentCallbacks = 0;
@@ -761,17 +759,20 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             const auto makeCompletion = [&](std::shared_ptr<int> ownerPin,
                                             CallbackGate& gate,
                                             std::promise<void>& entered,
-                                            const NRenderer::RenderWorld*& snapshot) {
+                                            const NRenderer::RenderWorld*& snapshot,
+                                            NRenderer::RenderFrameIdentity& snapshotFrameIdentity) {
                 return [ownerPin = std::move(ownerPin),
                         &gate,
                         &entered,
                         &snapshot,
+                        &snapshotFrameIdentity,
                         &callbackMutex,
                         &activeCallbacks,
                         &maxConcurrentCallbacks,
                         &callbackGateTimedOut](const NRenderer::RenderWorld& value) {
                     (void)ownerPin;
                     snapshot = &value;
+                    snapshotFrameIdentity = value.GetFrame();
                     {
                         const std::lock_guard lock{callbackMutex};
                         ++activeCallbacks;
@@ -824,62 +825,68 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
                                          const NRenderer::RenderWorld*& snapshot,
                                          NCommon::TaskHandle& root,
                                          NCommon::TaskHandle& join) {
-                auto completion = makeCompletion(owner, gates[gateIndex], enteredPromises[gateIndex], snapshot);
-                root = tasks.Submit([&, lease, frame, completion = std::move(completion)](
-                                            NCommon::TaskContext& task) mutable {
-                    join = registry.Schedule(world,
-                                             lease,
-                                             resources,
-                                             frames.GetFrameStorage(frame),
-                                             tasks,
-                                             task,
-                                             std::move(completion));
-                });
+                auto completion = makeCompletion(owner,
+                                                  gates[gateIndex],
+                                                  enteredPromises[gateIndex],
+                                                  snapshot,
+                                                  snapshotFrameIdentities[gateIndex]);
+                root = tasks.Submit(
+                        [&, lease, frame, completion = std::move(completion)](NCommon::TaskContext& task) mutable {
+                            join = registry.Schedule(world,
+                                                     lease,
+                                                     resources,
+                                                     frames.GetFrameStorage(frame),
+                                                     tasks,
+                                                     task,
+                                                     std::move(completion));
+                        });
                 tasks.Wait(root);
                 return tasks.GetStatus(root) == NCommon::ETaskStatus::COMPLETED;
             };
 
             firstFrame = beginFrame();
-            if (slots > 1) {
+            if (slots > 1 && workers > 1) {
                 secondFrame = beginFrame();
             }
 
-            auto firstCompletion = makeCompletion(firstOwner, gates[0], enteredPromises[0], snapshots[0]);
-            auto secondCompletion = makeCompletion(secondOwner, gates[1], enteredPromises[1], snapshots[1]);
+            auto firstCompletion =
+                    makeCompletion(firstOwner, gates[0], enteredPromises[0], snapshots[0], snapshotFrameIdentities[0]);
+            auto secondCompletion =
+                    makeCompletion(secondOwner, gates[1], enteredPromises[1], snapshots[1], snapshotFrameIdentities[1]);
             initialRoot = tasks.Submit(
                     [&, firstCompletion = std::move(firstCompletion), secondCompletion = std::move(secondCompletion)](
                             NCommon::TaskContext& task) mutable {
                         firstJoin = registry.Schedule(firstWorld,
-                                                       firstLease,
-                                                       resources,
-                                                       frames.GetFrameStorage(firstFrame),
-                                                       tasks,
-                                                       task,
-                                                       std::move(firstCompletion));
-                        if (slots > 1) {
+                                                      firstLease,
+                                                      resources,
+                                                      frames.GetFrameStorage(firstFrame),
+                                                      tasks,
+                                                      task,
+                                                      std::move(firstCompletion));
+                        if (slots > 1 && workers > 1) {
                             secondJoin = registry.Schedule(secondWorld,
-                                                            secondLease,
-                                                            resources,
-                                                            frames.GetFrameStorage(secondFrame),
-                                                            tasks,
-                                                            task,
-                                                            std::move(secondCompletion));
+                                                           secondLease,
+                                                           resources,
+                                                           frames.GetFrameStorage(secondFrame),
+                                                           tasks,
+                                                           task,
+                                                           std::move(secondCompletion));
                         }
                     });
 
             tasks.Wait(initialRoot);
             const bool initialRootCompleted = tasks.GetStatus(initialRoot) == NCommon::ETaskStatus::COMPLETED;
-            const bool firstCallbackEntered = firstJoin.IsValid() &&
-                                              enteredFutures[0].wait_for(std::chrono::seconds{5}) ==
-                                                      std::future_status::ready;
+            const bool firstCallbackEntered =
+                    firstJoin.IsValid() &&
+                    enteredFutures[0].wait_for(std::chrono::seconds{5}) == std::future_status::ready;
             bool secondCallbackEntered = false;
             if (slots > 1 && workers > 1 && secondJoin.IsValid()) {
-                secondCallbackEntered = enteredFutures[1].wait_for(std::chrono::seconds{5}) ==
-                                        std::future_status::ready;
+                secondCallbackEntered =
+                        enteredFutures[1].wait_for(std::chrono::seconds{5}) == std::future_status::ready;
             }
 
             bool secondOwnerPinnedDuringSweep = false;
-            if (slots > 1 && secondJoin.IsValid()) {
+            if (slots > 1 && workers > 1 && secondJoin.IsValid()) {
                 secondOwner.reset();
                 registry.Sweep();
                 secondOwnerPinnedDuringSweep = !secondLease.expired();
@@ -897,27 +904,26 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             }
             tasks.WaitIdle();
 
-            const bool firstJoinCompleted = firstJoin.IsValid() &&
-                                            tasks.GetStatus(firstJoin) == NCommon::ETaskStatus::COMPLETED;
-            const bool secondJoinCompleted = slots <= 1 ||
-                                             (secondJoin.IsValid() &&
-                                              tasks.GetStatus(secondJoin) == NCommon::ETaskStatus::COMPLETED);
+            const bool firstJoinCompleted =
+                    firstJoin.IsValid() && tasks.GetStatus(firstJoin) == NCommon::ETaskStatus::COMPLETED;
+            const bool secondJoinCompleted =
+                    slots <= 1 || workers <= 1 ||
+                    (secondJoin.IsValid() && tasks.GetStatus(secondJoin) == NCommon::ETaskStatus::COMPLETED);
             if (slots > 1) {
                 registry.Sweep();
             }
-            const bool secondOwnerRetiredAfterCompletion = slots <= 1 || secondLease.expired();
+            bool secondOwnerRetiredAfterCompletion = slots <= 1 || workers <= 1 || secondLease.expired();
 
             const bool firstSnapshotPublished = snapshots[0] != nullptr;
             const NRenderer::RenderFrameIdentity firstFrameIdentity =
                     firstSnapshotPublished ? snapshots[0]->GetFrame() : NRenderer::RenderFrameIdentity{};
-            const std::uint64_t firstWorldId =
-                    firstSnapshotPublished ? snapshots[0]->GetDelta().WorldId : 0U;
-            const bool firstInitialFullRebuild =
-                    firstSnapshotPublished && snapshots[0]->GetDelta().FullRebuild;
+            const std::uint64_t firstWorldId = firstSnapshotPublished ? snapshots[0]->GetDelta().WorldId : 0U;
+            const bool firstInitialFullRebuild = firstSnapshotPublished && snapshots[0]->GetDelta().FullRebuild;
             const bool secondInitialFullRebuild =
-                    slots <= 1 || (snapshots[1] != nullptr && snapshots[1]->GetDelta().FullRebuild);
+                    slots <= 1 || workers <= 1 || (snapshots[1] != nullptr && snapshots[1]->GetDelta().FullRebuild);
             const bool differentWorldIdentities =
-                    slots <= 1 || (snapshots[1] != nullptr && snapshots[1]->GetDelta().WorldId != firstWorldId);
+                    slots <= 1 || workers <= 1 ||
+                    (snapshots[1] != nullptr && snapshots[1]->GetDelta().WorldId != firstWorldId);
 
             if (slots == 1 || slots == 2) {
                 retireFrame(firstFrame);
@@ -927,13 +933,13 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             bool secondFirstWorldRootCompleted = false;
             if (firstSnapshotPublished) {
                 secondFirstWorldRootCompleted = scheduleOne(firstWorld,
-                                                             firstLease,
-                                                             firstOwner,
-                                                             nextFirstFrame,
-                                                             2,
-                                                             snapshots[2],
-                                                             secondFirstWorldRoot,
-                                                             secondFirstWorldJoin);
+                                                            firstLease,
+                                                            firstOwner,
+                                                            nextFirstFrame,
+                                                            2,
+                                                            snapshots[2],
+                                                            secondFirstWorldRoot,
+                                                            secondFirstWorldJoin);
             }
 
             const bool secondFirstWorldCallbackEntered =
@@ -955,27 +961,40 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             bool orderedBaseline = false;
             if (snapshots[2] != nullptr) {
                 const auto& delta = snapshots[2]->GetDelta();
-                orderedBaseline = !delta.FullRebuild && delta.PreviousFrame &&
-                                  *delta.PreviousFrame == firstFrameIdentity;
+                orderedBaseline =
+                        !delta.FullRebuild && delta.PreviousFrame && *delta.PreviousFrame == firstFrameIdentity;
             }
             bool serialSecondWorldRootCompleted = true;
             bool serialSecondWorldCallbackEntered = true;
             bool serialSecondWorldJoinCompleted = true;
             bool serialSecondWorldFullRebuild = true;
             bool serialWorldIdentityDistinct = true;
+            const auto hasValidObject = [](const NRenderer::RenderWorld* snapshot,
+                                           NRenderer::RenderFrameIdentity expectedFrameIdentity) {
+                return snapshot != nullptr && snapshot->GetFrame() == expectedFrameIdentity &&
+                       snapshot->GetObjects().size() == 1U && snapshot->GetObjects()[0].Mesh.IsValid() &&
+                       snapshot->GetObjects()[0].Material.IsValid();
+            };
+            bool secondFirstWorldSnapshotValidBeforeRecycle = true;
             if (slots == 1) {
-                retireFrame(nextFirstFrame);
+                secondFirstWorldSnapshotValidBeforeRecycle =
+                        hasValidObject(snapshots[2], snapshotFrameIdentities[2]);
+            }
+            if (slots == 1 || workers == 1) {
+                if (slots == 1) {
+                    retireFrame(nextFirstFrame);
+                }
                 secondOwner = std::make_shared<int>(3);
                 const std::weak_ptr<const void> serialSecondLease{secondOwner};
                 const auto serialSecondFrame = beginFrame();
                 serialSecondWorldRootCompleted = scheduleOne(secondWorld,
-                                                               serialSecondLease,
-                                                               secondOwner,
-                                                               serialSecondFrame,
-                                                               3,
-                                                               snapshots[3],
-                                                               serialSecondWorldRoot,
-                                                               serialSecondWorldJoin);
+                                                             serialSecondLease,
+                                                             secondOwner,
+                                                             serialSecondFrame,
+                                                             3,
+                                                             snapshots[3],
+                                                             serialSecondWorldRoot,
+                                                             serialSecondWorldJoin);
                 serialSecondWorldCallbackEntered =
                         serialSecondWorldJoin.IsValid() &&
                         enteredFutures[3].wait_for(std::chrono::seconds{5}) == std::future_status::ready;
@@ -990,13 +1009,13 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
                 serialSecondWorldJoinCompleted =
                         serialSecondWorldJoin.IsValid() &&
                         tasks.GetStatus(serialSecondWorldJoin) == NCommon::ETaskStatus::COMPLETED;
-                serialSecondWorldFullRebuild =
-                        snapshots[3] != nullptr && snapshots[3]->GetDelta().FullRebuild;
+                serialSecondWorldFullRebuild = snapshots[3] != nullptr && snapshots[3]->GetDelta().FullRebuild;
                 serialWorldIdentityDistinct =
                         snapshots[3] != nullptr && snapshots[3]->GetDelta().WorldId != firstWorldId;
                 registry.Sweep();
+                secondOwnerRetiredAfterCompletion = serialSecondLease.expired();
                 EXPECT_TRUE(serialSecondOwnerPinned);
-                EXPECT_TRUE(serialSecondLease.expired());
+                EXPECT_TRUE(secondOwnerRetiredAfterCompletion);
             }
 
             EXPECT_TRUE(orderedBaseline);
@@ -1012,18 +1031,20 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             registry.Reset();
             tasks.WaitIdle();
 
-            const auto hasValidObject = [](const NRenderer::RenderWorld* snapshot) {
-                return snapshot != nullptr && snapshot->GetObjects().size() == 1U &&
-                       snapshot->GetObjects()[0].Mesh.IsValid() && snapshot->GetObjects()[0].Material.IsValid();
-            };
-            if (slots > 1) {
-                EXPECT_TRUE(hasValidObject(snapshots[2]));
-                EXPECT_TRUE(hasValidObject(snapshots[1]));
+            if (slots == 1) {
+                EXPECT_TRUE(secondFirstWorldSnapshotValidBeforeRecycle);
+            } else if (slots > 1) {
+                EXPECT_TRUE(hasValidObject(snapshots[2], snapshotFrameIdentities[2]));
+            }
+            if (slots > 1 && workers > 1) {
+                EXPECT_TRUE(hasValidObject(snapshots[1], snapshotFrameIdentities[1]));
             }
             if (slots == 3) {
-                EXPECT_TRUE(hasValidObject(snapshots[0]));
+                EXPECT_TRUE(hasValidObject(snapshots[0], snapshotFrameIdentities[0]));
             }
-            EXPECT_TRUE(hasValidObject(snapshots[3]));
+            if (slots == 1 || workers == 1) {
+                EXPECT_TRUE(hasValidObject(snapshots[3], snapshotFrameIdentities[3]));
+            }
 
             for (const auto frame: activeFrames) {
                 frames.CompleteFrame(frame);
@@ -1050,10 +1071,11 @@ TEST(RenderSceneRegistry, ConcurrentWorldAccessRetirementAndShutdown) {
             EXPECT_TRUE(serialSecondWorldCallbackEntered);
             EXPECT_TRUE(serialSecondWorldJoinCompleted);
             EXPECT_TRUE(concurrentDifferentWorldCallbacks);
-            if (slots > 1) {
-                EXPECT_TRUE(secondCallbackEntered || workers == 1);
+            if (slots > 1 && workers > 1) {
+                EXPECT_TRUE(secondCallbackEntered);
                 EXPECT_TRUE(secondJoinCompleted);
                 EXPECT_TRUE(secondOwnerPinnedDuringSweep);
+                EXPECT_TRUE(secondOwnerRetiredAfterCompletion);
             }
             EXPECT_FALSE(callbackGateTimedOut.load(std::memory_order_acquire));
         }
@@ -1110,8 +1132,7 @@ TEST(RenderSceneRegistry, RejectsPendingSameWorldPublicationDeterministically) {
                                                task,
                                                [](const NRenderer::RenderWorld&) {});
         } catch (const std::exception& error) {
-            rejectedPending =
-                    std::string_view{error.what()}.find("already pending") != std::string_view::npos;
+            rejectedPending = std::string_view{error.what()}.find("already pending") != std::string_view::npos;
         }
     });
 
@@ -1125,10 +1146,10 @@ TEST(RenderSceneRegistry, RejectsPendingSameWorldPublicationDeterministically) {
     }
     tasks.WaitIdle();
 
-    const bool firstJoinCompleted = firstJoin.IsValid() &&
-                                    tasks.GetStatus(firstJoin) == NCommon::ETaskStatus::COMPLETED;
-    const bool duplicateJoinCompleted = duplicateJoin.IsValid() &&
-                                        tasks.GetStatus(duplicateJoin) == NCommon::ETaskStatus::COMPLETED;
+    const bool firstJoinCompleted =
+            firstJoin.IsValid() && tasks.GetStatus(firstJoin) == NCommon::ETaskStatus::COMPLETED;
+    const bool duplicateJoinCompleted =
+            duplicateJoin.IsValid() && tasks.GetStatus(duplicateJoin) == NCommon::ETaskStatus::COMPLETED;
     registry.Reset();
 
     frames.CompleteFrame(firstFrame);
