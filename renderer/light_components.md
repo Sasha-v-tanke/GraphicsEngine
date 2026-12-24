@@ -18,7 +18,9 @@ stored fields are private; metadata contains declarations only and has no writab
 
 The settings structures are value candidates, not ECS components. They may be edited freely before passing them
 to `Create` or `TrySet`. ECS direct, deferred and scoped-write paths can store/copy/move valid component values,
-but cannot obtain a writable reference to an internal field.
+but cannot obtain a writable reference to an internal field. Components do not add internal synchronization:
+mutations and reads must follow the existing ECS access declarations and exclusive-write scope. Atomicity here
+means validate-then-commit with no partial state on rejection, not lock-free concurrent mutation.
 
 ## Units and conventions
 

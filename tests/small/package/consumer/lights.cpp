@@ -10,7 +10,18 @@ static_assert(!std::is_aggregate_v<NRenderer::DirectionalLightComponent>);
 static_assert(!std::is_aggregate_v<NRenderer::PointLightComponent>);
 static_assert(!std::is_aggregate_v<NRenderer::SpotLightComponent>);
 static_assert(!std::is_aggregate_v<NRenderer::AreaLightComponent>);
+static_assert(std::is_default_constructible_v<NRenderer::DirectionalLightComponent>);
+static_assert(std::is_default_constructible_v<NRenderer::PointLightComponent>);
+static_assert(std::is_default_constructible_v<NRenderer::SpotLightComponent>);
+static_assert(std::is_default_constructible_v<NRenderer::AreaLightComponent>);
+static_assert(std::is_nothrow_copy_constructible_v<NRenderer::DirectionalLightComponent>);
+static_assert(std::is_nothrow_copy_constructible_v<NRenderer::PointLightComponent>);
+static_assert(std::is_nothrow_copy_constructible_v<NRenderer::SpotLightComponent>);
+static_assert(std::is_nothrow_copy_constructible_v<NRenderer::AreaLightComponent>);
+static_assert(std::is_nothrow_move_constructible_v<NRenderer::DirectionalLightComponent>);
+static_assert(std::is_nothrow_move_constructible_v<NRenderer::PointLightComponent>);
 static_assert(std::is_nothrow_move_constructible_v<NRenderer::SpotLightComponent>);
+static_assert(std::is_nothrow_move_constructible_v<NRenderer::AreaLightComponent>);
 
 int main() {
     NCommon::TypeRegistry metadata;
@@ -21,7 +32,22 @@ int main() {
         return 1;
     }
 
+    NRenderer::DirectionalLightComponent directional;
+    NRenderer::PointLightComponent point;
     NRenderer::SpotLightComponent spot;
+    NRenderer::AreaLightComponent area;
+    if (!NRenderer::DirectionalLightComponent::Create({}) ||
+        !NRenderer::PointLightComponent::Create({}) ||
+        !NRenderer::SpotLightComponent::Create({}) ||
+        !NRenderer::AreaLightComponent::Create({})) {
+        return 2;
+    }
+    NRenderer::DirectionalLightComponent directionalMoved{std::move(directional)};
+    NRenderer::PointLightComponent pointMoved{std::move(point)};
+    NRenderer::AreaLightComponent areaMoved{std::move(area)};
+    (void)directionalMoved;
+    (void)pointMoved;
+    (void)areaMoved;
     if (!spot.TrySetAngles(0.6F, 0.8F)) {
         return 2;
     }
