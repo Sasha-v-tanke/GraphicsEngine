@@ -36,10 +36,8 @@ int main() {
     NRenderer::PointLightComponent point;
     NRenderer::SpotLightComponent spot;
     NRenderer::AreaLightComponent area;
-    if (!NRenderer::DirectionalLightComponent::Create({}) ||
-        !NRenderer::PointLightComponent::Create({}) ||
-        !NRenderer::SpotLightComponent::Create({}) ||
-        !NRenderer::AreaLightComponent::Create({})) {
+    if (!NRenderer::DirectionalLightComponent::Create({}) || !NRenderer::PointLightComponent::Create({}) ||
+        !NRenderer::SpotLightComponent::Create({}) || !NRenderer::AreaLightComponent::Create({})) {
         return 2;
     }
     NRenderer::DirectionalLightComponent directionalMoved{std::move(directional)};
