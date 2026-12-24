@@ -39,6 +39,14 @@ static_assert(std::is_trivially_move_constructible_v<DirectionalLightComponent>)
 static_assert(std::is_trivially_move_constructible_v<PointLightComponent>);
 static_assert(std::is_trivially_move_constructible_v<SpotLightComponent>);
 static_assert(std::is_trivially_move_constructible_v<AreaLightComponent>);
+static_assert(std::is_trivially_copy_constructible_v<DirectionalLightComponent>);
+static_assert(std::is_trivially_copy_constructible_v<PointLightComponent>);
+static_assert(std::is_trivially_copy_constructible_v<SpotLightComponent>);
+static_assert(std::is_trivially_copy_constructible_v<AreaLightComponent>);
+static_assert(std::is_trivially_copy_assignable_v<DirectionalLightComponent>);
+static_assert(std::is_trivially_copy_assignable_v<PointLightComponent>);
+static_assert(std::is_trivially_copy_assignable_v<SpotLightComponent>);
+static_assert(std::is_trivially_copy_assignable_v<AreaLightComponent>);
 static_assert(std::is_trivially_move_assignable_v<DirectionalLightComponent>);
 static_assert(std::is_trivially_move_assignable_v<PointLightComponent>);
 static_assert(std::is_trivially_move_assignable_v<SpotLightComponent>);
@@ -56,7 +64,7 @@ static_assert(!HasWritablePrivateIntensity<PointLightComponent>);
 static_assert(!HasWritablePrivateIntensity<SpotLightComponent>);
 static_assert(!HasWritablePrivateIntensity<AreaLightComponent>);
 
-TEST(LightComponents, DefaultsFactoriesAndCopyMovePreserveValidity) {
+TEST(LightComponents, DefaultsFactoriesAndTrivialSpecialMembersPreserveValidity) {
     const DirectionalLightComponent directionalDefault;
     const PointLightComponent pointDefault;
     const SpotLightComponent spotDefault;
@@ -65,6 +73,10 @@ TEST(LightComponents, DefaultsFactoriesAndCopyMovePreserveValidity) {
     EXPECT_TRUE(pointDefault.GetSettings().Common.Enabled);
     EXPECT_TRUE(spotDefault.GetSettings().Common.Enabled);
     EXPECT_TRUE(areaDefault.GetSettings().Common.Enabled);
+    ASSERT_TRUE(DirectionalLightComponent::Create({}));
+    ASSERT_TRUE(PointLightComponent::Create({}));
+    ASSERT_TRUE(SpotLightComponent::Create({}));
+    ASSERT_TRUE(AreaLightComponent::Create({}));
 
     DirectionalLightSettings directionalSettings;
     directionalSettings.Common.LinearColor = {0.2F, 0.4F, 0.6F};
