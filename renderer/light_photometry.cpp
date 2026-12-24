@@ -1,6 +1,6 @@
+#include "cie_1931_2deg_data.h"
 #include "light_photometry.h"
 #include "light_photometry_internal.h"
-#include "cie_1931_2deg_data.h"
 
 #include <algorithm>
 #include <cmath>
@@ -335,10 +335,10 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
     for (std::size_t sample = 0; sample <= lastSample; ++sample) {
         const double wavelengthNanometers = CIE_FIRST_WAVELENGTH_NANOMETERS + static_cast<double>(sample);
         const double wavelengthMeters = wavelengthNanometers * 1.0e-9;
-        const double exponent = PLANCK_SECOND_RADIATION_CONSTANT_ITS90 /
-                                (wavelengthMeters * static_cast<double>(temperatureKelvin));
-        const double spectralRadiance = PLANCK_FIRST_RADIATION_CONSTANT /
-                                        (std::pow(wavelengthMeters, 5.0) * std::expm1(exponent));
+        const double exponent =
+                PLANCK_SECOND_RADIATION_CONSTANT_ITS90 / (wavelengthMeters * static_cast<double>(temperatureKelvin));
+        const double spectralRadiance =
+                PLANCK_FIRST_RADIATION_CONSTANT / (std::pow(wavelengthMeters, 5.0) * std::expm1(exponent));
         const double weight = sample == 0 || sample == lastSample ? 1.0 : (sample % 2 == 0 ? 2.0 : 4.0);
         const CieColorMatchingFunction& matching = CIE_1931_2_DEGREE_CMF[sample];
         xyz.X += weight * spectralRadiance * matching.X;

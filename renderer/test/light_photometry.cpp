@@ -180,8 +180,7 @@ TEST(LightPhotometry, Cie1931ReferenceDatasetMatchesPublishedSamplesAndColumnSum
     double sumX = 0.0;
     double sumY = 0.0;
     double sumZ = 0.0;
-    for (const NRenderer::NInternal::CieColorMatchingFunction& value :
-         NRenderer::NInternal::CIE_1931_2_DEGREE_CMF) {
+    for (const NRenderer::NInternal::CieColorMatchingFunction& value: NRenderer::NInternal::CIE_1931_2_DEGREE_CMF) {
         sumX += value.X;
         sumY += value.Y;
         sumZ += value.Z;
