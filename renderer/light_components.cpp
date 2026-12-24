@@ -22,10 +22,8 @@ constexpr float MIN_AREA_SIZE_METERS = 1.0e-4F;
 constexpr float MAX_AREA_SIZE_METERS = 1.0e6F;
 constexpr float MAX_SPOT_ANGLE_RADIANS = 1.57079632679F;
 
-std::optional<LightValidationError> ValidateNumber(float value,
-                                                   ELightParameter parameter,
-                                                   float minimum,
-                                                   float maximum) noexcept {
+std::optional<LightValidationError>
+ValidateNumber(float value, ELightParameter parameter, float minimum, float maximum) noexcept {
     if (!std::isfinite(value)) {
         return LightValidationError{
                 .Code = ELightValidationCode::NON_FINITE,
@@ -48,16 +46,14 @@ std::optional<LightValidationError> ValidateNumber(float value,
 }
 
 std::optional<LightValidationError> ValidateCommon(const LightCommonSettings& common, float intensity) noexcept {
-    if (const auto error =
-                ValidateNumber(common.LinearColor.X, ELightParameter::COLOR_RED, 0.0F, MAX_COLOR_CHANNEL)) {
+    if (const auto error = ValidateNumber(common.LinearColor.X, ELightParameter::COLOR_RED, 0.0F, MAX_COLOR_CHANNEL)) {
         return error;
     }
     if (const auto error =
                 ValidateNumber(common.LinearColor.Y, ELightParameter::COLOR_GREEN, 0.0F, MAX_COLOR_CHANNEL)) {
         return error;
     }
-    if (const auto error =
-                ValidateNumber(common.LinearColor.Z, ELightParameter::COLOR_BLUE, 0.0F, MAX_COLOR_CHANNEL)) {
+    if (const auto error = ValidateNumber(common.LinearColor.Z, ELightParameter::COLOR_BLUE, 0.0F, MAX_COLOR_CHANNEL)) {
         return error;
     }
     if (common.ColorTemperatureKelvin) {
@@ -128,14 +124,15 @@ LightResult<void> DirectionalLightComponent::TrySet(const DirectionalLightSettin
 
 DirectionalLightSettings DirectionalLightComponent::GetSettings() const noexcept {
     return {
-            .Common = {
-                    .Enabled = m_enabled,
-                    .LinearColor = {m_colorRed, m_colorGreen, m_colorBlue},
-                    .ColorTemperatureKelvin = m_hasColorTemperature ? std::optional{m_colorTemperatureKelvin}
-                                                                    : std::nullopt,
-                    .LightLayerMask = m_lightLayerMask,
-                    .CastsShadows = m_castsShadows,
-            },
+            .Common =
+                    {
+                            .Enabled = m_enabled,
+                            .LinearColor = {m_colorRed, m_colorGreen, m_colorBlue},
+                            .ColorTemperatureKelvin =
+                                    m_hasColorTemperature ? std::optional{m_colorTemperatureKelvin} : std::nullopt,
+                            .LightLayerMask = m_lightLayerMask,
+                            .CastsShadows = m_castsShadows,
+                    },
             .IlluminanceLux = m_illuminanceLux,
     };
 }
@@ -171,14 +168,15 @@ LightResult<void> PointLightComponent::TrySet(const PointLightSettings& settings
 
 PointLightSettings PointLightComponent::GetSettings() const noexcept {
     return {
-            .Common = {
-                    .Enabled = m_enabled,
-                    .LinearColor = {m_colorRed, m_colorGreen, m_colorBlue},
-                    .ColorTemperatureKelvin = m_hasColorTemperature ? std::optional{m_colorTemperatureKelvin}
-                                                                    : std::nullopt,
-                    .LightLayerMask = m_lightLayerMask,
-                    .CastsShadows = m_castsShadows,
-            },
+            .Common =
+                    {
+                            .Enabled = m_enabled,
+                            .LinearColor = {m_colorRed, m_colorGreen, m_colorBlue},
+                            .ColorTemperatureKelvin =
+                                    m_hasColorTemperature ? std::optional{m_colorTemperatureKelvin} : std::nullopt,
+                            .LightLayerMask = m_lightLayerMask,
+                            .CastsShadows = m_castsShadows,
+                    },
             .LuminousIntensityCandela = m_luminousIntensityCandela,
             .RangeMeters = m_rangeMeters,
     };
@@ -245,14 +243,15 @@ LightResult<void> SpotLightComponent::TrySetAngles(float innerAngleRadians, floa
 
 SpotLightSettings SpotLightComponent::GetSettings() const noexcept {
     return {
-            .Common = {
-                    .Enabled = m_enabled,
-                    .LinearColor = {m_colorRed, m_colorGreen, m_colorBlue},
-                    .ColorTemperatureKelvin = m_hasColorTemperature ? std::optional{m_colorTemperatureKelvin}
-                                                                    : std::nullopt,
-                    .LightLayerMask = m_lightLayerMask,
-                    .CastsShadows = m_castsShadows,
-            },
+            .Common =
+                    {
+                            .Enabled = m_enabled,
+                            .LinearColor = {m_colorRed, m_colorGreen, m_colorBlue},
+                            .ColorTemperatureKelvin =
+                                    m_hasColorTemperature ? std::optional{m_colorTemperatureKelvin} : std::nullopt,
+                            .LightLayerMask = m_lightLayerMask,
+                            .CastsShadows = m_castsShadows,
+                    },
             .LuminousIntensityCandela = m_luminousIntensityCandela,
             .RangeMeters = m_rangeMeters,
             .InnerAngleRadians = m_innerAngleRadians,
@@ -316,14 +315,15 @@ LightResult<void> AreaLightComponent::TrySet(const AreaLightSettings& settings) 
 
 AreaLightSettings AreaLightComponent::GetSettings() const noexcept {
     return {
-            .Common = {
-                    .Enabled = m_enabled,
-                    .LinearColor = {m_colorRed, m_colorGreen, m_colorBlue},
-                    .ColorTemperatureKelvin = m_hasColorTemperature ? std::optional{m_colorTemperatureKelvin}
-                                                                    : std::nullopt,
-                    .LightLayerMask = m_lightLayerMask,
-                    .CastsShadows = m_castsShadows,
-            },
+            .Common =
+                    {
+                            .Enabled = m_enabled,
+                            .LinearColor = {m_colorRed, m_colorGreen, m_colorBlue},
+                            .ColorTemperatureKelvin =
+                                    m_hasColorTemperature ? std::optional{m_colorTemperatureKelvin} : std::nullopt,
+                            .LightLayerMask = m_lightLayerMask,
+                            .CastsShadows = m_castsShadows,
+                    },
             .LuminanceNits = m_luminanceNits,
             .Shape = m_isDisk ? EAreaLightShape::DISK : EAreaLightShape::RECTANGLE,
             .WidthMeters = m_widthMeters,
@@ -342,7 +342,10 @@ void RegisterLightComponents(NCommon::TypeRegistry& registry) {
              GRAPHICS_ENGINE_METADATA_FIELD(DirectionalLightComponent, m_colorGreen, 3, "ColorG"),
              GRAPHICS_ENGINE_METADATA_FIELD(DirectionalLightComponent, m_colorBlue, 4, "ColorB"),
              GRAPHICS_ENGINE_METADATA_FIELD(DirectionalLightComponent, m_hasColorTemperature, 5, "HasColorTemperature"),
-             GRAPHICS_ENGINE_METADATA_FIELD(DirectionalLightComponent, m_colorTemperatureKelvin, 6, "ColorTemperatureKelvin"),
+             GRAPHICS_ENGINE_METADATA_FIELD(DirectionalLightComponent,
+                                            m_colorTemperatureKelvin,
+                                            6,
+                                            "ColorTemperatureKelvin"),
              GRAPHICS_ENGINE_METADATA_FIELD(DirectionalLightComponent, m_illuminanceLux, 7, "IlluminanceLux"),
              GRAPHICS_ENGINE_METADATA_FIELD(DirectionalLightComponent, m_lightLayerMask, 8, "LightLayerMask"),
              GRAPHICS_ENGINE_METADATA_FIELD(DirectionalLightComponent, m_castsShadows, 9, "CastsShadows")});
