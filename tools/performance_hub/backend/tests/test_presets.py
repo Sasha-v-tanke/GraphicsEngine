@@ -273,3 +273,59 @@ def test_concurrent_updates_only_publish_one_revision(preset_client):
         results = list(pool.map(lambda _: update(), range(2)))
     assert sorted(results, key=str) == [2, "revision_conflict"]
     assert service.get(preset_id).revision == 2
+
+
+def test_starter_presets_appear_before_build_and_bind_once(preset_app):
+    app, binary = preset_app
+    repository = app.state.settings.repository_root
+    manifest = Path(__file__).parents[2] / "starter_presets.json"
+    shutil.copyfile(manifest, repository / "tools/performance_hub/starter_presets.json")
+    binary.unlink()
+
+    with TestClient(app, base_url="http://localhost") as client:
+        items = client.get("/api/v1/presets").json()["items"]
+        assert len(items) == 16
+        expected = [PresetInput.model_validate(item) for item in json.loads(manifest.read_text())]
+        by_name = {item["name"]: item for item in items}
+        assert set(by_name) == {item.name for item in expected}
+        for item in expected:
+            assert item.model_dump() == {
+                key: value
+                for key, value in by_name[item.name].items()
+                if key not in {"preset_id", "revision"}
+            }
+        smoke = by_name["Quick Smoke"]
+        uri = f"/api/v1/presets/{smoke['preset_id']}"
+        resolve = f"{uri}/revisions/1/resolve"
+        assert client.get(resolve).json()["error"]["code"] == "catalog_not_ready"
+
+        binary.write_text("#!/bin/sh\nprintf '%s\\n' BM_Smoke\n")
+        binary.chmod(0o755)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first, second = executor.map(lambda _: client.get(resolve), range(2))
+        assert first.status_code == second.status_code == 200
+        snapshot = first.json()
+        assert second.json() == snapshot
+        assert snapshot["cases"] == ["BM_Smoke"]
+        assert snapshot["exact_filter"] == "^(BM_Smoke)$"
+        assert snapshot["binary_fingerprint"].startswith("sha256:")
+        binary.unlink()
+        assert client.get(resolve).json() == snapshot
+        assert client.delete(uri, headers={"If-Match": '"1"'}).status_code == 204
+
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.get("/api/v1/presets").json()["total"] == 15
+        assert client.get(uri).status_code == 404
+        assert client.get(resolve).json() == snapshot
+
+
+def test_starter_presets_do_not_change_existing_database(preset_app):
+    app, _ = preset_app
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/v1/presets", json=preset_payload()).json()
+
+    repository = app.state.settings.repository_root
+    manifest = Path(__file__).parents[2] / "starter_presets.json"
+    shutil.copyfile(manifest, repository / "tools/performance_hub/starter_presets.json")
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.get("/api/v1/presets").json()["items"] == [created]

@@ -1,0 +1,46 @@
+name: CI infrastructure
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-infrastructure-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: CI infrastructure / unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Record checkout revision
+        working-directory: ${{ github.workspace }}
+        run: python3 tools/ci/record_revision.py
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
+      - name: Test admission policy
+        run: |
+          python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
+          python3 -m compileall -q tools/ci
+      - name: Install pinned Python linter
+        run: python3 -m pip install ruff==0.17.6
+      - name: Python lint
+        run: ruff check tools/ci
+      - name: Python formatting
+        run: ruff format --diff tools/ci

@@ -1,0 +1,85 @@
+name: SDK package
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/sdk-package.yml'
+      - 'cmake/package.cmake'
+      - 'tests/small/package/**'
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: sdk-package-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-23 libglm-dev libgtest-dev libglfw3-dev \
+            libvulkan-dev libvulkan-volk-dev
+          echo "CC=clang-23" >> "$GITHUB_ENV"
+          echo "CXX=clang++-23" >> "$GITHUB_ENV"
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install glm glfw vulkan-volk googletest molten-vk vulkan-validationlayers
+      - name: Build release configuration
+        run: |
+          cmake --preset release-vulkan-glfw \
+            -DGRAPHICS_ENGINE_BUILD_TESTS=ON -DGRAPHICS_ENGINE_INSTALL=ON
+          cmake --build --preset release-vulkan-glfw
+      - name: Archive SDK candidate
+        run: |
+          mkdir -p "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/sdk-extracted"
+          cmake --install cmake-build-release-vulkan-glfw --prefix "$RUNNER_TEMP/sdk"
+          mkdir -p dist
+          python3 tools/ci/record_revision.py
+          cp ci-evidence/revision.txt dist/revision.txt
+          tar -czf "dist/GraphicsEngine-${RUNNER_OS}-${RUNNER_ARCH}.tar.gz" -C "$RUNNER_TEMP/sdk" .
+          python3 -c 'import hashlib,pathlib; p=next(pathlib.Path("dist").glob("*.tar.gz")); (p.parent / (p.name + ".sha256")).write_text(hashlib.file_digest(p.open("rb"), "sha256").hexdigest() + "  " + p.name + "\n")'
+      - name: Validate archived SDK and consumers
+        env:
+          GRAPHICS_ENGINE_PACKAGE_TEST_PREFIX: ${{ runner.temp }}/sdk-extracted
+        run: |
+          tar -xzf "dist/GraphicsEngine-${RUNNER_OS}-${RUNNER_ARCH}.tar.gz" -C "$GRAPHICS_ENGINE_PACKAGE_TEST_PREFIX"
+          ctest --test-dir cmake-build-release-vulkan-glfw \
+            --no-tests=error --output-on-failure --verbose \
+            --output-junit "$GITHUB_WORKSPACE/package-tests.xml" \
+            -R '^GraphicsEnginePackage$'
+      - name: Upload SDK candidate
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sdk-${{ matrix.os }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+      - name: Upload package test evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sdk-tests-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            package-tests.xml
+            cmake-build-release-vulkan-glfw/**/Testing/Temporary/*.log
+          if-no-files-found: warn

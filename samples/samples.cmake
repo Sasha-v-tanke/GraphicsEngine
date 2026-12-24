@@ -2,6 +2,7 @@ RECURSE(
     sample_1_window
     sample_2_application
     sample_3_runtime_mvp
+    sample_10_ecs
 )
 
 if (GRAPHICS_ENGINE_BUILD_VULKAN AND GRAPHICS_ENGINE_BUILD_GLFW)

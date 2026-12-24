@@ -3,7 +3,7 @@ import { Pagination } from './controls'
 
 export type TableColumn<Row> = { id: string; header: string; cell(row: Row): ReactNode }
 
-export function DataTable<Row>({ caption, rows, columns, rowKey, pageSize = 20, empty = 'No records' }: {
+export function DataTable<Row>({ caption, rows, columns, rowKey, pageSize = 20, empty = 'Нет записей' }: {
   caption: string
   rows: readonly Row[]
   columns: readonly TableColumn<Row>[]
