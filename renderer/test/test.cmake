@@ -7,6 +7,7 @@ SOURCES(
     resource_readiness.cpp
     execution_validation.cpp
     light_components.cpp
+    light_photometry.cpp
     model.cpp
     render_graph.cpp
     render_world.cpp

@@ -1,11 +1,12 @@
-#include "cie_1931_2deg_data.h"
 #include "light_photometry.h"
-#include "light_photometry_internal.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
+
+#include "cie_1931_2deg_data.h"
+#include "light_photometry_internal.h"
 
 namespace NRenderer {
 
