@@ -211,7 +211,7 @@ void SceneRuntime::Drain() noexcept {
         m_previousScene.reset();
     }
     retired.clear();
-    m_renderScenes.Sweep();
+    m_renderScenes.Reset();
 }
 
 } // namespace NApplication::NRuntime

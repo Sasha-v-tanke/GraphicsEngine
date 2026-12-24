@@ -878,6 +878,14 @@ void RenderSceneRegistry::Sweep() {
     }
 }
 
+void RenderSceneRegistry::Reset() {
+    std::map<std::uint64_t, std::shared_ptr<State::Entry>> retired;
+    {
+        const std::lock_guard lock{m_state->Mutex};
+        retired.swap(m_state->Entries);
+    }
+}
+
 NCommon::TaskHandle RenderSceneRegistry::Schedule(NEcs::World& world,
                                                  std::weak_ptr<const void> ownerLease,
                                                  const NResources::ResourceManager& resources,

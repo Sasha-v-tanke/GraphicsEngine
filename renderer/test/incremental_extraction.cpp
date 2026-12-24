@@ -616,6 +616,12 @@ TEST(RenderSceneRegistry, PreservesPerWorldBaselinesAndRejectsStaleFrames) {
             ASSERT_TRUE(afterStale->GetDelta().PreviousFrame);
             EXPECT_EQ(*afterStale->GetDelta().PreviousFrame, rebuiltAFrame);
 
+            registry.Reset();
+            const auto* afterReset = extract(firstWorld, replacementLease);
+            ASSERT_NE(afterReset, nullptr);
+            EXPECT_TRUE(afterReset->GetDelta().FullRebuild);
+            EXPECT_FALSE(afterReset->GetDelta().PreviousFrame);
+
             for (const auto frame: active) {
                 frames.CompleteFrame(frame);
                 frames.RecycleFrame(frame);

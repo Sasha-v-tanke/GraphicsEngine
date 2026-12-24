@@ -76,6 +76,8 @@ public:
 
     // Retires expired Scene owners. Destruction occurs after the registry lock is released.
     void Sweep();
+    // Ends the runtime epoch and retires all persistent states after frame consumers drain.
+    void Reset();
 
 private:
     struct State;
