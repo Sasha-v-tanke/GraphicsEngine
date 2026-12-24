@@ -461,18 +461,18 @@ void VerifyLightCodecValidation(
     const auto validValue = Component::Create(validSettings);
     ASSERT_TRUE(validValue);
 
-    const auto encoded = catalog.Encode(*writer, makeRecord(validValue->GetSettings()));
+    const auto encoded = catalog.Encode(writer, makeRecord(validValue->GetSettings()));
     ASSERT_TRUE(encoded);
-    const auto decoded = catalog.Decode(*writer, *encoded);
+    const auto decoded = catalog.Decode(writer, *encoded);
     ASSERT_TRUE(decoded);
 
     const auto roundTripped = Component::Create(makeSettings(*decoded));
     ASSERT_TRUE(roundTripped);
     EXPECT_TRUE(equalSettings(roundTripped->GetSettings(), validSettings));
 
-    const auto invalidEncoded = catalog.Encode(*writer, makeRecord(invalidSettings));
+    const auto invalidEncoded = catalog.Encode(writer, makeRecord(invalidSettings));
     ASSERT_TRUE(invalidEncoded);
-    const auto invalidDecoded = catalog.Decode(*writer, *invalidEncoded);
+    const auto invalidDecoded = catalog.Decode(writer, *invalidEncoded);
     ASSERT_TRUE(invalidDecoded);
     const Settings invalidDecodedSettings = makeSettings(*invalidDecoded);
     EXPECT_FALSE(Component::Create(invalidDecodedSettings));
@@ -484,7 +484,7 @@ void VerifyLightCodecValidation(
     EXPECT_EQ(invalidDecodeUpdate.error().Code, expectedError);
     EXPECT_TRUE(equalSettings(published.GetSettings(), before));
 
-    const auto migrated = catalog.Migrate(*writer, *target, *encoded);
+    const auto migrated = catalog.Migrate(writer, target, *encoded);
     ASSERT_TRUE(migrated);
     const Settings invalidMigratedSettings = makeSettings(*migrated);
     EXPECT_FALSE(Component::Create(invalidMigratedSettings));
