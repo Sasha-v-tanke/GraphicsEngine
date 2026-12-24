@@ -8,7 +8,7 @@
 
 `TransformComponent`, `CameraComponent` и `RenderableComponent` — высокоуровневые компоненты `World`. `RenderableComponent` ссылается на логические ресурсы сетки и материала через типизированные `ResourceHandle`, но не содержит физических дескрипторов графического интерфейса.
 
-Источники света описываются backend-independent value-компонентами из [light_components.h](light_components.h); их единицы, диапазоны и validated mutation contract приведены в [документации компонентов света](light_components.md). Их извлечение в immutable RenderWorld принадлежит FEATURE-0238.
+Источники света описываются backend-independent value-компонентами из [light_components.h](light_components.h); их единицы, диапазоны и validated mutation contract приведены в [документации компонентов света](light_components.md). Их извлечение в immutable RenderWorld принадлежит FEATURE-0238. Авторские преобразования lumen/candela/lux доступны через `light_photometry.h`; внутренние CPU attenuation, spot falloff и Planckian tint не являются публичным SDK API.
 
 ## Извлечение снимка
 

@@ -26,3 +26,16 @@ TEST_LABELS(
     cpp
     renderer
 )
+
+if (GRAPHICS_ENGINE_INSTALL)
+    add_test(
+        NAME GraphicsEnginePhotometryInstalled
+        COMMAND ${CMAKE_COMMAND}
+            "-DENGINE_SOURCE=${PROJECT_SOURCE_DIR}"
+            "-DENGINE_BINARY=${PROJECT_BINARY_DIR}"
+            "-DTEST_CONFIG=$<CONFIG>"
+            "-DTEST_CTEST=${CMAKE_CTEST_COMMAND}"
+            -P "${CMAKE_CURRENT_LIST_DIR}/light_photometry_installed.cmake"
+    )
+    set_tests_properties(GraphicsEnginePhotometryInstalled PROPERTIES LABELS "small;package;renderer" TIMEOUT 180)
+endif ()

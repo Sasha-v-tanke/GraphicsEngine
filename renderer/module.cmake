@@ -6,6 +6,7 @@ API(
     renderer.h
     render_components.h
     light_components.h
+    light_photometry.h
     render_world.h
     view_selection.h
 )
@@ -20,6 +21,8 @@ SOURCES(
     render_graph.cpp
     extraction.cpp
     light_components.cpp
+    light_photometry.cpp
+    light_photometry_internal.h
     renderer.cpp
 )
 
