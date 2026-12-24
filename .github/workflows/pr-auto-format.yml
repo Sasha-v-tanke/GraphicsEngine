@@ -10,6 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: write
   contents: write
 
 jobs:
@@ -68,3 +69,13 @@ jobs:
 
           git commit -m "Apply clang-format to PR changes"
           git push origin "HEAD:refs/heads/${PR_BRANCH}"
+
+      - name: Dispatch CI for formatted commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/dispatches" \
+            -f "ref=${PR_BRANCH}" \
+            -f "inputs[profile]=fast"
