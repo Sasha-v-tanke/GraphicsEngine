@@ -236,10 +236,10 @@ CalculateBoundedRangeFalloff(DistanceMeters distance, DistanceMeters range, Dist
     if (range.Value == 0.0F || distance.Value >= range.Value) {
         return 0.0F;
     }
-    if (distance.Value <= fadeStartDistance.Value) {
+    if (fadeStartDistance.Value == range.Value) {
         return 1.0F;
     }
-    if (fadeStartDistance.Value == range.Value) {
+    if (distance.Value <= fadeStartDistance.Value) {
         return 1.0F;
     }
     const double fadeStart = static_cast<double>(fadeStartDistance.Value);
