@@ -23,6 +23,7 @@ SOURCES(
     light_components.cpp
     light_photometry.cpp
     light_photometry_internal.h
+    cie_1931_2deg_data.h
     renderer.cpp
 )
 

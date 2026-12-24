@@ -1,5 +1,6 @@
 #include "light_photometry.h"
 #include "light_photometry_internal.h"
+#include "cie_1931_2deg_data.h"
 
 #include <algorithm>
 #include <cmath>
@@ -153,6 +154,7 @@ constexpr double MAX_SPOT_HALF_ANGLE = PI / 2.0;
 constexpr double MIN_COLOR_TEMPERATURE_KELVIN = 1000.0;
 constexpr double MAX_COLOR_TEMPERATURE_KELVIN = 40000.0;
 constexpr double PLANCK_SECOND_RADIATION_CONSTANT_ITS90 = 1.4388e-2;
+constexpr double CIE_FIRST_WAVELENGTH_NANOMETERS = 360.0;
 
 PhotometryResult<void> ValidateNonNegative(float value, EPhotometryParameter parameter) noexcept {
     if (!std::isfinite(value)) {
@@ -174,34 +176,11 @@ double Smoothstep(double value) noexcept {
     return t * t * (3.0 - 2.0 * t);
 }
 
-struct CieXyz {
+struct CieTristimulus {
     double X = 0.0;
     double Y = 0.0;
     double Z = 0.0;
 };
-
-double GaussianLobe(double amplitude,
-                    double center,
-                    double leftScale,
-                    double rightScale,
-                    double wavelengthNanometers) noexcept {
-    const double scale = wavelengthNanometers < center ? leftScale : rightScale;
-    const double offset = (wavelengthNanometers - center) * scale;
-    return amplitude * std::exp(-0.5 * offset * offset);
-}
-
-CieXyz Cie1931TwoDegreeObserver(double wavelengthNanometers) noexcept {
-    // Wyman, Sloan and Shirley, JCGT 2(2), 2013, Eq. (4), Table 1.
-    return {
-            .X = GaussianLobe(0.362, 442.0, 0.0624, 0.0374, wavelengthNanometers) +
-                 GaussianLobe(1.056, 599.8, 0.0264, 0.0323, wavelengthNanometers) +
-                 GaussianLobe(-0.065, 501.1, 0.0490, 0.0382, wavelengthNanometers),
-            .Y = GaussianLobe(0.821, 568.8, 0.0213, 0.0247, wavelengthNanometers) +
-                 GaussianLobe(0.286, 530.9, 0.0613, 0.0322, wavelengthNanometers),
-            .Z = GaussianLobe(1.217, 437.0, 0.0845, 0.0278, wavelengthNanometers) +
-                 GaussianLobe(0.681, 459.0, 0.0385, 0.0725, wavelengthNanometers),
-    };
-}
 
 } // namespace
 
@@ -347,17 +326,19 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
                                          static_cast<float>(MAX_COLOR_TEMPERATURE_KELVIN)));
     }
 
-    // Planckian blackbody spectrum uses the ITS-90 second radiation constant specified by CIE TN 013:2022.
-    // The 1 nm Simpson integration uses the Wyman et al. CIE 1931 2-degree observer fit over 360..830 nm.
-    CieXyz xyz;
-    for (int sample = 0; sample <= 470; ++sample) {
-        const double wavelengthNanometers = 360.0 + static_cast<double>(sample);
+    // Planck's spectral radiance is integrated against the published CIE 1931 2-degree CMF table.
+    // Composite Simpson integration uses the dataset's exact 1 nm sampling over 360..830 nm.
+    CieTristimulus xyz;
+    const std::size_t lastSample = CIE_1931_2_DEGREE_CMF.size() - 1;
+    for (std::size_t sample = 0; sample <= lastSample; ++sample) {
+        const double wavelengthNanometers = CIE_FIRST_WAVELENGTH_NANOMETERS + static_cast<double>(sample);
         const double wavelengthMeters = wavelengthNanometers * 1.0e-9;
-        const double exponent =
-                PLANCK_SECOND_RADIATION_CONSTANT_ITS90 / (wavelengthMeters * static_cast<double>(temperatureKelvin));
-        const double spectralRadiance = 1.0 / (std::pow(wavelengthMeters, 5.0) * std::expm1(exponent));
-        const double weight = sample == 0 || sample == 470 ? 1.0 : (sample % 2 == 0 ? 2.0 : 4.0);
-        const CieXyz matching = Cie1931TwoDegreeObserver(wavelengthNanometers);
+        const double exponent = PLANCK_SECOND_RADIATION_CONSTANT_ITS90 /
+                                (wavelengthMeters * static_cast<double>(temperatureKelvin));
+        const double spectralRadiance = 1.0 /
+                                        (std::pow(wavelengthMeters, 5.0) * std::expm1(exponent));
+        const double weight = sample == 0 || sample == lastSample ? 1.0 : (sample % 2 == 0 ? 2.0 : 4.0);
+        const CieColorMatchingFunction& matching = CIE_1931_2_DEGREE_CMF[sample];
         xyz.X += weight * spectralRadiance * matching.X;
         xyz.Y += weight * spectralRadiance * matching.Y;
         xyz.Z += weight * spectralRadiance * matching.Z;
@@ -366,7 +347,7 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
     xyz.Y /= 3.0;
     xyz.Z /= 3.0;
 
-    // IEC 61966-2-1 linear sRGB primaries; no sRGB transfer curve is applied here.
+    // IEC 61966-2-1 D65 XYZ -> linear-sRGB matrix; no chromatic adaptation or transfer curve is applied.
     double red = 3.2409699419 * xyz.X - 1.5373831776 * xyz.Y - 0.4986107603 * xyz.Z;
     double green = -0.9692436363 * xyz.X + 1.8759675015 * xyz.Y + 0.0415550574 * xyz.Z;
     double blue = 0.0556300797 * xyz.X - 0.2039769589 * xyz.Y + 1.0569715142 * xyz.Z;

@@ -1,3 +1,4 @@
+#include "../cie_1931_2deg_data.h"
 #include "../light_photometry_internal.h"
 
 #include <algorithm>
@@ -166,19 +167,43 @@ TEST(LightPhotometry, SpotFalloffUsesCosineSpaceAndIncludesHardBoundary) {
     EXPECT_FALSE(CalculateSpotAngularFalloff({std::numeric_limits<float>::infinity()}, {0.0F}, {1.0F}));
 }
 
+TEST(LightPhotometry, Cie1931ReferenceDatasetMatchesPublishedCoverageAndChecksums) {
+    ASSERT_EQ(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.size(), 471U);
+    EXPECT_NEAR(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.front().X, 0.0001299, 1.0e-15);
+    EXPECT_NEAR(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.back().X, 0.000001251141, 1.0e-15);
+    const NRenderer::NInternal::CieColorMatchingFunction& sample =
+            NRenderer::NInternal::CIE_1931_2_DEGREE_CMF[479U - 360U];
+    EXPECT_NEAR(sample.X, 0.1042979, 1.0e-12);
+    EXPECT_NEAR(sample.Y, 0.1334528, 1.0e-12);
+    EXPECT_NEAR(sample.Z, 0.8566193, 1.0e-12);
+
+    double sumX = 0.0;
+    double sumY = 0.0;
+    double sumZ = 0.0;
+    for (const NRenderer::NInternal::CieColorMatchingFunction& value :
+         NRenderer::NInternal::CIE_1931_2_DEGREE_CMF) {
+        sumX += value.X;
+        sumY += value.Y;
+        sumZ += value.Z;
+    }
+    EXPECT_NEAR(sumX, 106.865469489595, 1.0e-9);
+    EXPECT_NEAR(sumY, 106.8569171011719, 1.0e-9);
+    EXPECT_NEAR(sumZ, 106.892251278636, 1.0e-9);
+}
+
 TEST(LightPhotometry, PlanckianTintGoldenValuesAndGamutPolicy) {
-    // Regression values from an independent double-precision 1 nm Simpson reference calculation.
-    // 1e-4 allows float/libm variation; it is not a claim about approximation error versus measured observers.
+    // Regression values from an independent double-precision integration of the official CIE table.
+    // 1e-4 allows float/libm variation; it is not a universal chromaticity-accuracy claim.
     struct Golden {
         float TemperatureKelvin;
         NMath::Vec3 LinearRgb;
     };
     const Golden goldens[] = {
-            {1000.0F, {1.0F, 0.029132870F, 0.0F}},
-            {2856.0F, {1.0F, 0.456198936F, 0.127202826F}},
-            {6500.0F, {1.0F, 0.946600527F, 0.993866954F}},
-            {10000.0F, {0.609606524F, 0.695928955F, 1.0F}},
-            {40000.0F, {0.343704220F, 0.480445452F, 1.0F}},
+            {1000.0F, {1.0F, 0.008604323F, 0.0F}},
+            {2856.0F, {1.0F, 0.447712704F, 0.126481785F}},
+            {6500.0F, {1.0F, 0.942666081F, 0.991913171F}},
+            {10000.0F, {0.609486572F, 0.695203891F, 1.0F}},
+            {40000.0F, {0.342647709F, 0.480382138F, 1.0F}},
     };
     for (const Golden& golden: goldens) {
         const auto tint = ColorTemperatureToLinearRgbTint(golden.TemperatureKelvin);
