@@ -43,6 +43,11 @@ RECURSE(
     test
 )
 
+if (GRAPHICS_ENGINE_INSTALL)
+    install(FILES "${CMAKE_CURRENT_LIST_DIR}/CIE_1931_2deg_data.LICENSE.md"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/GraphicsEngine")
+endif ()
+
 if (GRAPHICS_ENGINE_BUILD_VULKAN AND GRAPHICS_ENGINE_BUILD_GLFW)
     RECURSE(presentation)
 endif ()
