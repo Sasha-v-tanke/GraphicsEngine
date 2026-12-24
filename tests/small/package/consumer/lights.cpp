@@ -71,14 +71,11 @@ int main() {
     NRenderer::AreaLightComponent areaMoveSource{*areaCreated};
     NRenderer::DirectionalLightComponent directionalMoved{
             std::exchange(directionalMoveSource, NRenderer::DirectionalLightComponent{})};
-    NRenderer::PointLightComponent pointMoved{
-            std::exchange(pointMoveSource, NRenderer::PointLightComponent{})};
+    NRenderer::PointLightComponent pointMoved{std::exchange(pointMoveSource, NRenderer::PointLightComponent{})};
     NRenderer::SpotLightComponent spotMoved{std::exchange(spotMoveSource, NRenderer::SpotLightComponent{})};
     NRenderer::AreaLightComponent areaMoved{std::exchange(areaMoveSource, NRenderer::AreaLightComponent{})};
-    if (directionalMoved.GetSettings().IlluminanceLux != 125.0F ||
-        pointMoved.GetSettings().RangeMeters != 45.0F ||
-        spotMoved.GetSettings().OuterAngleRadians != 0.5F ||
-        areaMoved.GetSettings().LuminanceNits != 150.0F ||
+    if (directionalMoved.GetSettings().IlluminanceLux != 125.0F || pointMoved.GetSettings().RangeMeters != 45.0F ||
+        spotMoved.GetSettings().OuterAngleRadians != 0.5F || areaMoved.GetSettings().LuminanceNits != 150.0F ||
         directionalMoveSource.GetSettings().IlluminanceLux != 1.0F ||
         pointMoveSource.GetSettings().RangeMeters != 10.0F ||
         spotMoveSource.GetSettings().OuterAngleRadians != NRenderer::SpotLightSettings{}.OuterAngleRadians ||
@@ -99,8 +96,7 @@ int main() {
     spotAssigned = std::exchange(spotAssignSource, NRenderer::SpotLightComponent{});
     areaAssigned = std::exchange(areaAssignSource, NRenderer::AreaLightComponent{});
     if (directionalAssigned.GetSettings().IlluminanceLux != 125.0F ||
-        pointAssigned.GetSettings().RangeMeters != 45.0F ||
-        spotAssigned.GetSettings().OuterAngleRadians != 0.5F ||
+        pointAssigned.GetSettings().RangeMeters != 45.0F || spotAssigned.GetSettings().OuterAngleRadians != 0.5F ||
         areaAssigned.GetSettings().LuminanceNits != 150.0F) {
         return 4;
     }

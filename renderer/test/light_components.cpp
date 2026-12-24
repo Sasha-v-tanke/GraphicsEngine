@@ -150,8 +150,7 @@ TEST(LightComponents, DefaultsFactoriesAndTrivialSpecialMembersPreserveValidity)
     PointLightComponent pointMoveSource{*pointCreated};
     SpotLightComponent spotMoveSource{*spotCreated};
     AreaLightComponent areaMoveSource{*areaCreated};
-    const DirectionalLightComponent directionalMoved{
-            std::exchange(directionalMoveSource, DirectionalLightComponent{})};
+    const DirectionalLightComponent directionalMoved{std::exchange(directionalMoveSource, DirectionalLightComponent{})};
     const PointLightComponent pointMoved{std::exchange(pointMoveSource, PointLightComponent{})};
     const SpotLightComponent spotMoved{std::exchange(spotMoveSource, SpotLightComponent{})};
     const AreaLightComponent areaMoved{std::exchange(areaMoveSource, AreaLightComponent{})};
@@ -299,10 +298,9 @@ NCommon::CodecValue UnsignedValue(std::uint64_t value) {
     return {.Data = value};
 }
 
-NCommon::CodecRecord MakeCommonRecord(
-        const NRenderer::LightCommonSettings& common,
-        float intensity,
-        std::initializer_list<NCommon::CodecRecord::value_type> specificFields) {
+NCommon::CodecRecord MakeCommonRecord(const NRenderer::LightCommonSettings& common,
+                                      float intensity,
+                                      std::initializer_list<NCommon::CodecRecord::value_type> specificFields) {
     NCommon::CodecRecord record{
             {{1}, BoolValue(common.Enabled)},
             {{2}, FloatValue(common.LinearColor.X)},
@@ -400,20 +398,18 @@ AreaLightSettings MakeAreaSettings(const NCommon::CodecRecord& record) {
     return {
             .Common = MakeCommonSettings(record),
             .LuminanceNits = static_cast<float>(std::get<double>(FindCodecValue(record, 7).Data)),
-            .Shape = std::get<bool>(FindCodecValue(record, 10).Data) ? EAreaLightShape::DISK : EAreaLightShape::RECTANGLE,
+            .Shape = std::get<bool>(FindCodecValue(record, 10).Data) ? EAreaLightShape::DISK
+                                                                     : EAreaLightShape::RECTANGLE,
             .WidthMeters = static_cast<float>(std::get<double>(FindCodecValue(record, 11).Data)),
             .HeightMeters = static_cast<float>(std::get<double>(FindCodecValue(record, 12).Data)),
     };
 }
 
-NCommon::CodecResult<void> OverrideMigrationField(
-        NCommon::CodecMigration& migration,
-        std::uint64_t fieldId,
-        const NCommon::CodecValue& replacement) {
+NCommon::CodecResult<void> OverrideMigrationField(NCommon::CodecMigration& migration,
+                                                  std::uint64_t fieldId,
+                                                  const NCommon::CodecValue& replacement) {
     for (const NCommon::CodecRecord::value_type& field: migration.GetInput()) {
-        if (const auto result = migration.Set(
-                    field.Id,
-                    field.Id.Value == fieldId ? replacement : field.Value);
+        if (const auto result = migration.Set(field.Id, field.Id.Value == fieldId ? replacement : field.Value);
             !result) {
             return result;
         }
@@ -448,16 +444,15 @@ NCommon::CodecResult<void> InvalidAreaMigration(NCommon::CodecMigration& migrati
 }
 
 template<typename Component, typename Settings, typename MakeRecord, typename MakeSettings, typename EqualSettings>
-void VerifyLightCodecValidation(
-        const NCommon::CodecCatalog& catalog,
-        const NCommon::CodecIdentity& writer,
-        const NCommon::CodecIdentity& target,
-        const Settings& validSettings,
-        const Settings& invalidSettings,
-        NRenderer::ELightValidationCode expectedError,
-        MakeRecord makeRecord,
-        MakeSettings makeSettings,
-        EqualSettings equalSettings) {
+void VerifyLightCodecValidation(const NCommon::CodecCatalog& catalog,
+                                const NCommon::CodecIdentity& writer,
+                                const NCommon::CodecIdentity& target,
+                                const Settings& validSettings,
+                                const Settings& invalidSettings,
+                                NRenderer::ELightValidationCode expectedError,
+                                MakeRecord makeRecord,
+                                MakeSettings makeSettings,
+                                EqualSettings equalSettings) {
     const auto validValue = Component::Create(validSettings);
     ASSERT_TRUE(validValue);
 
@@ -556,8 +551,14 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
     DirectionalLightSettings directionalInvalid = directionalValid;
     directionalInvalid.IlluminanceLux = -1.0F;
     VerifyLightCodecValidation<DirectionalLightComponent>(
-            catalog, writers[0], targets[0], directionalValid, directionalInvalid,
-            ELightValidationCode::OUT_OF_RANGE, MakeDirectionalRecord, MakeDirectionalSettings,
+            catalog,
+            writers[0],
+            targets[0],
+            directionalValid,
+            directionalInvalid,
+            ELightValidationCode::OUT_OF_RANGE,
+            MakeDirectionalRecord,
+            MakeDirectionalSettings,
             [](const DirectionalLightSettings& lhs, const DirectionalLightSettings& rhs) {
                 return lhs.Common.Enabled == rhs.Common.Enabled &&
                        lhs.Common.LinearColor.X == rhs.Common.LinearColor.X &&
@@ -565,8 +566,7 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
                        lhs.Common.LinearColor.Z == rhs.Common.LinearColor.Z &&
                        lhs.Common.ColorTemperatureKelvin == rhs.Common.ColorTemperatureKelvin &&
                        lhs.Common.LightLayerMask == rhs.Common.LightLayerMask &&
-                       lhs.Common.CastsShadows == rhs.Common.CastsShadows &&
-                       lhs.IlluminanceLux == rhs.IlluminanceLux;
+                       lhs.Common.CastsShadows == rhs.Common.CastsShadows && lhs.IlluminanceLux == rhs.IlluminanceLux;
             });
 
     PointLightSettings pointValid;
@@ -578,8 +578,14 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
     PointLightSettings pointInvalid = pointValid;
     pointInvalid.RangeMeters = -1.0F;
     VerifyLightCodecValidation<PointLightComponent>(
-            catalog, writers[1], targets[1], pointValid, pointInvalid,
-            ELightValidationCode::OUT_OF_RANGE, MakePointRecord, MakePointSettings,
+            catalog,
+            writers[1],
+            targets[1],
+            pointValid,
+            pointInvalid,
+            ELightValidationCode::OUT_OF_RANGE,
+            MakePointRecord,
+            MakePointSettings,
             [](const PointLightSettings& lhs, const PointLightSettings& rhs) {
                 return lhs.Common.Enabled == rhs.Common.Enabled &&
                        lhs.Common.LinearColor.X == rhs.Common.LinearColor.X &&
@@ -605,8 +611,14 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
     spotInvalid.InnerAngleRadians = 0.9F;
     spotInvalid.OuterAngleRadians = 0.7F;
     VerifyLightCodecValidation<SpotLightComponent>(
-            catalog, writers[2], targets[2], spotValid, spotInvalid,
-            ELightValidationCode::INVALID_RELATION, MakeSpotRecord, MakeSpotSettings,
+            catalog,
+            writers[2],
+            targets[2],
+            spotValid,
+            spotInvalid,
+            ELightValidationCode::INVALID_RELATION,
+            MakeSpotRecord,
+            MakeSpotSettings,
             [](const SpotLightSettings& lhs, const SpotLightSettings& rhs) {
                 return lhs.Common.Enabled == rhs.Common.Enabled &&
                        lhs.Common.LinearColor.X == rhs.Common.LinearColor.X &&
@@ -616,8 +628,7 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
                        lhs.Common.LightLayerMask == rhs.Common.LightLayerMask &&
                        lhs.Common.CastsShadows == rhs.Common.CastsShadows &&
                        lhs.LuminousIntensityCandela == rhs.LuminousIntensityCandela &&
-                       lhs.RangeMeters == rhs.RangeMeters &&
-                       lhs.InnerAngleRadians == rhs.InnerAngleRadians &&
+                       lhs.RangeMeters == rhs.RangeMeters && lhs.InnerAngleRadians == rhs.InnerAngleRadians &&
                        lhs.OuterAngleRadians == rhs.OuterAngleRadians;
             });
 
@@ -632,8 +643,14 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
     AreaLightSettings areaInvalid = areaValid;
     areaInvalid.Shape = EAreaLightShape::DISK;
     VerifyLightCodecValidation<AreaLightComponent>(
-            catalog, writers[3], targets[3], areaValid, areaInvalid,
-            ELightValidationCode::INVALID_RELATION, MakeAreaRecord, MakeAreaSettings,
+            catalog,
+            writers[3],
+            targets[3],
+            areaValid,
+            areaInvalid,
+            ELightValidationCode::INVALID_RELATION,
+            MakeAreaRecord,
+            MakeAreaSettings,
             [](const AreaLightSettings& lhs, const AreaLightSettings& rhs) {
                 return lhs.Common.Enabled == rhs.Common.Enabled &&
                        lhs.Common.LinearColor.X == rhs.Common.LinearColor.X &&
@@ -641,10 +658,8 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
                        lhs.Common.LinearColor.Z == rhs.Common.LinearColor.Z &&
                        lhs.Common.ColorTemperatureKelvin == rhs.Common.ColorTemperatureKelvin &&
                        lhs.Common.LightLayerMask == rhs.Common.LightLayerMask &&
-                       lhs.Common.CastsShadows == rhs.Common.CastsShadows &&
-                       lhs.LuminanceNits == rhs.LuminanceNits &&
-                       lhs.Shape == rhs.Shape &&
-                       lhs.WidthMeters == rhs.WidthMeters &&
+                       lhs.Common.CastsShadows == rhs.Common.CastsShadows && lhs.LuminanceNits == rhs.LuminanceNits &&
+                       lhs.Shape == rhs.Shape && lhs.WidthMeters == rhs.WidthMeters &&
                        lhs.HeightMeters == rhs.HeightMeters;
             });
 }
