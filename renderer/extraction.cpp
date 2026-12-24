@@ -825,7 +825,6 @@ NCommon::TaskHandle IncrementalExtraction::Schedule(NEcs::World& world,
                 }
             },
             dependencies);
-
 }
 
 struct RenderSceneRegistry::State {
