@@ -34,6 +34,12 @@ die() {
 check_clang_format() {
     command -v "${CLANG_FORMAT_BIN}" >/dev/null 2>&1 \
         || die "clang-format executable not found: ${CLANG_FORMAT_BIN}"
+
+    local actual_version
+    actual_version="$("${CLANG_FORMAT_BIN}" --version | awk '{print $NF}')"
+
+    [[ "${actual_version}" == "${REQUIRED_CLANG_FORMAT_VERSION}" ]] \
+        || die "expected clang-format ${REQUIRED_CLANG_FORMAT_VERSION}, found ${actual_version}"
 }
 
 load_ignore_patterns() {
@@ -42,14 +48,12 @@ load_ignore_patterns() {
     [[ -f "${IGNORE_FILE}" ]] || return 0
 
     while IFS= read -r line || [[ -n "${line}" ]]; do
-        # Strip leading/trailing whitespace.
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
 
         [[ -z "${line}" ]] && continue
-        [[ "${line}" == \#* ]] && continue
+        [[ "${line}" == \\#* ]] && continue
 
-        # Store repository-relative shell patterns.
         IGNORE_PATTERNS+=("${line}")
     done < "${IGNORE_FILE}"
 }
@@ -58,7 +62,6 @@ is_ignored() {
     local relative_path="$1"
     local pattern
 
-    # shellcheck disable=SC2254
     for pattern in "${IGNORE_PATTERNS[@]-}"; do
         case "${relative_path}" in
             ${pattern})
@@ -89,7 +92,6 @@ add_file() {
     local directory
     local existing_file
 
-    # Deleted/renamed-away files may still be passed by Git.
     [[ -f "${file}" ]] || return 0
 
     directory="$(cd -- "$(dirname -- "${file}")" && pwd -P)"
@@ -108,7 +110,6 @@ add_file() {
     is_cpp_file "${relative_path}" || return 0
     is_ignored "${relative_path}" && return 0
 
-    # Avoid formatting the same file twice.
     for existing_file in "${FILES[@]-}"; do
         [[ "${existing_file}" == "${absolute_path}" ]] && return 0
     done
