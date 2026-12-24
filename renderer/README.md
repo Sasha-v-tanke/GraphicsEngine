@@ -22,6 +22,14 @@
 
 После извлечения `Update N+1` может выполняться одновременно с рендерингом кадра N. Логическая выгрузка или повторная загрузка ресурса после извлечения запрещает новые получения, но не заменяет уже удерживаемые версии `RenderWorld N`.
 
+### Persistent состояние по World identity
+
+RenderSceneRegistry хранит отдельный IncrementalExtraction для каждого живого WorldId. Поэтому переключение активной сцены не сбрасывает предыдущую сцену: её latest extraction data, transform resolver и resource leases сохраняются, пока существует owner lease соответствующей Scene. Registry удерживает только weak, type-erased lease и не владеет Scene или World.
+
+Каждая публикация остаётся immutable и принадлежит своему FrameStorage; старый кадр сохраняет данные и resource leases независимо от retirement registry entry. После истечения owner lease запись удаляется при следующем registry access, включая кадр без активной сцены, либо при shutdown. Retired entries уничтожаются вне registry mutex. Если после unload не происходит новых кадров, очистка откладывается до shutdown — отдельный timer или lifecycle queue не создаётся.
+
+Delta применяется только к ожидаемому per-World baseline. Несовпадение baseline вызывает полный rebuild, а кадр с устаревшим frame index отклоняется и не может заменить более новую версию. Generation в RenderObjectId остаётся частью идентичности при повторном использовании ECS entity slot.
+
 ### Готовность ресурсов
 
 #### Политика MVP

@@ -506,7 +506,9 @@ NCommon::TaskHandle IncrementalExtraction::Schedule(NEcs::World& world,
                                                     const NEngine::NController::FrameStorage& storage,
                                                     NCommon::TaskSystem& tasks,
                                                     NCommon::TaskContext& task,
-                                                    std::function<void(const RenderWorld&)> completion) {
+                                                    std::function<void(const RenderWorld&)> completion,
+                                                     std::optional<RenderFrameIdentity> expectedPreviousFrame,
+                                                     bool validateBaseline) {
     if (!task.IsCurrentInvocation(tasks) || !completion ||
         storage.GetState() != NEngine::NController::EFrameState::FINALIZE) {
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Extraction requires its active task and finalize frame");
@@ -537,8 +539,10 @@ NCommon::TaskHandle IncrementalExtraction::Schedule(NEcs::World& world,
     auto topology = world.AcquireTopologySnapshot();
     const std::uint64_t worldId = topology.GetWorldId();
     const std::uint64_t topologyEpoch = topology.GetEpoch();
-    const bool full = !m_state->Inputs || m_state->WorldId != worldId || m_state->TopologyEpoch != topologyEpoch ||
-                      transformChanges.FullDirty || cameraChanges.FullDirty || objectChanges.FullDirty;
+    const bool baselineMismatch = validateBaseline && m_state->LastFrame != expectedPreviousFrame;
+    const bool full = baselineMismatch || !m_state->Inputs || m_state->WorldId != worldId ||
+                      m_state->TopologyEpoch != topologyEpoch || transformChanges.FullDirty || cameraChanges.FullDirty ||
+                      objectChanges.FullDirty;
     const bool dirty =
             full || transformChanges.HasChanges() || cameraChanges.HasChanges() || objectChanges.HasChanges();
     std::shared_ptr<const ExtractionInputs> inputs = m_state->Inputs;
@@ -623,7 +627,7 @@ NCommon::TaskHandle IncrementalExtraction::Schedule(NEcs::World& world,
         dependencies.push_back(resolve->GetCompletion());
     }
     const auto state = m_state;
-    const auto previous = state->WorldId == worldId ? state->Data : nullptr;
+    const auto previous = !baselineMismatch && state->WorldId == worldId ? state->Data : nullptr;
     const auto previousFrame = previous ? state->LastFrame : std::nullopt;
     // Copies, not pointers into World, cross the capture boundary. Resource observations were latched above.
     return task.Spawn(
@@ -819,6 +823,142 @@ NCommon::TaskHandle IncrementalExtraction::Schedule(NEcs::World& world,
                     state->TopologyEpoch = topologyEpoch;
                     state->Statistics = statistics;
                 }
+            },
+            dependencies);
+
+}
+
+struct RenderSceneRegistry::State {
+    struct Entry {
+        std::weak_ptr<const void> Owner;
+        std::shared_ptr<IncrementalExtraction> Extraction = std::make_shared<IncrementalExtraction>();
+        std::optional<RenderFrameIdentity> LastFrame;
+    };
+
+    std::mutex Mutex;
+    std::map<std::uint64_t, std::shared_ptr<Entry>> Entries;
+};
+
+namespace {
+
+bool HasSameOwner(const std::weak_ptr<const void>& left, const std::weak_ptr<const void>& right) noexcept {
+    return !left.owner_before(right) && !right.owner_before(left);
+}
+
+RenderFrameIdentity GetFrameIdentity(const NEngine::NController::FrameStorage& storage) noexcept {
+    const auto frame = storage.GetFrame();
+    return {
+            .ApplicationFrameIndex = frame.GetApplicationFrameIndex(),
+            .SimulationIndex = frame.GetSimulationIndex(),
+            .FrameSlotIndex = frame.GetFrameSlotIndex(),
+            .Generation = frame.GetGeneration(),
+    };
+}
+
+} // namespace
+
+RenderSceneRegistry::RenderSceneRegistry()
+    : m_state(std::make_shared<State>()) {
+}
+
+RenderSceneRegistry::~RenderSceneRegistry() = default;
+
+void RenderSceneRegistry::Sweep() {
+    std::vector<std::shared_ptr<State::Entry>> retired;
+    {
+        const std::lock_guard lock{m_state->Mutex};
+        for (auto it = m_state->Entries.begin(); it != m_state->Entries.end();) {
+            if (it->second->Owner.expired()) {
+                retired.push_back(std::move(it->second));
+                it = m_state->Entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
+NCommon::TaskHandle RenderSceneRegistry::Schedule(NEcs::World& world,
+                                                 std::weak_ptr<const void> ownerLease,
+                                                 const NResources::ResourceManager& resources,
+                                                 const NEngine::NController::FrameStorage& storage,
+                                                 NCommon::TaskSystem& tasks,
+                                                 NCommon::TaskContext& task,
+                                                 std::function<void(const RenderWorld&)> completion) {
+    if (ownerLease.expired() || !completion) {
+        GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Render scene requires a live owner lease and completion");
+    }
+
+    const std::uint64_t worldId = world.GetEntityReference({}).WorldId;
+    const RenderFrameIdentity frame = GetFrameIdentity(storage);
+    std::vector<std::shared_ptr<State::Entry>> retired;
+    std::shared_ptr<State::Entry> entry;
+    std::optional<RenderFrameIdentity> expectedPreviousFrame;
+    {
+        const std::lock_guard lock{m_state->Mutex};
+        for (auto it = m_state->Entries.begin(); it != m_state->Entries.end();) {
+            if (it->second->Owner.expired()) {
+                retired.push_back(std::move(it->second));
+                it = m_state->Entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        auto found = m_state->Entries.find(worldId);
+        if (found != m_state->Entries.end() && !HasSameOwner(found->second->Owner, ownerLease)) {
+            retired.push_back(std::move(found->second));
+            m_state->Entries.erase(found);
+            found = m_state->Entries.end();
+        }
+        if (found == m_state->Entries.end()) {
+            entry = std::make_shared<State::Entry>();
+            entry->Owner = std::move(ownerLease);
+            m_state->Entries.emplace(worldId, entry);
+        } else {
+            entry = found->second;
+        }
+
+        expectedPreviousFrame = entry->LastFrame;
+        if (expectedPreviousFrame &&
+            frame.ApplicationFrameIndex <= expectedPreviousFrame->ApplicationFrameIndex) {
+            GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Stale render scene frame cannot replace a newer version");
+        }
+    }
+    retired.clear();
+
+    auto published = std::make_shared<const RenderWorld*>(nullptr);
+    const auto extraction = entry->Extraction->Schedule(
+            world,
+            resources,
+            storage,
+            tasks,
+            task,
+            [published, worldId, frame, expectedPreviousFrame](const RenderWorld& snapshot) {
+                const RenderWorldDelta& delta = snapshot.GetDelta();
+                const bool validBaseline =
+                        delta.FullRebuild
+                                ? (!delta.PreviousFrame || delta.PreviousFrame == expectedPreviousFrame)
+                                : expectedPreviousFrame && delta.PreviousFrame == expectedPreviousFrame;
+                if (delta.WorldId != worldId || snapshot.GetFrame() != frame || !validBaseline) {
+                    GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
+                                          "Render scene extraction produced a stale or inconsistent baseline");
+                }
+                *published = &snapshot;
+            },
+            expectedPreviousFrame,
+            true);
+    const NCommon::TaskHandle dependencies[] = {extraction};
+    return task.Spawn(
+            [state = m_state, entry, published, frame, completion = std::move(completion)](NCommon::TaskContext&) {
+                if (*published == nullptr) {
+                    GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE, "Render scene extraction did not publish");
+                }
+                {
+                    const std::lock_guard lock{state->Mutex};
+                    entry->LastFrame = frame;
+                }
+                completion(**published);
             },
             dependencies);
 }

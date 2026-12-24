@@ -1,5 +1,6 @@
 #include <array>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@ using NRenderer::CameraComponent;
 using NRenderer::RenderableComponent;
 using NRenderer::TransformComponent;
 using NRenderer::NInternal::IncrementalExtraction;
+using NRenderer::NInternal::RenderSceneRegistry;
 
 class Incremental: public testing::TestWithParam<std::pair<std::size_t, std::size_t>> {
 protected:
@@ -447,6 +449,179 @@ TEST_P(Incremental, EnabledCommitInvalidatesMembershipAndReenableRestoresPayload
     EXPECT_EQ(restored.GetObjects().size(), 5U);
     EXPECT_EQ(restored.GetViews().size(), 1U);
     EXPECT_EQ(restored.GetObjects()[0].Id.Index, Objects[0].Index);
+}
+
+
+TEST_P(Incremental, ExplicitBaselineMismatchForcesFullRebuild) {
+    (void)Extract();
+    const auto frame = Begin();
+    const NRenderer::RenderWorld* snapshot = nullptr;
+    NCommon::TaskHandle join;
+    const auto root = Tasks->Submit([&](NCommon::TaskContext& task) {
+        join = Cache.Schedule(World,
+                              Resources,
+                              Frames->GetFrameStorage(frame),
+                              *Tasks,
+                              task,
+                              [&](const auto& value) { snapshot = &value; },
+                              NRenderer::RenderFrameIdentity{
+                                      .ApplicationFrameIndex = 9999,
+                                      .SimulationIndex = 9999,
+                                      .FrameSlotIndex = 9999,
+                                      .Generation = 9999,
+                              },
+                              true);
+    });
+    Tasks->Wait(root);
+    ASSERT_EQ(Tasks->GetStatus(root), NCommon::ETaskStatus::COMPLETED);
+    Tasks->Wait(join);
+    ASSERT_EQ(Tasks->GetStatus(join), NCommon::ETaskStatus::COMPLETED);
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_TRUE(snapshot->GetDelta().FullRebuild);
+    EXPECT_FALSE(snapshot->GetDelta().PreviousFrame);
+    const auto mismatchFrame = snapshot->GetFrame();
+    const auto& next = Extract();
+    EXPECT_FALSE(next.GetDelta().FullRebuild);
+    ASSERT_TRUE(next.GetDelta().PreviousFrame);
+    EXPECT_EQ(*next.GetDelta().PreviousFrame, mismatchFrame);
+}
+
+TEST(RenderSceneRegistry, PreservesPerWorldBaselinesAndRejectsStaleFrames) {
+    for (const std::size_t workers: {1U, 2U, 8U}) {
+        for (const std::size_t slots: {1U, 2U, 3U}) {
+            SCOPED_TRACE(testing::Message{} << "workers=" << workers << ", slots=" << slots);
+            NResources::ResourceManager resources;
+            NCommon::TaskSystem tasks{workers};
+            NEngine::NController::FrameScheduler frames{
+                    NEngine::EngineConfig{.MaxActiveFrames = slots}};
+            NEcs::World firstWorld;
+            NEcs::World secondWorld;
+            for (NEcs::World* world: {&firstWorld, &secondWorld}) {
+                const auto camera = world->CreateEntity();
+                world->AddComponent<TransformComponent>(camera);
+                world->AddComponent<CameraComponent>(camera);
+            }
+
+            RenderSceneRegistry registry;
+            auto firstOwner = std::make_shared<int>(1);
+            auto secondOwner = std::make_shared<int>(2);
+            const std::weak_ptr<const void> firstLease{firstOwner};
+            const std::weak_ptr<const void> secondLease{secondOwner};
+            std::vector<NEngine::NController::FrameHandle> active;
+            const auto extract = [&](NEcs::World& world, const std::weak_ptr<const void>& lease) {
+                if (active.size() == slots) {
+                    frames.CompleteFrame(active.front());
+                    frames.RecycleFrame(active.front());
+                    active.erase(active.begin());
+                }
+                const auto frame = *frames.TryAcquireFrame();
+                frames.ArmFrame(frame);
+                frames.BeginUpdate(frame);
+                frames.EndUpdate(frame);
+                frames.SignalDraw(frame);
+                frames.BeginFinalize(frame);
+                const NRenderer::RenderWorld* snapshot = nullptr;
+                NCommon::TaskHandle join;
+                const auto root = tasks.Submit([&](NCommon::TaskContext& task) {
+                    join = registry.Schedule(world,
+                                             lease,
+                                             resources,
+                                             frames.GetFrameStorage(frame),
+                                             tasks,
+                                             task,
+                                             [&](const auto& value) { snapshot = &value; });
+                });
+                tasks.Wait(root);
+                if (tasks.GetStatus(root) != NCommon::ETaskStatus::COMPLETED) {
+                    throw std::runtime_error{tasks.GetError(root)->Message};
+                }
+                tasks.Wait(join);
+                if (tasks.GetStatus(join) != NCommon::ETaskStatus::COMPLETED) {
+                    throw std::runtime_error{tasks.GetError(join)->Message};
+                }
+                tasks.WaitIdle();
+                active.push_back(frame);
+                return snapshot;
+            };
+
+            const auto* firstA = extract(firstWorld, firstLease);
+            ASSERT_NE(firstA, nullptr);
+            EXPECT_TRUE(firstA->GetDelta().FullRebuild);
+            const auto firstAFrame = firstA->GetFrame();
+
+            const auto* firstB = extract(secondWorld, secondLease);
+            ASSERT_NE(firstB, nullptr);
+            EXPECT_TRUE(firstB->GetDelta().FullRebuild);
+            const auto firstBFrame = firstB->GetFrame();
+
+            const auto* secondA = extract(firstWorld, firstLease);
+            ASSERT_NE(secondA, nullptr);
+            EXPECT_FALSE(secondA->GetDelta().FullRebuild);
+            ASSERT_TRUE(secondA->GetDelta().PreviousFrame);
+            EXPECT_EQ(*secondA->GetDelta().PreviousFrame, firstAFrame);
+
+            firstOwner.reset();
+            registry.Sweep();
+            if (slots == 3) {
+                EXPECT_EQ(firstA->GetViews().size(), 1U);
+            }
+
+            const auto* secondB = extract(secondWorld, secondLease);
+            ASSERT_NE(secondB, nullptr);
+            EXPECT_FALSE(secondB->GetDelta().FullRebuild);
+            ASSERT_TRUE(secondB->GetDelta().PreviousFrame);
+            EXPECT_EQ(*secondB->GetDelta().PreviousFrame, firstBFrame);
+
+            auto replacementOwner = std::make_shared<int>(3);
+            const std::weak_ptr<const void> replacementLease{replacementOwner};
+            const auto* rebuiltA = extract(firstWorld, replacementLease);
+            ASSERT_NE(rebuiltA, nullptr);
+            EXPECT_TRUE(rebuiltA->GetDelta().FullRebuild);
+            EXPECT_FALSE(rebuiltA->GetDelta().PreviousFrame);
+            const auto rebuiltAFrame = rebuiltA->GetFrame();
+
+            NEngine::NController::FrameScheduler staleFrames{NEngine::EngineConfig{.MaxActiveFrames = 1}};
+            const auto staleFrame = *staleFrames.TryAcquireFrame();
+            staleFrames.ArmFrame(staleFrame);
+            staleFrames.BeginUpdate(staleFrame);
+            staleFrames.EndUpdate(staleFrame);
+            staleFrames.SignalDraw(staleFrame);
+            staleFrames.BeginFinalize(staleFrame);
+            bool rejectedStale = false;
+            NCommon::TaskHandle unexpectedJoin;
+            const auto staleRoot = tasks.Submit([&](NCommon::TaskContext& task) {
+                try {
+                    unexpectedJoin = registry.Schedule(firstWorld,
+                                                        replacementLease,
+                                                        resources,
+                                                        staleFrames.GetFrameStorage(staleFrame),
+                                                        tasks,
+                                                        task,
+                                                        [](const auto&) {});
+                } catch (const std::exception&) {
+                    rejectedStale = true;
+                }
+            });
+            tasks.Wait(staleRoot);
+            ASSERT_EQ(tasks.GetStatus(staleRoot), NCommon::ETaskStatus::COMPLETED);
+            if (unexpectedJoin.IsValid()) {
+                tasks.Wait(unexpectedJoin);
+            }
+            EXPECT_TRUE(rejectedStale);
+            staleFrames.AbortFrame(staleFrame);
+
+            const auto* afterStale = extract(firstWorld, replacementLease);
+            ASSERT_NE(afterStale, nullptr);
+            EXPECT_FALSE(afterStale->GetDelta().FullRebuild);
+            ASSERT_TRUE(afterStale->GetDelta().PreviousFrame);
+            EXPECT_EQ(*afterStale->GetDelta().PreviousFrame, rebuiltAFrame);
+
+            for (const auto frame: active) {
+                frames.CompleteFrame(frame);
+                frames.RecycleFrame(frame);
+            }
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(WorkersAndFrameSlots,

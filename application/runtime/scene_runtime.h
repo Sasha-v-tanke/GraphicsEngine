@@ -86,7 +86,7 @@ private:
     std::optional<NScene::SceneHandle> m_previousScene;
     std::vector<std::shared_ptr<Binding>> m_slots;
     NEcs::World m_empty;
-    NRenderer::NInternal::IncrementalExtraction m_extraction;
+    NRenderer::NInternal::RenderSceneRegistry m_renderScenes;
 };
 
 } // namespace NApplication::NRuntime

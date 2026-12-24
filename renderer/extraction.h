@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include <GraphicsEngine/ecs/world.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
@@ -47,11 +48,34 @@ public:
                                                const NEngine::NController::FrameStorage& storage,
                                                NCommon::TaskSystem& tasks,
                                                NCommon::TaskContext& task,
-                                               std::function<void(const RenderWorld&)> completion);
+                                               std::function<void(const RenderWorld&)> completion,
+                                               std::optional<RenderFrameIdentity> expectedPreviousFrame = {},
+                                               bool validateBaseline = false);
     // Observe after completion, or while idle; serialized with publication.
     [[nodiscard]] ExtractionStatistics GetStatistics() const;
     // Idle only. Releases cache ownership; existing frame snapshots keep their leases.
     void Reset();
+
+private:
+    struct State;
+    std::shared_ptr<State> m_state;
+};
+
+class RenderSceneRegistry final: public NCommon::NonTransferable {
+public:
+    RenderSceneRegistry();
+    ~RenderSceneRegistry();
+
+    [[nodiscard]] NCommon::TaskHandle Schedule(NEcs::World& world,
+                                               std::weak_ptr<const void> ownerLease,
+                                               const NResources::ResourceManager& resources,
+                                               const NEngine::NController::FrameStorage& storage,
+                                               NCommon::TaskSystem& tasks,
+                                               NCommon::TaskContext& task,
+                                               std::function<void(const RenderWorld&)> completion);
+
+    // Retires expired Scene owners. Destruction occurs after the registry lock is released.
+    void Sweep();
 
 private:
     struct State;
