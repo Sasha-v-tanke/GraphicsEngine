@@ -1,0 +1,70 @@
+name: PR auto-format
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pr-auto-format-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  format:
+    name: Format changed C++ files
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Install pinned clang-format
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+
+          sudo apt-get update
+          sudo apt-get install -y clang-format-23
+
+      - name: Format changed files
+        env:
+          CLANG_FORMAT_BIN: clang-format-23
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ./tools/formatter/format-changed.sh "origin/${BASE_REF}" "${HEAD_SHA}"
+
+      - name: Commit formatting changes
+        env:
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if git diff --quiet; then
+            echo "No formatting changes required."
+            exit 0
+          fi
+
+          git diff --check
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -u -- '*.h' '*.hpp' '*.hh' '*.c' '*.cc' '*.cpp' '*.cxx'
+
+          if git diff --cached --quiet; then
+            echo "No tracked C/C++ formatting changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Apply clang-format to PR changes"
+          git push origin "HEAD:refs/heads/${PR_BRANCH}"
