@@ -52,7 +52,7 @@ load_ignore_patterns() {
         line="${line%"${line##*[![:space:]]}"}"
 
         [[ -z "${line}" ]] && continue
-        [[ "${line}" == \\#* ]] && continue
+        [[ "${line}" == \#* ]] && continue
 
         IGNORE_PATTERNS+=("${line}")
     done < "${IGNORE_FILE}"
