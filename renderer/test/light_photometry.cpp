@@ -166,7 +166,8 @@ TEST(LightPhotometry, SpotFalloffUsesCosineSpaceAndIncludesHardBoundary) {
 }
 
 TEST(LightPhotometry, PlanckianTintGoldenValuesAndGamutPolicy) {
-    // Regression values from an independent 1 nm Simpson reference calculation of the documented model.
+    // Regression values from an independent double-precision 1 nm Simpson reference calculation.
+    // 1e-4 allows float/libm variation; it is not a claim about approximation error versus measured observers.
     struct Golden {
         float TemperatureKelvin;
         NMath::Vec3 LinearRgb;
@@ -181,9 +182,9 @@ TEST(LightPhotometry, PlanckianTintGoldenValuesAndGamutPolicy) {
     for (const Golden& golden : goldens) {
         const auto tint = ColorTemperatureToLinearRgbTint(golden.TemperatureKelvin);
         ASSERT_TRUE(tint) << golden.TemperatureKelvin;
-        EXPECT_NEAR(tint->X, golden.LinearRgb.X, 0.002F);
-        EXPECT_NEAR(tint->Y, golden.LinearRgb.Y, 0.002F);
-        EXPECT_NEAR(tint->Z, golden.LinearRgb.Z, 0.002F);
+        EXPECT_NEAR(tint->X, golden.LinearRgb.X, 0.0001F);
+        EXPECT_NEAR(tint->Y, golden.LinearRgb.Y, 0.0001F);
+        EXPECT_NEAR(tint->Z, golden.LinearRgb.Z, 0.0001F);
         EXPECT_FLOAT_EQ(std::max({tint->X, tint->Y, tint->Z}), 1.0F);
         EXPECT_GE(tint->X, 0.0F);
         EXPECT_GE(tint->Y, 0.0F);
