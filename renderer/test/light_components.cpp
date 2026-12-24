@@ -172,8 +172,10 @@ TEST(LightComponents, TypeRegistryMetadataIsDeclarationOnly) {
         const auto type = registry.Get(id);
         EXPECT_EQ(type->GetKind(), NCommon::ETypeKind::COMPONENT);
         ASSERT_FALSE(type->GetFields().empty());
-        for (const NCommon::PropertyDescriptor& field: type->GetFields()) {
-            EXPECT_EQ(field.Binding, nullptr);
+        for (const NCommon::FieldMetadata& field: type->GetFields()) {
+            const NCommon::PropertyDescriptor* property = type->FindProperty(field.Id);
+            ASSERT_NE(property, nullptr);
+            EXPECT_EQ(property->Binding, nullptr);
         }
     }
     EXPECT_EQ(registry.Get<SpotLightComponent>()->GetFields().size(), 12U);
@@ -308,33 +310,94 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
 TEST(LightComponents, DirectDeferredAndScopedWritePathsUseTheValidatedValueApi) {
     NEcs::World world;
     const NEcs::Entity directEntity = world.CreateEntity();
-    SpotLightComponent& direct = world.AddComponent<SpotLightComponent>(directEntity);
-    ASSERT_TRUE(direct.TrySetAngles(0.2F, 0.4F));
-    const SpotLightSettings before = direct.GetSettings();
-    EXPECT_FALSE(direct.TrySetAngles(0.9F, 0.7F));
-    EXPECT_EQ(direct.GetSettings().InnerAngleRadians, before.InnerAngleRadians);
-    EXPECT_EQ(direct.GetSettings().OuterAngleRadians, before.OuterAngleRadians);
+    DirectionalLightComponent& directDirectional = world.AddComponent<DirectionalLightComponent>(directEntity);
+    PointLightComponent& directPoint = world.AddComponent<PointLightComponent>(directEntity);
+    SpotLightComponent& directSpot = world.AddComponent<SpotLightComponent>(directEntity);
+    AreaLightComponent& directArea = world.AddComponent<AreaLightComponent>(directEntity);
+
+    DirectionalLightSettings directionalBefore = directDirectional.GetSettings();
+    directionalBefore.IlluminanceLux = 12.0F;
+    ASSERT_TRUE(directDirectional.TrySet(directionalBefore));
+    directionalBefore.IlluminanceLux = -1.0F;
+    EXPECT_FALSE(directDirectional.TrySet(directionalBefore));
+    EXPECT_FLOAT_EQ(directDirectional.GetSettings().IlluminanceLux, 12.0F);
+
+    PointLightSettings pointBefore = directPoint.GetSettings();
+    pointBefore.RangeMeters = 20.0F;
+    ASSERT_TRUE(directPoint.TrySet(pointBefore));
+    pointBefore.RangeMeters = -1.0F;
+    EXPECT_FALSE(directPoint.TrySet(pointBefore));
+    EXPECT_FLOAT_EQ(directPoint.GetSettings().RangeMeters, 20.0F);
+
+    ASSERT_TRUE(directSpot.TrySetAngles(0.2F, 0.4F));
+    const SpotLightSettings spotBefore = directSpot.GetSettings();
+    EXPECT_FALSE(directSpot.TrySetAngles(0.9F, 0.7F));
+    EXPECT_EQ(directSpot.GetSettings().InnerAngleRadians, spotBefore.InnerAngleRadians);
+    EXPECT_EQ(directSpot.GetSettings().OuterAngleRadians, spotBefore.OuterAngleRadians);
+
+    AreaLightSettings areaBefore = directArea.GetSettings();
+    areaBefore.WidthMeters = 2.0F;
+    areaBefore.HeightMeters = 3.0F;
+    ASSERT_TRUE(directArea.TrySet(areaBefore));
+    areaBefore.Shape = NRenderer::EAreaLightShape::DISK;
+    EXPECT_FALSE(directArea.TrySet(areaBefore));
+    EXPECT_EQ(directArea.GetSettings().Shape, NRenderer::EAreaLightShape::RECTANGLE);
 
     const NEcs::EntityReference deferredEntity = world.QueueCreateEntity();
-    const auto created = SpotLightComponent::Create(SpotLightSettings{});
-    ASSERT_TRUE(created);
-    world.QueueAddComponent<SpotLightComponent>(deferredEntity, *created);
+    const auto directional = DirectionalLightComponent::Create(DirectionalLightSettings{});
+    const auto point = PointLightComponent::Create(PointLightSettings{});
+    const auto spot = SpotLightComponent::Create(SpotLightSettings{});
+    const auto area = AreaLightComponent::Create(AreaLightSettings{});
+    ASSERT_TRUE(directional);
+    ASSERT_TRUE(point);
+    ASSERT_TRUE(spot);
+    ASSERT_TRUE(area);
+    world.QueueAddComponent<DirectionalLightComponent>(deferredEntity, *directional);
+    world.QueueAddComponent<PointLightComponent>(deferredEntity, *point);
+    world.QueueAddComponent<SpotLightComponent>(deferredEntity, *spot);
+    world.QueueAddComponent<AreaLightComponent>(deferredEntity, *area);
     world.CommitPending();
+    EXPECT_TRUE(world.HasComponent<DirectionalLightComponent>(deferredEntity.Identity));
+    EXPECT_TRUE(world.HasComponent<PointLightComponent>(deferredEntity.Identity));
     EXPECT_TRUE(world.HasComponent<SpotLightComponent>(deferredEntity.Identity));
+    EXPECT_TRUE(world.HasComponent<AreaLightComponent>(deferredEntity.Identity));
 
-    NEcs::EntityRef entityRef = world.GetEntityRef(world.GetEntityReference(directEntity));
     const NEcs::EntityReference scopedIdentity = world.GetEntityReference(directEntity);
     NEcs::NInternal::ScopedWorldAccess::Register(
             world,
-            {NEcs::NInternal::ScopedWrite<SpotLightComponent>(NEcs::NInternal::BatchScope::Entity(scopedIdentity))},
+            {NEcs::NInternal::ScopedWrite<DirectionalLightComponent>(
+                     NEcs::NInternal::BatchScope::Entity(scopedIdentity)),
+             NEcs::NInternal::ScopedWrite<PointLightComponent>(NEcs::NInternal::BatchScope::Entity(scopedIdentity)),
+             NEcs::NInternal::ScopedWrite<SpotLightComponent>(NEcs::NInternal::BatchScope::Entity(scopedIdentity)),
+             NEcs::NInternal::ScopedWrite<AreaLightComponent>(NEcs::NInternal::BatchScope::Entity(scopedIdentity))},
             [scopedIdentity](NEcs::NInternal::ScopedBatchContext& context) {
-                SpotLightComponent& value = context.Write<SpotLightComponent>().Get(scopedIdentity);
-                EXPECT_FALSE(value.TrySetAngles(0.95F, 0.8F));
-                EXPECT_TRUE(value.TrySetAngles(0.5F, 0.75F));
+                auto& directionalValue = context.Write<DirectionalLightComponent>().Get(scopedIdentity);
+                auto directionalCandidate = directionalValue.GetSettings();
+                directionalCandidate.IlluminanceLux = 25.0F;
+                EXPECT_TRUE(directionalValue.TrySet(directionalCandidate));
+
+                auto& pointValue = context.Write<PointLightComponent>().Get(scopedIdentity);
+                auto pointCandidate = pointValue.GetSettings();
+                pointCandidate.RangeMeters = 30.0F;
+                EXPECT_TRUE(pointValue.TrySet(pointCandidate));
+
+                auto& spotValue = context.Write<SpotLightComponent>().Get(scopedIdentity);
+                EXPECT_FALSE(spotValue.TrySetAngles(0.95F, 0.8F));
+                EXPECT_TRUE(spotValue.TrySetAngles(0.5F, 0.75F));
+
+                auto& areaValue = context.Write<AreaLightComponent>().Get(scopedIdentity);
+                auto areaCandidate = areaValue.GetSettings();
+                areaCandidate.Shape = NRenderer::EAreaLightShape::DISK;
+                areaCandidate.WidthMeters = 2.0F;
+                areaCandidate.HeightMeters = 2.0F;
+                EXPECT_TRUE(areaValue.TrySet(areaCandidate));
             },
             NEcs::SystemSchedule{.Id = 1});
     world.RunSystems();
-    EXPECT_FLOAT_EQ(entityRef.GetComponent<SpotLightComponent>().GetSettings().OuterAngleRadians, 0.75F);
+    EXPECT_FLOAT_EQ(directDirectional.GetSettings().IlluminanceLux, 25.0F);
+    EXPECT_FLOAT_EQ(directPoint.GetSettings().RangeMeters, 30.0F);
+    EXPECT_FLOAT_EQ(directSpot.GetSettings().OuterAngleRadians, 0.75F);
+    EXPECT_EQ(directArea.GetSettings().Shape, NRenderer::EAreaLightShape::DISK);
 
     const NEcs::EntityReference rejectedEntity = world.QueueCreateEntity();
     SpotLightSettings invalidCandidateSettings;
@@ -350,9 +413,15 @@ TEST(LightComponents, DirectDeferredAndScopedWritePathsUseTheValidatedValueApi) 
 
     const NEcs::EntityReference pendingEntity = world.QueueCreateEntity();
     NEcs::EntityRef pendingRef = world.GetEntityRef(pendingEntity);
+    pendingRef.AddComponent<DirectionalLightComponent>();
     pendingRef.AddComponent<PointLightComponent>();
+    pendingRef.AddComponent<SpotLightComponent>();
+    pendingRef.AddComponent<AreaLightComponent>();
     world.CommitPending();
+    EXPECT_TRUE(pendingRef.HasComponent<DirectionalLightComponent>());
     EXPECT_TRUE(pendingRef.HasComponent<PointLightComponent>());
+    EXPECT_TRUE(pendingRef.HasComponent<SpotLightComponent>());
+    EXPECT_TRUE(pendingRef.HasComponent<AreaLightComponent>());
 }
 
 } // namespace
