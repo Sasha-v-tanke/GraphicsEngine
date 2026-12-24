@@ -450,8 +450,8 @@ NCommon::CodecResult<void> InvalidAreaMigration(NCommon::CodecMigration& migrati
 template<typename Component, typename Settings, typename MakeRecord, typename MakeSettings, typename EqualSettings>
 void VerifyLightCodecValidation(
         const NCommon::CodecCatalog& catalog,
-        const NCommon::CodecSchemaIdentity& writer,
-        const NCommon::CodecSchemaIdentity& target,
+        const NCommon::CodecIdentity& writer,
+        const NCommon::CodecIdentity& target,
         const Settings& validSettings,
         const Settings& invalidSettings,
         NRenderer::ELightValidationCode expectedError,
@@ -508,8 +508,8 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
             0x4C49540000002373ULL,
             0x4C49540000002374ULL,
     };
-    for (const std::uint64_t typeId: typeIds) {
-        NCommon::CodecSchema targetSchema = schemas[static_cast<std::size_t>(&typeId - typeIds.data())];
+    for (std::size_t index = 0; index < typeIds.size(); ++index) {
+        NCommon::CodecSchema targetSchema = schemas[index];
         targetSchema.Key.Version = 2;
         schemas.push_back(targetSchema);
     }
@@ -536,8 +536,8 @@ TEST(LightComponents, CodecRoundTripAndInvalidDecodeOrMigrationDoNotPublishInval
     ASSERT_TRUE(catalogResult);
     const NCommon::CodecCatalog& catalog = *catalogResult;
 
-    std::array<NCommon::CodecSchemaIdentity, 4> writers;
-    std::array<NCommon::CodecSchemaIdentity, 4> targets;
+    std::array<NCommon::CodecIdentity, 4> writers;
+    std::array<NCommon::CodecIdentity, 4> targets;
     for (std::size_t index = 0; index < typeIds.size(); ++index) {
         const auto writer = catalog.FindIdentity(writerKeys[index]);
         const auto target = catalog.FindIdentity(targetKeys[index]);
