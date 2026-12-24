@@ -1,8 +1,9 @@
+#include "../light_photometry_internal.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
-#include "../light_photometry_internal.h"
 #include <gtest/gtest.h>
 
 namespace {
@@ -10,8 +11,8 @@ namespace {
 using NRenderer::CandelaToIlluminance;
 using NRenderer::DistanceMeters;
 using NRenderer::EPhotometryErrorCode;
-using NRenderer::IncidenceCosine;
 using NRenderer::IlluminanceLux;
+using NRenderer::IncidenceCosine;
 using NRenderer::LuminousFluxLumen;
 using NRenderer::LuminousFluxToAverageCandela;
 using NRenderer::LuminousIntensityCandela;
@@ -48,8 +49,8 @@ TEST(LightPhotometry, LumenToCandelaRejectsInvalidInputsAndUnrepresentableResult
     EXPECT_FALSE(LuminousFluxToAverageCandela({std::numeric_limits<float>::infinity()}, {1.0F}));
     EXPECT_FALSE(LuminousFluxToAverageCandela({1.0F}, {std::numeric_limits<float>::infinity()}));
 
-    const auto tinyAngle = LuminousFluxToAverageCandela(
-            {std::numeric_limits<float>::max()}, {std::numeric_limits<float>::denorm_min()});
+    const auto tinyAngle = LuminousFluxToAverageCandela({std::numeric_limits<float>::max()},
+                                                        {std::numeric_limits<float>::denorm_min()});
     ASSERT_FALSE(tinyAngle);
     EXPECT_EQ(tinyAngle.error().Code, EPhotometryErrorCode::RESULT_NOT_REPRESENTABLE);
 }
@@ -179,7 +180,7 @@ TEST(LightPhotometry, PlanckianTintGoldenValuesAndGamutPolicy) {
             {10000.0F, {0.609606524F, 0.695928955F, 1.0F}},
             {40000.0F, {0.343704220F, 0.480445452F, 1.0F}},
     };
-    for (const Golden& golden : goldens) {
+    for (const Golden& golden: goldens) {
         const auto tint = ColorTemperatureToLinearRgbTint(golden.TemperatureKelvin);
         ASSERT_TRUE(tint) << golden.TemperatureKelvin;
         EXPECT_NEAR(tint->X, golden.LinearRgb.X, 0.0001F);

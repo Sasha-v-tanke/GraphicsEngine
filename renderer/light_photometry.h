@@ -70,9 +70,8 @@ using PhotometryResult = std::expected<T, PhotometryError>;
 LuminousFluxToAverageCandela(LuminousFluxLumen luminousFlux, SolidAngleSteradians solidAngle) noexcept;
 
 // Applies E = I * max(cosine, 0) / distance^2 for a point source and a front-facing surface.
-[[nodiscard]] PhotometryResult<IlluminanceLux>
-CandelaToIlluminance(LuminousIntensityCandela intensity,
-                     DistanceMeters distance,
-                     IncidenceCosine incidenceCosine) noexcept;
+[[nodiscard]] PhotometryResult<IlluminanceLux> CandelaToIlluminance(LuminousIntensityCandela intensity,
+                                                                    DistanceMeters distance,
+                                                                    IncidenceCosine incidenceCosine) noexcept;
 
 } // namespace NRenderer

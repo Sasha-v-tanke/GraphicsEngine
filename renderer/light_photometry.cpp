@@ -27,14 +27,16 @@ PhotometryError MakeError(EPhotometryErrorCode code,
     };
 }
 
-PhotometryResult<void> ValidateNonNegativeFinite(float value,
-                                                  EPhotometryParameter parameter) noexcept {
+PhotometryResult<void> ValidateNonNegativeFinite(float value, EPhotometryParameter parameter) noexcept {
     if (!std::isfinite(value)) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE, parameter, value, 0.0F,
-                                         std::numeric_limits<float>::max()));
+        return std::unexpected(
+                MakeError(EPhotometryErrorCode::NON_FINITE, parameter, value, 0.0F, std::numeric_limits<float>::max()));
     }
     if (value < 0.0F) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE, parameter, value, 0.0F,
+        return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE,
+                                         parameter,
+                                         value,
+                                         0.0F,
                                          std::numeric_limits<float>::max()));
     }
     return {};
@@ -42,14 +44,18 @@ PhotometryResult<void> ValidateNonNegativeFinite(float value,
 
 PhotometryResult<float> ToFloat(double value, EPhotometryParameter parameter) noexcept {
     if (!std::isfinite(value) || value > MAX_FLOAT_VALUE || value < 0.0) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::RESULT_NOT_REPRESENTABLE, parameter,
-                                         static_cast<float>(value), 0.0F,
+        return std::unexpected(MakeError(EPhotometryErrorCode::RESULT_NOT_REPRESENTABLE,
+                                         parameter,
+                                         static_cast<float>(value),
+                                         0.0F,
                                          std::numeric_limits<float>::max()));
     }
     const float converted = static_cast<float>(value);
     if (value > 0.0 && converted == 0.0F) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::RESULT_NOT_REPRESENTABLE, parameter,
-                                         0.0F, std::numeric_limits<float>::denorm_min(),
+        return std::unexpected(MakeError(EPhotometryErrorCode::RESULT_NOT_REPRESENTABLE,
+                                         parameter,
+                                         0.0F,
+                                         std::numeric_limits<float>::denorm_min(),
                                          std::numeric_limits<float>::max()));
     }
     return converted;
@@ -57,22 +63,26 @@ PhotometryResult<float> ToFloat(double value, EPhotometryParameter parameter) no
 
 } // namespace
 
-PhotometryResult<LuminousIntensityCandela>
-LuminousFluxToAverageCandela(LuminousFluxLumen luminousFlux, SolidAngleSteradians solidAngle) noexcept {
+PhotometryResult<LuminousIntensityCandela> LuminousFluxToAverageCandela(LuminousFluxLumen luminousFlux,
+                                                                        SolidAngleSteradians solidAngle) noexcept {
     if (const PhotometryResult<void> valid =
                 ValidateNonNegativeFinite(luminousFlux.Value, EPhotometryParameter::LUMINOUS_FLUX);
         !valid) {
         return std::unexpected(valid.error());
     }
     if (!std::isfinite(solidAngle.Value)) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE, EPhotometryParameter::SOLID_ANGLE,
-                                         solidAngle.Value, 0.0F, static_cast<float>(MAX_SOLID_ANGLE_STERADIANS)));
+        return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE,
+                                         EPhotometryParameter::SOLID_ANGLE,
+                                         solidAngle.Value,
+                                         0.0F,
+                                         static_cast<float>(MAX_SOLID_ANGLE_STERADIANS)));
     }
     if (solidAngle.Value <= 0.0F || solidAngle.Value > static_cast<float>(MAX_SOLID_ANGLE_STERADIANS)) {
-        const EPhotometryErrorCode code = solidAngle.Value == 0.0F
-                                                  ? EPhotometryErrorCode::ZERO_SOLID_ANGLE
-                                                  : EPhotometryErrorCode::OUT_OF_RANGE;
-        return std::unexpected(MakeError(code, EPhotometryParameter::SOLID_ANGLE, solidAngle.Value,
+        const EPhotometryErrorCode code =
+                solidAngle.Value == 0.0F ? EPhotometryErrorCode::ZERO_SOLID_ANGLE : EPhotometryErrorCode::OUT_OF_RANGE;
+        return std::unexpected(MakeError(code,
+                                         EPhotometryParameter::SOLID_ANGLE,
+                                         solidAngle.Value,
                                          std::numeric_limits<float>::denorm_min(),
                                          static_cast<float>(MAX_SOLID_ANGLE_STERADIANS)));
     }
@@ -85,40 +95,48 @@ LuminousFluxToAverageCandela(LuminousFluxLumen luminousFlux, SolidAngleSteradian
     return LuminousIntensityCandela{.Value = *intensity};
 }
 
-PhotometryResult<IlluminanceLux>
-CandelaToIlluminance(LuminousIntensityCandela intensity,
-                    DistanceMeters distance,
-                    IncidenceCosine incidenceCosine) noexcept {
+PhotometryResult<IlluminanceLux> CandelaToIlluminance(LuminousIntensityCandela intensity,
+                                                      DistanceMeters distance,
+                                                      IncidenceCosine incidenceCosine) noexcept {
     if (const PhotometryResult<void> valid =
                 ValidateNonNegativeFinite(intensity.Value, EPhotometryParameter::LUMINOUS_INTENSITY);
         !valid) {
         return std::unexpected(valid.error());
     }
     if (!std::isfinite(distance.Value)) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE, EPhotometryParameter::DISTANCE,
-                                         distance.Value, 0.0F, std::numeric_limits<float>::max()));
+        return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE,
+                                         EPhotometryParameter::DISTANCE,
+                                         distance.Value,
+                                         0.0F,
+                                         std::numeric_limits<float>::max()));
     }
     if (distance.Value <= 0.0F) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::ZERO_DISTANCE, EPhotometryParameter::DISTANCE,
-                                         distance.Value, std::numeric_limits<float>::denorm_min(),
+        return std::unexpected(MakeError(EPhotometryErrorCode::ZERO_DISTANCE,
+                                         EPhotometryParameter::DISTANCE,
+                                         distance.Value,
+                                         std::numeric_limits<float>::denorm_min(),
                                          std::numeric_limits<float>::max()));
     }
     if (!std::isfinite(incidenceCosine.Value)) {
         return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE,
-                                         EPhotometryParameter::INCIDENCE_COSINE, incidenceCosine.Value,
-                                         -1.0F, 1.0F));
+                                         EPhotometryParameter::INCIDENCE_COSINE,
+                                         incidenceCosine.Value,
+                                         -1.0F,
+                                         1.0F));
     }
     if (incidenceCosine.Value < -1.0F || incidenceCosine.Value > 1.0F) {
         return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE,
-                                         EPhotometryParameter::INCIDENCE_COSINE, incidenceCosine.Value,
-                                         -1.0F, 1.0F));
+                                         EPhotometryParameter::INCIDENCE_COSINE,
+                                         incidenceCosine.Value,
+                                         -1.0F,
+                                         1.0F));
     }
     if (intensity.Value == 0.0F || incidenceCosine.Value <= 0.0F) {
         return IlluminanceLux{};
     }
     const double distanceSquared = static_cast<double>(distance.Value) * static_cast<double>(distance.Value);
-    const double illuminance = static_cast<double>(intensity.Value) *
-                               static_cast<double>(incidenceCosine.Value) / distanceSquared;
+    const double illuminance =
+            static_cast<double>(intensity.Value) * static_cast<double>(incidenceCosine.Value) / distanceSquared;
     const PhotometryResult<float> value = ToFloat(illuminance, EPhotometryParameter::ILLUMINANCE);
     if (!value) {
         return std::unexpected(value.error());
@@ -138,11 +156,14 @@ constexpr double PLANCK_SECOND_RADIATION_CONSTANT_ITS90 = 1.4388e-2;
 
 PhotometryResult<void> ValidateNonNegative(float value, EPhotometryParameter parameter) noexcept {
     if (!std::isfinite(value)) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE, parameter, value, 0.0F,
-                                         std::numeric_limits<float>::max()));
+        return std::unexpected(
+                MakeError(EPhotometryErrorCode::NON_FINITE, parameter, value, 0.0F, std::numeric_limits<float>::max()));
     }
     if (value < 0.0F) {
-        return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE, parameter, value, 0.0F,
+        return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE,
+                                         parameter,
+                                         value,
+                                         0.0F,
                                          std::numeric_limits<float>::max()));
     }
     return {};
@@ -159,7 +180,10 @@ struct CieXyz {
     double Z = 0.0;
 };
 
-double GaussianLobe(double amplitude, double center, double leftScale, double rightScale,
+double GaussianLobe(double amplitude,
+                    double center,
+                    double leftScale,
+                    double rightScale,
                     double wavelengthNanometers) noexcept {
     const double scale = wavelengthNanometers < center ? leftScale : rightScale;
     const double offset = (wavelengthNanometers - center) * scale;
@@ -181,40 +205,39 @@ CieXyz Cie1931TwoDegreeObserver(double wavelengthNanometers) noexcept {
 
 } // namespace
 
-PhotometryResult<float>
-CalculateInverseSquareAttenuation(DistanceMeters distance, DistanceMeters minimumDistance) noexcept {
+PhotometryResult<float> CalculateInverseSquareAttenuation(DistanceMeters distance,
+                                                          DistanceMeters minimumDistance) noexcept {
     if (const PhotometryResult<void> valid = ValidateNonNegative(distance.Value, EPhotometryParameter::DISTANCE);
         !valid) {
         return std::unexpected(valid.error());
     }
     if (!std::isfinite(minimumDistance.Value)) {
         return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE,
-                                         EPhotometryParameter::MINIMUM_DISTANCE, minimumDistance.Value,
+                                         EPhotometryParameter::MINIMUM_DISTANCE,
+                                         minimumDistance.Value,
                                          std::numeric_limits<float>::denorm_min(),
                                          std::numeric_limits<float>::max()));
     }
     if (minimumDistance.Value <= 0.0F) {
         return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE,
-                                         EPhotometryParameter::MINIMUM_DISTANCE, minimumDistance.Value,
+                                         EPhotometryParameter::MINIMUM_DISTANCE,
+                                         minimumDistance.Value,
                                          std::numeric_limits<float>::denorm_min(),
                                          std::numeric_limits<float>::max()));
     }
-    const double effectiveDistance = std::max(static_cast<double>(distance.Value),
-                                              static_cast<double>(minimumDistance.Value));
+    const double effectiveDistance =
+            std::max(static_cast<double>(distance.Value), static_cast<double>(minimumDistance.Value));
     const double attenuation = 1.0 / (effectiveDistance * effectiveDistance);
     return ToFloat(attenuation, EPhotometryParameter::ATTENUATION);
 }
 
 PhotometryResult<float>
-CalculateBoundedRangeFalloff(DistanceMeters distance,
-                             DistanceMeters range,
-                             DistanceMeters fadeStartDistance) noexcept {
+CalculateBoundedRangeFalloff(DistanceMeters distance, DistanceMeters range, DistanceMeters fadeStartDistance) noexcept {
     if (const PhotometryResult<void> valid = ValidateNonNegative(distance.Value, EPhotometryParameter::DISTANCE);
         !valid) {
         return std::unexpected(valid.error());
     }
-    if (const PhotometryResult<void> valid = ValidateNonNegative(range.Value, EPhotometryParameter::RANGE);
-        !valid) {
+    if (const PhotometryResult<void> valid = ValidateNonNegative(range.Value, EPhotometryParameter::RANGE); !valid) {
         return std::unexpected(valid.error());
     }
     if (const PhotometryResult<void> valid =
@@ -225,7 +248,9 @@ CalculateBoundedRangeFalloff(DistanceMeters distance,
     if (fadeStartDistance.Value > range.Value) {
         return std::unexpected(MakeError(EPhotometryErrorCode::INVALID_RELATION,
                                          EPhotometryParameter::FADE_START_DISTANCE,
-                                         fadeStartDistance.Value, 0.0F, range.Value));
+                                         fadeStartDistance.Value,
+                                         0.0F,
+                                         range.Value));
     }
     if (range.Value == 0.0F || distance.Value >= range.Value) {
         return 0.0F;
@@ -238,44 +263,53 @@ CalculateBoundedRangeFalloff(DistanceMeters distance,
     }
     const double fadeStart = static_cast<double>(fadeStartDistance.Value);
     const double fadeRange = static_cast<double>(range.Value);
-    const double normalizedDistance = (static_cast<double>(distance.Value) - fadeStart) /
-                                      (fadeRange - fadeStart);
+    const double normalizedDistance = (static_cast<double>(distance.Value) - fadeStart) / (fadeRange - fadeStart);
     return static_cast<float>(1.0 - Smoothstep(normalizedDistance));
 }
 
-PhotometryResult<float>
-CalculateSpotAngularFalloff(AngleRadians angleFromForward,
-                            AngleRadians innerHalfAngle,
-                            AngleRadians outerHalfAngle) noexcept {
+PhotometryResult<float> CalculateSpotAngularFalloff(AngleRadians angleFromForward,
+                                                    AngleRadians innerHalfAngle,
+                                                    AngleRadians outerHalfAngle) noexcept {
     const float values[] = {angleFromForward.Value, innerHalfAngle.Value, outerHalfAngle.Value};
     const EPhotometryParameter parameters[] = {EPhotometryParameter::ANGLE_FROM_FORWARD,
                                                EPhotometryParameter::INNER_HALF_ANGLE,
                                                EPhotometryParameter::OUTER_HALF_ANGLE};
     for (std::size_t index = 0; index < 3; ++index) {
         if (!std::isfinite(values[index])) {
-            return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE, parameters[index], values[index],
-                                             0.0F, static_cast<float>(PI)));
+            return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE,
+                                             parameters[index],
+                                             values[index],
+                                             0.0F,
+                                             static_cast<float>(PI)));
         }
     }
     if (angleFromForward.Value < 0.0F || angleFromForward.Value > static_cast<float>(PI)) {
         return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE,
                                          EPhotometryParameter::ANGLE_FROM_FORWARD,
-                                         angleFromForward.Value, 0.0F, static_cast<float>(PI)));
+                                         angleFromForward.Value,
+                                         0.0F,
+                                         static_cast<float>(PI)));
     }
     if (innerHalfAngle.Value < 0.0F || innerHalfAngle.Value > static_cast<float>(MAX_SPOT_HALF_ANGLE)) {
         return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE,
                                          EPhotometryParameter::INNER_HALF_ANGLE,
-                                         innerHalfAngle.Value, 0.0F, static_cast<float>(MAX_SPOT_HALF_ANGLE)));
+                                         innerHalfAngle.Value,
+                                         0.0F,
+                                         static_cast<float>(MAX_SPOT_HALF_ANGLE)));
     }
     if (outerHalfAngle.Value < 0.0F || outerHalfAngle.Value > static_cast<float>(MAX_SPOT_HALF_ANGLE)) {
         return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE,
                                          EPhotometryParameter::OUTER_HALF_ANGLE,
-                                         outerHalfAngle.Value, 0.0F, static_cast<float>(MAX_SPOT_HALF_ANGLE)));
+                                         outerHalfAngle.Value,
+                                         0.0F,
+                                         static_cast<float>(MAX_SPOT_HALF_ANGLE)));
     }
     if (innerHalfAngle.Value > outerHalfAngle.Value) {
         return std::unexpected(MakeError(EPhotometryErrorCode::INVALID_RELATION,
                                          EPhotometryParameter::INNER_HALF_ANGLE,
-                                         innerHalfAngle.Value, 0.0F, outerHalfAngle.Value));
+                                         innerHalfAngle.Value,
+                                         0.0F,
+                                         outerHalfAngle.Value));
     }
     if (innerHalfAngle.Value == outerHalfAngle.Value) {
         return angleFromForward.Value <= innerHalfAngle.Value ? 1.0F : 0.0F;
@@ -301,14 +335,15 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
     if (!std::isfinite(temperatureKelvin)) {
         return std::unexpected(MakeError(EPhotometryErrorCode::NON_FINITE,
                                          EPhotometryParameter::COLOR_TEMPERATURE_KELVIN,
-                                         temperatureKelvin, static_cast<float>(MIN_COLOR_TEMPERATURE_KELVIN),
+                                         temperatureKelvin,
+                                         static_cast<float>(MIN_COLOR_TEMPERATURE_KELVIN),
                                          static_cast<float>(MAX_COLOR_TEMPERATURE_KELVIN)));
     }
-    if (temperatureKelvin < MIN_COLOR_TEMPERATURE_KELVIN ||
-        temperatureKelvin > MAX_COLOR_TEMPERATURE_KELVIN) {
+    if (temperatureKelvin < MIN_COLOR_TEMPERATURE_KELVIN || temperatureKelvin > MAX_COLOR_TEMPERATURE_KELVIN) {
         return std::unexpected(MakeError(EPhotometryErrorCode::OUT_OF_RANGE,
                                          EPhotometryParameter::COLOR_TEMPERATURE_KELVIN,
-                                         temperatureKelvin, static_cast<float>(MIN_COLOR_TEMPERATURE_KELVIN),
+                                         temperatureKelvin,
+                                         static_cast<float>(MIN_COLOR_TEMPERATURE_KELVIN),
                                          static_cast<float>(MAX_COLOR_TEMPERATURE_KELVIN)));
     }
 
@@ -318,10 +353,9 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
     for (int sample = 0; sample <= 470; ++sample) {
         const double wavelengthNanometers = 360.0 + static_cast<double>(sample);
         const double wavelengthMeters = wavelengthNanometers * 1.0e-9;
-        const double exponent = PLANCK_SECOND_RADIATION_CONSTANT_ITS90 /
-                                (wavelengthMeters * static_cast<double>(temperatureKelvin));
-        const double spectralRadiance = 1.0 /
-                                        (std::pow(wavelengthMeters, 5.0) * std::expm1(exponent));
+        const double exponent =
+                PLANCK_SECOND_RADIATION_CONSTANT_ITS90 / (wavelengthMeters * static_cast<double>(temperatureKelvin));
+        const double spectralRadiance = 1.0 / (std::pow(wavelengthMeters, 5.0) * std::expm1(exponent));
         const double weight = sample == 0 || sample == 470 ? 1.0 : (sample % 2 == 0 ? 2.0 : 4.0);
         const CieXyz matching = Cie1931TwoDegreeObserver(wavelengthNanometers);
         xyz.X += weight * spectralRadiance * matching.X;
@@ -345,7 +379,9 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
     if (!std::isfinite(maximumChannel) || maximumChannel <= 0.0) {
         return std::unexpected(MakeError(EPhotometryErrorCode::RESULT_NOT_REPRESENTABLE,
                                          EPhotometryParameter::COLOR_TEMPERATURE_KELVIN,
-                                         temperatureKelvin, 0.0F, 1.0F));
+                                         temperatureKelvin,
+                                         0.0F,
+                                         1.0F));
     }
     return NMath::Vec3{
             .X = static_cast<float>(red / maximumChannel),

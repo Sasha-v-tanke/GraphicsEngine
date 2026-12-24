@@ -10,18 +10,15 @@ struct AngleRadians {
     float Value = 0.0F;
 };
 
-[[nodiscard]] PhotometryResult<float>
-CalculateInverseSquareAttenuation(DistanceMeters distance, DistanceMeters minimumDistance) noexcept;
+[[nodiscard]] PhotometryResult<float> CalculateInverseSquareAttenuation(DistanceMeters distance,
+                                                                        DistanceMeters minimumDistance) noexcept;
 
 [[nodiscard]] PhotometryResult<float>
-CalculateBoundedRangeFalloff(DistanceMeters distance,
-                             DistanceMeters range,
-                             DistanceMeters fadeStartDistance) noexcept;
+CalculateBoundedRangeFalloff(DistanceMeters distance, DistanceMeters range, DistanceMeters fadeStartDistance) noexcept;
 
-[[nodiscard]] PhotometryResult<float>
-CalculateSpotAngularFalloff(AngleRadians angleFromForward,
-                            AngleRadians innerHalfAngle,
-                            AngleRadians outerHalfAngle) noexcept;
+[[nodiscard]] PhotometryResult<float> CalculateSpotAngularFalloff(AngleRadians angleFromForward,
+                                                                  AngleRadians innerHalfAngle,
+                                                                  AngleRadians outerHalfAngle) noexcept;
 
 // Returns a max-channel-normalized linear-sRGB tint for an ideal Planckian blackbody in [1000, 40000] K.
 // Integrates Planck's law against the Wyman et al. CIE 1931 2-degree multi-lobe fit (JCGT 2(2), 2013,
