@@ -153,8 +153,10 @@ constexpr double PI = 3.1415926535897932384626433832795;
 constexpr double MAX_SPOT_HALF_ANGLE = PI / 2.0;
 constexpr double MIN_COLOR_TEMPERATURE_KELVIN = 1000.0;
 constexpr double MAX_COLOR_TEMPERATURE_KELVIN = 40000.0;
+constexpr double PLANCK_FIRST_RADIATION_CONSTANT = 1.1910429723971884e-16;
 constexpr double PLANCK_SECOND_RADIATION_CONSTANT_ITS90 = 1.4388e-2;
 constexpr double CIE_FIRST_WAVELENGTH_NANOMETERS = 360.0;
+constexpr double CIE_WAVELENGTH_STEP_METERS = 1.0e-9;
 
 PhotometryResult<void> ValidateNonNegative(float value, EPhotometryParameter parameter) noexcept {
     if (!std::isfinite(value)) {
@@ -335,7 +337,7 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
         const double wavelengthMeters = wavelengthNanometers * 1.0e-9;
         const double exponent = PLANCK_SECOND_RADIATION_CONSTANT_ITS90 /
                                 (wavelengthMeters * static_cast<double>(temperatureKelvin));
-        const double spectralRadiance = 1.0 /
+        const double spectralRadiance = PLANCK_FIRST_RADIATION_CONSTANT /
                                         (std::pow(wavelengthMeters, 5.0) * std::expm1(exponent));
         const double weight = sample == 0 || sample == lastSample ? 1.0 : (sample % 2 == 0 ? 2.0 : 4.0);
         const CieColorMatchingFunction& matching = CIE_1931_2_DEGREE_CMF[sample];
@@ -343,9 +345,10 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
         xyz.Y += weight * spectralRadiance * matching.Y;
         xyz.Z += weight * spectralRadiance * matching.Z;
     }
-    xyz.X /= 3.0;
-    xyz.Y /= 3.0;
-    xyz.Z /= 3.0;
+    const double integrationScale = CIE_WAVELENGTH_STEP_METERS / 3.0;
+    xyz.X *= integrationScale;
+    xyz.Y *= integrationScale;
+    xyz.Z *= integrationScale;
 
     // IEC 61966-2-1 D65 XYZ -> linear-sRGB matrix; no chromatic adaptation or transfer curve is applied.
     double red = 3.2409699419 * xyz.X - 1.5373831776 * xyz.Y - 0.4986107603 * xyz.Z;
