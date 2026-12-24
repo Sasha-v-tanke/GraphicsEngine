@@ -878,6 +878,7 @@ void RenderSceneRegistry::Sweep() {
 }
 
 void RenderSceneRegistry::Reset() {
+    Sweep();
     std::map<std::uint64_t, std::shared_ptr<State::Entry>> retired;
     {
         const std::lock_guard lock{m_state->Mutex};
