@@ -1,27 +1,145 @@
 #!/usr/bin/env python3
-"""Run every ECS workload case in a fresh process, with separate allocation builds."""
+"""ECS baseline runner with durable checkpointing and strict same-host resume."""
 
 import argparse
+import fcntl
 import hashlib
 import itertools
 import json
 import math
-import sys
+import os
 import platform
 import re
+import shlex
+import shutil
+import socket
 import subprocess
+import sys
+import uuid
 from pathlib import Path
 
+VERSION = 3
+MANIFEST, IDENTITY, LOCK, JOURNAL = "completion.json", "identity.json", ".runner.lock", "transaction.json"
+RAW, STAGING = "raw", ".staging"
+ENV_KEYS = ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "PATH", "CMAKE_PREFIX_PATH",
+            "PKG_CONFIG_PATH", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX",
+            "CMAKE_GENERATOR", "CMAKE_TOOLCHAIN_FILE", "CMAKE_BUILD_PARALLEL_LEVEL",
+            "MAKEFLAGS", "NINJAFLAGS", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
+            "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH",
+            "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "SOURCE_DATE_EPOCH",
+            "OMP_NUM_THREADS", "OMP_PROC_BIND", "OMP_PLACES", "GOMP_CPU_AFFINITY")
 
-def run(command, **kwargs):
-    return subprocess.check_output(command, text=True, **kwargs)
+
+class RunnerError(RuntimeError):
+    pass
+
+
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                       allow_nan=False) + "\n").encode()
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def fsync_dir(path):
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, data, fault=None, label="write"):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if fault:
+            fault(label + ":fsynced")
+        os.replace(temporary, path)
+        fsync_dir(path.parent)
+        if fault:
+            fault(label + ":replaced")
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key: " + key)
+        result[key] = value
+    return result
+
+
+def reject_json_constant(value):
+    raise ValueError("non-finite JSON number: " + value)
+
+
+def read_json(path, label):
+    try:
+        if Path(path).is_symlink():
+            raise RunnerError(f"symlinked {label} is not trusted")
+        return json.loads(Path(path).read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_object, parse_constant=reject_json_constant)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+        raise RunnerError(f"invalid {label}: {error}") from error
+
+
+def command(args, cwd=None):
+    try:
+        return subprocess.check_output(args, cwd=cwd, text=True, stderr=subprocess.STDOUT)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RunnerError(f"command failed {args}: {error}") from error
+
+
+def host_id():
+    if sys.platform.startswith("linux"):
+        for path in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
+            if path.is_file() and path.read_text().strip():
+                return path.read_text().strip()
+    if sys.platform == "darwin":
+        match = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"',
+                          command(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]))
+        if match:
+            return match.group(1)
+    raise RunnerError("stable host identity unavailable")
+
+
+def process_start(pid):
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            closing = stat.rfind(")")
+            fields = stat[closing + 2:].split()
+            return fields[19] if closing >= 0 and len(fields) > 19 else None
+        except (OSError, IndexError):
+            return None
+    if sys.platform == "darwin":
+        try:
+            return command(["ps", "-o", "lstart=", "-p", str(pid)]).strip() or None
+        except RunnerError:
+            return None
+    return None
 
 
 def validate_identity(document, case):
-    def require(condition, field):
-        if not condition:
+    def require(ok, field):
+        if not ok:
             raise ValueError(f"{case}: invalid {field}")
-
     require(isinstance(document, dict), "document")
     records = document.get("benchmarks")
     require(isinstance(records, list) and len(records) == 1, "benchmarks")
@@ -41,166 +159,967 @@ def validate_probe(document):
 def validate_record(document, case, instrumented):
     record = validate_identity(document, case)
 
-    def require(condition, field):
-        if not condition:
+    def number(field, positive=False):
+        value = record.get(field)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{case}: invalid {field}")
+        if (value <= 0) if positive else (value < 0):
             raise ValueError(f"{case}: invalid {field}")
 
-    def number(record, field, positive=False):
-        value = record.get(field)
-        require(type(value) in (int, float) and math.isfinite(value)
-                and (value > 0 if positive else value >= 0), field)
-
-    require(record.get("time_unit") in ("ns", "us", "ms", "s"), "time_unit")
-    number(record, "real_time", positive=True)
-    number(record, "items_per_second", positive=True)
-    number(record, "process_peak_rss_available")
-    require(record["process_peak_rss_available"] == 1, "RSS availability")
-    number(record, "process_peak_rss_bytes", positive=True)
-    number(record, "allocations_available")
-    require(record["allocations_available"] == int(instrumented), "allocation availability")
+    if record.get("time_unit") not in ("ns", "us", "ms", "s"):
+        raise ValueError(f"{case}: invalid time_unit")
+    number("real_time", True)
+    number("items_per_second", True)
+    number("process_peak_rss_available")
+    if record["process_peak_rss_available"] != 1:
+        raise ValueError(f"{case}: RSS unavailable")
+    number("process_peak_rss_bytes", True)
+    number("allocations_available")
+    if record["allocations_available"] != int(instrumented):
+        raise ValueError(f"{case}: allocation availability mismatch")
     if instrumented:
-        number(record, "cpp_new_calls_per_iteration")
-    else:
-        require("cpp_new_calls_per_iteration" not in record, "unexpected allocation metric")
+        number("cpp_new_calls_per_iteration")
+    elif "cpp_new_calls_per_iteration" in record:
+        raise ValueError(f"{case}: unexpected allocation metric")
     return record
 
 
-def write_manifest(output, sha, smoke, expected, actual):
-    if not actual <= expected:
-        raise ValueError("unexpected completed record")
-    manifest = {
-        "sha": sha, "mode": "smoke" if smoke else "full",
-        "complete": actual == expected,
-        "expected_count": len(expected), "actual_count": len(actual),
-        "expected_records": sorted(expected), "actual_records": sorted(actual),
+def matrix():
+    cases = set()
+    for family, modes in (("Scan", (0, 1)), ("Mixed", (1, 2, 8)),
+                          ("Structural", (0, 1)), ("Hierarchy", (None,))):
+        for size, density, mix, mode in itertools.product(
+                (1000, 10000, 100000, 1000000), range(3), (2, 4, 8), modes):
+            values = [size, density, mix] + ([] if mode is None else [mode])
+            cases.add("BM_EcsWorkload" + family + "/" + "/".join(map(str, values)) + "/real_time")
+    return cases
+
+
+def smoke_matrix():
+    return {
+        "BM_EcsWorkloadScan/1000/2/8/0/real_time",
+        "BM_EcsWorkloadScan/1000/1/4/1/real_time",
+        "BM_EcsWorkloadScan/1000000/2/8/1/real_time",
+        "BM_EcsWorkloadMixed/1000/2/8/1/real_time",
+        "BM_EcsWorkloadMixed/1000/2/8/2/real_time",
+        "BM_EcsWorkloadMixed/1000/2/8/8/real_time",
+        "BM_EcsWorkloadStructural/1000/1/8/0/real_time",
+        "BM_EcsWorkloadStructural/1000/2/8/1/real_time",
+        "BM_EcsWorkloadHierarchy/1000/2/8/real_time",
     }
-    temporary = output / "completion.tmp"
-    temporary.write_text(json.dumps(manifest, indent=2))
-    temporary.replace(output / "completion.json")
-    return manifest["complete"]
 
 
-def machine_details(cache):
-    compiler = re.search(r"^CMAKE_CXX_COMPILER:[^=]+=(.+)$", cache, re.MULTILINE)
-    if compiler is None:
-        raise RuntimeError("C++ compiler missing from CMake cache")
-    commands = {"compiler": [compiler.group(1), "--version"]}
+def planned(cases, repetitions):
+    result = set()
+    for config, alloc in itertools.product(("Debug", "Release"), (False, True)):
+        label = config + ("-alloc" if alloc else "-timing")
+        if alloc:
+            result.add(label + "/allocation-probe.json")
+        for index, _ in enumerate(sorted(cases)):
+            for repetition in range(repetitions):
+                result.add(f"{label}/{index:03d}-{repetition:02d}.json")
+    return result
+
+
+def git_state(root):
+    sha = command(["git", "rev-parse", "HEAD"], root).strip()
+    tree = command(["git", "rev-parse", "HEAD^{tree}"], root).strip()
+    status = command(["git", "status", "--porcelain", "--untracked-files=all"], root)
+    if status.strip():
+        raise RunnerError("checkout must be clean including untracked files")
+    return {"commit": sha, "tree": tree, "status": status}
+
+
+def host_state():
+    """Return stable host identity fields; exclude dynamic RAM and CPU telemetry."""
     if sys.platform.startswith("linux"):
-        commands.update(cpu=["lscpu"], ram=["cat", "/proc/meminfo"])
+        blocks = Path("/proc/cpuinfo").read_text(encoding="utf-8").strip().split("\n\n")
+        records = [dict(line.split(":", 1) for line in block.splitlines() if ":" in line) for block in blocks]
+        if not records:
+            raise RunnerError("stable CPU identity unavailable")
+        first = records[0]
+        required = ("vendor_id", "model name", "cpu family", "model", "stepping")
+        if any(not first.get(key, "").strip() for key in required):
+            raise RunnerError("stable CPU metadata unavailable")
+        cpu_ids = sorted({row.get("processor", "").strip() for row in records})
+        if not cpu_ids or "" in cpu_ids or len(cpu_ids) != len(records):
+            raise RunnerError("stable CPU topology unavailable")
+        cores = {(row.get("physical id", "0").strip(),
+                  row.get("core id", row.get("processor", "")).strip()) for row in records}
+        match = re.search(r"^MemTotal:\s+(\d+)\s+kB$", Path("/proc/meminfo").read_text(), re.MULTILINE)
+        if not match:
+            raise RunnerError("stable physical RAM total unavailable")
+        policies = sorted(Path("/sys/devices/system/cpu").glob("cpufreq/policy*"))
+        if not policies:
+            raise RunnerError("CPU performance/power policy unavailable")
+        power = []
+        for policy in policies:
+            values = {}
+            for name in ("scaling_governor", "scaling_min_freq", "scaling_max_freq"):
+                field = policy / name
+                if not field.is_file() or not field.read_text().strip():
+                    raise RunnerError("CPU power policy field unavailable: " + str(field))
+                value = field.read_text().strip()
+                if value.lower() in ("unknown", "n/a", "none"):
+                    raise RunnerError("CPU power policy field is unknown: " + str(field))
+                values[name] = value
+            power.append({"policy": policy.name, **values})
+        cpu = {"vendor": first["vendor_id"].strip(), "model": first["model name"].strip(),
+               "family": first["cpu family"].strip(), "model_id": first["model"].strip(),
+               "stepping": first["stepping"].strip(), "logical_cpu_ids": cpu_ids,
+               "logical_cpu_count": len(cpu_ids), "physical_core_count": len(cores)}
+        ram = {"mem_total_kib": int(match.group(1))}
     elif sys.platform == "darwin":
-        commands.update(cpu=["sysctl", "hw.model", "hw.physicalcpu", "hw.logicalcpu"],
-                        ram=["sysctl", "hw.memsize"])
+        values = command(["sysctl", "-n", "hw.model", "hw.physicalcpu", "hw.logicalcpu", "hw.memsize"]).splitlines()
+        if len(values) != 4 or any(not value.strip() for value in values):
+            raise RunnerError("stable macOS CPU/RAM metadata unavailable")
+        cpu = {"model": values[0], "physical_cpu_count": int(values[1]),
+               "logical_cpu_count": int(values[2])}
+        ram = {"bytes": int(values[3])}
+        power_text = command(["pmset", "-g", "custom"])
+        if not power_text.strip():
+            raise RunnerError("macOS power policy unavailable")
+        power = {"pmset_custom": power_text.strip()}
     else:
-        raise RuntimeError("baseline supports Linux and macOS")
-    return {key: {"command": command, "output": run(command)}
-            for key, command in commands.items()}
+        raise RunnerError("only Linux and macOS are supported")
+    if hasattr(os, "sched_getaffinity"):
+        affinity = sorted(os.sched_getaffinity(0))
+    elif sys.platform == "darwin" and os.cpu_count():
+        affinity = list(range(os.cpu_count()))
+    else:
+        raise RunnerError("process CPU affinity cannot be established")
+    return {"host": socket.gethostname(), "host_id": host_id(), "cpu": cpu, "ram": ram,
+            "cpu_affinity": affinity, "power_policy": power, "os": platform.platform(),
+            "kernel": platform.release(), "architecture": platform.machine(), "python": sys.version}
 
 
-def main():
+def host_observations():
+    if sys.platform.startswith("linux"):
+        return {"meminfo": Path("/proc/meminfo").read_text(encoding="utf-8"),
+                "cpuinfo": Path("/proc/cpuinfo").read_text(encoding="utf-8")}
+    if sys.platform == "darwin":
+        return {"vm_stat": command(["vm_stat"]), "load": command(["sysctl", "vm.loadavg"])}
+    raise RunnerError("host observations unavailable")
+
+
+def compiler_state(cache):
+    match = re.search(r"^CMAKE_CXX_COMPILER:[^=]+=(.+)$", cache, re.MULTILINE)
+    if not match:
+        raise RunnerError("CMAKE_CXX_COMPILER missing")
+    path = str(Path(match.group(1)).resolve(strict=True))
+    version = command([path, "--version"])
+    if not version.strip():
+        raise RunnerError("compiler version metadata unavailable")
+    return {"path": path, "version": version}
+
+
+def resolved_link_inputs(line, cwd, compiler=None):
+    tokens, search, explicit, names = shlex.split(line), [], [], []
+    static_mode = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("-static", "-Wl,-Bstatic"):
+            static_mode = True
+        elif token == "-Wl,-Bdynamic":
+            static_mode = False
+        if token in ("-o", "-isysroot", "-arch", "-target", "-F") and index + 1 < len(tokens):
+            index += 2
+            continue
+        if token == "-L" and index + 1 < len(tokens):
+            search.append(tokens[index + 1])
+            index += 2
+            continue
+        if token.startswith("-L") and len(token) > 2:
+            search.append(token[2:])
+        elif token.startswith("-l") and len(token) > 2:
+            names.append((token[2:], static_mode))
+        elif token == "-framework" and index + 1 < len(tokens):
+            raise RunnerError("framework link input requires explicit framework binary resolution")
+        elif token.startswith("@"):
+            raise RunnerError("linker response file cannot be verified")
+        elif not token.startswith("-"):
+            path = Path(token)
+            if not path.is_absolute():
+                path = cwd / path
+            if path.is_file() and path.suffix in (".o", ".a", ".so", ".dylib", ".tbd"):
+                explicit.append(path.resolve())
+        index += 1
+    result = set(explicit)
+    for name, use_static in names:
+        found = []
+        for directory in search:
+            base = Path(directory)
+            if not base.is_absolute():
+                base = cwd / base
+            suffixes = (".a", ".so", ".dylib") if use_static else (".so", ".a", ".dylib")
+            for suffix in suffixes:
+                candidate = base / ("lib" + name + suffix)
+                if candidate.is_file():
+                    found.append(candidate.resolve())
+                    break
+            if found:
+                break
+        if not found and compiler:
+            suffixes = (".a", ".so", ".dylib") if use_static else (".so", ".a", ".dylib")
+            for suffix in suffixes:
+                candidate_text = command([compiler, "-print-file-name=lib" + name + suffix]).strip()
+                candidate = Path(candidate_text)
+                if candidate.is_file():
+                    found.append(candidate.resolve())
+                    break
+        if not found:
+            raise RunnerError("link input -l" + name + " cannot be resolved")
+        result.add(found[0])
+    if not result:
+        raise RunnerError("link command has no verifiable inputs")
+    return sorted(result)
+
+
+def package_provenance(path):
+    if sys.platform.startswith("linux"):
+        try:
+            owner = command(["dpkg-query", "-S", str(path)]).splitlines()[0].split(":", 1)[0]
+            version = command(["dpkg-query", "-W", "-f=${Version}", owner]).strip()
+            if owner and version:
+                return {"manager": "dpkg", "package": owner, "version": version}
+        except (RunnerError, IndexError):
+            try:
+                owner = command(["rpm", "-qf", "--qf", "%{NAME}", str(path)]).strip()
+                version = command(["rpm", "-qf", "--qf", "%{VERSION}-%{RELEASE}", str(path)]).strip()
+                if owner and version:
+                    return {"manager": "rpm", "package": owner, "version": version}
+            except RunnerError:
+                pass
+    if sys.platform == "darwin":
+        try:
+            receipt = command(["pkgutil", "--file-info", str(path)])
+            package = re.search(r"^pkgid:\s*(\S+)$", receipt, re.MULTILINE)
+            if package:
+                details = command(["pkgutil", "--pkg-info", package.group(1)])
+                version = re.search(r"^version:\s*(\S+)$", details, re.MULTILINE)
+                if version:
+                    return {"manager": "pkgutil", "package": package.group(1),
+                            "version": version.group(1)}
+        except RunnerError:
+            pass
+    raise RunnerError("dependency package/version provenance unavailable: " + str(path))
+
+
+def source_tree_digest(root):
+    root = Path(root).resolve(strict=True)
+    digest_state = hashlib.sha256()
+    files = sorted(path for path in root.rglob("*")
+                   if path.is_file() or path.is_symlink())
+    if not files:
+        raise RunnerError("dependency source tree is empty: " + str(root))
+    for path in files:
+        if ".git" in path.relative_to(root).parts:
+            continue
+        digest_state.update(path.relative_to(root).as_posix().encode())
+        digest_state.update(b"\0")
+        if path.is_symlink():
+            digest_state.update(os.readlink(path).encode())
+        else:
+            digest_state.update(digest(path).encode())
+    return digest_state.hexdigest()
+
+
+def local_link_origin(path, build, compiler):
+    build = Path(build).resolve()
+    path = Path(path).resolve(strict=True)
+    if path.is_relative_to(build / "CMakeFiles"):
+        return {"kind": "project-build-output", "build_root": str(build),
+                "compiler": compiler}
+    dependencies = build / "_deps"
+    if path.is_relative_to(dependencies):
+        relative = path.relative_to(dependencies)
+        dependency_name = relative.parts[0].removesuffix("-build").removesuffix("-src")
+        source = dependencies / (dependency_name + "-src")
+        if not source.is_dir():
+            raise RunnerError("linked FetchContent dependency source missing: " + dependency_name)
+        version = None
+        for metadata in (source / "CMakeLists.txt", source / "VERSION", source / "version.txt"):
+            if not metadata.is_file():
+                continue
+            content = metadata.read_text(encoding="utf-8", errors="strict")
+            match = re.search(r"\bproject\s*\([^)]*?\bVERSION\s+([0-9][A-Za-z0-9.+_-]*)",
+                              content, re.IGNORECASE | re.DOTALL)
+            if not match:
+                match = re.search(r"\b(?:PROJECT_)?VERSION\s+[\"']?([0-9][A-Za-z0-9.+_-]*)", content)
+            if match:
+                version = match.group(1)
+                break
+        if not version:
+            raise RunnerError("linked FetchContent dependency version unavailable: " + dependency_name)
+        return {"kind": "fetchcontent", "name": dependency_name, "version": version,
+                "source_path": str(source.resolve()), "source_tree_sha256": source_tree_digest(source)}
+    raise RunnerError("linked file inside build tree has no verifiable source provenance: " + str(path))
+
+def dependency_state(build, binary):
+    link_files = list(build.rglob("CMakeFiles/GraphicsEngineBenchmarks.dir/link.txt"))
+    if len(link_files) != 1:
+        raise RunnerError("expected exactly one actual linker command")
+    link_file = link_files[0]
+    line = link_file.read_text(encoding="utf-8").strip()
+    if not line:
+        raise RunnerError("empty linker command")
+    compiler = compiler_state((build / "CMakeCache.txt").read_text())["path"]
+    inputs = resolved_link_inputs(line, build, compiler)
+    if sys.platform.startswith("linux"):
+        loaded_text = command(["ldd", str(binary)])
+        loaded = []
+        for row in loaded_text.splitlines():
+            match = re.search(r"=>\s+(/[^ ]+)", row)
+            direct = re.match(r"\s*(/[^ ]+)\s+\(", row)
+            if match:
+                loaded.append(match.group(1))
+            elif direct:
+                loaded.append(direct.group(1))
+            elif "not found" in row:
+                raise RunnerError("runtime dependency not found: " + row.strip())
+            elif row.strip() and "linux-vdso" not in row and "statically linked" not in row:
+                raise RunnerError("unrecognized ldd dependency evidence: " + row.strip())
+    elif sys.platform == "darwin":
+        loaded_text = command(["otool", "-L", str(binary)])
+        loaded = []
+        for row in loaded_text.splitlines()[1:]:
+            value = row.strip().split(" (", 1)[0]
+            if not value:
+                continue
+            if value.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
+                raise RunnerError("macOS @rpath dependency cannot be proven: " + value)
+            path = Path(value)
+            if value.startswith(("/System/Library/", "/usr/lib/")) or not path.is_file():
+                raise RunnerError("macOS dyld shared-cache/system dependency cannot be hashed: " + value)
+            loaded.append(value)
+    else:
+        raise RunnerError("runtime dependency inspection unsupported")
+    if not loaded:
+        raise RunnerError("runtime-loaded shared-library closure unavailable")
+    runtime = []
+    for value in sorted(set(loaded)):
+        path = Path(value)
+        if not path.is_file():
+            raise RunnerError("runtime dependency cannot be hashed: " + value)
+        resolved = path.resolve(strict=True)
+        runtime.append({"path": str(resolved), "sha256": digest(resolved),
+                        "package": package_provenance(resolved)})
+    linked = []
+    for path in inputs:
+        if path.is_relative_to(build.resolve()):
+            origin = local_link_origin(path, build, compiler_state((build / "CMakeCache.txt").read_text()))
+        else:
+            origin = package_provenance(path)
+        linked.append({"path": str(path), "sha256": digest(path), "origin": origin})
+    return {"link_command": line, "link_file": str(link_file.resolve()),
+            "link_inputs": linked, "runtime_loaded_libraries": runtime,
+            "runtime_inspection": loaded_text}
+
+
+def validate_manifest(document, identity_digest, expected):
+    if (not isinstance(document, dict) or type(document.get("protocol_version")) is not int
+            or document.get("protocol_version") != VERSION):
+        raise RunnerError("manifest schema/version invalid")
+    if document.get("identity_digest") != identity_digest:
+        raise RunnerError("manifest identity mismatch")
+    entries = document.get("records")
+    if not isinstance(entries, list):
+        raise RunnerError("manifest records invalid")
+    if (document.get("expected_records") != sorted(expected)
+            or type(document.get("expected_count")) is not int
+            or document["expected_count"] != len(expected)
+            or type(document.get("actual_count")) is not int
+            or document["actual_count"] != len(entries)
+            or type(document.get("complete")) is not bool):
+        raise RunnerError("manifest expected/actual counts or membership invalid")
+    ids, txids = [], []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"record_id", "transaction_id", "sha256", "path"}:
+            raise RunnerError("manifest record schema invalid")
+        record_id, txid = entry["record_id"], entry["transaction_id"]
+        if not isinstance(record_id, str) or record_id not in expected:
+            raise RunnerError("manifest record ID outside expected matrix")
+        if not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{32}", txid):
+            raise RunnerError("manifest transaction ID malformed")
+        if not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
+            raise RunnerError("manifest record hash malformed")
+        label, filename = record_id.split("/", 1)
+        expected_path = RAW + "/" + label + "/" + filename
+        if entry["path"] != expected_path or Path(entry["path"]).is_absolute() or ".." in Path(entry["path"]).parts:
+            raise RunnerError("manifest record path invalid")
+        ids.append(record_id)
+        txids.append(txid)
+    if len(ids) != len(set(ids)) or len(txids) != len(set(txids)):
+        raise RunnerError("manifest duplicate record or transaction IDs")
+    return {entry["record_id"]: entry for entry in entries}
+
+def write_manifest(output, identity_digest, records, expected):
+    entries = [records[key] for key in sorted(records)]
+    value = {"protocol_version": VERSION, "identity_digest": identity_digest,
+             "complete": set(records) == expected, "expected_count": len(expected),
+             "actual_count": len(entries), "expected_records": sorted(expected), "records": entries}
+    atomic_write(Path(output) / MANIFEST, canonical(value))
+    return value
+
+
+def validate_raw(path, expected_hash):
+    if Path(path).is_symlink() or not Path(path).is_file() or digest(path) != expected_hash:
+        raise RunnerError(f"raw file missing or hash mismatch: {path}")
+    value = read_json(path, "raw record")
+    if not isinstance(value, dict) or not isinstance(value.get("benchmarks"), list):
+        raise RunnerError(f"raw record schema invalid: {path}")
+
+
+def commit_transaction(output, journal, records, expected, fault=None):
+    stage, raw = Path(output) / journal["staging_path"], Path(output) / journal["raw_path"]
+    record_id = journal["record_id"]
+    if raw.exists():
+        if raw.is_symlink() or digest(raw) != journal["record_sha256"] or stage.exists() or stage.is_symlink():
+            raise RunnerError("published raw conflicts with staging/journal")
+    elif stage.exists():
+        if stage.is_symlink() or digest(stage) != journal["record_sha256"]:
+            raise RunnerError("staging hash mismatch")
+        raw.parent.mkdir(parents=True, exist_ok=True)
+        fsync_dir(raw.parent.parent)
+        os.replace(stage, raw)
+        fsync_dir(raw.parent)
+        fsync_dir(stage.parent)
+        if fault:
+            fault("raw-published")
+    else:
+        raise RunnerError("transaction has no valid staging or raw file")
+    old = records.get(record_id)
+    if old:
+        if old["sha256"] != journal["record_sha256"] or old["transaction_id"] != journal["transaction_id"]:
+            raise RunnerError("transaction conflicts with committed record")
+    else:
+        if record_id not in expected or any(
+                item["transaction_id"] == journal["transaction_id"] for item in records.values()):
+            raise RunnerError("unexpected record or duplicate transaction ID")
+        records[record_id] = {"record_id": record_id, "transaction_id": journal["transaction_id"],
+                              "sha256": journal["record_sha256"], "path": journal["raw_path"]}
+        write_manifest(output, journal["identity_digest"], records, expected)
+        if fault:
+            fault("manifest-committed")
+    journal_path = Path(output) / JOURNAL
+    journal_path.unlink()
+    fsync_dir(journal_path.parent)
+    if fault:
+        fault("journal-removed")
+
+
+def validate_record_for_id(record_id, document, cases):
+    if record_id.endswith("/allocation-probe.json"):
+        validate_probe(document)
+        return
+    match = re.fullmatch(r"(Debug|Release)-(alloc|timing)/(\d{3})-(\d{2})\.json", record_id)
+    if not match:
+        raise RunnerError("record ID path/schema invalid")
+    index = int(match.group(3))
+    if index >= len(cases):
+        raise RunnerError("record case index outside registered workload")
+    validate_record(document, cases[index], match.group(2) == "alloc")
+
+
+def recover(output, identity_digest, expected, fault=None, cases=None, apply=True):
+    output = Path(output)
+    manifest_path = output / MANIFEST
+    if not manifest_path.is_file():
+        raise RunnerError("manifest missing")
+    document = read_json(manifest_path, "manifest")
+    records = validate_manifest(document, identity_digest, expected)
+    for record_id, entry in records.items():
+        parent = output / RAW / record_id.split("/", 1)[0]
+        path = output / entry.get("path", "")
+        if (path.parent != parent or path.name != record_id.rsplit("/", 1)[-1]
+                or path.is_symlink() or path.parent.is_symlink()
+                or not path.resolve().is_relative_to(output.resolve())):
+            raise RunnerError("manifest raw path invalid or escapes output directory")
+        validate_raw(path, entry.get("sha256"))
+        if cases is not None:
+            validate_record_for_id(record_id, read_json(path, "committed raw record"), cases)
+    staging, raw_root = output / STAGING, output / RAW
+    if (not staging.is_dir() or not raw_root.is_dir() or staging.is_symlink()
+            or raw_root.is_symlink()):
+        raise RunnerError("transaction directories missing or symlinked")
+    journal_path = output / JOURNAL
+    journal_was_present = journal_path.exists()
+    if journal_was_present:
+        journal = read_json(journal_path, "journal")
+        fields = {"protocol_version", "transaction_id", "identity_digest", "record_id",
+                  "staging_path", "raw_path", "record_sha256"}
+        if not isinstance(journal, dict) or set(journal) != fields:
+            raise RunnerError("journal schema invalid")
+        txid, record_id = journal["transaction_id"], journal["record_id"]
+        if (type(journal["protocol_version"]) is not int or journal["protocol_version"] != VERSION
+                or journal["identity_digest"] != identity_digest
+                or not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{32}", txid)
+                or not isinstance(record_id, str) or record_id not in expected
+                or journal["staging_path"] != f"{STAGING}/{txid}.json"
+                or journal["raw_path"] != f"{RAW}/{record_id.split('/', 1)[0]}/{record_id.rsplit('/', 1)[-1]}"
+                or not isinstance(journal["record_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", journal["record_sha256"])):
+            raise RunnerError("journal identity/path invalid")
+        if any(item["transaction_id"] == txid and key != record_id
+               for key, item in records.items()):
+            raise RunnerError("duplicate transaction ID")
+        raw_pending = output / journal["raw_path"]
+        stage_pending = output / journal["staging_path"]
+        if (raw_pending.is_symlink() or stage_pending.is_symlink()
+                or raw_pending.parent.is_symlink() or stage_pending.parent.is_symlink()
+                or (raw_pending.exists() and stage_pending.exists())):
+            raise RunnerError("pending transaction paths are symlinked or ambiguous")
+        pending_path = raw_pending if raw_pending.is_file() else stage_pending
+        if (not pending_path.is_file()
+                or not pending_path.resolve().is_relative_to(output.resolve())
+                or digest(pending_path) != journal["record_sha256"]):
+            raise RunnerError("pending transaction payload missing or hash mismatch")
+        if cases is not None:
+            validate_record_for_id(record_id, read_json(pending_path, "pending transaction"), cases)
+        if apply:
+            commit_transaction(output, journal, records, expected, fault)
+            document = read_json(manifest_path, "recovered manifest")
+    elif any(staging.iterdir()):
+        raise RunnerError("orphan staging file without journal")
+    known = {item["path"] for item in records.values()}
+    pending_raw = journal["raw_path"] if journal_was_present else None
+    pending_stage = journal["staging_path"] if journal_was_present else None
+    if any(path.is_symlink() for path in raw_root.iterdir()):
+        raise RunnerError("symlinked raw configuration directory")
+    for path in raw_root.rglob("*"):
+        relative = path.relative_to(output).as_posix()
+        if path.is_file() and relative not in known and not (not apply and relative == pending_raw):
+            raise RunnerError(f"orphan raw file: {path}")
+    for path in staging.iterdir():
+        relative = path.relative_to(output).as_posix()
+        if not (not apply and journal_was_present and relative == pending_stage):
+            raise RunnerError(f"orphan staging file: {path}")
+    if document.get("complete") != (set(records) == expected):
+        raise RunnerError("manifest completion flag inconsistent")
+    if document["complete"] and not journal_path.exists() and not journal_was_present:
+        raise RunnerError("completed experiment cannot be resumed or extended")
+    return records
+
+
+def store_result(output, identity_digest, expected, records, record_id, document,
+                 fault=None, cases=None):
+    if record_id not in expected or record_id in records or (Path(output) / JOURNAL).exists():
+        raise RunnerError("unexpected/duplicate record or pending journal")
+    if cases is not None:
+        validate_record_for_id(record_id, document, cases)
+    txid = uuid.uuid4().hex
+    if any(entry["transaction_id"] == txid for entry in records.values()):
+        raise RunnerError("generated duplicate transaction ID")
+    stage_relative = f"{STAGING}/{txid}.json"
+    raw_relative = f"{RAW}/{record_id.split('/', 1)[0]}/{record_id.rsplit('/', 1)[-1]}"
+    stage, raw = Path(output) / stage_relative, Path(output) / raw_relative
+    if ((Path(output) / STAGING).is_symlink() or (Path(output) / RAW).is_symlink()
+            or raw.parent.is_symlink() or stage.parent.is_symlink()):
+        raise RunnerError("transaction directories must not be symlinks")
+    if stage.exists() or stage.is_symlink() or raw.exists() or raw.is_symlink():
+        raise RunnerError("transaction destination exists")
+    payload = canonical(document)
+    with stage.open("xb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    fsync_dir(stage.parent)
+    if fault:
+        fault("staging-fsynced")
+    staged_document = read_json(stage, "staging")
+    if canonical(staged_document) != payload:
+        raise RunnerError("staging read-back mismatch")
+    if cases is not None:
+        validate_record_for_id(record_id, staged_document, cases)
+    journal = {"protocol_version": VERSION, "transaction_id": txid,
+               "identity_digest": identity_digest, "record_id": record_id,
+               "staging_path": stage_relative, "raw_path": raw_relative,
+               "record_sha256": hashlib.sha256(payload).hexdigest()}
+    atomic_write(Path(output) / JOURNAL, canonical(journal), fault, "journal")
+    if fault:
+        fault("journal-durable")
+    commit_transaction(output, journal, records, expected, fault)
+
+
+class OutputLock:
+    """Hold an OS advisory lock throughout ownership; serialize stale takeover."""
+
+    def __init__(self, output, identity_digest, recover_stale=False):
+        self.output = Path(output)
+        self.path = self.output / LOCK
+        self.guard_path = self.output / (LOCK + ".guard")
+        self.digest = identity_digest
+        self.recover_stale = recover_stale
+        self.token = uuid.uuid4().hex
+        self.guard_fd = None
+        self.owned = False
+
+    def acquire(self):
+        guard_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        self.guard_fd = os.open(self.guard_path, guard_flags, 0o600)
+        try:
+            fcntl.flock(self.guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            os.close(self.guard_fd)
+            self.guard_fd = None
+            raise RunnerError("output directory already has an active owner") from error
+        try:
+            if self.path.exists():
+                if not self.recover_stale:
+                    raise RunnerError("output lock metadata exists; explicit stale recovery required")
+                old = read_json(self.path, "stale lock")
+                fields = {"token", "host_id", "pid", "process_start", "identity_digest"}
+                if not isinstance(old, dict) or set(old) != fields:
+                    raise RunnerError("stale lock metadata schema invalid")
+                if (old["host_id"] != host_id() or type(old["pid"]) is not int or old["pid"] <= 0
+                        or not isinstance(old["identity_digest"], str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", old["identity_digest"])):
+                    raise RunnerError("cannot prove stale lock host/PID/experiment identity")
+                if not isinstance(old["token"], str) or not re.fullmatch(r"[0-9a-f]{32}", old["token"]):
+                    raise RunnerError("stale lock token invalid")
+                old_start = old["process_start"]
+                if not isinstance(old_start, str) or not old_start:
+                    raise RunnerError("stale lock process-start identity missing")
+                current_start = process_start(old["pid"])
+                if current_start is not None:
+                    if current_start != old_start:
+                        raise RunnerError("stale lock PID has been reused")
+                    raise RunnerError("stale lock owner process is still alive")
+                try:
+                    os.kill(old["pid"], 0)
+                except ProcessLookupError:
+                    pass
+                except PermissionError as error:
+                    raise RunnerError("cannot prove stale PID is absent") from error
+                else:
+                    raise RunnerError("PID exists but process-start identity is unavailable")
+            start = process_start(os.getpid())
+            if not isinstance(start, str) or not start:
+                raise RunnerError("process start identity unavailable")
+            record = {"token": self.token, "host_id": host_id(), "pid": os.getpid(),
+                      "process_start": start, "identity_digest": self.digest}
+            atomic_write(self.path, canonical(record))
+            self.owned = True
+        except BaseException:
+            fcntl.flock(self.guard_fd, fcntl.LOCK_UN)
+            os.close(self.guard_fd)
+            self.guard_fd = None
+            raise
+
+    def set_identity_digest(self, identity_digest):
+        if not isinstance(identity_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", identity_digest):
+            raise RunnerError("experiment identity digest is invalid")
+        if not self.owned:
+            raise RunnerError("cannot update identity before acquiring output lock")
+        current = read_json(self.path, "owned lock")
+        if current.get("token") != self.token or current.get("pid") != os.getpid():
+            raise RunnerError("lock ownership changed before identity update")
+        current["identity_digest"] = identity_digest
+        atomic_write(self.path, canonical(current))
+        self.digest = identity_digest
+
+
+    def release(self):
+        if self.guard_fd is None:
+            return
+        try:
+            if self.owned:
+                current = read_json(self.path, "owned lock")
+                if current.get("token") != self.token or current.get("pid") != os.getpid():
+                    raise RunnerError("lock ownership changed")
+                self.path.unlink()
+                fsync_dir(self.output)
+                self.owned = False
+        finally:
+            fcntl.flock(self.guard_fd, fcntl.LOCK_UN)
+            os.close(self.guard_fd)
+            self.guard_fd = None
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.release()
+
+
+def verify_layout(output):
+    allowed = {MANIFEST, IDENTITY, LOCK, LOCK + ".guard", JOURNAL,
+               "host-observations.json", RAW, STAGING,
+               "Debug-alloc", "Debug-timing", "Release-alloc", "Release-timing"}
+    extra = {path.name for path in Path(output).iterdir()} - allowed
+    if extra:
+        raise RunnerError(f"unexpected output entries: {sorted(extra)}")
+
+
+def write_immutable(path, data):
+    path = Path(path)
+    if path.exists():
+        if path.read_bytes() != data:
+            raise RunnerError("trusted evidence would be overwritten: " + str(path))
+        return
+    atomic_write(path, data)
+
+
+def copy_immutable(source, destination):
+    write_immutable(destination, Path(source).read_bytes())
+
+
+def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
+              identity_digest, records, expected, phase="execute", resume=False,
+              fault_hook=None):
+    if phase not in ("prepare", "catalog", "execute"):
+        raise RunnerError("unknown build phase: " + phase)
+    label = config + ("-alloc" if alloc else "-timing")
+    directory = output / label
+    if resume:
+        if not directory.is_dir():
+            raise RunnerError("trusted build configuration directory missing: " + label)
+    else:
+        directory.mkdir(exist_ok=True)
+    build = directory / "build"
+    configure = ["cmake", "--preset", "benchmark", "-B", str(build),
+                 "-DCMAKE_BUILD_TYPE=" + config]
+    if alloc:
+        configure.append("-DCMAKE_CXX_FLAGS=-DGE_WORKLOAD_COUNT_NEW")
+    build_args = ["cmake", "--build", str(build), "--target",
+                  "GraphicsEngineBenchmarks", "--verbose"]
+    identity_path = output / IDENTITY
+    saved = read_json(identity_path, "identity")
+    if (not isinstance(saved, dict) or set(saved) != set(base) | {"builds"}
+            or not isinstance(saved.get("builds"), dict)
+            or not set(saved["builds"]) <= {
+                "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"}):
+        raise RunnerError("experiment identity/build provenance schema invalid")
+    if {key: value for key, value in saved.items() if key != "builds"} != base:
+        raise RunnerError("experiment identity changed")
+    old = saved["builds"].get(label)
+    if old is None:
+        if resume:
+            raise RunnerError("trusted build provenance missing; refusing resume")
+        if phase != "prepare":
+            raise RunnerError("build provenance must be prepared before catalog/execute")
+        if not (build / "CMakeCache.txt").exists():
+            subprocess.run(configure, cwd=root, check=True)
+        build_log = command(build_args, root)
+        write_immutable(directory / "build.log", build_log.encode())
+    elif (not (build / "CMakeCache.txt").is_file()
+          or not (build / "compile_commands.json").is_file()
+          or not (directory / "build.log").is_file()):
+        raise RunnerError("trusted build artifacts/log missing; refusing rebuild over recorded evidence")
+
+    binaries = [path for path in build.rglob("GraphicsEngineBenchmarks")
+                if path.is_file() and os.access(path, os.X_OK)]
+    if len(binaries) != 1:
+        raise RunnerError("expected exactly one executable benchmark binary")
+    binary = binaries[0]
+    listing = [str(binary), "--benchmark_list_tests=true",
+               "--benchmark_filter=^BM_EcsWorkload"]
+    cache, compile_db = build / "CMakeCache.txt", build / "compile_commands.json"
+    if not cache.is_file() or not compile_db.is_file():
+        raise RunnerError("trusted CMakeCache/compile_commands missing")
+    compiler = compiler_state(cache.read_text())
+    binary_state = {"path": str(binary.resolve()), "sha256": digest(binary)}
+    if old is not None:
+        static_evidence = {
+            "configure": configure,
+            "build": build_args,
+            "listing": listing,
+            "cmake_cache_sha256": digest(cache),
+            "compile_commands_sha256": digest(compile_db),
+            "compiler": compiler,
+            "binary": binary_state,
+            "build_log_sha256": digest(directory / "build.log"),
+        }
+        for field, value in static_evidence.items():
+            if old.get(field) != value:
+                raise RunnerError("trusted build evidence changed before dependency inspection: " + field)
+    dependencies = dependency_state(build, binary)
+    runtime_raw = dependencies.pop("runtime_inspection")
+    runtime_log = directory / "runtime-inspection.txt"
+    if old is None:
+        write_immutable(runtime_log, runtime_raw.encode())
+    elif not runtime_log.is_file():
+        raise RunnerError("trusted runtime inspection evidence missing")
+    provenance = {
+        "configure": configure, "build": build_args, "listing": listing,
+        "cmake_cache_sha256": digest(cache),
+        "compile_commands_sha256": digest(compile_db),
+        "compiler": compiler,
+        "binary": binary_state,
+        "build_log_sha256": digest(directory / "build.log"),
+        "dependencies": dependencies,
+    }
+    if old is not None and old != provenance:
+        raise RunnerError("linked build/runtime provenance changed")
+    if old is None:
+        saved["builds"][label] = provenance
+        atomic_write(identity_path, canonical(saved))
+    for trusted_source, snapshot in (
+            (cache, directory / "CMakeCache.txt"),
+            (compile_db, directory / "compile_commands.json")):
+        if resume:
+            if not snapshot.is_file() or digest(snapshot) != digest(trusted_source):
+                raise RunnerError("trusted build evidence snapshot missing or changed: " + str(snapshot))
+        else:
+            copy_immutable(trusted_source, snapshot)
+
+    if phase == "prepare":
+        return
+    if phase == "catalog":
+        catalog = set(command(listing).splitlines())
+        if catalog != matrix():
+            raise RunnerError("benchmark catalog differs from registered 288-case matrix")
+        return
+
+    current_saved = read_json(identity_path, "identity")
+    if current_saved.get("builds", {}).get(label) != provenance:
+        raise RunnerError("build provenance changed immediately before execution")
+    if alloc:
+        probe_id = label + "/allocation-probe.json"
+        if probe_id not in records:
+            probe_path = output / STAGING / (uuid.uuid4().hex + ".probe")
+            args = [str(binary), "--benchmark_filter=^BM_EcsAllocationProbe$",
+                    "--benchmark_min_time=0.01s", "--benchmark_out_format=json",
+                    "--benchmark_out=" + str(probe_path)]
+            subprocess.run(args, check=True)
+            result = read_json(probe_path, "allocation probe")
+            validate_probe(result)
+            probe_path.unlink()
+            store_result(output, identity_digest, expected, records, probe_id, result,
+                         cases=sorted(cases))
+            if fault_hook:
+                fault_hook(probe_id)
+    for index, case in enumerate(sorted(cases)):
+        for repetition in range(repetitions):
+            record_id = f"{label}/{index:03d}-{repetition:02d}.json"
+            if record_id in records:
+                continue
+            stage = output / STAGING / (uuid.uuid4().hex + ".benchmark")
+            args = [str(binary), "--benchmark_filter=^" + re.escape(case) + "$",
+                    "--benchmark_repetitions=1", "--benchmark_min_time=" + min_time,
+                    "--benchmark_out_format=json", "--benchmark_out=" + str(stage)]
+            stable_args = args[:-1] + ["--benchmark_out=<transaction-staging-path>"]
+            command_record = {"case": case, "repetition": repetition, "command": stable_args}
+            command_path = directory / f"{index:03d}-{repetition:02d}.command.json"
+            if command_path.exists() and read_json(command_path, "saved command") != command_record:
+                raise RunnerError("saved command differs from experiment")
+            write_immutable(command_path, canonical(command_record))
+            subprocess.run(args, check=True)
+            result = read_json(stage, "benchmark output")
+            validate_record(result, case, alloc)
+            stage.unlink()
+            store_result(output, identity_digest, expected, records, record_id, result,
+                         cases=sorted(cases))
+            if fault_hook:
+                fault_hook(record_id)
+
+
+
+def main(argv=None, root_override=None, host_provider=None, git_provider=None,
+         observations_provider=None, fault_hook=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--min-time", default="0.1s")
     parser.add_argument("--smoke", action="store_true")
-    args = parser.parse_args()
-    if args.repetitions < (1 if args.smoke else 2):
-        parser.error("at least two repetitions required")
-    root = Path(__file__).resolve().parents[3]
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--recover-stale-lock", action="store_true")
+    args = parser.parse_args(argv)
+    if args.smoke and args.repetitions != 1:
+        parser.error("fixture smoke requires exactly one repetition")
+    if not args.smoke and args.repetitions != 5:
+        parser.error("full experiment acceptance requires exactly five repetitions")
+    root = Path(root_override).resolve() if root_override else Path(__file__).resolve().parents[3]
     output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
-    sha = run(["git", "rev-parse", "HEAD"], cwd=root).strip()
-    if run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root).strip():
-        raise RuntimeError("tracked checkout must be clean")
-    expected = set()
-    for family, modes in (("Scan", (0, 1)), ("Mixed", (1, 2, 8)),
-                          ("Structural", (0, 1)), ("Hierarchy", (None,))):
-        for size, density, mix, mode in itertools.product(
-            (1000, 10000, 100000, 1000000), range(3), (2, 4, 8), modes
-        ):
-            values = [size, density, mix] + ([] if mode is None else [mode])
-            expected.add("BM_EcsWorkload" + family + "/" + "/".join(map(str, values)) + "/real_time")
-    selected = expected
-    if args.smoke:
-        selected = {
-            "BM_EcsWorkloadScan/1000/2/8/0/real_time",
-            "BM_EcsWorkloadScan/1000/1/4/1/real_time",
-            "BM_EcsWorkloadScan/1000000/2/8/1/real_time",
-            "BM_EcsWorkloadMixed/1000/2/8/1/real_time",
-            "BM_EcsWorkloadMixed/1000/2/8/2/real_time",
-            "BM_EcsWorkloadMixed/1000/2/8/8/real_time",
-            "BM_EcsWorkloadStructural/1000/1/8/0/real_time",
-            "BM_EcsWorkloadStructural/1000/2/8/1/real_time",
-            "BM_EcsWorkloadHierarchy/1000/2/8/real_time",
+    if args.resume:
+        if not output.is_dir():
+            parser.error("--resume requires an existing output directory")
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+
+    with OutputLock(output, "0" * 64, args.recover_stale_lock) as lock:
+        verify_layout(output)
+        host = host_provider() if host_provider else host_state()
+        git = git_provider(root) if git_provider else git_state(root)
+        cmake_version = command(["cmake", "--version"])
+        if not cmake_version.strip():
+            raise RunnerError("CMake version metadata unavailable")
+        cases = smoke_matrix() if args.smoke else matrix()
+        if not cases <= matrix():
+            raise RunnerError("smoke case is not registered")
+        expected = planned(cases, args.repetitions)
+        expected_measurements = 5762 if not args.smoke else len(cases) * args.repetitions * 4 + 2
+        if not args.smoke and (len(expected) != 5762 or expected_measurements != 5762):
+            raise RunnerError("full experiment record count is not exactly 5,762")
+        if args.smoke and (len(expected) != 38 or expected_measurements != 38):
+            raise RunnerError("fixture smoke must plan exactly 38 records")
+        base = {
+            "protocol_version": VERSION, "git": git, "machine": host,
+            "cmake_version": cmake_version, "python_version": sys.version,
+            "environment": {key: os.environ.get(key) for key in ENV_KEYS},
+            "runner_path": str(Path(__file__).resolve()), "runner_sha256": digest(__file__),
+            "mode": "smoke" if args.smoke else "full", "repetitions": args.repetitions,
+            "min_time": args.min_time, "cases": sorted(cases), "expected_records": sorted(expected),
+            "expected_count": len(expected), "raw_measurement_count": expected_measurements,
+            "build_configurations": ["Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"],
+            "configure_options": {"preset": "benchmark", "instrumentation": "GE_WORKLOAD_COUNT_NEW"},
+            "seed_policy": "No runner seed override; benchmark implementation is pinned by exact Git commit/tree.",
         }
-    planned = set()
-    completed = set()
-    for config, instrumented in itertools.product(("Debug", "Release"), (False, True)):
-        label = config + ("-alloc" if instrumented else "-timing")
-        if instrumented:
-            planned.add(label + "/allocation-probe.json")
-        for index, case in enumerate(sorted(selected)):
-            for repetition in range(args.repetitions):
-                planned.add(f"{label}/{index:03d}-{repetition:02d}.json")
-    write_manifest(output, sha, args.smoke, planned, completed)
-    for config, instrumented in itertools.product(("Debug", "Release"), (False, True)):
-        label = config + ("-alloc" if instrumented else "-timing")
-        directory = output / label
-        directory.mkdir()
-        build = directory / "build"
-        configure = ["cmake", "--preset", "benchmark", "-B", str(build),
-                     "-DCMAKE_BUILD_TYPE=" + config]
-        if instrumented:
-            configure.append("-DCMAKE_CXX_FLAGS=-DGE_WORKLOAD_COUNT_NEW")
-        build_command = ["cmake", "--build", str(build), "--target", "GraphicsEngineBenchmarks"]
-        subprocess.run(configure, cwd=root, check=True)
-        subprocess.run(build_command, cwd=root, check=True)
-        binaries = [p for p in build.rglob("GraphicsEngineBenchmarks") if p.is_file()]
-        if len(binaries) != 1:
-            raise RuntimeError(f"expected one benchmark executable: {binaries}")
-        binary = binaries[0]
-        listing = [str(binary), "--benchmark_list_tests=true", "--benchmark_filter=^BM_EcsWorkload"]
-        cases = set(run(listing).splitlines())
-        if cases != expected:
-            raise RuntimeError(f"matrix mismatch: missing={expected-cases}, extra={cases-expected}")
-        metadata = {
-            "sha": sha, "seed": 86, "configuration": config,
-            "instrumented": instrumented, "machine": platform.uname()._asdict(),
-            "configure": configure, "build": build_command, "list": listing,
-            "cmake": run(["cmake", "--version"]),
-            "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-            "repetitions": args.repetitions, "min_time": args.min_time,
-            "smoke": args.smoke,
-            "hardware": machine_details((build / "CMakeCache.txt").read_text()),
-        }
-        for name in ("CMakeCache.txt", "compile_commands.json"):
-            (directory / name).write_bytes((build / name).read_bytes())
-        (directory / "metadata.json").write_text(json.dumps(metadata, indent=2))
-        if instrumented:
-            probe = [str(binary), "--benchmark_filter=^BM_EcsAllocationProbe$",
-                     "--benchmark_min_time=0.01s", "--benchmark_out_format=json",
-                     "--benchmark_out=" + str(directory / "allocation-probe.json")]
-            (directory / "allocation-probe-command.json").write_text(json.dumps(probe))
-            subprocess.run(probe, check=True)
-            validate_probe(json.loads((directory / "allocation-probe.json").read_text()))
-            completed.add(label + "/allocation-probe.json")
-            write_manifest(output, sha, args.smoke, planned, completed)
-        cases = selected
-        for index, case in enumerate(sorted(cases)):
-            for repetition in range(args.repetitions):
-                stem = directory / f"{index:03d}-{repetition:02d}"
-                raw = stem.with_suffix(".json")
-                command = [str(binary), "--benchmark_filter=^" + re.escape(case) + "$",
-                           "--benchmark_repetitions=1", "--benchmark_min_time=" + args.min_time,
-                           "--benchmark_out_format=json", "--benchmark_out=" + str(raw)]
-                stem.with_suffix(".command.json").write_text(json.dumps(
-                    {"case": case, "repetition": repetition, "command": command}, indent=2))
-                subprocess.run(command, check=True)
-                validate_record(json.loads(raw.read_text()), case, instrumented)
-                completed.add(str(raw.relative_to(output)))
-                write_manifest(output, sha, args.smoke, planned, completed)
-    if not write_manifest(output, sha, args.smoke, planned, completed):
-        raise RuntimeError("incomplete baseline")
+        identity_digest = hashlib.sha256(canonical(base)).hexdigest()
+        lock.set_identity_digest(identity_digest)
+        identity_path = output / IDENTITY
+        if args.resume:
+            saved = read_json(identity_path, "identity")
+            required_builds = {
+                "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"
+            }
+            if (not isinstance(saved, dict) or set(saved) != set(base) | {"builds"}
+                    or not isinstance(saved.get("builds"), dict)
+                    or set(saved["builds"]) != required_builds
+                    or any(not isinstance(value, dict) for value in saved["builds"].values())):
+                raise RunnerError("identity/build provenance schema invalid")
+            if {key: value for key, value in saved.items() if key != "builds"} != base:
+                raise RunnerError("revision/host/environment/workload identity mismatch")
+            records = recover(output, identity_digest, expected,
+                              cases=sorted(cases), apply=False)
+        else:
+            (output / RAW).mkdir()
+            (output / STAGING).mkdir()
+            fsync_dir(output)
+            observations = observations_provider() if observations_provider else host_observations()
+            atomic_write(output / "host-observations.json", canonical(observations))
+            atomic_write(identity_path, canonical({**base, "builds": {}}))
+            write_manifest(output, identity_digest, {}, expected)
+            records = {}
+
+        configurations = list(itertools.product(("Debug", "Release"), (False, True)))
+        for config, alloc in configurations:
+            run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
+                      base, identity_digest, records, expected, phase="prepare",
+                      resume=args.resume)
+        for config, alloc in configurations:
+            run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
+                      base, identity_digest, records, expected, phase="catalog",
+                      resume=args.resume)
+        if args.resume:
+            records = recover(output, identity_digest, expected,
+                              cases=sorted(cases), apply=True)
+        for config, alloc in configurations:
+            run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
+                      base, identity_digest, records, expected, phase="execute",
+                      resume=args.resume, fault_hook=fault_hook)
+        result = write_manifest(output, identity_digest, records, expected)
+        if not result["complete"] or result["actual_count"] != expected_measurements:
+            raise RunnerError("experiment incomplete or raw record count invalid")
+        verify_layout(output)
+    return result
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (RunnerError, OSError, subprocess.CalledProcessError, ValueError) as error:
+        print(f"baseline runner: {error}", file=sys.stderr)
+        sys.exit(2)
