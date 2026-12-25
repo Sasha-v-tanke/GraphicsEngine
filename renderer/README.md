@@ -8,7 +8,7 @@
 
 `TransformComponent`, `CameraComponent` и `RenderableComponent` — высокоуровневые компоненты `World`. `RenderableComponent` ссылается на логические ресурсы сетки и материала через типизированные `ResourceHandle`, но не содержит физических дескрипторов графического интерфейса.
 
-Источники света описываются backend-independent value-компонентами из [light_components.h](light_components.h); их единицы, диапазоны и validated mutation contract приведены в [документации компонентов света](light_components.md). Их извлечение в immutable RenderWorld принадлежит FEATURE-0238.
+Источники света описываются backend-independent value-компонентами из [light_components.h](light_components.h); их единицы, диапазоны и validated mutation contract приведены в [документации компонентов света](light_components.md). Их извлечение в immutable RenderWorld принадлежит FEATURE-0238. Авторские преобразования lumen/candela/lux доступны через `light_photometry.h`; внутренние CPU attenuation, spot falloff и Planckian tint не являются публичным SDK API. CCT tint использует самостоятельно реализованную рациональную аппроксимацию Planckian locus M. Krystek (1985), CIE 1960 UCS, с преобразованием в D65 linear sRGB; отрицательные каналы обрезаются и результат нормализуется по максимальному каналу. sRGB transfer curve не применяется. Диапазон 1000–15000 K соответствует опубликованной области применения аппроксимации; 15000–40000 K — измеренная экстраполяция в пределах существующего API.
 
 ## Извлечение снимка
 
