@@ -263,3 +263,4 @@ public:
 
 - [Установить GraphicsEngine и запустить первое приложение](../how_to/first_application.md).
 - [Открыть окно, обработать события и завершить приложение](../how_to/window_and_lifecycle.md).
+- [Создать асинхронную пользовательскую систему](../how_to/custom_async_system.md).

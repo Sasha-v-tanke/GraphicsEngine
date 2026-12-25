@@ -14,7 +14,7 @@ export function useHealth(api: PerformanceHubApi) {
     void Promise.resolve().then(() => api.health(controller.signal)).then(
       (health) => { if (current()) setState({ health, loading: false }) },
       (error: unknown) => {
-        if (current()) setState({ error: error instanceof Error ? error : new Error('Health request failed'), loading: false })
+        if (current()) setState({ error: error instanceof Error ? error : new Error('Не удалось проверить состояние сервера'), loading: false })
       },
     )
   }, [api])

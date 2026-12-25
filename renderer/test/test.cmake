@@ -6,6 +6,7 @@ SOURCES(
     incremental_extraction.cpp
     resource_readiness.cpp
     execution_validation.cpp
+    light_components.cpp
     model.cpp
     render_graph.cpp
     render_world.cpp

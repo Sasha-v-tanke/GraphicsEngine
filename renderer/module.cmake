@@ -5,6 +5,7 @@ API(
     render_graph.h
     renderer.h
     render_components.h
+    light_components.h
     render_world.h
     view_selection.h
 )
@@ -18,6 +19,7 @@ SOURCES(
     recording_plan.cpp
     render_graph.cpp
     extraction.cpp
+    light_components.cpp
     renderer.cpp
 )
 
