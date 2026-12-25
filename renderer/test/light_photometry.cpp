@@ -1,4 +1,3 @@
-#include "../cie_1931_2deg_data.h"
 #include "../light_photometry_internal.h"
 
 #include <algorithm>
@@ -168,49 +167,28 @@ TEST(LightPhotometry, SpotFalloffUsesCosineSpaceAndIncludesHardBoundary) {
     EXPECT_FALSE(CalculateSpotAngularFalloff({std::numeric_limits<float>::infinity()}, {0.0F}, {1.0F}));
 }
 
-TEST(LightPhotometry, Cie1931ReferenceDatasetMatchesPublishedSamplesAndColumnSums) {
-    ASSERT_EQ(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.size(), 471U);
-    EXPECT_NEAR(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.front().X, 0.0001299, 1.0e-15);
-    EXPECT_NEAR(NRenderer::NInternal::CIE_1931_2_DEGREE_CMF.back().X, 0.000001251141, 1.0e-15);
-    const NRenderer::NInternal::CieColorMatchingFunction& sample =
-            NRenderer::NInternal::CIE_1931_2_DEGREE_CMF[479U - 360U];
-    EXPECT_NEAR(sample.X, 0.1042979, 1.0e-12);
-    EXPECT_NEAR(sample.Y, 0.1334528, 1.0e-12);
-    EXPECT_NEAR(sample.Z, 0.8566193, 1.0e-12);
-
-    double sumX = 0.0;
-    double sumY = 0.0;
-    double sumZ = 0.0;
-    for (const NRenderer::NInternal::CieColorMatchingFunction& value: NRenderer::NInternal::CIE_1931_2_DEGREE_CMF) {
-        sumX += value.X;
-        sumY += value.Y;
-        sumZ += value.Z;
-    }
-    EXPECT_NEAR(sumX, 106.865469489595, 1.0e-9);
-    EXPECT_NEAR(sumY, 106.8569171011719, 1.0e-9);
-    EXPECT_NEAR(sumZ, 106.892251278636, 1.0e-9);
-}
-
-TEST(LightPhotometry, PlanckianTintGoldenValuesAndGamutPolicy) {
-    // Regression values from an independent double-precision integration of the official CIE table.
-    // 1e-4 allows float/libm variation; it is not a universal chromaticity-accuracy claim.
+TEST(LightPhotometry, PlanckianTintUsesKrystekApproximationAndD65LinearSrgb) {
     struct Golden {
         float TemperatureKelvin = 0.0F;
         NMath::Vec3 LinearRgb{};
     };
     const Golden goldens[] = {
-            {1000.0F, {1.0F, 0.008604323F, 0.0F}},
-            {2856.0F, {1.0F, 0.447712704F, 0.126481785F}},
-            {6500.0F, {1.0F, 0.942666081F, 0.991913171F}},
-            {10000.0F, {0.609486572F, 0.695203891F, 1.0F}},
-            {40000.0F, {0.342647709F, 0.480382138F, 1.0F}},
+            {1000.0F, {1.0F, 0.008641514F, 0.0F}},
+            {15000.0F, {0.459263537F, 0.580959142F, 1.0F}},
+            {15000.25F, {0.459259447F, 0.580955697F, 1.0F}},
+            {1900.0F, {1.0F, 0.232425629F, 0.000135317F}},
+            {1900.25F, {1.0F, 0.232486832F, 0.000153659F}},
+            {1900.5F, {1.0F, 0.232548032F, 0.000172010F}},
+            {1900.75F, {1.0F, 0.232609231F, 0.000190369F}},
+            {1901.0F, {1.0F, 0.232670428F, 0.000208735F}},
+            {40000.0F, {0.340905357F, 0.468065581F, 1.0F}},
     };
     for (const Golden& golden: goldens) {
         const auto tint = ColorTemperatureToLinearRgbTint(golden.TemperatureKelvin);
         ASSERT_TRUE(tint) << golden.TemperatureKelvin;
-        EXPECT_NEAR(tint->X, golden.LinearRgb.X, 0.0001F);
-        EXPECT_NEAR(tint->Y, golden.LinearRgb.Y, 0.0001F);
-        EXPECT_NEAR(tint->Z, golden.LinearRgb.Z, 0.0001F);
+        EXPECT_NEAR(tint->X, golden.LinearRgb.X, 0.00001F);
+        EXPECT_NEAR(tint->Y, golden.LinearRgb.Y, 0.00001F);
+        EXPECT_NEAR(tint->Z, golden.LinearRgb.Z, 0.00001F);
         EXPECT_FLOAT_EQ(std::max({tint->X, tint->Y, tint->Z}), 1.0F);
         EXPECT_GE(tint->X, 0.0F);
         EXPECT_GE(tint->Y, 0.0F);
@@ -231,6 +209,7 @@ TEST(LightPhotometry, PlanckianTintIsMonotonicAndRejectsInvalidTemperature) {
         previousBlue = tint->Z;
     }
     EXPECT_FALSE(ColorTemperatureToLinearRgbTint(999.0F));
+    EXPECT_FALSE(ColorTemperatureToLinearRgbTint(-std::numeric_limits<float>::infinity()));
     EXPECT_FALSE(ColorTemperatureToLinearRgbTint(40001.0F));
     EXPECT_FALSE(ColorTemperatureToLinearRgbTint(std::numeric_limits<float>::quiet_NaN()));
     EXPECT_FALSE(ColorTemperatureToLinearRgbTint(std::numeric_limits<float>::infinity()));

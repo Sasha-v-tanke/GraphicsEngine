@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <limits>
 
-#include <GraphicsEngine/renderer/cie_1931_2deg_data.h>
 #include <GraphicsEngine/renderer/light_photometry_internal.h>
 
 namespace NRenderer {
@@ -154,10 +153,6 @@ constexpr double PI = 3.1415926535897932384626433832795;
 constexpr double MAX_SPOT_HALF_ANGLE = PI / 2.0;
 constexpr double MIN_COLOR_TEMPERATURE_KELVIN = 1000.0;
 constexpr double MAX_COLOR_TEMPERATURE_KELVIN = 40000.0;
-constexpr double PLANCK_FIRST_RADIATION_CONSTANT = 1.1910429723971884e-16;
-constexpr double PLANCK_SECOND_RADIATION_CONSTANT_ITS90 = 1.4388e-2;
-constexpr double CIE_FIRST_WAVELENGTH_NANOMETERS = 360.0;
-constexpr double CIE_WAVELENGTH_STEP_METERS = 1.0e-9;
 
 PhotometryResult<void> ValidateNonNegative(float value, EPhotometryParameter parameter) noexcept {
     if (!std::isfinite(value)) {
@@ -178,12 +173,6 @@ double Smoothstep(double value) noexcept {
     const double t = std::clamp(value, 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
-
-struct CieTristimulus {
-    double X = 0.0;
-    double Y = 0.0;
-    double Z = 0.0;
-};
 
 } // namespace
 
@@ -329,32 +318,32 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
                                          static_cast<float>(MAX_COLOR_TEMPERATURE_KELVIN)));
     }
 
-    // Planck's spectral radiance is integrated against the published CIE 1931 2-degree CMF table.
-    // Composite Simpson integration uses the dataset's exact 1 nm sampling over 360..830 nm.
-    CieTristimulus xyz;
-    const std::size_t lastSample = CIE_1931_2_DEGREE_CMF.size() - 1;
-    for (std::size_t sample = 0; sample <= lastSample; ++sample) {
-        const double wavelengthNanometers = CIE_FIRST_WAVELENGTH_NANOMETERS + static_cast<double>(sample);
-        const double wavelengthMeters = wavelengthNanometers * 1.0e-9;
-        const double exponent =
-                PLANCK_SECOND_RADIATION_CONSTANT_ITS90 / (wavelengthMeters * static_cast<double>(temperatureKelvin));
-        const double spectralRadiance =
-                PLANCK_FIRST_RADIATION_CONSTANT / (std::pow(wavelengthMeters, 5.0) * std::expm1(exponent));
-        const double weight = sample == 0 || sample == lastSample ? 1.0 : (sample % 2 == 0 ? 2.0 : 4.0);
-        const CieColorMatchingFunction& matching = CIE_1931_2_DEGREE_CMF[sample];
-        xyz.X += weight * spectralRadiance * matching.X;
-        xyz.Y += weight * spectralRadiance * matching.Y;
-        xyz.Z += weight * spectralRadiance * matching.Z;
-    }
-    const double integrationScale = CIE_WAVELENGTH_STEP_METERS / 3.0;
-    xyz.X *= integrationScale;
-    xyz.Y *= integrationScale;
-    xyz.Z *= integrationScale;
+    const double temperature = static_cast<double>(temperatureKelvin);
+    const double temperatureSquared = temperature * temperature;
 
-    // IEC 61966-2-1 D65 XYZ -> linear-sRGB matrix; no chromatic adaptation or transfer curve is applied.
-    double red = 3.2409699419 * xyz.X - 1.5373831776 * xyz.Y - 0.4986107603 * xyz.Z;
-    double green = -0.9692436363 * xyz.X + 1.8759675015 * xyz.Y + 0.0415550574 * xyz.Z;
-    double blue = 0.0556300797 * xyz.X - 0.2039769589 * xyz.Y + 1.0569715142 * xyz.Z;
+    const double uNumerator = 0.860117757 + 1.54118254e-4 * temperature
+                              + 1.28641212e-7 * temperatureSquared;
+    const double uDenominator = 1.0 + 8.42420235e-4 * temperature
+                                + 7.08145163e-7 * temperatureSquared;
+    const double vNumerator = 0.317398726 + 4.22806245e-5 * temperature
+                              + 4.20481691e-8 * temperatureSquared;
+    const double vDenominator = 1.0 - 2.89741816e-5 * temperature
+                                + 1.61456053e-7 * temperatureSquared;
+
+    const double u = uNumerator / uDenominator;
+    const double v = vNumerator / vDenominator;
+    const double denominator = 2.0 * u - 8.0 * v + 4.0;
+    const double x = 3.0 * u / denominator;
+    const double y = 2.0 * v / denominator;
+
+    const double xyzX = x / y;
+    const double xyzY = 1.0;
+    const double xyzZ = (1.0 - x - y) / y;
+
+    // IEC 61966-2-1 D65 XYZ -> linear-sRGB matrix; no transfer curve is applied.
+    double red = 3.2409699419 * xyzX - 1.5373831776 * xyzY - 0.4986107603 * xyzZ;
+    double green = -0.9692436363 * xyzX + 1.8759675015 * xyzY + 0.0415550574 * xyzZ;
+    double blue = 0.0556300797 * xyzX - 0.2039769589 * xyzY + 1.0569715142 * xyzZ;
 
     // Gamut policy: clip negative linear-sRGB channels, then normalize the largest channel to one.
     red = std::max(red, 0.0);

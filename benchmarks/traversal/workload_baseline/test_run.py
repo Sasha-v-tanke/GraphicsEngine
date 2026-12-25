@@ -1,0 +1,891 @@
+import hashlib
+import json
+import multiprocessing
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from run import (
+    OutputLock, RunnerError, canonical, matrix, planned, recover, smoke_matrix,
+    local_link_origin, main, parse_linux_cpuinfo, store_result, validate_probe,
+    validate_record, write_manifest, host_state,
+)
+
+CASE = "BM_EcsWorkloadScan/1000/2/8/0/real_time"
+IDENTITY_DIGEST = "a" * 64
+
+
+def result_document(case=CASE, instrumented=True):
+    record = {
+        "name": case, "run_name": case, "run_type": "iteration", "iterations": 3,
+        "error_occurred": False, "real_time": 10.0, "time_unit": "ns",
+        "items_per_second": 100.0, "process_peak_rss_available": 1,
+        "process_peak_rss_bytes": 4096, "allocations_available": int(instrumented),
+    }
+    if instrumented:
+        record["cpp_new_calls_per_iteration"] = 2.0
+    return {"benchmarks": [record]}
+
+
+class ValidationTests(unittest.TestCase):
+    def test_matrix_is_unchanged(self):
+        self.assertEqual(len(matrix()), 288)
+        self.assertEqual(len(smoke_matrix()), 9)
+        self.assertEqual(len(planned(matrix(), 5)), 5762)
+
+    def test_valid_timing_and_allocation_records(self):
+        self.assertEqual(validate_record(result_document(), CASE, True)["iterations"], 3)
+        self.assertEqual(validate_record(result_document(instrumented=False), CASE, False)["iterations"], 3)
+
+    def test_allocation_probe_identity(self):
+        probe = {"benchmarks": [{
+            "name": "BM_EcsAllocationProbe", "run_name": "BM_EcsAllocationProbe",
+            "run_type": "iteration", "iterations": 1,
+        }]}
+        self.assertEqual(validate_probe(probe)["iterations"], 1)
+        for field in ("name", "run_name", "run_type", "iterations"):
+            invalid = json.loads(json.dumps(probe))
+            del invalid["benchmarks"][0][field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_probe(invalid)
+
+    def test_invalid_metrics_fail_closed(self):
+        for field, value in (("real_time", float("nan")), ("real_time", float("inf")),
+                             ("items_per_second", 0), ("process_peak_rss_bytes", 0),
+                             ("allocations_available", 0), ("iterations", True)):
+            invalid = result_document()
+            invalid["benchmarks"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_record(invalid, CASE, True)
+
+    def test_malformed_and_wrong_identity_fail_closed(self):
+        for invalid in (None, {}, {"benchmarks": []}, {"benchmarks": [None]},
+                        {"benchmarks": [result_document()["benchmarks"][0]] * 2}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_record(invalid, CASE, True)
+
+
+class TransactionFixture(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.output = Path(self.temporary.name)
+        (self.output / ".staging").mkdir()
+        (self.output / "raw").mkdir()
+        self.expected = {"Debug-alloc/000-00.json", "Debug-alloc/000-01.json",
+                         "Debug-alloc/allocation-probe.json"}
+        self.records = {}
+        write_manifest(self.output, IDENTITY_DIGEST, self.records, self.expected)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def recover(self):
+        return recover(self.output, IDENTITY_DIGEST, self.expected)
+
+    def store(self, fault=None):
+        store_result(self.output, IDENTITY_DIGEST, self.expected, self.records,
+                     "Debug-alloc/000-00.json", result_document(), fault)
+
+
+class TransactionTests(TransactionFixture):
+    def test_commit_and_recovery(self):
+        self.store()
+        self.assertEqual(set(self.recover()), {"Debug-alloc/000-00.json"})
+
+    def test_crash_after_staging_before_journal_is_orphan(self):
+        def fail(point):
+            if point == "staging-fsynced":
+                raise RuntimeError("injected crash")
+        with self.assertRaises(RuntimeError):
+            self.store(fail)
+        with self.assertRaises(RunnerError):
+            self.recover()
+
+    def test_crash_after_durable_journal_recovers(self):
+        def fail(point):
+            if point == "journal-durable":
+                raise RuntimeError("injected crash")
+        with self.assertRaises(RuntimeError):
+            self.store(fail)
+        self.assertEqual(set(self.recover()), {"Debug-alloc/000-00.json"})
+
+    def test_crash_after_raw_rename_before_manifest_recovers(self):
+        def fail(point):
+            if point == "raw-published":
+                raise RuntimeError("injected crash")
+        with self.assertRaises(RuntimeError):
+            self.store(fail)
+        self.assertEqual(set(self.recover()), {"Debug-alloc/000-00.json"})
+
+    def test_crash_after_manifest_replace_before_journal_cleanup(self):
+        def fail(point):
+            if point == "manifest-committed":
+                raise RuntimeError("injected crash")
+        with self.assertRaises(RuntimeError):
+            self.store(fail)
+        self.assertEqual(set(self.recover()), {"Debug-alloc/000-00.json"})
+        self.assertFalse((self.output / "transaction.json").exists())
+
+    def test_crash_after_journal_cleanup_is_committed(self):
+        def fail(point):
+            if point == "journal-removed":
+                raise RuntimeError("injected crash")
+        with self.assertRaises(RuntimeError):
+            self.store(fail)
+        self.assertEqual(set(self.recover()), {"Debug-alloc/000-00.json"})
+
+    def test_recovery_is_idempotent(self):
+        self.store()
+        self.assertEqual(self.recover(), self.recover())
+
+    def test_corrupt_manifest_and_raw_are_rejected(self):
+        self.store()
+        manifest = self.output / "completion.json"
+        original = manifest.read_bytes()
+        manifest.write_text("{truncated")
+        with self.assertRaises(RunnerError):
+            self.recover()
+        manifest.write_bytes(original)
+        raw = next((self.output / "raw").rglob("*.json"))
+        raw.write_text("{}")
+        with self.assertRaises(RunnerError):
+            self.recover()
+
+    def test_orphan_raw_and_duplicate_ids_are_rejected(self):
+        self.store()
+        orphan = self.output / "raw" / "Debug-alloc" / "orphan.json"
+        orphan.write_text("{}")
+        with self.assertRaises(RunnerError):
+            self.recover()
+        orphan.unlink()
+        manifest_path = self.output / "completion.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["records"].append(manifest["records"][0])
+        manifest_path.write_bytes(canonical(manifest))
+        with self.assertRaises(RunnerError):
+            self.recover()
+
+    def test_orphan_staging_is_rejected(self):
+        (self.output / ".staging" / "orphan.json").write_text("{}")
+        with self.assertRaises(RunnerError):
+            self.recover()
+
+
+class LockTests(unittest.TestCase):
+    def test_exclusive_lock_and_owner_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = OutputLock(directory, IDENTITY_DIGEST), OutputLock(directory, IDENTITY_DIGEST)
+            first.acquire()
+            try:
+                with self.assertRaises((RunnerError, FileExistsError)):
+                    second.acquire()
+            finally:
+                first.release()
+            self.assertFalse((Path(directory) / ".runner.lock").exists())
+
+    def test_lock_records_owner_and_experiment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock = OutputLock(directory, IDENTITY_DIGEST)
+            lock.acquire()
+            try:
+                value = json.loads((Path(directory) / ".runner.lock").read_text())
+                self.assertEqual(value["identity_digest"], IDENTITY_DIGEST)
+                self.assertEqual(value["pid"], os.getpid())
+                self.assertTrue(value["process_start"])
+            finally:
+                lock.release()
+
+
+class FakeExecutableTests(unittest.TestCase):
+    def test_fake_benchmark_process_produces_valid_json_fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "fake_benchmark.py"
+            executable.write_text(
+                "import json,sys\nfrom pathlib import Path\n"
+                "case='BM_EcsWorkloadScan/1000/2/8/0/real_time'\n"
+                "out=next(a.split('=',1)[1] for a in sys.argv if a.startswith('--benchmark_out='))\n"
+                "r={'name':case,'run_name':case,'run_type':'iteration','iterations':1,"
+                "'real_time':1.0,'time_unit':'ns','items_per_second':1.0,"
+                "'process_peak_rss_available':1,'process_peak_rss_bytes':4096,"
+                "'allocations_available':1,'cpp_new_calls_per_iteration':0.0}\n"
+                "Path(out).write_text(json.dumps({'benchmarks':[r]}))\n"
+            )
+            with tempfile.TemporaryDirectory() as output:
+                target = Path(output) / "fixture.json"
+                subprocess.run([sys.executable, str(executable), "--benchmark_out=" + str(target)], check=True)
+                self.assertEqual(validate_record(json.loads(target.read_text()), CASE, True)["iterations"], 1)
+
+
+class PreMutationValidationTests(TransactionFixture):
+
+    def test_durable_commit_event_order(self):
+        events = []
+        store_result(self.output, IDENTITY_DIGEST, self.expected, self.records,
+                     "Debug-alloc/000-00.json", result_document(),
+                     fault=lambda event: events.append(event))
+        self.assertEqual(events, [
+            "staging-fsynced", "journal:fsynced", "journal:replaced",
+            "journal-durable", "raw-published", "manifest-committed", "journal-removed",
+        ])
+
+    def test_non_finite_extra_json_metric_is_rejected_before_staging(self):
+        invalid = result_document()
+        invalid["benchmarks"][0]["unexpected_metric"] = float("nan")
+        with self.assertRaises(ValueError):
+            store_result(self.output, IDENTITY_DIGEST, self.expected, self.records,
+                         "Debug-alloc/000-00.json", invalid)
+        self.assertEqual(list((self.output / ".staging").iterdir()), [])
+        self.assertFalse((self.output / "transaction.json").exists())
+
+    def test_duplicate_json_object_keys_are_rejected(self):
+        manifest = self.output / "completion.json"
+        manifest.write_text('{"protocol_version":3,"protocol_version":3}')
+        with self.assertRaises(RunnerError):
+            self.recover()
+
+    def test_invalid_record_is_rejected_before_staging_or_journal(self):
+        invalid = result_document()
+        invalid["benchmarks"][0]["name"] = "BM_WrongCase"
+        with self.assertRaises(ValueError):
+            store_result(self.output, IDENTITY_DIGEST, self.expected, self.records,
+                         "Debug-alloc/000-00.json", invalid, cases=[CASE])
+        self.assertEqual(list((self.output / ".staging").iterdir()), [])
+        self.assertFalse((self.output / "transaction.json").exists())
+        self.assertEqual(list((self.output / "raw").rglob("*")), [])
+
+
+    def test_completed_experiment_cannot_be_extended_or_resumed(self):
+        store_result(self.output, IDENTITY_DIGEST, self.expected, self.records,
+                     "Debug-alloc/000-00.json", result_document())
+        store_result(self.output, IDENTITY_DIGEST, self.expected, self.records,
+                     "Debug-alloc/000-01.json", result_document())
+        probe = {"benchmarks": [{
+            "name": "BM_EcsAllocationProbe", "run_name": "BM_EcsAllocationProbe",
+            "run_type": "iteration", "iterations": 1,
+        }]}
+        store_result(self.output, IDENTITY_DIGEST, self.expected, self.records,
+                     "Debug-alloc/allocation-probe.json", probe)
+        with self.assertRaises(RunnerError):
+            self.recover()
+
+    def test_wrong_journal_identity_fails_before_publication(self):
+        transaction_id = "b" * 32
+        record_id = "Debug-alloc/000-00.json"
+        stage = self.output / ".staging" / (transaction_id + ".json")
+        payload = canonical(result_document())
+        stage.write_bytes(payload)
+        journal = {
+            "protocol_version": 3, "transaction_id": transaction_id,
+            "identity_digest": "c" * 64, "record_id": record_id,
+            "staging_path": ".staging/" + transaction_id + ".json",
+            "raw_path": "raw/Debug-alloc/000-00.json",
+            "record_sha256": __import__("hashlib").sha256(payload).hexdigest(),
+        }
+        (self.output / "transaction.json").write_bytes(canonical(journal))
+        with self.assertRaises(RunnerError):
+            self.recover()
+        self.assertTrue(stage.is_file())
+        self.assertFalse((self.output / "raw/Debug-alloc/000-00.json").exists())
+
+
+class RepetitionAcceptanceTests(unittest.TestCase):
+    def test_full_two_repetition_count_is_2306_but_not_accepted(self):
+        self.assertEqual(len(planned(matrix(), 2)), 2306)
+        with self.assertRaises(SystemExit):
+            main(["/tmp/ge-0142-repetitions-2", "--repetitions", "2"])
+
+
+
+class LinuxCpuInfoParserTests(unittest.TestCase):
+    def cpu_record(self, processor, physical=0, core=0, vendor="GenuineIntel",
+                   model_name="Example CPU", family="6", model="158", stepping="10",
+                   separator=": ", key_suffix=""):
+        values = (
+            ("processor", str(processor)), ("vendor_id", vendor),
+            ("model name", model_name), ("cpu family", family),
+            ("model", model), ("stepping", stepping),
+            ("physical id", str(physical)), ("core id", str(core)),
+        )
+        return "\n".join(f"{key}{key_suffix}{separator}{value}" for key, value in values)
+
+    def test_realistic_tabs_and_whitespace_produce_canonical_identity(self):
+        fixture = "\n\n".join((
+            self.cpu_record(0, 0, 0, separator="\t:   ", key_suffix="\t"),
+            self.cpu_record(2, 0, 0, separator=" \t: ", key_suffix=" "),
+            self.cpu_record(7, 1, 3, separator="\t: ", key_suffix="\t"),
+        ))
+        parsed = parse_linux_cpuinfo(fixture)
+        self.assertEqual(parsed["vendor"], "GenuineIntel")
+        self.assertEqual(parsed["model"], "Example CPU")
+        self.assertEqual(parsed["family"], "6")
+        self.assertEqual(parsed["model_id"], "158")
+        self.assertEqual(parsed["stepping"], "10")
+        self.assertEqual(parsed["logical_cpu_ids"], ["0", "2", "7"])
+        self.assertEqual(parsed["logical_cpu_count"], 3)
+        self.assertEqual(parsed["physical_core_count"], 2)
+
+    def test_single_space_fixture_has_same_canonical_result(self):
+        ordinary = parse_linux_cpuinfo("\n\n".join((
+            self.cpu_record(0, 0, 0), self.cpu_record(2, 0, 0),
+            self.cpu_record(7, 1, 3),
+        )))
+        tabs = parse_linux_cpuinfo("\n\n".join((
+            self.cpu_record(0, 0, 0, separator="\t: ", key_suffix="\t"),
+            self.cpu_record(2, 0, 0, separator="\t: ", key_suffix="\t"),
+            self.cpu_record(7, 1, 3, separator="\t: ", key_suffix="\t"),
+        )))
+        self.assertEqual(ordinary, tabs)
+
+    def test_value_is_split_only_at_first_colon(self):
+        fixture = self.cpu_record(0).replace(
+            "model name: Example CPU", "model name: Example: CPU"
+        )
+        self.assertEqual(parse_linux_cpuinfo(fixture)["model"], "Example: CPU")
+
+    def test_duplicate_normalized_key_fails_closed(self):
+        fixture = self.cpu_record(0) + "\nprocessor\t: 1"
+        with self.assertRaisesRegex(RunnerError, "duplicate.*processor"):
+            parse_linux_cpuinfo(fixture)
+
+    def test_every_required_field_is_mandatory_and_nonempty_in_each_record(self):
+        fields = ("processor", "vendor_id", "model name", "cpu family",
+                  "model", "stepping", "physical id", "core id")
+        for field in fields:
+            for empty in (False, True):
+                second = self.cpu_record(1, 0, 1)
+                if empty:
+                    second = "\n".join(
+                        f"{field}: " if line.startswith(field + ":") else line
+                        for line in second.splitlines()
+                    )
+                else:
+                    second = "\n".join(
+                        line for line in second.splitlines()
+                        if not line.startswith(field + ":")
+                    )
+                with self.subTest(field=field, empty=empty), self.assertRaises(RunnerError):
+                    parse_linux_cpuinfo(self.cpu_record(0) + "\n\n" + second)
+
+    def test_invalid_negative_and_non_numeric_integer_fields_fail_closed(self):
+        values = {"processor": "0", "cpu family": "6", "model": "158",
+                  "stepping": "10", "physical id": "0", "core id": "0"}
+        for field, original in values.items():
+            for value in ("-1", "x"):
+                fixture = self.cpu_record(0).replace(
+                    f"{field}: {original}", f"{field}: {value}"
+                )
+                with self.subTest(field=field, value=value), self.assertRaises(RunnerError):
+                    parse_linux_cpuinfo(fixture)
+
+    def test_duplicate_logical_processor_id_fails_but_sparse_ids_are_allowed(self):
+        with self.assertRaisesRegex(RunnerError, "duplicate logical"):
+            parse_linux_cpuinfo(self.cpu_record(4) + "\n\n" + self.cpu_record(4, 0, 1))
+        parsed = parse_linux_cpuinfo(self.cpu_record(4) + "\n\n" + self.cpu_record(19, 0, 1))
+        self.assertEqual(parsed["logical_cpu_ids"], ["19", "4"])
+        self.assertEqual(parsed["logical_cpu_count"], 2)
+
+    def test_conflicting_shared_identity_fields_fail_closed(self):
+        originals = {"vendor_id": "GenuineIntel", "model name": "Example CPU",
+                     "cpu family": "6", "model": "158", "stepping": "10"}
+        alternatives = ("OtherVendor", "Other CPU", "7", "99", "2")
+        for (field, original), value in zip(originals.items(), alternatives):
+            second = self.cpu_record(1, 0, 1).replace(
+                f"{field}: {original}", f"{field}: {value}"
+            )
+            with self.subTest(field=field), self.assertRaisesRegex(RunnerError, "conflicting CPU"):
+                parse_linux_cpuinfo(self.cpu_record(0) + "\n\n" + second)
+
+    def test_smt_siblings_share_one_physical_core(self):
+        parsed = parse_linux_cpuinfo(
+            self.cpu_record(0, 0, 0) + "\n\n" + self.cpu_record(1, 0, 0)
+            + "\n\n" + self.cpu_record(2, 0, 1)
+        )
+        self.assertEqual(parsed["logical_cpu_count"], 3)
+        self.assertEqual(parsed["physical_core_count"], 2)
+
+    def test_empty_malformed_and_ambiguous_records_fail_closed(self):
+        invalid = (
+            "", " \t\n", self.cpu_record(0) + "\n\n\n" + self.cpu_record(1, 0, 1),
+            self.cpu_record(0) + "\nnot-a-field",
+            "\n".join(self.cpu_record(0).splitlines()[:3]),
+        )
+        for fixture in invalid:
+            with self.subTest(fixture=fixture), self.assertRaises(RunnerError):
+                parse_linux_cpuinfo(fixture)
+
+    def test_host_state_linux_path_uses_production_parser(self):
+        fixture = self.cpu_record(0)
+        with mock.patch("run.sys.platform", "linux"), \
+             mock.patch("run.parse_linux_cpuinfo", wraps=parse_linux_cpuinfo) as parser, \
+             mock.patch("run.Path.read_text", return_value="MemTotal: 1024 kB\n"), \
+             mock.patch("run.Path.glob", return_value=[]), \
+             mock.patch("run.host_id", return_value="fixture-host-id"):
+            with self.assertRaisesRegex(RunnerError, "power policy unavailable"):
+                host_state(cpuinfo_text=fixture)
+        parser.assert_called_once_with(fixture)
+
+    def test_host_state_still_fails_closed_without_cpufreq_policy(self):
+        fixture = self.cpu_record(0)
+        with mock.patch("run.sys.platform", "linux"), \
+             mock.patch("run.Path.read_text", return_value="MemTotal: 1024 kB\n"), \
+             mock.patch("run.Path.glob", return_value=[]), \
+             mock.patch("run.host_id", return_value="fixture-host-id"):
+            with self.assertRaisesRegex(RunnerError, "power policy unavailable"):
+                host_state(cpuinfo_text=fixture)
+
+    def test_host_state_rejects_each_missing_cpufreq_requirement(self):
+        fixture = self.cpu_record(0)
+        required = ("scaling_governor", "scaling_min_freq", "scaling_max_freq")
+        for missing in required:
+            with tempfile.TemporaryDirectory() as directory:
+                policy = Path(directory) / "policy0"
+                policy.mkdir()
+                for field in required:
+                    if field != missing:
+                        (policy / field).write_text("fixture\n")
+                with mock.patch("run.sys.platform", "linux"), \
+                     mock.patch("run.Path.glob", return_value=[policy]):
+                    with self.subTest(missing=missing), self.assertRaisesRegex(
+                        RunnerError, "CPU power policy field unavailable"
+                    ):
+                        host_state(cpuinfo_text=fixture)
+
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+def _stale_takeover_worker(output, barrier, release, results):
+    lock = OutputLock(output, IDENTITY_DIGEST, recover_stale=True)
+    barrier.wait()
+    try:
+        lock.acquire()
+        results.put(("winner", lock.token))
+        release.wait()
+        lock.release()
+    except RunnerError as error:
+        results.put(("loser", str(error)))
+
+
+class StaleTakeoverConcurrencyTests(unittest.TestCase):
+    def test_two_recovery_contenders_are_serialized_and_winner_survives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            stale = {"token": "d" * 32, "host_id": __import__("run").host_id(),
+                     "pid": 2**30, "process_start": "dead-process-start",
+                     "identity_digest": IDENTITY_DIGEST}
+            (output / ".runner.lock").write_bytes(canonical(stale))
+            context = multiprocessing.get_context("fork")
+            barrier = context.Barrier(3)
+            release = context.Event()
+            results = context.Queue()
+            workers = [context.Process(target=_stale_takeover_worker,
+                                       args=(directory, barrier, release, results))
+                       for _ in range(2)]
+            for worker in workers:
+                worker.start()
+            barrier.wait()
+            outcomes = [results.get(timeout=10), results.get(timeout=10)]
+            winners = [value for value in outcomes if value[0] == "winner"]
+            losers = [value for value in outcomes if value[0] == "loser"]
+            self.assertEqual(len(winners), 1)
+            self.assertEqual(len(losers), 1)
+            metadata = json.loads((output / ".runner.lock").read_text())
+            self.assertEqual(metadata["token"], winners[0][1])
+            release.set()
+            for worker in workers:
+                worker.join(timeout=10)
+                self.assertEqual(worker.exitcode, 0)
+            self.assertFalse((output / ".runner.lock").exists())
+
+
+class StrictManifestTests(TransactionFixture):
+    def test_duplicate_transaction_id_is_rejected_before_raw_mutation(self):
+        self.store()
+        path = self.output / "completion.json"
+        value = json.loads(path.read_text())
+        duplicate = dict(value["records"][0])
+        duplicate["record_id"] = "Debug-alloc/000-01.json"
+        duplicate["path"] = "raw/Debug-alloc/000-01.json"
+        value["records"].append(duplicate)
+        value["actual_count"] = 2
+        path.write_bytes(canonical(value))
+        with self.assertRaises(RunnerError):
+            self.recover()
+
+    def test_truncated_journal_is_rejected_without_touching_raw(self):
+        (self.output / "transaction.json").write_text("{truncated")
+        before = list((self.output / "raw").rglob("*"))
+        with self.assertRaises(RunnerError):
+            self.recover()
+        self.assertEqual(list((self.output / "raw").rglob("*")), before)
+
+
+
+
+class LinkedDependencyProvenanceTests(unittest.TestCase):
+    def test_fetchcontent_archive_requires_version_and_hashes_source_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory) / "build"
+            source = build / "_deps" / "googlebenchmark-src"
+            output = build / "_deps" / "googlebenchmark-build" / "libbenchmark.a"
+            source.mkdir(parents=True)
+            output.parent.mkdir(parents=True)
+            (source / "CMakeLists.txt").write_text(
+                "project(benchmark VERSION 1.9.0 LANGUAGES CXX)\n")
+            (source / "benchmark.cpp").write_text("int benchmark_fixture = 1;\n")
+            output.write_bytes(b"fixture archive")
+            compiler = {"path": "/fixture/cxx", "version": "fixture compiler"}
+            evidence = local_link_origin(output, build, compiler)
+            self.assertEqual(evidence["kind"], "fetchcontent")
+            self.assertEqual(evidence["name"], "googlebenchmark")
+            self.assertEqual(evidence["version"], "1.9.0")
+            first_hash = evidence["source_tree_sha256"]
+            (source / "benchmark.cpp").write_text("int benchmark_fixture = 2;\n")
+            changed = local_link_origin(output, build, compiler)
+            self.assertNotEqual(changed["source_tree_sha256"], first_hash)
+
+    def test_fetchcontent_without_proven_version_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory) / "build"
+            source = build / "_deps" / "googlebenchmark-src"
+            output = build / "_deps" / "googlebenchmark-build" / "libbenchmark.a"
+            source.mkdir(parents=True)
+            output.parent.mkdir(parents=True)
+            (source / "CMakeLists.txt").write_text("project(benchmark LANGUAGES CXX)\n")
+            output.write_bytes(b"fixture archive")
+            with self.assertRaises(RunnerError):
+                local_link_origin(output, build, {"path": "/fixture/cxx", "version": "fixture"})
+
+
+class FullRunnerFixtureIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.fake_bin = self.root / "fake-bin"
+        self.fake_bin.mkdir()
+        self.output = self.root / "output"
+        self.archive = self.root / "libbenchmark.a"
+        self.shared = self.root / "libfixture.so"
+        self.archive.write_bytes(b"fixture archive v1")
+        self.shared.write_bytes(b"fixture runtime library v1")
+        self.compiler = self.fake_bin / "fake-cxx"
+        self.compiler.write_text("#!/bin/sh\necho 'Fake C++ compiler 17.0'\n")
+        self.compiler.chmod(0o755)
+        self.invocations = self.root / "invocations.log"
+        self.driver = self.root / "drive.py"
+        self.driver.write_text(textwrap.dedent("""\
+            import json
+            import os
+            from pathlib import Path
+            import run
+
+            root = Path(os.environ["GE_FIXTURE_ROOT"])
+            output = Path(os.environ["GE_FIXTURE_OUTPUT"])
+            host = json.loads(os.environ["GE_FIXTURE_HOST"])
+            if os.environ.get("GE_FIXTURE_HOST_CHANGED") == "1":
+                host["cpu"]["model"] = "different-cpu"
+            git = json.loads(os.environ["GE_FIXTURE_GIT"])
+            args = [str(output), "--smoke", "--repetitions", "1", "--min-time", "0.001s"]
+            if os.environ.get("GE_FIXTURE_RESUME") == "1":
+                args.extend(["--resume", "--recover-stale-lock"])
+            fault = None
+            if os.environ.get("GE_FIXTURE_CRASH") == "1":
+                fault = lambda record_id: os._exit(73)
+            run.main(args, root_override=root, host_provider=lambda: host,
+                     git_provider=lambda ignored: git,
+                     observations_provider=lambda: {
+                "meminfo": os.environ.get("GE_FIXTURE_VOLATILE", "volatile observation")
+            },
+                     fault_hook=fault)
+            """))
+        self.env = os.environ.copy()
+        self.env.update({
+            "PATH": str(self.fake_bin) + os.pathsep + self.env.get("PATH", ""),
+            "PYTHONPATH": str(Path(__file__).resolve().parent) + os.pathsep + self.env.get("PYTHONPATH", ""),
+            "GE_FIXTURE_ROOT": str(self.root),
+            "GE_FIXTURE_OUTPUT": str(self.output),
+            "GE_FIXTURE_HOST": json.dumps({
+                "host": "fixture-host", "host_id": "fixture-host-id",
+                "cpu": {"model": "fixture-cpu", "logical_cpu_count": 8},
+                "ram": {"mem_total_kib": 1024 * 1024},
+                "power_policy": {"governor": "performance"},
+                "os": "Linux-fixture", "kernel": "6.1-fixture",
+                "architecture": "x86_64", "python": "3.fixture",
+            }),
+            "GE_FIXTURE_GIT": json.dumps({
+                "commit": "1" * 40, "tree": "2" * 40, "status": "",
+            }),
+            "GE_FIXTURE_ARCHIVE": str(self.archive),
+            "GE_FIXTURE_SHARED": str(self.shared),
+            "GE_FIXTURE_COMPILER": str(self.compiler),
+            "GE_FIXTURE_INVOCATIONS": str(self.invocations),
+            "GE_FIXTURE_CATALOG": str(self.root / "catalog.log"),
+            "GE_FIXTURE_VOLATILE": "MemFree: 1",
+        })
+        self._write_fake_tools()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _write_tool(self, name, content):
+        path = self.fake_bin / name
+        path.write_text(content)
+        path.chmod(0o755)
+
+    def _write_fake_tools(self):
+        self._write_tool("cmake", textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json
+            import os
+            import pathlib
+            import sys
+            args = sys.argv[1:]
+            if args == ["--version"]:
+                print("cmake version 3.30.0-fixture")
+            elif "--preset" in args:
+                build = pathlib.Path(args[args.index("-B") + 1])
+                build.mkdir(parents=True, exist_ok=True)
+                compiler = os.environ["GE_FIXTURE_COMPILER"]
+                (build / "CMakeCache.txt").write_text(
+                    "CMAKE_CXX_COMPILER:FILEPATH=" + compiler + "\\n")
+                (build / "compile_commands.json").write_text(json.dumps([
+                    {"directory": str(build), "file": "fixture.cpp",
+                     "command": compiler + " -std=c++23 -c fixture.cpp"}]))
+                print("configured")
+            elif "--build" in args:
+                build = pathlib.Path(args[args.index("--build") + 1])
+                target_dir = build / "CMakeFiles" / "GraphicsEngineBenchmarks.dir"
+                target_dir.mkdir(parents=True, exist_ok=True)
+                binary = build / "GraphicsEngineBenchmarks"
+                (target_dir / "link.txt").write_text(
+                    "fake-cxx -o " + str(binary) + " " + os.environ["GE_FIXTURE_ARCHIVE"])
+                source = pathlib.Path(os.environ["GE_FIXTURE_BINARY_SOURCE"]).read_text()
+                binary.write_text(source)
+                binary.chmod(0o755)
+                print("built")
+            else:
+                raise SystemExit("unexpected fake cmake arguments: " + repr(args))
+            """))
+        self._write_tool("ldd", textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import os
+            print("libfixture.so => " + os.environ["GE_FIXTURE_SHARED"] + " (" + hex(os.getpid()) + ")")
+            """))
+        self._write_tool("dpkg-query", textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import sys
+            if sys.argv[1] == "-S":
+                print("fixture-package: " + sys.argv[-1])
+            elif sys.argv[1] == "-W":
+                print("1.2.3-fixture")
+            else:
+                raise SystemExit(2)
+            """))
+        binary = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json
+            import os
+            import re
+            import sys
+            from pathlib import Path
+            from run import matrix
+            if "--benchmark_list_tests=true" in sys.argv:
+                with open(os.environ["GE_FIXTURE_CATALOG"], "a") as catalog:
+                    catalog.write(str(Path(__file__).parent.parent.name) + "\\n")
+                print("\\n".join(sorted(matrix())))
+                raise SystemExit(0)
+            pattern = next(arg.split("=", 1)[1] for arg in sys.argv
+                           if arg.startswith("--benchmark_filter="))
+            case = "BM_EcsAllocationProbe" if "AllocationProbe" in pattern else pattern[1:-1]
+            output = Path(next(arg.split("=", 1)[1] for arg in sys.argv
+                               if arg.startswith("--benchmark_out=")))
+            with open(os.environ["GE_FIXTURE_INVOCATIONS"], "a") as stream:
+                stream.write(str(Path(__file__).parent.parent.name) + ":" + case + "\\n")
+            if case == "BM_EcsAllocationProbe":
+                record = {"name": case, "run_name": case, "run_type": "iteration", "iterations": 1}
+            else:
+                alloc = "-alloc" in str(Path(__file__).parent.parent)
+                record = {"name": case, "run_name": case, "run_type": "iteration",
+                          "iterations": 1, "error_occurred": False, "real_time": 1.0,
+                          "time_unit": "ns", "items_per_second": 1.0,
+                          "process_peak_rss_available": 1, "process_peak_rss_bytes": 4096,
+                          "allocations_available": int(alloc)}
+                if alloc:
+                    record["cpp_new_calls_per_iteration"] = 0.0
+            output.write_text(json.dumps({"benchmarks": [record]}))
+            """)
+        self.env["GE_FIXTURE_BINARY_SOURCE"] = str(self.root / "binary-source.py")
+        Path(self.env["GE_FIXTURE_BINARY_SOURCE"]).write_text(binary)
+
+    def _run(self, **overrides):
+        environment = dict(self.env)
+        environment.update({key: str(value) for key, value in overrides.items()})
+        return subprocess.run([sys.executable, str(self.driver)], env=environment,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_real_main_run_build_resume_with_fake_tools_and_process_termination(self):
+        first = self._run(GE_FIXTURE_CRASH="1")
+        self.assertEqual(first.returncode, 73, first.stderr)
+        first_count = len(self.invocations.read_text().splitlines())
+        self.assertEqual(first_count, 1)
+        manifest = json.loads((self.output / "completion.json").read_text())
+        self.assertEqual(manifest["actual_count"], 1)
+        initial_catalogs = (self.root / "catalog.log").read_text().splitlines()
+        self.assertEqual(len(initial_catalogs), 4)
+        self.assertEqual(set(initial_catalogs), {
+            "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"})
+
+        changed_host = self._run(GE_FIXTURE_RESUME="1", GE_FIXTURE_HOST_CHANGED="1",
+                                 GE_FIXTURE_VOLATILE="MemFree: 2")
+        self.assertNotEqual(changed_host.returncode, 0)
+        self.assertEqual(len(self.invocations.read_text().splitlines()), first_count)
+        self.assertEqual(len((self.root / "catalog.log").read_text().splitlines()), 4)
+
+        original_library = self.shared.read_bytes()
+        self.shared.write_bytes(b"fixture runtime library changed")
+        changed_dependency = self._run(GE_FIXTURE_RESUME="1", GE_FIXTURE_VOLATILE="MemFree: 3")
+        self.assertNotEqual(changed_dependency.returncode, 0)
+        self.assertEqual(len(self.invocations.read_text().splitlines()), first_count)
+        self.assertEqual(len((self.root / "catalog.log").read_text().splitlines()), 4)
+        self.shared.write_bytes(original_library)
+
+        binary = self.output / "Debug-timing" / "build" / "GraphicsEngineBenchmarks"
+        original_binary = binary.read_bytes()
+        binary.write_bytes(original_binary + b"\n# changed executable evidence")
+        changed_binary = self._run(GE_FIXTURE_RESUME="1")
+        self.assertNotEqual(changed_binary.returncode, 0)
+        self.assertEqual(len(self.invocations.read_text().splitlines()), first_count)
+        self.assertEqual(len((self.root / "catalog.log").read_text().splitlines()), 4)
+        binary.write_bytes(original_binary)
+
+        identity_path = self.output / "identity.json"
+        identity_bytes = identity_path.read_bytes()
+        identity = json.loads(identity_bytes)
+        identity["builds"]["Release-timing"]["binary"]["sha256"] = "0" * 64
+        identity_path.write_bytes(canonical(identity))
+        corrupt_provenance = self._run(GE_FIXTURE_RESUME="1")
+        self.assertNotEqual(corrupt_provenance.returncode, 0)
+        self.assertEqual(len(self.invocations.read_text().splitlines()), first_count)
+        self.assertEqual(len((self.root / "catalog.log").read_text().splitlines()), 4)
+        identity_path.write_bytes(identity_bytes)
+
+        resumed = self._run(GE_FIXTURE_RESUME="1", GE_FIXTURE_VOLATILE="MemFree: 999")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        manifest = json.loads((self.output / "completion.json").read_text())
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(manifest["actual_count"], 38)
+        observations = json.loads((self.output / "host-observations.json").read_text())
+        self.assertEqual(observations["meminfo"], "MemFree: 1")
+        invocations = self.invocations.read_text().splitlines()
+        self.assertEqual(len(invocations), 38)
+        self.assertEqual(len(set(invocations)), 38)
+        self.assertEqual(invocations.count(invocations[0]), 1)
+        catalog_runs = (self.root / "catalog.log").read_text().splitlines()
+        self.assertEqual(len(catalog_runs), 8)
+        self.assertEqual({
+            label: catalog_runs.count(label)
+            for label in ("Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc")
+        }, {
+            "Debug-timing": 2, "Debug-alloc": 2,
+            "Release-timing": 2, "Release-alloc": 2,
+        })
+
+
+    def test_fresh_run_completes_exact_fixture_matrix_without_resume(self):
+        completed = self._run()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        manifest = json.loads((self.output / "completion.json").read_text())
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(manifest["actual_count"], 38)
+        invocations = self.invocations.read_text().splitlines()
+        self.assertEqual(len(invocations), 38)
+        self.assertEqual(len(set(invocations)), 38)
+        catalogs = (self.root / "catalog.log").read_text().splitlines()
+        self.assertEqual(len(catalogs), 4)
+        self.assertEqual(set(catalogs), {
+            "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"
+        })
+
+    def test_changed_build_does_not_apply_durable_journal_or_mutate_checkpoint(self):
+        first = self._run(GE_FIXTURE_CRASH="1")
+        self.assertEqual(first.returncode, 73, first.stderr)
+        identity_path = self.output / "identity.json"
+        identity_before = identity_path.read_bytes()
+        identity = json.loads(identity_before)
+        identity_digest = hashlib.sha256(canonical({
+            key: value for key, value in identity.items() if key != "builds"
+        })).hexdigest()
+        cases = sorted(smoke_matrix())
+        expected = planned(set(cases), 1)
+        records = recover(self.output, identity_digest, expected, cases=cases)
+        record_id = "Debug-timing/001-00.json"
+        with self.assertRaisesRegex(RuntimeError, "durable fixture interruption"):
+            store_result(
+                self.output, identity_digest, expected, records, record_id,
+                result_document(case=cases[1], instrumented=False),
+                fault=lambda point: (
+                    (_ for _ in ()).throw(RuntimeError("durable fixture interruption"))
+                    if point == "journal-durable" else None
+                ),
+                cases=cases,
+            )
+        journal_path = self.output / "transaction.json"
+        self.assertTrue(journal_path.is_file())
+        journal_before = journal_path.read_bytes()
+        manifest_path = self.output / "completion.json"
+        manifest_before = manifest_path.read_bytes()
+        stage_path = self.output / json.loads(journal_before)["staging_path"]
+        stage_before = stage_path.read_bytes()
+        raw_before = {
+            path.relative_to(self.output).as_posix(): path.read_bytes()
+            for path in (self.output / "raw").rglob("*") if path.is_file()
+        }
+        invocations_before = self.invocations.read_bytes()
+        catalogs_before = (self.root / "catalog.log").read_bytes()
+        binary = self.output / "Debug-timing" / "build" / "GraphicsEngineBenchmarks"
+        original_binary = binary.read_bytes()
+        binary.write_bytes(original_binary + b"\n# tampered")
+        rejected = self._run(GE_FIXTURE_RESUME="1")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(journal_path.read_bytes(), journal_before)
+        self.assertEqual(manifest_path.read_bytes(), manifest_before)
+        self.assertEqual(identity_path.read_bytes(), identity_before)
+        self.assertEqual(stage_path.read_bytes(), stage_before)
+        self.assertEqual(
+            {path.relative_to(self.output).as_posix(): path.read_bytes()
+             for path in (self.output / "raw").rglob("*") if path.is_file()},
+            raw_before,
+        )
+        self.assertEqual(self.invocations.read_bytes(), invocations_before)
+        self.assertEqual((self.root / "catalog.log").read_bytes(), catalogs_before)
+        binary.write_bytes(original_binary)
+
+    def test_active_writer_rejects_runner_before_benchmark_invocation(self):
+        self.output.mkdir()
+        owner = OutputLock(self.output, IDENTITY_DIGEST)
+        owner.acquire()
+        try:
+            rejected = self._run(GE_FIXTURE_RESUME="1")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse(self.invocations.exists())
+        finally:
+            owner.release()
+
+    def test_full_experiment_rejects_two_repetitions(self):
+        with self.assertRaises(SystemExit):
+            main(["/tmp/not-created", "--repetitions", "2"],
+                 root_override=self.root,
+                 host_provider=lambda: {},
+                 git_provider=lambda root: {},
+                 observations_provider=lambda: {})
+
+
+if __name__ == "__main__":
+    unittest.main()
