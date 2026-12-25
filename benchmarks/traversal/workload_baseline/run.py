@@ -230,23 +230,93 @@ def git_state(root):
     return {"commit": sha, "tree": tree, "status": status}
 
 
-def host_state():
+def parse_linux_cpuinfo(cpuinfo_text):
+    """Parse Linux /proc/cpuinfo into the runner's canonical CPU identity."""
+    if not isinstance(cpuinfo_text, str) or not cpuinfo_text.strip():
+        raise RunnerError("stable CPU identity unavailable: empty /proc/cpuinfo")
+
+    records = []
+    current = {}
+    required = ("processor", "vendor_id", "model name", "cpu family",
+                "model", "stepping", "physical id", "core id")
+    numeric = ("processor", "cpu family", "model", "stepping", "physical id", "core id")
+    common = ("vendor_id", "model name", "cpu family", "model", "stepping")
+
+    for line_number, line in enumerate(cpuinfo_text.splitlines(), 1):
+        if not line.strip(" \t\r"):
+            if current:
+                records.append(current)
+                current = {}
+            elif records:
+                raise RunnerError(
+                    f"malformed /proc/cpuinfo: empty CPU record before line {line_number}"
+                )
+            continue
+        if ":" not in line:
+            raise RunnerError(
+                f"malformed /proc/cpuinfo line {line_number}: missing ':' separator"
+            )
+        key, value = line.split(":", 1)
+        key = key.strip(" \t")
+        value = value.strip(" \t")
+        if not key:
+            raise RunnerError(f"malformed /proc/cpuinfo line {line_number}: empty key")
+        if key in current:
+            raise RunnerError(f"duplicate /proc/cpuinfo field '{key}' in CPU record")
+        current[key] = value
+
+    if current:
+        records.append(current)
+    if not records:
+        raise RunnerError("stable CPU identity unavailable: no CPU records")
+
+    processor_ids = set()
+    physical_cores = set()
+    reference_identity = None
+    for record_index, record in enumerate(records):
+        for field in required:
+            if field not in record or not record[field]:
+                raise RunnerError(
+                    f"stable CPU metadata unavailable: CPU record {record_index} field '{field}'"
+                )
+        for field in numeric:
+            if re.fullmatch(r"[0-9]+", record[field]) is None:
+                raise RunnerError(
+                    f"invalid /proc/cpuinfo integer '{field}' in CPU record {record_index}"
+                )
+        identity = tuple(record[field] for field in common)
+        if reference_identity is None:
+            reference_identity = identity
+        elif identity != reference_identity:
+            raise RunnerError(f"conflicting CPU identity in CPU record {record_index}")
+        processor_id = int(record["processor"])
+        if processor_id in processor_ids:
+            raise RunnerError(f"duplicate logical processor ID: {processor_id}")
+        processor_ids.add(processor_id)
+        physical_cores.add((int(record["physical id"]), int(record["core id"])))
+
+    first = records[0]
+    logical_ids = sorted(str(value) for value in processor_ids)
+    return {
+        "vendor": first["vendor_id"],
+        "model": first["model name"],
+        "family": first["cpu family"],
+        "model_id": first["model"],
+        "stepping": first["stepping"],
+        "logical_cpu_ids": logical_ids,
+        "logical_cpu_count": len(logical_ids),
+        "physical_core_count": len(physical_cores),
+    }
+
+
+def host_state(cpuinfo_text=None):
     """Return stable host identity fields; exclude dynamic RAM and CPU telemetry."""
     if sys.platform.startswith("linux"):
-        blocks = Path("/proc/cpuinfo").read_text(encoding="utf-8").strip().split("\n\n")
-        records = [dict(line.split(":", 1) for line in block.splitlines() if ":" in line) for block in blocks]
-        if not records:
-            raise RunnerError("stable CPU identity unavailable")
-        first = records[0]
-        required = ("vendor_id", "model name", "cpu family", "model", "stepping")
-        if any(not first.get(key, "").strip() for key in required):
-            raise RunnerError("stable CPU metadata unavailable")
-        cpu_ids = sorted({row.get("processor", "").strip() for row in records})
-        if not cpu_ids or "" in cpu_ids or len(cpu_ids) != len(records):
-            raise RunnerError("stable CPU topology unavailable")
-        cores = {(row.get("physical id", "0").strip(),
-                  row.get("core id", row.get("processor", "")).strip()) for row in records}
-        match = re.search(r"^MemTotal:\s+(\d+)\s+kB$", Path("/proc/meminfo").read_text(), re.MULTILINE)
+        if cpuinfo_text is None:
+            cpuinfo_text = Path("/proc/cpuinfo").read_text(encoding="utf-8")
+        cpu = parse_linux_cpuinfo(cpuinfo_text)
+        match = re.search(r"^MemTotal:\s+(\d+)\s+kB$",
+                          Path("/proc/meminfo").read_text(), re.MULTILINE)
         if not match:
             raise RunnerError("stable physical RAM total unavailable")
         policies = sorted(Path("/sys/devices/system/cpu").glob("cpufreq/policy*"))
@@ -264,10 +334,6 @@ def host_state():
                     raise RunnerError("CPU power policy field is unknown: " + str(field))
                 values[name] = value
             power.append({"policy": policy.name, **values})
-        cpu = {"vendor": first["vendor_id"].strip(), "model": first["model name"].strip(),
-               "family": first["cpu family"].strip(), "model_id": first["model"].strip(),
-               "stepping": first["stepping"].strip(), "logical_cpu_ids": cpu_ids,
-               "logical_cpu_count": len(cpu_ids), "physical_core_count": len(cores)}
         ram = {"mem_total_kib": int(match.group(1))}
     elif sys.platform == "darwin":
         values = command(["sysctl", "-n", "hw.model", "hw.physicalcpu", "hw.logicalcpu", "hw.memsize"]).splitlines()
