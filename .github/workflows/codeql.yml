@@ -9,8 +9,17 @@ on:
     branches:
       - main
 
+  merge_group:
+    types: [checks_requested]
+
+  workflow_dispatch:
+
   schedule:
     - cron: '0 3 * * 0'
+
+concurrency:
+  group: codeql-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -27,6 +36,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      - name: Record checkout revision
+        working-directory: ${{ github.workspace }}
+        run: python3 tools/ci/record_revision.py
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4

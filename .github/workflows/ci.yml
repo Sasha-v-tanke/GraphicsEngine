@@ -8,18 +8,36 @@ on:
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+  merge_group:
+    types: [checks_requested]
 
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Checks to execute
+        type: choice
+        default: heavy-macos
+        options: [fast, full, small-linux, sanitizers-linux, benchmark-catalog-linux, vulkan-compute-linux, medium-macos, heavy-macos]
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+env:
+  CMAKE_CXX_COMPILER_LAUNCHER: ccache
+  CCACHE_MAXSIZE: 500M
 
 
 jobs:
   small-linux:
     name: Small / Linux
     runs-on: ubuntu-24.04
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'small-linux'
 
     env:
       CC: clang-23
@@ -30,6 +48,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Record checkout revision
+        run: |
+          python3 tools/ci/record_revision.py
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
 
       - name: Install dependencies
         run: |
@@ -42,6 +79,7 @@ jobs:
           sudo apt-get update
 
           sudo apt-get install -y \
+            ccache \
             clang-23 \
             clang-tidy-23 \
             clang-format-23 \
@@ -60,6 +98,7 @@ jobs:
       - name: Run dynamic AABB tree benchmark
         run: |
           ctest --test-dir cmake-build-ci-lite --verbose --no-tests=error \
+            --output-junit "$GITHUB_WORKSPACE/ci-evidence/dynamic-aabb.xml" \
             -R '^GraphicsEngineDynamicAabbTreeScaleTests$'
 
       - name: Run Performance Hub storage tests
@@ -72,7 +111,7 @@ jobs:
             -DGRAPHICS_ENGINE_BUILD_VULKAN=OFF \
             -DGRAPHICS_ENGINE_BUILD_GLFW=OFF
           cmake --build build/performance-hub --target GraphicsEnginePerformanceHubStorageTests
-          ctest --test-dir build/performance-hub -R '^GraphicsEnginePerformanceHubStorageTests$' --output-on-failure
+          ctest --test-dir build/performance-hub --no-tests=error --output-junit "$GITHUB_WORKSPACE/ci-evidence/hub-storage.xml" -R '^GraphicsEnginePerformanceHubStorageTests$' --output-on-failure
 
       - name: Show test log
         if: failure()
@@ -81,10 +120,24 @@ jobs:
             cat tests/result/test-small.log
           fi
 
+      - name: Upload small-linux evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-small-linux-evidence-${{ github.run_attempt }}
+          path: |
+            ci-evidence/
+            tests/result/*.log
+            tests/result/*.xml
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
+
   sanitizers-linux:
     name: ASan + UBSan / Linux
     runs-on: ubuntu-24.04
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'sanitizers-linux'
 
     env:
       CC: clang-23
@@ -93,6 +146,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Record checkout revision
+        run: |
+          python3 tools/ci/record_revision.py
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
 
       - name: Install dependencies
         run: |
@@ -105,6 +177,7 @@ jobs:
           sudo apt-get update
 
           sudo apt-get install -y \
+            ccache \
             clang-23 \
             libclang-rt-23-dev \
             libglm-dev \
@@ -120,10 +193,24 @@ jobs:
             cat tests/result/sanitizers.log
           fi
 
+      - name: Upload sanitizers-linux evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-sanitizers-linux-evidence-${{ github.run_attempt }}
+          path: |
+            ci-evidence/
+            tests/result/*.log
+            tests/result/*.xml
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
+
   benchmark-catalog-linux:
     name: Benchmark catalog / Linux
     runs-on: ubuntu-24.04
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'benchmark-catalog-linux'
 
     env:
       CC: clang-23
@@ -135,6 +222,25 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Record checkout revision
+        run: |
+          python3 tools/ci/record_revision.py
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
+
       - name: Install dependencies
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
@@ -144,7 +250,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm.list
 
           sudo apt-get update
-          sudo apt-get install -y clang-23 libbenchmark-dev libglm-dev libsqlite3-dev
+          sudo apt-get install -y ccache clang-23 libbenchmark-dev libglm-dev libsqlite3-dev
 
       - name: Run catalog unit tests
         run: python3 -m unittest tools.performance_hub.tests.test_benchmark_catalog -v
@@ -194,9 +300,10 @@ jobs:
           } 2>&1 | tee "$verification/runner-e2e.log"
 
       - name: Upload Job Runner evidence
+        if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: performance-hub-runner-e2e
+          name: performance-hub-runner-e2e-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/performance-hub-e2e/runner-e2e.log
             ${{ runner.temp }}/performance-hub-e2e/pytest/*0/data/jobs/*/benchmark.*.log
@@ -210,12 +317,28 @@ jobs:
             --benchmark_filter='^BM_TypedSystemQuery/' \
             --benchmark_min_time=0.05s \
             --benchmark_repetitions=3 \
-            --benchmark_report_aggregates_only=true
+            --benchmark_report_aggregates_only=true \
+            --benchmark_out=ci-evidence/typed-ecs-benchmarks.json \
+            --benchmark_out_format=json
+
+      - name: Upload benchmark-catalog-linux evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-benchmark-catalog-linux-evidence-${{ github.run_attempt }}
+          path: |
+            ci-evidence/
+            tests/result/*.log
+            tests/result/*.xml
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
 
   vulkan-compute-linux:
     name: Vulkan compute / Linux (lavapipe)
     runs-on: ubuntu-24.04
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'vulkan-compute-linux'
 
     env:
       CC: clang-23
@@ -227,6 +350,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Record checkout revision
+        run: |
+          python3 tools/ci/record_revision.py
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
+
       - name: Install Vulkan software driver and build dependencies
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
@@ -234,7 +376,7 @@ jobs:
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
-          sudo apt-get install -y clang-23 libglm-dev libgtest-dev libglfw3-dev \
+          sudo apt-get install -y ccache clang-23 libglm-dev libgtest-dev libglfw3-dev \
             libvulkan-dev libvulkan-volk-dev mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
           icd="$(dpkg -L mesa-vulkan-drivers | grep -E '/lvp_icd(\.[^.]+)?\.json$')"
           test -f "$icd"
@@ -246,20 +388,55 @@ jobs:
           cmake --build --preset ci-vulkan-glfw --target GraphicsEngineVulkanComputeExecutionTests
           xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
             ctest --test-dir cmake-build-ci-vulkan-glfw --no-tests=error --output-on-failure \
+            --output-junit "$GITHUB_WORKSPACE/ci-evidence/vulkan-compute.xml" \
             -R '^GraphicsEngineVulkanComputeExecutionTests$'
+
+      - name: Upload vulkan-compute-linux evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-vulkan-compute-linux-evidence-${{ github.run_attempt }}
+          path: |
+            ci-evidence/
+            tests/result/*.log
+            tests/result/*.xml
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
 
   medium-macos:
     name: Medium / MacOS
     runs-on: macos-26
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.profile == 'fast' || inputs.profile == 'full' || inputs.profile == 'medium-macos'
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Record checkout revision
+        run: |
+          python3 tools/ci/record_revision.py
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
+
       - name: Install dependencies
         run: |
           brew install \
+            ccache \
             glm \
             glfw \
             vulkan-volk \
@@ -275,18 +452,52 @@ jobs:
             cat tests/result/test-medium.log
           fi
 
+      - name: Upload medium-macos evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-medium-macos-evidence-${{ github.run_attempt }}
+          path: |
+            ci-evidence/
+            tests/result/*.log
+            tests/result/*.xml
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn
+
   heavy-macos:
     name: Heavy / MacOS
     runs-on: macos-26
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full')) || (github.event_name == 'workflow_dispatch' && (inputs.profile == 'full' || inputs.profile == 'heavy-macos'))
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Record checkout revision
+        run: |
+          python3 tools/ci/record_revision.py
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      - name: Upload checkout identity
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-revision-${{ github.job }}-${{ github.run_attempt }}
+          path: ci-evidence/revision.txt
+          if-no-files-found: error
+
+      - name: Restore compiler cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('CMakePresets.json', 'CMakeLists.txt', '**/*.cmake', '.github/workflows/ci.yml') }}-
+
       - name: Install dependencies
         run: |
           brew install \
+            ccache \
             glm \
             glfw \
             molten-vk \
@@ -313,3 +524,17 @@ jobs:
           if [ -f cmake-build-ci-vulkan-glfw/Testing/Temporary/LastTest.log ]; then
             cat cmake-build-ci-vulkan-glfw/Testing/Temporary/LastTest.log
           fi
+
+      - name: Upload heavy-macos evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ci-heavy-macos-evidence-${{ github.run_attempt }}
+          path: |
+            ci-evidence/
+            tests/result/*.log
+            tests/result/*.xml
+            cmake-build-*/Testing/Temporary/*.log
+            cmake-build-*/**/Testing/Temporary/*.log
+            build/performance-hub/Testing/Temporary/*.log
+          if-no-files-found: warn

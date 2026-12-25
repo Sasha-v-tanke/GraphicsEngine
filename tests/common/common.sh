@@ -60,8 +60,8 @@ run_ctest_label() {
     fi
 
     if [[ ! -f "${BUILD_DIR}/CTestTestfile.cmake" ]]; then
-        printf 'test: no CTest tests are registered; skipping label "%s"\n' "${label}"
-        return 0
+        printf 'test: no CTest tests are registered for label "%s"\n' "${label}" >&2
+        return 1
     fi
 
     local start_time="${SECONDS}"
@@ -77,6 +77,8 @@ run_ctest_label() {
     if ctest \
         --test-dir "${BUILD_DIR}" \
         --output-on-failure \
+        --no-tests=error \
+        --output-junit "${LOGS_DIR}/ctest-${CMAKE_PRESET}-${label}.xml" \
         --label-regex "^${label}$" \
         >>"${log_file}" 2>&1; then
 

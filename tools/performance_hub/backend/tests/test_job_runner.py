@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import fcntl
 import hashlib
 import json
@@ -14,6 +15,8 @@ import time
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -22,13 +25,45 @@ from fastapi.testclient import TestClient
 from performance_hub.api.errors import ApiError
 from performance_hub.api.job_logs import CHUNK_BYTES, FRAME_BYTES, TAIL_BYTES
 from performance_hub.api.routes.jobs import event_stream
-from performance_hub.application.job_process import supported
+from performance_hub.application import job_process
 from performance_hub.application.presets import PresetInput, PresetsService
 from performance_hub.config import Settings
 from performance_hub.main import create_app
 from performance_hub.server import create_server
 
-pytestmark = pytest.mark.skipif(not supported(), reason="Runner needs POSIX process supervision")
+pytestmark = pytest.mark.skipif(
+    not job_process.supported(), reason="Runner needs POSIX process supervision"
+)
+
+
+@pytest.mark.parametrize(
+    ("platform", "exited", "ignored"),
+    [("darwin", True, True), ("darwin", False, False), ("linux", True, False)],
+)
+def test_process_group_permission_error_requires_an_exited_darwin_leader(
+    monkeypatch: pytest.MonkeyPatch, platform: str, exited: bool, ignored: bool
+) -> None:
+    pid = 1234
+    error = PermissionError(errno.EPERM, "Operation not permitted")
+    killpg = Mock(side_effect=error)
+    waitid = Mock(return_value=object() if exited else None)
+    monkeypatch.setattr(job_process, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(job_process.os, "killpg", killpg)
+    monkeypatch.setattr(job_process.os, "waitid", waitid)
+
+    if ignored:
+        job_process._signal_group(pid, signal.SIGKILL)
+    else:
+        with pytest.raises(PermissionError) as raised:
+            job_process._signal_group(pid, signal.SIGKILL)
+        assert raised.value is error
+
+    killpg.assert_called_once_with(pid, signal.SIGKILL)
+    if platform == "darwin":
+        waitid.assert_called_once_with(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    else:
+        waitid.assert_not_called()
+
 
 REPOSITORY = Path(__file__).resolve().parents[4]
 CASES = ["BM_Case[1]", "BM_Case[2]"]

@@ -1,6 +1,7 @@
 """Supervise a POSIX command even when the backend exits without shutdown."""
 
 import asyncio
+import errno
 import os
 import selectors
 import signal
@@ -38,6 +39,12 @@ def _signal_group(pid: int, sig: signal.Signals) -> None:
         os.killpg(pid, sig)
     except ProcessLookupError:
         pass
+    except PermissionError as error:
+        # Darwin can report EPERM for a group with only its unreaped leader.
+        if sys.platform != "darwin" or error.errno != errno.EPERM:
+            raise
+        if not os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            raise
 
 
 def _supervise(command: list[str], timeout: float, import_lock_fd: int | None = None) -> int:

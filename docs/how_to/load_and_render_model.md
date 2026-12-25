@@ -73,7 +73,7 @@ RotateModelSystem меняет поворот модели и aspect ratio ка�
 SetViewport публикует только скалярное отношение сторон через atomic при положительных размерах;
 оконный поток не меняет компоненты напрямую.
 
-См. [ECS](../about/ecs.md) и [компоненты Renderer](../../renderer/render_components.h).
+См. внутренние заметки [ECS](../../ecs/README.md) и [компоненты Renderer](../../renderer/render_components.h).
 
 ## 4. Подготовить физические ресурсы
 
@@ -149,3 +149,20 @@ Sample 7 не реализует интерактивный reload/unload, strea
 [Renderer](../about/renderer.md) и [интеграционные тесты](../../renderer/presentation/test/automatic_preparation.cpp).
 Для собственного прохода см. [custom_render_pass.md](custom_render_pass.md).
 Не переносите внутренний runner sample 5 или NModel::Scene в установленный SDK как публичные классы.
+
+## 7. Проверки и ограничения доказательств
+
+Нативные запуски SampleModel и SampleSceneSwitching выполнялись на macOS ARM64 (Apple M3 Pro)
+с Vulkan и GLFW. SampleModel дважды завершился с кодом 0 и счётчиками
+`submitted=600 completed=600 recycled=600`; SampleSceneSwitching завершился с кодом 0.
+Три запуска с отсутствующими или повреждёнными assets завершились с ожидаемым кодом 1.
+Отдельно проверялись resize и suspension/resume presentation.
+
+На Linux выполнялись только compile/link проверка существующих samples и отдельный CPU negative
+harness. Linux не использовался для нативного оконного запуска или получения приведённых счётчиков.
+
+Визуальная корректность итогового изображения остаётся непроверенной. Счётчики кадров и успешная
+подготовка GPU-ресурсов не подтверждают правильность пикселей, текстуры, ориентации или освещения.
+Просмотренные автоматизированные тесты проверяют декодирование изображений, геометрию,
+snapshot, draw/descriptor metadata и GPU lifetime, но не содержат golden-image или readback
+сравнения итоговых пикселей. Поэтому они не заменяют визуальную проверку и не закрывают эту часть AC1.
