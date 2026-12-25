@@ -321,14 +321,10 @@ PhotometryResult<NMath::Vec3> ColorTemperatureToLinearRgbTint(float temperatureK
     const double temperature = static_cast<double>(temperatureKelvin);
     const double temperatureSquared = temperature * temperature;
 
-    const double uNumerator = 0.860117757 + 1.54118254e-4 * temperature
-                              + 1.28641212e-7 * temperatureSquared;
-    const double uDenominator = 1.0 + 8.42420235e-4 * temperature
-                                + 7.08145163e-7 * temperatureSquared;
-    const double vNumerator = 0.317398726 + 4.22806245e-5 * temperature
-                              + 4.20481691e-8 * temperatureSquared;
-    const double vDenominator = 1.0 - 2.89741816e-5 * temperature
-                                + 1.61456053e-7 * temperatureSquared;
+    const double uNumerator = 0.860117757 + 1.54118254e-4 * temperature + 1.28641212e-7 * temperatureSquared;
+    const double uDenominator = 1.0 + 8.42420235e-4 * temperature + 7.08145163e-7 * temperatureSquared;
+    const double vNumerator = 0.317398726 + 4.22806245e-5 * temperature + 4.20481691e-8 * temperatureSquared;
+    const double vDenominator = 1.0 - 2.89741816e-5 * temperature + 1.61456053e-7 * temperatureSquared;
 
     const double u = uNumerator / uDenominator;
     const double v = vNumerator / vDenominator;
