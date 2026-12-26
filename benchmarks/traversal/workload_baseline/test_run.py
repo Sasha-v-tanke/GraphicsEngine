@@ -457,6 +457,163 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
 
 
 
+
+
+    def test_owner_lifecycle_prepare_pause_resume_verify_uses_pinned_builds(self):
+        import run
+        host = json.loads(self.env["GE_FIXTURE_HOST"])
+        git = json.loads(self.env["GE_FIXTURE_GIT"])
+        observations = {"meminfo": "MemFree: 1"}
+        args = [str(self.output), "--smoke", "--repetitions", "1", "--min-time", "0.001s"]
+        providers = {
+            "root_override": self.root,
+            "host_provider": lambda: host,
+            "git_provider": lambda ignored: git,
+            "observations_provider": lambda: observations,
+        }
+        with mock.patch.dict(os.environ, self.env):
+            with mock.patch("run.run_isolated", wraps=run.run_isolated) as prepare_children:
+                prepared = run._main_legacy(
+                    args, **providers, lifecycle_mode="prepare",
+                    lifecycle=run.Lifecycle(self.output, None),
+                )
+            self.assertEqual(prepared["status"], "PREPARED")
+            prepare_args = [call.args[0] for call in prepare_children.call_args_list]
+            self.assertEqual(sum("--preset" in command for command in prepare_args), 4)
+            self.assertEqual(sum("--build" in command for command in prepare_args), 4)
+            self.assertEqual(set(json.loads((self.output / "preparation.json").read_text())["snapshots"]), {
+                "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"
+            })
+            self.assertFalse(self.invocations.exists())
+
+            class PauseAfterFirstCommit(run.Lifecycle):
+                def __init__(self, output):
+                    super().__init__(output, None)
+                    self.boundaries = 0
+
+                def boundary(self):
+                    self.boundaries += 1
+                    if self.boundaries == 15:
+                        self.reason = "fixture-pause"
+                        raise run.PauseRequested(self.reason)
+
+            with mock.patch("run.run_isolated", wraps=run.run_isolated) as run_children:
+                paused = run._main_legacy(
+                    args + ["--resume"], **providers, lifecycle_mode="run",
+                    lifecycle=PauseAfterFirstCommit(self.output),
+                )
+            self.assertEqual(paused["status"], "PAUSED")
+            self.assertEqual(paused["actual_count"], 1)
+            self.assertEqual(len(self.invocations.read_text().splitlines()), 1)
+            run_args = [call.args[0] for call in run_children.call_args_list]
+            self.assertFalse(any("--preset" in command or "--build" in command for command in run_args))
+
+            with mock.patch("run.run_isolated", wraps=run.run_isolated) as resumed_children:
+                completed = run._main_legacy(
+                    args + ["--resume"], **providers, lifecycle_mode="run",
+                    lifecycle=run.Lifecycle(self.output, None),
+                )
+            self.assertTrue(completed["complete"])
+            self.assertEqual(completed["actual_count"], 38)
+            invocation_ids = self.invocations.read_text().splitlines()
+            self.assertEqual(len(invocation_ids), 38)
+            self.assertEqual(len(set(invocation_ids)), 38)
+            resumed_args = [call.args[0] for call in resumed_children.call_args_list]
+            self.assertFalse(any("--preset" in command or "--build" in command for command in resumed_args))
+
+            verified = run._main_legacy(
+                args + ["--resume"], **providers, lifecycle_mode="verify",
+                lifecycle=run.Lifecycle(self.output, None),
+            )
+            self.assertEqual(verified["status"], "VERIFIED")
+            self.assertEqual(len(self.invocations.read_text().splitlines()), 38)
+
+
+class LifecycleContractTests(unittest.TestCase):
+    def test_time_budget_parser_is_strict(self):
+        import argparse
+        from run import parse_duration
+        self.assertEqual(parse_duration("45m"), 2700.0)
+        self.assertEqual(parse_duration("30s"), 30.0)
+        self.assertEqual(parse_duration("2h"), 7200.0)
+        for value in ("0s", "-1m", "5", "1d", "nanm"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                parse_duration(value)
+
+    def test_budget_expiry_is_observed_only_at_safe_boundary(self):
+        from run import Lifecycle, PauseRequested
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch("run.time.monotonic", side_effect=(100.0, 161.0)):
+                lifecycle = Lifecycle(temporary, 60.0)
+                self.assertIsNone(lifecycle.reason)
+                with self.assertRaises(PauseRequested):
+                    lifecycle.boundary()
+                self.assertEqual(lifecycle.reason, "time-budget")
+
+    def test_signal_is_only_a_pause_flag(self):
+        import run
+        from run import Lifecycle, PauseRequested
+        with tempfile.TemporaryDirectory() as temporary:
+            old_signal = run._PAUSE_SIGNAL
+            try:
+                run._PAUSE_SIGNAL = True
+                lifecycle = Lifecycle(temporary, None)
+                with self.assertRaises(PauseRequested):
+                    lifecycle.boundary()
+                self.assertEqual(lifecycle.reason, "signal")
+            finally:
+                run._PAUSE_SIGNAL = old_signal
+
+    def test_pause_request_is_durable_and_idempotent(self):
+        from run import pause_session, PAUSE_REQUEST
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            (output / "identity.json").write_text("{}")
+            self.assertIn("durably", pause_session(output))
+            self.assertEqual(pause_session(output), "pause already requested")
+            request = json.loads((output / PAUSE_REQUEST).read_text())
+            self.assertEqual(request["protocol_version"], 3)
+
+    def test_preparation_manifest_pins_four_snapshots_and_rejects_tampering(self):
+        from run import commit_preparation_snapshot, validate_preparation, RunnerError
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            labels = ("Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc")
+            builds = {}
+            for label in labels:
+                directory = output / label
+                build = directory / "build"
+                build.mkdir(parents=True)
+                for name in ("build.log", "CMakeCache.txt", "compile_commands.json",
+                             "runtime-inspection.txt"):
+                    (directory / name).write_text(label + ":" + name)
+                binary = build / "GraphicsEngineBenchmarks"
+                binary.write_text(label + ":binary")
+                binary.chmod(0o755)
+                builds[label] = {
+                    "configure": ["cmake", "--preset", "benchmark"],
+                    "build": ["cmake", "--build", str(build)],
+                    "compiler": {"path": "fixture-cxx"},
+                    "binary": {"path": str(binary), "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()},
+                }
+            (output / "identity.json").write_bytes(canonical({"builds": builds}))
+            for label in labels:
+                commit_preparation_snapshot(output, IDENTITY_DIGEST, label)
+            manifest = validate_preparation(output, IDENTITY_DIGEST)
+            self.assertEqual(set(manifest["snapshots"]), set(labels))
+            binary = Path(builds["Debug-timing"]["binary"]["path"])
+            binary.write_text("tampered")
+            with self.assertRaisesRegex(RunnerError, "pinned build artifact changed"):
+                validate_preparation(output, IDENTITY_DIGEST)
+
+    def test_child_process_is_started_in_its_own_session(self):
+        from run import run_isolated
+        with mock.patch("run.subprocess.run") as mocked:
+            mocked.return_value.returncode = 0
+            run_isolated(["fake-child"])
+            self.assertTrue(mocked.call_args.kwargs["start_new_session"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

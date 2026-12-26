@@ -1,5 +1,38 @@
 # ECS workload baseline (IMPROVE-0086)
 
+## Owner-operated local session lifecycle
+
+Use one durable session directory for preparation and every subsequent invocation:
+
+```sh
+python3 benchmarks/traversal/workload_baseline/run.py prepare --session /absolute/path/to/ecs-stage-b-session --time-budget 30m
+python3 benchmarks/traversal/workload_baseline/run.py verify --session /absolute/path/to/ecs-stage-b-session
+python3 benchmarks/traversal/workload_baseline/run.py run --session /absolute/path/to/ecs-stage-b-session --time-budget 45m
+python3 benchmarks/traversal/workload_baseline/run.py pause --session /absolute/path/to/ecs-stage-b-session
+```
+
+Preparation independently commits Debug-timing, Debug-alloc, Release-timing and
+Release-alloc snapshots. Repeating prepare verifies committed snapshots and continues
+only at a configuration without a committed snapshot. Each snapshot pins build inputs,
+the executable, CMake cache, compile database, build log and runtime-inspection hashes.
+Run requires all four snapshots and never invokes CMake; it resumes at the first
+uncommitted measurement ID. Verify checks the pinned snapshots, runtime provenance and
+transaction recovery state without launching measurements.
+
+The optional time budget is a soft bound. Active child operations run in separate process
+sessions and finish naturally; the runner validates and commits their completed result
+before reporting PAUSED. SIGINT/SIGTERM handlers only request pause. The separate pause
+command writes a durable request. Shut down only after PAUSED_SAFE_TO_SHUT_DOWN.
+
+PAUSED is not baseline completion. COMPLETE remains exactly 5,762/5,762 measurements.
+Darwin shared-cache provenance remains fail-closed until its supported adapter is
+implemented and natively qualified. No Mac qualification or baseline is performed by
+the implementation tests.
+
+Keep the session directory intact, preserve free space and back it up before cleaning it.
+Do not move it to another host or change its identity.
+
+
 This is single-host checkpoint tooling for one immutable experiment. It does not shard or
 combine outputs. Stage B remains separate and is not part of this support task.
 

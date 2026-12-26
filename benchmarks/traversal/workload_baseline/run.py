@@ -11,11 +11,171 @@ import os
 import platform
 import re
 import shlex
-import shutil
+import signal
 import socket
 import subprocess
 import sys
+import time
 import uuid
+
+PAUSE_REQUEST = "pause.request"
+LIFECYCLE_STATE = "lifecycle.json"
+PREPARATION = "preparation.json"
+_PAUSE_SIGNAL = False
+
+
+class PauseRequested(Exception):
+    pass
+
+
+def parse_duration(value):
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(s|m|h)", value)
+    if not match:
+        raise argparse.ArgumentTypeError("expected a positive duration such as 30s, 45m or 2h")
+    seconds = float(match.group(1)) * {"s": 1.0, "m": 60.0, "h": 3600.0}[match.group(2)]
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("time budget must be positive and finite")
+    return seconds
+
+
+class Lifecycle:
+    def __init__(self, output, budget):
+        self.output = Path(output)
+        self.started = time.monotonic()
+        self.deadline = None if budget is None else self.started + budget
+        self.reason = None
+
+    def boundary(self):
+        global _PAUSE_SIGNAL
+        if _PAUSE_SIGNAL:
+            self.reason = "signal"
+        elif (self.output / PAUSE_REQUEST).exists():
+            self.reason = "owner-request"
+        elif self.deadline is not None and time.monotonic() >= self.deadline:
+            self.reason = "time-budget"
+        if self.reason:
+            raise PauseRequested(self.reason)
+
+    def consume_request(self):
+        request = self.output / PAUSE_REQUEST
+        if request.exists():
+            acknowledged = self.output / (PAUSE_REQUEST + ".ack")
+            if acknowledged.exists():
+                raise RunnerError("pause acknowledgement already exists")
+            request.unlink()
+            fsync_dir(self.output)
+
+    def write_state(self, identity_digest, records, expected, status):
+        now = time.monotonic()
+        atomic_write(self.output / LIFECYCLE_STATE, canonical({
+            "protocol_version": VERSION,
+            "identity_digest": identity_digest,
+            "status": status,
+            "reason": self.reason,
+            "committed_build_snapshots": len(read_json(self.output / PREPARATION, "preparation manifest").get("snapshots", {})) if (self.output / PREPARATION).is_file() else 0,
+            "target_build_snapshots": 4,
+            "committed_count": len(records),
+            "target_count": len(expected),
+            "next_record_id": next((key for key in sorted(expected) if key not in records), None),
+            "elapsed_seconds": now - self.started,
+            "deadline_overshoot_seconds": max(0.0, now - self.deadline) if self.deadline else 0.0,
+        }))
+
+
+def pause_session(session):
+    output = Path(session).expanduser().resolve()
+    if not output.is_dir() or not (output / IDENTITY).is_file():
+        raise RunnerError("pause requires an initialized existing session")
+    request = output / PAUSE_REQUEST
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(request, flags, 0o600)
+    except FileExistsError:
+        return "pause already requested"
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(canonical({"protocol_version": VERSION, "requested_at": time.time()}))
+        stream.flush()
+        os.fsync(stream.fileno())
+    fsync_dir(output)
+    return "pause request durably recorded"
+
+
+def run_isolated(args, cwd=None, check=True, capture_output=False):
+    result = subprocess.run(
+        args, cwd=cwd, check=False, text=True,
+        stdout=subprocess.PIPE if capture_output else None,
+        stderr=subprocess.STDOUT if capture_output else None,
+        start_new_session=True,
+    )
+    if check and result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, args, output=result.stdout)
+    return result
+
+
+def commit_preparation_snapshot(output, identity_digest, label):
+    identity = read_json(Path(output) / IDENTITY, "identity")
+    provenance = identity.get("builds", {}).get(label)
+    if not isinstance(provenance, dict):
+        raise RunnerError("build snapshot provenance missing: " + label)
+    directory = Path(output) / label
+    artifacts = []
+    for name in ("build.log", "CMakeCache.txt", "compile_commands.json", "runtime-inspection.txt"):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise RunnerError("build snapshot artifact missing: " + str(path))
+        artifacts.append({"path": str(path.relative_to(output)), "sha256": digest(path)})
+    binary = provenance.get("binary", {})
+    binary_path = Path(binary.get("path", ""))
+    if not binary_path.is_file() or digest(binary_path) != binary.get("sha256"):
+        raise RunnerError("build snapshot executable hash mismatch: " + label)
+    artifacts.append({"path": str(binary_path), "sha256": binary["sha256"]})
+    manifest_path = Path(output) / PREPARATION
+    if manifest_path.exists():
+        manifest = read_json(manifest_path, "preparation manifest")
+        if (not isinstance(manifest, dict) or manifest.get("protocol_version") != VERSION
+                or manifest.get("identity_digest") != identity_digest
+                or not isinstance(manifest.get("snapshots"), dict)):
+            raise RunnerError("preparation manifest identity/schema mismatch")
+    else:
+        manifest = {"protocol_version": VERSION, "identity_digest": identity_digest, "snapshots": {}}
+    snapshot = {
+        "configuration": label, "exit_status": 0,
+        "build_inputs": {"configure": provenance["configure"], "build": provenance["build"],
+                         "compiler": provenance["compiler"]},
+        "artifacts": artifacts, "provenance": provenance,
+    }
+    old = manifest["snapshots"].get(label)
+    if old is not None and old != snapshot:
+        raise RunnerError("committed build snapshot changed: " + label)
+    manifest["snapshots"][label] = snapshot
+    atomic_write(manifest_path, canonical(manifest))
+
+
+def validate_preparation(output, identity_digest):
+    required = {"Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"}
+    manifest = read_json(Path(output) / PREPARATION, "preparation manifest")
+    identity = read_json(Path(output) / IDENTITY, "identity")
+    if (not isinstance(manifest, dict) or manifest.get("protocol_version") != VERSION
+            or manifest.get("identity_digest") != identity_digest
+            or set(manifest.get("snapshots", {})) != required
+            or set(identity.get("builds", {})) != required):
+        raise RunnerError("all four independently committed build snapshots are required")
+    for label in sorted(required):
+        snapshot, provenance = manifest["snapshots"][label], identity["builds"][label]
+        if (snapshot.get("configuration") != label or snapshot.get("exit_status") != 0
+                or snapshot.get("provenance") != provenance):
+            raise RunnerError("build snapshot provenance mismatch: " + label)
+        artifacts = snapshot.get("artifacts")
+        if not isinstance(artifacts, list) or not artifacts:
+            raise RunnerError("build snapshot artifact inventory missing: " + label)
+        for artifact in artifacts:
+            path = Path(artifact["path"])
+            if not path.is_absolute():
+                path = Path(output) / path
+            if path.is_symlink() or not path.is_file() or digest(path) != artifact["sha256"]:
+                raise RunnerError("pinned build artifact changed: " + str(path))
+    return manifest
+
 from pathlib import Path
 
 VERSION = 3
@@ -101,7 +261,7 @@ def read_json(path, label):
 
 def command(args, cwd=None):
     try:
-        return subprocess.check_output(args, cwd=cwd, text=True, stderr=subprocess.STDOUT)
+        return run_isolated(args, cwd=cwd, check=True, capture_output=True).stdout
     except (OSError, subprocess.CalledProcessError) as error:
         raise RunnerError(f"command failed {args}: {error}") from error
 
@@ -912,7 +1072,7 @@ class OutputLock:
 
 def verify_layout(output):
     allowed = {MANIFEST, IDENTITY, LOCK, LOCK + ".guard", JOURNAL,
-               "host-observations.json", RAW, STAGING,
+               "host-observations.json", RAW, STAGING, PREPARATION, LIFECYCLE_STATE, PAUSE_REQUEST,
                "Debug-alloc", "Debug-timing", "Release-alloc", "Release-timing"}
     extra = {path.name for path in Path(output).iterdir()} - allowed
     if extra:
@@ -934,15 +1094,16 @@ def copy_immutable(source, destination):
 
 def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
               identity_digest, records, expected, phase="execute", resume=False,
-              fault_hook=None):
+              fault_hook=None, boundary=None, allow_unprepared=False):
     if phase not in ("prepare", "catalog", "execute"):
         raise RunnerError("unknown build phase: " + phase)
     label = config + ("-alloc" if alloc else "-timing")
     directory = output / label
-    if resume:
-        if not directory.is_dir():
+    if resume and not directory.is_dir():
+        if not allow_unprepared:
             raise RunnerError("trusted build configuration directory missing: " + label)
-    else:
+        directory.mkdir(exist_ok=True)
+    elif not resume:
         directory.mkdir(exist_ok=True)
     build = directory / "build"
     configure = ["cmake", "--preset", "benchmark", "-B", str(build),
@@ -962,12 +1123,16 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
         raise RunnerError("experiment identity changed")
     old = saved["builds"].get(label)
     if old is None:
-        if resume:
+        if resume and not allow_unprepared:
             raise RunnerError("trusted build provenance missing; refusing resume")
         if phase != "prepare":
             raise RunnerError("build provenance must be prepared before catalog/execute")
         if not (build / "CMakeCache.txt").exists():
-            subprocess.run(configure, cwd=root, check=True)
+            if boundary:
+                boundary()
+            run_isolated(configure, cwd=root, check=True)
+        if boundary:
+            boundary()
         build_log = command(build_args, root)
         write_immutable(directory / "build.log", build_log.encode())
     elif (not (build / "CMakeCache.txt").is_file()
@@ -1021,19 +1186,22 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
         raise RunnerError("linked build/runtime provenance changed")
     if old is None:
         saved["builds"][label] = provenance
-        atomic_write(identity_path, canonical(saved))
     for trusted_source, snapshot in (
             (cache, directory / "CMakeCache.txt"),
             (compile_db, directory / "compile_commands.json")):
-        if resume:
+        if resume and not allow_unprepared:
             if not snapshot.is_file() or digest(snapshot) != digest(trusted_source):
                 raise RunnerError("trusted build evidence snapshot missing or changed: " + str(snapshot))
         else:
             copy_immutable(trusted_source, snapshot)
 
+    if old is None:
+        atomic_write(identity_path, canonical(saved))
     if phase == "prepare":
         return
     if phase == "catalog":
+        if boundary:
+            boundary()
         catalog = set(command(listing).splitlines())
         if catalog != matrix():
             raise RunnerError("benchmark catalog differs from registered 288-case matrix")
@@ -1045,11 +1213,13 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
     if alloc:
         probe_id = label + "/allocation-probe.json"
         if probe_id not in records:
+            if boundary:
+                boundary()
             probe_path = output / STAGING / (uuid.uuid4().hex + ".probe")
             args = [str(binary), "--benchmark_filter=^BM_EcsAllocationProbe$",
                     "--benchmark_min_time=0.01s", "--benchmark_out_format=json",
                     "--benchmark_out=" + str(probe_path)]
-            subprocess.run(args, check=True)
+            run_isolated(args, check=True)
             result = read_json(probe_path, "allocation probe")
             validate_probe(result)
             probe_path.unlink()
@@ -1057,11 +1227,15 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
                          cases=sorted(cases))
             if fault_hook:
                 fault_hook(probe_id)
+            if boundary:
+                boundary()
     for index, case in enumerate(sorted(cases)):
         for repetition in range(repetitions):
             record_id = f"{label}/{index:03d}-{repetition:02d}.json"
             if record_id in records:
                 continue
+            if boundary:
+                boundary()
             stage = output / STAGING / (uuid.uuid4().hex + ".benchmark")
             args = [str(binary), "--benchmark_filter=^" + re.escape(case) + "$",
                     "--benchmark_repetitions=1", "--benchmark_min_time=" + min_time,
@@ -1072,7 +1246,7 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
             if command_path.exists() and read_json(command_path, "saved command") != command_record:
                 raise RunnerError("saved command differs from experiment")
             write_immutable(command_path, canonical(command_record))
-            subprocess.run(args, check=True)
+            run_isolated(args, check=True)
             result = read_json(stage, "benchmark output")
             validate_record(result, case, alloc)
             stage.unlink()
@@ -1080,11 +1254,13 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
                          cases=sorted(cases))
             if fault_hook:
                 fault_hook(record_id)
+            if boundary:
+                boundary()
 
 
 
-def main(argv=None, root_override=None, host_provider=None, git_provider=None,
-         observations_provider=None, fault_hook=None):
+def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider=None,
+         observations_provider=None, fault_hook=None, lifecycle_mode=None, lifecycle=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--repetitions", type=int, default=5)
@@ -1099,7 +1275,10 @@ def main(argv=None, root_override=None, host_provider=None, git_provider=None,
         parser.error("full experiment acceptance requires exactly five repetitions")
     root = Path(root_override).resolve() if root_override else Path(__file__).resolve().parents[3]
     output = args.output.resolve()
-    if args.resume:
+    if lifecycle_mode == "prepare":
+        output.mkdir(parents=True, exist_ok=True)
+        args.resume = (output / IDENTITY).is_file()
+    elif args.resume:
         if not output.is_dir():
             parser.error("--resume requires an existing output directory")
     else:
@@ -1143,7 +1322,8 @@ def main(argv=None, root_override=None, host_provider=None, git_provider=None,
             }
             if (not isinstance(saved, dict) or set(saved) != set(base) | {"builds"}
                     or not isinstance(saved.get("builds"), dict)
-                    or set(saved["builds"]) != required_builds
+                    or not set(saved["builds"]) <= required_builds
+                    or (lifecycle_mode in ("run", "verify") and set(saved["builds"]) != required_builds)
                     or any(not isinstance(value, dict) for value in saved["builds"].values())):
                 raise RunnerError("identity/build provenance schema invalid")
             if {key: value for key, value in saved.items() if key != "builds"} != base:
@@ -1161,26 +1341,146 @@ def main(argv=None, root_override=None, host_provider=None, git_provider=None,
             records = {}
 
         configurations = list(itertools.product(("Debug", "Release"), (False, True)))
-        for config, alloc in configurations:
-            run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
-                      base, identity_digest, records, expected, phase="prepare",
-                      resume=args.resume)
-        for config, alloc in configurations:
-            run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
-                      base, identity_digest, records, expected, phase="catalog",
-                      resume=args.resume)
-        if args.resume:
+        labels = [config + ("-alloc" if alloc else "-timing") for config, alloc in configurations]
+        def boundary():
+            if lifecycle is not None:
+                lifecycle.boundary()
+        paused = False
+        if lifecycle_mode in (None, "prepare"):
+            for (config, alloc), label in zip(configurations, labels):
+                try:
+                    boundary()
+                    run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
+                              base, identity_digest, records, expected, phase="prepare",
+                              resume=args.resume, boundary=boundary,
+                              allow_unprepared=(lifecycle_mode == "prepare"))
+                    if lifecycle_mode == "prepare":
+                        commit_preparation_snapshot(output, identity_digest, label)
+                    boundary()
+                except PauseRequested:
+                    paused = True
+                    break
+            if not paused:
+                for config, alloc in configurations:
+                    try:
+                        boundary()
+                        run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
+                                  base, identity_digest, records, expected, phase="catalog",
+                                  resume=True if lifecycle_mode else args.resume, boundary=boundary)
+                        boundary()
+                    except PauseRequested:
+                        paused = True
+                        break
+        elif lifecycle_mode in ("run", "verify"):
+            validate_preparation(output, identity_digest)
+            for config, alloc in configurations:
+                try:
+                    boundary()
+                    run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
+                              base, identity_digest, records, expected, phase="catalog",
+                              resume=True, boundary=boundary)
+                    boundary()
+                except PauseRequested:
+                    paused = True
+                    break
+        if lifecycle_mode == "prepare" and not paused:
+            preparation = read_json(output / PREPARATION, "preparation manifest")
+            if set(preparation.get("snapshots", {})) != set(labels):
+                raise RunnerError("preparation incomplete; all four snapshots must commit")
+        if lifecycle_mode in ("run", "verify") and not paused:
+            records = recover(output, identity_digest, expected,
+                              cases=sorted(cases), apply=(lifecycle_mode == "run"))
+        if lifecycle_mode == "run" and not paused:
+            for config, alloc in configurations:
+                try:
+                    boundary()
+                    run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
+                              base, identity_digest, records, expected, phase="execute",
+                              resume=True, fault_hook=fault_hook, boundary=boundary)
+                    boundary()
+                except PauseRequested:
+                    paused = True
+                    break
+        if paused:
+            if lifecycle is not None:
+                lifecycle.consume_request()
             records = recover(output, identity_digest, expected,
                               cases=sorted(cases), apply=True)
-        for config, alloc in configurations:
-            run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
-                      base, identity_digest, records, expected, phase="execute",
-                      resume=args.resume, fault_hook=fault_hook)
-        result = write_manifest(output, identity_digest, records, expected)
-        if not result["complete"] or result["actual_count"] != expected_measurements:
-            raise RunnerError("experiment incomplete or raw record count invalid")
+            result = {"complete": False, "actual_count": len(records),
+                      "expected_count": len(expected), "status": "PAUSED"}
+        elif lifecycle_mode in ("prepare", "verify"):
+            result = {"complete": False, "actual_count": len(records),
+                      "expected_count": len(expected),
+                      "status": "PREPARED" if lifecycle_mode == "prepare" else "VERIFIED"}
+        else:
+            result = write_manifest(output, identity_digest, records, expected)
+        if lifecycle is not None:
+            if paused:
+                lifecycle.write_state(identity_digest, records, expected, "PAUSED")
+            elif lifecycle_mode == "prepare":
+                lifecycle.write_state(identity_digest, records, expected, "PREPARED")
+            elif lifecycle_mode == "verify":
+                lifecycle.write_state(identity_digest, records, expected, "VERIFIED")
+            else:
+                lifecycle.write_state(identity_digest, records, expected,
+                                      "COMPLETE" if result["complete"] else "IN_PROGRESS")
+        if lifecycle_mode not in ("prepare", "verify") and not paused:
+            if not result["complete"] or result["actual_count"] != expected_measurements:
+                raise RunnerError("experiment incomplete or raw record count invalid")
         verify_layout(output)
+    if lifecycle is not None and paused:
+        print("PAUSED_SAFE_TO_SHUT_DOWN")
+        print(f"session={output}")
+        print(f"identity={identity_digest}")
+        print(f"committed={result['actual_count']}/{expected_measurements}")
+        print(f"next={next((key for key in sorted(expected) if key not in records), 'none')}")
+        print(f"reason={lifecycle.reason}")
     return result
+
+
+def main(argv=None, root_override=None, host_provider=None, git_provider=None,
+         observations_provider=None, fault_hook=None):
+    global _PAUSE_SIGNAL
+    values = list(sys.argv[1:] if argv is None else argv)
+    if values and values[0] in ("prepare", "run", "pause", "verify"):
+        mode = values.pop(0)
+        cli = argparse.ArgumentParser(description="Owner-operated ECS baseline session")
+        cli.add_argument("--session", required=True, type=Path)
+        cli.add_argument("--time-budget", type=parse_duration, default=None)
+        cli.add_argument("--recover-stale-lock", action="store_true")
+        parsed = cli.parse_args(values)
+        session = parsed.session.expanduser().resolve()
+        if mode == "pause":
+            print(pause_session(session))
+            return {"status": "PAUSE_REQUESTED"}
+        if mode in ("run", "verify") and not session.is_dir():
+            cli.error(mode + " requires an existing session")
+        if mode == "prepare":
+            session.mkdir(parents=True, exist_ok=True)
+        _PAUSE_SIGNAL = False
+        previous = {}
+        def request_pause(signum, frame):
+            global _PAUSE_SIGNAL
+            _PAUSE_SIGNAL = True
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, request_pause)
+        lifecycle = Lifecycle(session, parsed.time_budget)
+        try:
+            legacy_args = [str(session), "--repetitions", "5", "--min-time", "0.1s"]
+            if mode in ("run", "verify") or (mode == "prepare" and (session / IDENTITY).exists()):
+                legacy_args.append("--resume")
+            if parsed.recover_stale_lock:
+                legacy_args.append("--recover-stale-lock")
+            return _main_legacy(legacy_args, root_override=root_override,
+                                host_provider=host_provider, git_provider=git_provider,
+                                observations_provider=observations_provider, fault_hook=fault_hook,
+                                lifecycle_mode=mode, lifecycle=lifecycle)
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+    return _main_legacy(values, root_override=root_override, host_provider=host_provider,
+                        git_provider=git_provider, observations_provider=observations_provider,
+                        fault_hook=fault_hook)
 
 
 if __name__ == "__main__":
