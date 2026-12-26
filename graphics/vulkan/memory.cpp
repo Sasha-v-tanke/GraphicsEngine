@@ -500,7 +500,14 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
         usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     }
     VmaAllocationCreateFlags allocationFlags = MakeAllocationFlags(descriptor.Access);
-    if (diagnostic && std::getenv("GE_RASTER_DEDICATED_MESH") != nullptr) {
+    const bool dedicatedMesh = mesh && std::getenv("GE_RASTER_DEDICATED_MESH") != nullptr;
+    const bool dedicatedVertex =
+            (usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0 && std::getenv("GE_RASTER_DEDICATED_VERTEX") != nullptr;
+    const bool dedicatedIndex =
+            (usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0 && std::getenv("GE_RASTER_DEDICATED_INDEX") != nullptr;
+    const bool dedicatedStaging =
+            usage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT && std::getenv("GE_RASTER_DEDICATED_STAGING") != nullptr;
+    if (dedicatedMesh || dedicatedVertex || dedicatedIndex || dedicatedStaging) {
         allocationFlags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     }
     const VkBufferCreateInfo bufferInfo{

@@ -37,3 +37,9 @@ foreach(mode IN ITEMS NoCull Passthrough)
 endforeach()
 set_property(TEST GraphRasterNoCull APPEND PROPERTY ENVIRONMENT "GE_RASTER_NO_CULL=1")
 set_property(TEST GraphRasterPassthrough APPEND PROPERTY ENVIRONMENT "GE_RASTER_PASSTHROUGH=1")
+foreach(role IN ITEMS MESH VERTEX INDEX STAGING)
+    add_raster_probe("GraphRasterExactDedicated${role}"
+        "GraphPresentation.ParallelSecondariesPreserve*:GraphPresentation.TexturedObjCulls*:GraphPresentation.OffscreenCubeFaces*")
+    set_property(TEST "GraphRasterExactDedicated${role}" APPEND PROPERTY ENVIRONMENT
+        "GE_RASTER_DEDICATED_${role}=1")
+endforeach()
