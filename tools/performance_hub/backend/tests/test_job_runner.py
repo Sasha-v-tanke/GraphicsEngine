@@ -592,7 +592,9 @@ def test_hung_import_cannot_block_queue_recovery(
                 recovered = _stored(settings, job_id)
                 following = _stored(settings, next_id)
                 assert recovered["status"] == "completed"
-                assert (recovered["run_id"] == old_run_id) == commit_before_crash
+                # The durable reservation fixes RunId before the native commit.
+                # A pre-commit crash retries publication with the same identity.
+                assert recovered["run_id"] == old_run_id
                 with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
                     assert sorted(db.execute("SELECT job_id, run_id, status FROM runs")) == sorted(
                         [
@@ -611,6 +613,7 @@ def test_hung_import_cannot_block_queue_recovery(
                     [job_id, next_id] if commit_before_crash else [job_id, job_id, next_id]
                 )
                 assert recovered["run_id"] == attempts[0 if commit_before_crash else 1][2]
+                assert {attempt[2] for attempt in attempts if attempt[1] == job_id} == {old_run_id}
                 assert following["run_id"] == attempts[-1][2]
                 _wait(
                     lambda: (
