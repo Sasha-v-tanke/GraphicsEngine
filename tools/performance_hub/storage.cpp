@@ -360,8 +360,7 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     constexpr std::string_view expected_tags =
             "CREATE TABLE run_tags(key TEXT NOT NULL,value TEXT NOT NULL,"
             "run_id TEXT NOT NULL REFERENCES runs(run_id),PRIMARY KEY(key,value,run_id))";
-    if (tag_sql == nullptr ||
-        NormalizeSql(reinterpret_cast<const char*>(tag_sql)) != NormalizeSql(expected_tags)) {
+    if (tag_sql == nullptr || NormalizeSql(reinterpret_cast<const char*>(tag_sql)) != NormalizeSql(expected_tags)) {
         return std::unexpected(
                 MakeError(ErrorCode::migration, "v2 run_tags constraints or foreign key differ from contract"));
     }
