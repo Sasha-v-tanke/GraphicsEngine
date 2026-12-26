@@ -36,6 +36,13 @@ struct SEvent {
     std::array<uint8_t, 16> Uuid{};
     std::array<char, PATH_CAPACITY> Path{};
     uint16_t PathLength = 0;
+    uint32_t FileType = 0;
+    uint32_t Flags = 0;
+    uint64_t TextVmAddress = 0;
+    uint64_t TextVmSize = 0;
+    uint64_t TextFileOffset = 0;
+    std::array<char, PATH_CAPACITY> InstallId{};
+    uint16_t InstallIdLength = 0;
     EEventKind Kind = EEventKind::ADD;
     EPhase Phase = EPhase::STARTUP;
     bool IsValid = false;
@@ -48,6 +55,7 @@ public:
     bool Record(EEventKind kind, uintptr_t header, intptr_t slide,
                 const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
                 bool isValid) noexcept;
+    bool RecordImage(const SEvent& event) noexcept;
     void SetPhase(EPhase phase) noexcept;
     bool TryStableSnapshot(uint64_t& sequence) const noexcept;
     bool CopyEvents(std::vector<SEvent>& events) const;
@@ -73,7 +81,7 @@ private:
     bool RecordImpl(EEventKind kind, uintptr_t header, intptr_t slide,
                     const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
                     bool isValid, std::atomic<uint32_t>* entered,
-                    const std::atomic<bool>* release) noexcept;
+                    const std::atomic<bool>* release, const SEvent* image = nullptr) noexcept;
 
     std::array<SSlot, EVENT_CAPACITY> m_slots{};
     std::atomic<uint64_t> m_nextSequence{0};
@@ -142,9 +150,8 @@ private:
     static void RemoveImageCallback(const struct mach_header* header, intptr_t slide) noexcept;
     void OnImage(EEventKind kind, const struct mach_header* header, intptr_t slide) noexcept;
     bool Reconcile(std::vector<SImage>& images, uint64_t& sequence);
-    bool EnumerateImages(std::vector<SImage>& images, std::vector<SMapping>& mappings);
-    bool CollectImage(const ::mach_header* header, intptr_t slide,
-                      const char* runtimePath, SImage& image);
+    bool CollectImage(const SEvent& event, SImage& image,
+                      std::vector<SMapping>& mappings);
     bool CollectMappings(const SImage& image, std::vector<SMapping>& mappings);
     bool GetSharedCacheIdentity();
     bool GetExecutableIdentity();

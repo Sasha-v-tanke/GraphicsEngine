@@ -56,10 +56,15 @@ bool CEventJournal::Record(EEventKind kind, uintptr_t header, intptr_t slide,
     return RecordImpl(kind, header, slide, uuid, timestamp, isValid, nullptr, nullptr);
 }
 
+bool CEventJournal::RecordImage(const SEvent& event) noexcept {
+    return RecordImpl(event.Kind, event.Header, event.Slide, event.Uuid,
+                      event.Timestamp, event.IsValid, nullptr, nullptr, &event);
+}
+
 bool CEventJournal::RecordImpl(EEventKind kind, uintptr_t header, intptr_t slide,
                                const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
                                bool isValid, std::atomic<uint32_t>* entered,
-                               const std::atomic<bool>* release) noexcept {
+                               const std::atomic<bool>* release, const SEvent* image) noexcept {
     const uint32_t previous = m_callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
     if (previous != 0) {
         m_failed.store(true, std::memory_order_release);
@@ -107,9 +112,20 @@ bool CEventJournal::RecordImpl(EEventKind kind, uintptr_t header, intptr_t slide
     slot.Event.Kind = kind;
     slot.Event.Phase = phase;
     slot.Event.IsValid = isValid;
+    if (image != nullptr) {
+        slot.Event.FileType = image->FileType;
+        slot.Event.Flags = image->Flags;
+        slot.Event.TextVmAddress = image->TextVmAddress;
+        slot.Event.TextVmSize = image->TextVmSize;
+        slot.Event.TextFileOffset = image->TextFileOffset;
+        slot.Event.InstallId = image->InstallId;
+        slot.Event.InstallIdLength = image->InstallIdLength;
+    }
     slot.Ready.store(1, std::memory_order_release);
     m_callbacksInFlight.fetch_sub(1, std::memory_order_release);
-    return isValid && previous == 0;
+    const bool phaseAllowsEvent = phase != EPhase::TRANSITION
+        && phase != EPhase::MEASUREMENT_WINDOW;
+    return isValid && previous == 0 && phaseAllowsEvent;
 }
 
 void CEventJournal::SetPhase(EPhase phase) noexcept {
@@ -206,7 +222,6 @@ namespace {
 constexpr uint32_t MH_DYLIB_IN_CACHE_FLAG = 0x80000000U;
 constexpr uint32_t MAX_LOAD_COMMANDS = 65536;
 constexpr uint32_t MAX_LOAD_COMMAND_BYTES = 16U * 1024U * 1024U;
-constexpr uint32_t MAX_IMAGE_COUNT = 1024;
 
 std::atomic<CObserver*> g_activeObserver{nullptr};
 std::atomic<uint32_t> g_callbackEntrants{0};
@@ -223,7 +238,7 @@ std::string Hex(const uint8_t* bytes, std::size_t size) {
     return result;
 }
 
-bool ParseCallbackUuid(const mach_header* header, std::array<uint8_t, 16>& uuid) noexcept {
+bool ParseCallbackImage(const mach_header* header, intptr_t slide, SEvent& event) noexcept {
     if (header == nullptr || header->magic != MH_MAGIC_64) {
         return false;
     }
@@ -237,6 +252,8 @@ bool ParseCallbackUuid(const mach_header* header, std::array<uint8_t, 16>& uuid)
     const auto* commands = reinterpret_cast<const uint8_t*>(header64 + 1);
     uint32_t cursor = 0;
     uint32_t uuidCount = 0;
+    uint32_t textCount = 0;
+    uint32_t installIdCount = 0;
     for (uint32_t index = 0; index < header64->ncmds; ++index) {
         if (cursor > header64->sizeofcmds - sizeof(load_command)) {
             return false;
@@ -251,12 +268,52 @@ bool ParseCallbackUuid(const mach_header* header, std::array<uint8_t, 16>& uuid)
                 return false;
             }
             const auto* uuidCommand = reinterpret_cast<const uuid_command*>(command);
-            std::memcpy(uuid.data(), uuidCommand->uuid, uuid.size());
+            std::memcpy(event.Uuid.data(), uuidCommand->uuid, event.Uuid.size());
             ++uuidCount;
+        } else if (command->cmd == LC_SEGMENT_64) {
+            if (command->cmdsize < sizeof(segment_command_64)) {
+                return false;
+            }
+            const auto* segment = reinterpret_cast<const segment_command_64*>(command);
+            if (std::strncmp(segment->segname, "__TEXT", sizeof(segment->segname)) == 0) {
+                event.TextVmAddress = segment->vmaddr;
+                event.TextVmSize = segment->vmsize;
+                event.TextFileOffset = segment->fileoff;
+                ++textCount;
+            }
+        } else if (command->cmd == LC_ID_DYLIB) {
+            if (command->cmdsize < sizeof(dylib_command)) {
+                return false;
+            }
+            const auto* dylib = reinterpret_cast<const dylib_command*>(command);
+            if (dylib->dylib.name.offset < sizeof(dylib_command)
+                    || dylib->dylib.name.offset >= command->cmdsize) {
+                return false;
+            }
+            const char* name = reinterpret_cast<const char*>(command) + dylib->dylib.name.offset;
+            const std::size_t remaining = command->cmdsize - dylib->dylib.name.offset;
+            const std::size_t length = strnlen(name, remaining);
+            if (length == 0 || length >= remaining || length >= PATH_CAPACITY) {
+                return false;
+            }
+            std::memcpy(event.InstallId.data(), name, length + 1);
+            event.InstallIdLength = static_cast<uint16_t>(length);
+            ++installIdCount;
         }
         cursor += command->cmdsize;
     }
-    return cursor == header64->sizeofcmds && uuidCount == 1;
+
+    uint64_t textAddress = 0;
+    if (cursor != header64->sizeofcmds || uuidCount != 1 || textCount != 1
+            || installIdCount > 1 || event.TextVmSize == 0
+            || event.TextVmAddress > UINT64_MAX - event.TextVmSize
+            || !AddSlide(event.TextVmAddress, slide, textAddress)
+            || textAddress != reinterpret_cast<uintptr_t>(header)) {
+        return false;
+    }
+    event.FileType = header64->filetype;
+    event.Flags = header64->flags;
+    return true;
 }
 
 std::string JsonEscape(std::string_view value) {
@@ -537,10 +594,14 @@ void CObserver::RemoveImageCallback(const mach_header* header, intptr_t slide) n
 }
 
 void CObserver::OnImage(EEventKind kind, const mach_header* header, intptr_t slide) noexcept {
-    std::array<uint8_t, 16> uuid{};
-    const bool valid = ParseCallbackUuid(header, uuid);
-    m_journal.Record(kind, reinterpret_cast<uintptr_t>(header), slide, uuid,
-                     mach_absolute_time(), valid);
+    SEvent event{};
+    event.Header = reinterpret_cast<uintptr_t>(header);
+    event.Slide = slide;
+    event.Kind = kind;
+    event.Phase = EPhase::STARTUP;
+    event.Timestamp = mach_absolute_time();
+    event.IsValid = ParseCallbackImage(header, slide, event);
+    m_journal.RecordImage(event);
 }
 
 bool CObserver::Start(const SRequest& request) {
@@ -704,17 +765,28 @@ bool CObserver::CollectMappings(const SImage& image, std::vector<SMapping>& mapp
     return true;
 }
 
-bool CObserver::CollectImage(const mach_header* header, intptr_t slide,
-                              const char* runtimePath, SImage& image) {
-    std::array<char, PATH_CAPACITY> boundedPath{};
-    if (!CopyBoundedPath(boundedPath.data(), boundedPath.size(), runtimePath)
-            || !ParseImage(header, slide, image)) {
+bool CObserver::CollectImage(const SEvent& event, SImage& image,
+                              std::vector<SMapping>& mappings) {
+    if (!event.IsValid || event.InstallIdLength >= PATH_CAPACITY
+            || event.TextVmSize == 0) {
         return false;
     }
-    image.RuntimePath.assign(boundedPath.data());
+    image.HeaderAddress = event.Header;
+    image.Slide = event.Slide;
+    image.Uuid = Hex(event.Uuid.data(), event.Uuid.size());
+    image.FileType = event.FileType;
+    image.Flags = event.Flags;
+    image.TextVmAddress = event.TextVmAddress;
+    image.TextVmSize = event.TextVmSize;
+    image.TextFileOffset = event.TextFileOffset;
+    image.IsCacheImage = (event.Flags & MH_DYLIB_IN_CACHE_FLAG) != 0;
+    if (event.InstallIdLength != 0) {
+        image.InstallId.assign(event.InstallId.data(), event.InstallIdLength);
+    }
 
     uint64_t textAddress = 0;
-    if (!AddSlide(image.TextVmAddress, image.Slide, textAddress)) {
+    if (!AddSlide(image.TextVmAddress, image.Slide, textAddress)
+            || textAddress != image.HeaderAddress) {
         return false;
     }
     SMapping mapping;
@@ -722,33 +794,10 @@ bool CObserver::CollectImage(const mach_header* header, intptr_t slide,
         return false;
     }
     image.BackingPath = mapping.Path;
+    image.RuntimePath = image.InstallId.empty() || image.InstallId.front() != '/'
+        ? mapping.Path : image.InstallId;
     image.FileIdentity = mapping.FileIdentity;
-    return CollectMappings(image, m_mappings);
-}
-
-bool CObserver::EnumerateImages(std::vector<SImage>& images,
-                                std::vector<SMapping>& mappings) {
-    // Called only between stable callback snapshots; concurrent dyld mutation is never assumed safe.
-    const uint32_t imageCount = _dyld_image_count();
-    if (imageCount == 0 || imageCount > MAX_IMAGE_COUNT) {
-        return false;
-    }
-    std::vector<SImage> candidateImages;
-    candidateImages.reserve(imageCount);
-    m_mappings.clear();
-    for (uint32_t index = 0; index < imageCount; ++index) {
-        const mach_header* header = _dyld_get_image_header(index);
-        const intptr_t slide = _dyld_get_image_vmaddr_slide(index);
-        const char* path = _dyld_get_image_name(index);
-        SImage image;
-        if (header == nullptr || path == nullptr || !CollectImage(header, slide, path, image)) {
-            return false;
-        }
-        candidateImages.push_back(std::move(image));
-    }
-    images.swap(candidateImages);
-    mappings.swap(m_mappings);
-    return true;
+    return CollectMappings(image, mappings);
 }
 
 bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
@@ -785,8 +834,16 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
 
         std::vector<SImage> candidateImages;
         std::vector<SMapping> candidateMappings;
-        if (!EnumerateImages(candidateImages, candidateMappings)
-                || candidateImages.size() != active.size()) {
+        candidateImages.reserve(active.size());
+        for (const SEvent& event: active) {
+            SImage image;
+            if (!CollectImage(event, image, candidateMappings)) {
+                m_journal.MarkFailed();
+                return false;
+            }
+            candidateImages.push_back(std::move(image));
+        }
+        if (candidateImages.size() != active.size()) {
             m_journal.MarkFailed();
             return false;
         }
@@ -823,13 +880,15 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
                     resolvedImage = &*known;
                 }
             }
-            if (resolvedImage == nullptr
-                    || !CopyBoundedPath(event.Path.data(), event.Path.size(),
-                                        resolvedImage->RuntimePath.c_str())) {
+            const char* eventPath = resolvedImage != nullptr
+                ? resolvedImage->RuntimePath.c_str()
+                : (event.InstallIdLength != 0 ? event.InstallId.data() : nullptr);
+            if (eventPath == nullptr
+                    || !CopyBoundedPath(event.Path.data(), event.Path.size(), eventPath)) {
                 valid = false;
                 continue;
             }
-            event.PathLength = static_cast<uint16_t>(resolvedImage->RuntimePath.size());
+            event.PathLength = static_cast<uint16_t>(std::strlen(event.Path.data()));
         }
 
 

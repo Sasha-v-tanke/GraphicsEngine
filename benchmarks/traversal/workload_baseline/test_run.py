@@ -607,63 +607,61 @@ class DarwinFormatParserTests(unittest.TestCase):
             parse_dyld_all_image_infos(payload)
 
     def test_child_provenance_never_substitutes_current_process_or_partial_evidence(self):
-        from run import require_observed_darwin_child_provenance
-        with self.assertRaisesRegex(RunnerError, "PID was not observed unambiguously"):
-            require_observed_darwin_child_provenance(100, 101, ["image"], ["mapping"], {"files": [1]}, {})
-        with self.assertRaisesRegex(RunnerError, "DYLD_PRINT_LIBRARIES evidence is missing"):
-            require_observed_darwin_child_provenance(100, 100, [], ["mapping"], {"files": [1]}, {})
-        with self.assertRaisesRegex(RunnerError, "vmmap mappings are missing or belong to another PID"):
-            require_observed_darwin_child_provenance(
-                100, 100, ["image"], ["mapping"], {"files": [1]}, {}
+        from run import validate_child_sidecar
+        fixture = CompiledObserverProtocolTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            document, binary, provenance, identity, measurement, build_id = (
+                fixture._sidecar_fixture(Path(temporary))
             )
-        valid_same_child_mapping = [{
-            "pid": 100, "path": "/tmp/fixture-cache", "start": 0x1000,
-            "end": 0x2000, "file_offset": 0,
-        }]
-        with self.assertRaisesRegex(RunnerError, "lacks runtime identity"):
-            require_observed_darwin_child_provenance(
-                100, 100, ["image"], valid_same_child_mapping, {"files": [1]}, {}
-            )
+            arguments = {
+                "child_pid": 700, "binary": binary,
+                "executable_sha256": document["executable_sha256"],
+                "identity_digest": identity, "measurement_id": measurement,
+                "build_snapshot_id": build_id, "benchmark_case": CASE,
+                "repetition": 0, "build_provenance": provenance,
+            }
+            self.assertEqual(validate_child_sidecar(document, **arguments)["child_pid"], 700)
+            invalid = json.loads(json.dumps(document))
+            invalid["child_pid"] = 701
+            with self.assertRaisesRegex(RunnerError, "pinned measurement identity"):
+                validate_child_sidecar(invalid, **arguments)
+            invalid = json.loads(json.dumps(document))
+            invalid["events"] = []
+            with self.assertRaisesRegex(RunnerError, "event journal sequence boundaries"):
+                validate_child_sidecar(invalid, **arguments)
+            invalid = json.loads(json.dumps(document))
+            invalid["final_mappings"][0]["pid"] = 701
+            invalid["mappings"] = invalid["final_mappings"]
+            with self.assertRaisesRegex(RunnerError, "invalid PID/path/range"):
+                validate_child_sidecar(invalid, **arguments)
 
     def test_child_provenance_requires_full_same_pid_cache_mapping_and_runtime_identity(self):
-        from run import inspect_dyld_cache_set, require_observed_darwin_child_provenance
+        from run import validate_child_sidecar
+        fixture = CompiledObserverProtocolTests()
         with tempfile.TemporaryDirectory() as temporary:
-            cache_path = Path(temporary) / "dyld_shared_cache_arm64e"
-            cache_path.write_bytes(self.cache_blob(b"C" * 16))
-            inventory = inspect_dyld_cache_set(cache_path)
-            mapping = inventory["files"][0]["mappings"][0]
-            runtime = {
-                "shared_cache_uuid": (b"C" * 16).hex(),
-                "shared_cache_base_address": 0x100000000 + 0x4000,
-                "shared_cache_slide": 0x4000,
-                "process_detached_from_shared_region": False,
-                "translated": False, "aot": False,
-            }
-            evidence = [{
-                "pid": 700, "path": str(cache_path),
-                "start": mapping["address"] + runtime["shared_cache_slide"],
-                "end": mapping["address"] + runtime["shared_cache_slide"] + mapping["size"],
-                "file_offset": mapping["file_offset"],
-                "device": inventory["files"][0]["device"],
-                "inode": inventory["files"][0]["inode"],
-                "size": inventory["files"][0]["size"],
-                "sha256": inventory["files"][0]["sha256"],
-            }]
-            proof = require_observed_darwin_child_provenance(
-                700, 700, ["/usr/lib/libfixture.dylib"], evidence, inventory, runtime
+            document, binary, provenance, identity, measurement, build_id = (
+                fixture._sidecar_fixture(Path(temporary))
             )
+            arguments = {
+                "child_pid": 700, "binary": binary,
+                "executable_sha256": document["executable_sha256"],
+                "identity_digest": identity, "measurement_id": measurement,
+                "build_snapshot_id": build_id, "benchmark_case": CASE,
+                "repetition": 0, "build_provenance": provenance,
+            }
+            proof = validate_child_sidecar(document, **arguments)
             self.assertEqual(proof["child_pid"], 700)
-            self.assertEqual(proof["cache_file_count"], 1)
-            with self.assertRaisesRegex(RunnerError, "does not fully cover cache mapping"):
-                require_observed_darwin_child_provenance(
-                    700, 700, ["/usr/lib/libfixture.dylib"],
-                    [{**evidence[0], "end": evidence[0]["end"] - 1}], inventory, runtime
-                )
-            with self.assertRaisesRegex(RunnerError, "base/slide does not match"):
-                require_observed_darwin_child_provenance(
-                    700, 700, ["/usr/lib/libfixture.dylib"], evidence, inventory,
-                    {**runtime, "shared_cache_slide": 0x20000}
-                )
+            self.assertEqual(proof["shared_cache_uuid"], (b"C" * 16).hex())
+            self.assertEqual(proof["cache_files"][0]["uuid"], (b"C" * 16).hex())
+            invalid = json.loads(json.dumps(document))
+            invalid["final_mappings"][0]["end"] -= 1
+            invalid["mappings"] = invalid["final_mappings"]
+            with self.assertRaisesRegex(RunnerError, "cache image __TEXT mapping"):
+                validate_child_sidecar(invalid, **arguments)
+            invalid = json.loads(json.dumps(document))
+            invalid["shared_cache"]["slide"] = 0x20000
+            with self.assertRaisesRegex(RunnerError, "base/slide differs"):
+                validate_child_sidecar(invalid, **arguments)
     def test_current_process_task_adapter_fails_closed_off_macos(self):
         from run import current_process_task_dyld_info
         if sys.platform != "darwin":
@@ -776,6 +774,29 @@ int main() {
     auto unpublished = std::make_unique<CEventJournal>();
     unpublished->ReserveUnpublishedForTesting();
     assert(!unpublished->CopyEvents(events));
+
+    auto metadata = std::make_unique<CEventJournal>();
+    SEvent image{};
+    image.Kind = EEventKind::ADD;
+    image.Header = 0x9000;
+    image.Slide = 0x1000;
+    image.Uuid = uuid;
+    image.Timestamp = 99;
+    image.IsValid = true;
+    image.FileType = 6;
+    image.Flags = 0x80000000U;
+    image.TextVmAddress = 0x8000;
+    image.TextVmSize = 4096;
+    image.TextFileOffset = 0;
+    image.InstallId[0] = '/';
+    image.InstallId[1] = 'x';
+    image.InstallId[2] = '\\0';
+    image.InstallIdLength = 2;
+    assert(metadata->RecordImage(image));
+    assert(metadata->CopyEvents(events) && events.size() == 1);
+    assert(events[0].FileType == 6 && events[0].Flags == 0x80000000U);
+    assert(events[0].TextVmAddress == 0x8000 && events[0].TextVmSize == 4096);
+    assert(events[0].InstallIdLength == 2 && std::string(events[0].InstallId.data()) == "/x");
     return 0;
 }
 """
@@ -797,6 +818,16 @@ int main() {
         for forbidden in ("std::string", "std::mutex", "malloc(", "open(", "sha256",
                           "_dyld_image_count", "_dyld_get_image_name", "proc_pidinfo"):
             self.assertNotIn(forbidden, callback)
+        self.assertNotIn("_dyld_image_count", cpp_source)
+        self.assertNotIn("_dyld_get_image_header", cpp_source)
+        self.assertNotIn("_dyld_get_image_vmaddr_slide", cpp_source)
+        self.assertNotIn("_dyld_get_image_name", cpp_source)
+        callback_parser = cpp_source.split("bool ParseCallbackImage", 1)[1].split(
+            "std::string JsonEscape", 1
+        )[0]
+        for forbidden in ("std::string", "std::vector", "std::mutex", "malloc(",
+                          "new ", "open(", "proc_pidinfo", "mach_vm_region"):
+            self.assertNotIn(forbidden, callback_parser)
 
     def _sidecar_fixture(self, directory):
         from run import digest
@@ -819,7 +850,8 @@ int main() {
         header = 0x100000400 + 0x4000
         image = {
             "header_address": header, "slide": 0x4000, "uuid": (b"I" * 16).hex(),
-            "path": str(cache_path.resolve()), "runtime_path": "/usr/lib/libfixture.dylib", "install_id": "", "filetype": 6,
+            "path": str(cache_path.resolve()), "runtime_path": "/usr/lib/libfixture.dylib",
+            "install_id": "", "filetype": 6,
             "flags": 0x80000000, "text_vmaddr": 0x100000400,
             "text_vmsize": 256, "text_fileoff": 0, "is_cache_image": True,
             "file_identity": cache_identity,
@@ -945,7 +977,8 @@ int main() {
             header = 0x200001000
             image = {
                 "header_address": header, "slide": 0x1000, "uuid": uuid.hex(),
-                "path": str(external.resolve()), "runtime_path": str(external.resolve()), "install_id": install_name[:-1].decode(),
+                "path": str(external.resolve()), "runtime_path": str(external.resolve()),
+                "install_id": install_name[:-1].decode(),
                 "filetype": 6, "flags": 0, "text_vmaddr": 0x200000000,
                 "text_vmsize": 4096, "text_fileoff": 0, "is_cache_image": False,
                 "file_identity": file_identity,
@@ -1013,7 +1046,7 @@ int main() {
                             boundary=pause_boundary,
                         )
                 popen.assert_not_called()
-            self.assertFalse((output / JOURNAL).exists())
+            self.assertFalse((output / run.JOURNAL).exists())
             self.assertFalse((output / transaction["staging_path"]).exists())
             self.assertFalse((output / transaction["provenance_staging_path"]).exists())
 
@@ -1069,7 +1102,7 @@ int main() {
                     Path(sidecar_path).write_bytes(canonical(child_document))
                     return 0
 
-            child = FakeChild([], {})
+            child = FakeChild([])
             def fake_popen(args, **kwargs):
                 child.args = args
                 child.kwargs = kwargs
@@ -1321,7 +1354,23 @@ class LifecycleContractTests(unittest.TestCase):
             self.assertIn("durably", pause_session(output))
             self.assertEqual(pause_session(output), "pause already requested")
             request = json.loads((output / PAUSE_REQUEST).read_text())
-            self.assertEqual(request["protocol_version"], 3)
+            from run import VERSION
+            self.assertEqual(request["protocol_version"], VERSION)
+
+    def test_previous_protocol_manifest_version_is_rejected(self):
+        from run import VERSION, PREPARATION, IDENTITY, validate_preparation
+        self.assertGreater(VERSION, 1)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            manifest = {
+                "protocol_version": VERSION - 1,
+                "identity_digest": IDENTITY_DIGEST,
+                "snapshots": {},
+            }
+            (output / PREPARATION).write_bytes(canonical(manifest))
+            (output / IDENTITY).write_bytes(canonical({"identity_digest": IDENTITY_DIGEST}))
+            with self.assertRaisesRegex(RunnerError, "identity/schema mismatch"):
+                validate_preparation(output, IDENTITY_DIGEST)
 
     def test_preparation_manifest_pins_four_snapshots_and_rejects_tampering(self):
         from run import commit_preparation_snapshot, validate_preparation, RunnerError

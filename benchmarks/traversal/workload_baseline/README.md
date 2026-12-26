@@ -23,22 +23,26 @@ and can validate a completed session. Run still rejects a completed session; ver
 never applies a pending transaction journal.
 
 Darwin runtime provenance is collected inside each actual benchmark child by the
-compiled-in benchmark main and public dyld observer. The observer registers public add/remove
-image callbacks before benchmark initialization. Callbacks append only bounded header/slide/
-UUID/kind/sequence/timestamp records to a fixed 1,024-slot lock-free journal; they do not
-allocate, lock, enumerate dyld images, perform file I/O or hash files. Overlapping callbacks,
+compiled-in benchmark main and public dyld observer. The observer registers the public
+remove callback and then the public add callback before benchmark initialization. Apple's
+add-registration callback supplies each image already loaded as well as subsequent additions;
+these callback records form the initial inventory without reading the dyld image array.
+Callbacks append only bounded header/slide/UUID/Mach-O identity/kind/sequence/timestamp
+records to a fixed 1,024-slot lock-free journal; they do not allocate, lock, enumerate dyld
+images, perform file I/O or hash files. Overlapping callbacks,
 sequence gaps, overflow, unmatched lifecycle events and any image event during the complete
 RunSpecifiedBenchmarks invocation make that child UNQUALIFIED.
 
-The callback never enumerates images. After callbacks quiesce, the observer brackets
-public _dyld_image_count/_dyld_get_image_header/_dyld_get_image_vmaddr_slide/
-_dyld_get_image_name enumeration with callback-entrant and journal-sequence snapshots.
-Any entrant, sequence change, duplicate or unmatched identity invalidates reconciliation;
-the observer does not assume those enumeration APIs are safe during concurrent dyld loads.
-Each event has a fixed 1,024-byte path slot populated only after reconciliation: ADD paths
-come from the matching current image, REMOVE paths from the previously active-image set.
-The same-process mach_vm_region and PROC_PIDREGIONPATHINFO evidence then binds Mach-O
-__TEXT ranges to actual backing files. TASK_DYLD_INFO and version-checked
+The observer never enumerates the dyld image array. Each public add/remove callback
+copies the bounded Mach-O identity needed for later validation (header address, slide,
+LC_UUID, file type/flags, __TEXT range and bounded LC_ID_DYLIB install name) into its
+preallocated journal slot while the callback's image pointer is valid. The callback does
+not allocate, lock, enumerate dyld images, perform file I/O or hash files. Reconciliation
+replays only immutable journal values and resolves the still-active images through public
+same-process mach_vm_region and PROC_PIDREGIONPATHINFO mappings. An image that unloads
+before its backing identity can be established, or whose runtime path cannot be resolved
+from the captured install name/known mapping, makes the child UNQUALIFIED. This avoids
+dereferencing a dyld-owned image-array entry while another thread may unload it. TASK_DYLD_INFO and version-checked
 dyld_all_image_infos are read inside the child itself. The parent verifies the Popen PID,
 executable hash and file identity, build snapshot, session digest, measurement ID, callback
 replay, cache UUID/base/slide, main/subcache formatVersion 10, LC_UUID, MH_DYLIB_IN_CACHE,
