@@ -1,5 +1,5 @@
 #include "device.h"
-#include "resource_conversion.h"
+#include "../resource_conversion.h"
 
 #include <algorithm>
 #include <array>

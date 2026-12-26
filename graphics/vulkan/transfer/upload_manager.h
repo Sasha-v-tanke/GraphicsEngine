@@ -10,7 +10,7 @@
 #include <vulkan.h>
 
 #include <GraphicsEngine/graphics/vulkan/device.h>
-#include <GraphicsEngine/graphics/vulkan/memory.h>
+#include <GraphicsEngine/graphics/vulkan/memory/memory.h>
 #include <GraphicsEngine/graphics/vulkan/resource_state.h>
 #include <GraphicsEngine/graphics/vulkan/submission_manager.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>

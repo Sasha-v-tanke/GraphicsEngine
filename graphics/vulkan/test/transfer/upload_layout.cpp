@@ -1,7 +1,7 @@
 #include <cstdint>
 #include <limits>
 
-#include <graphics/vulkan/upload_layout.h>
+#include <graphics/vulkan/transfer/upload_layout.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 

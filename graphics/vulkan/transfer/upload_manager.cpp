@@ -7,7 +7,7 @@
 #include <string_view>
 
 #include <graphics/vulkan/resource_conversion.h>
-#include <graphics/vulkan/upload_layout.h>
+#include <graphics/vulkan/transfer/upload_layout.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 

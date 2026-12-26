@@ -8,11 +8,11 @@
 #include <graphics/vulkan/device.h>
 #include <graphics/vulkan/glfw_surface.h>
 #include <graphics/vulkan/instance.h>
-#include <graphics/vulkan/memory.h>
+#include <graphics/vulkan/memory/memory.h>
 #include <graphics/vulkan/physical_device.h>
 #include <graphics/vulkan/resource_state.h>
 #include <graphics/vulkan/submission_manager.h>
-#include <graphics/vulkan/upload_manager.h>
+#include <graphics/vulkan/transfer/upload_manager.h>
 #include <lib/common/error/exception.h>
 #include <window/window.h>
 #include <window/window_config.h>

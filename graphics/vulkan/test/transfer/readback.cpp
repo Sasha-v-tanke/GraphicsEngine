@@ -22,9 +22,9 @@
 #include <graphics/presentation.h>
 #include <graphics/vulkan/frame_context.h>
 #include <graphics/vulkan/instance.h>
-#include <graphics/vulkan/presentation_access.h>
-#include <graphics/vulkan/readback_manager.h>
-#include <graphics/vulkan/upload_manager.h>
+#include <graphics/vulkan/presentation/presentation_access.h>
+#include <graphics/vulkan/transfer/readback_manager.h>
+#include <graphics/vulkan/transfer/upload_manager.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
