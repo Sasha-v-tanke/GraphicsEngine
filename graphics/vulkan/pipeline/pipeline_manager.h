@@ -6,7 +6,7 @@
 
 #include <GraphicsEngine/graphics/pipeline_key.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
-#include <graphics/vulkan/graphics_pipeline.h>
+#include <graphics/vulkan/pipeline/graphics_pipeline.h>
 
 namespace NVulkan {
 

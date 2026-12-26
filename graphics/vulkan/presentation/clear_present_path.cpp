@@ -1,11 +1,11 @@
-#include "clear_present_path.h"
+#include "../clear_present_path.h"
 
 #include <exception>
 #include <optional>
 #include <string_view>
 
 #include <GraphicsEngine/graphics/vulkan/resource_state.h>
-#include <graphics/vulkan/rendering_scope.h>
+#include <graphics/vulkan/command/rendering_scope.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 

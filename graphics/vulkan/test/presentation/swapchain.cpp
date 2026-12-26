@@ -32,7 +32,7 @@ extern char** environ;
 #include <graphics/vulkan/physical_device.h>
 #include <graphics/vulkan/resource_state.h>
 #include <graphics/vulkan/swapchain.h>
-#include <graphics/vulkan/test/wsi_result_override.h>
+#include <graphics/vulkan/test/presentation/wsi_result_override.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 #include <window/engine/GLFW/window_engine.h>

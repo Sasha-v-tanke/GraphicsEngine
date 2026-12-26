@@ -14,7 +14,7 @@
 #include <application/application.h>
 #include <application/runtime/frame_loop.h>
 #include <graphics/graphics.h>
-#include <graphics/vulkan/test/wsi_result_override.h>
+#include <graphics/vulkan/test/presentation/wsi_result_override.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 #include <renderer/render_components.h>

@@ -22,11 +22,11 @@
 #include <graphics/presentation.h>
 #include <graphics/vulkan/clear_present_path.h>
 #include <graphics/vulkan/glfw_surface.h>
-#include <graphics/vulkan/memory.h>
-#include <graphics/vulkan/presentation_access.h>
-#include <graphics/vulkan/readback_manager.h>
+#include <graphics/vulkan/memory/memory.h>
+#include <graphics/vulkan/presentation/presentation_access.h>
 #include <graphics/vulkan/resource_conversion.h>
-#include <graphics/vulkan/upload_manager.h>
+#include <graphics/vulkan/transfer/readback_manager.h>
+#include <graphics/vulkan/transfer/upload_manager.h>
 #include <lib/common/error/error.h>
 #include <lib/common/error/exception.h>
 

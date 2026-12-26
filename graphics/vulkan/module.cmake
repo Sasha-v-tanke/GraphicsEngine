@@ -14,31 +14,32 @@ API(
 )
 
 SOURCES(
-    compute_scope.h
-    compute_scope.cpp
-    rendering_scope.h
-    rendering_scope.cpp
-    pipeline_manager.h
-    pipeline_manager.cpp
-    graphics_pipeline.h
-    graphics_pipeline.cpp
-    descriptor_manager.cpp
-    device.cpp
-    clear_present_path.cpp
-    frame_context.cpp
-    instance.cpp
-    memory.h
-    memory.cpp
-    physical_device.cpp
-    resource_conversion.cpp
-    resource_state.cpp
-    submission_manager.cpp
-    swapchain.cpp
-    readback_manager.h
-    readback_manager.cpp
-    upload_layout.h
-    upload_manager.h
-    upload_manager.cpp
+    command/compute_scope.h
+    command/compute_scope.cpp
+    command/rendering_scope.h
+    command/rendering_scope.cpp
+    descriptor/descriptor_manager.cpp
+    device/device.cpp
+    device/instance.cpp
+    device/physical_device.cpp
+    memory/memory.h
+    memory/memory.cpp
+    pipeline/graphics_pipeline.h
+    pipeline/graphics_pipeline.cpp
+    pipeline/pipeline_manager.h
+    pipeline/pipeline_manager.cpp
+    presentation/clear_present_path.cpp
+    presentation/presentation_access.h
+    presentation/swapchain.cpp
+    resource/resource_conversion.cpp
+    resource/resource_state.cpp
+    submission/frame_context.cpp
+    submission/submission_manager.cpp
+    transfer/readback_manager.h
+    transfer/readback_manager.cpp
+    transfer/upload_layout.h
+    transfer/upload_manager.h
+    transfer/upload_manager.cpp
 )
 
 PUBLIC_DEPENDS(
@@ -58,9 +59,8 @@ if (GRAPHICS_ENGINE_BUILD_GLFW)
     )
 
     SOURCES(
-        glfw_surface.cpp
-        presentation.cpp
-        presentation_access.h
+        presentation/glfw_surface.cpp
+        presentation/presentation.cpp
     )
 
     PUBLIC_DEPENDS(

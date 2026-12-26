@@ -6,14 +6,14 @@ PRIVATE_DEPENDS(
 )
 
 SOURCES(
-    upload_layout.cpp
-    rendering_scope.cpp
-    device.cpp
-    frame_context.cpp
-    instance.cpp
-    physical_device.cpp
-    submission_manager.cpp
-    swapchain.cpp
+    transfer/upload_layout.cpp
+    command/rendering_scope.cpp
+    device/device.cpp
+    submission/frame_context.cpp
+    device/instance.cpp
+    device/physical_device.cpp
+    submission/submission_manager.cpp
+    presentation/swapchain.cpp
 )
 
 if (GRAPHICS_ENGINE_BUILD_GLFW)
@@ -22,7 +22,7 @@ if (GRAPHICS_ENGINE_BUILD_GLFW)
     )
 
     SOURCES(
-        glfw_surface.cpp
+        presentation/glfw_surface.cpp
     )
 endif ()
 
@@ -41,10 +41,10 @@ PRIVATE_DEPENDS(
 )
 
 SOURCES(
-    compute_execution.cpp
-    compute_scope.cpp
-    readback.cpp
-    resource_state.cpp
+    command/compute_execution.cpp
+    command/compute_scope.cpp
+    transfer/readback.cpp
+    resource/resource_state.cpp
 )
 
 TEST_LABELS(

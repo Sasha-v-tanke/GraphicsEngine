@@ -2,7 +2,7 @@
 
 `NGraphics::Graphics` предоставляет backend-independent дескрипторы, операции с ресурсами
 и наблюдение за отправленной работой. Для подготовки команд сцены используйте [Renderer](renderer.md),
-для исполнения оконных проходов — [RenderGraph и GraphPresentation](render_graph.md).
+для исполнения оконных проходов — [RenderGraph и GraphPresentation](render_graph.md). [Внутренняя структура Vulkan backend](vulkan_backend.md) описывает границы подмодулей, их зависимости и регистрацию сборки.
 
 ## Быстрый старт и возможности
 
@@ -96,7 +96,7 @@ GPU handle — идентификатор владельца и поколени
 `Cancel()` переводит pending-операцию в `CANCELLED` без публикации байтов. Принятое использование
 источника, staging и переданный `ResourceUseRecord` сохраняются до безопасного завершения.
 Принятая операция сохраняет исходное выделение даже после удаления логического handle.
-[ReadbackOperation](../../graphics/readback.h) · [Тесты readback](../../graphics/vulkan/test/readback.cpp)
+[ReadbackOperation](../../graphics/readback.h) · [Тесты readback](../../graphics/vulkan/test/transfer/readback.cpp)
 
 ## Пакетная загрузка подресурсов
 
@@ -115,7 +115,7 @@ GPU handle — идентификатор владельца и поколени
 Публикуйте изображение как готовое после завершения точки. Вызывайте `PollUploads()` на
 потоке владельца для обработки завершённых загрузок. Некорректный пакет отклоняется до
 отправки. При временной нехватке staging и `NOT_READY` повторите запрос после продвижения.
-[ImageUpload](../../graphics/upload.h) · [Тесты mip, слоёв и граней](../../graphics/vulkan/test/readback.cpp)
+[ImageUpload](../../graphics/upload.h) · [Тесты mip, слоёв и граней](../../graphics/vulkan/test/transfer/readback.cpp)
 
 ## Снимок бюджета памяти
 

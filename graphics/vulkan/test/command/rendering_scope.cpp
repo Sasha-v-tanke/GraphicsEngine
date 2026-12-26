@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include <graphics/vulkan/rendering_scope.h>
+#include <graphics/vulkan/command/rendering_scope.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 

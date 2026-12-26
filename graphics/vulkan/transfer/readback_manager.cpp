@@ -14,7 +14,7 @@
 #include <graphics/backend/readback_access.h>
 #include <graphics/backend/readback_state.h>
 #include <graphics/graphics.h>
-#include <graphics/vulkan/memory.h>
+#include <graphics/vulkan/memory/memory.h>
 #include <graphics/vulkan/resource_state.h>
 #include <graphics/vulkan/submission_manager.h>
 #include <lib/common/error/error.h>

@@ -4,7 +4,7 @@
 #include <string>
 #include <thread>
 
-#include <graphics/vulkan/test/wsi_result_override.h>
+#include <graphics/vulkan/test/presentation/wsi_result_override.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 #include <renderer/presentation/graph_state.h>
