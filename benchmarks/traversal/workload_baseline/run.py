@@ -2708,6 +2708,10 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
     def startup_pause_result():
         if lifecycle is None:
             raise RunnerError("startup pause requires an owner lifecycle")
+        if lifecycle_mode == "verify":
+            raise RunnerError(
+                "verification interrupted at startup; read-only session state is unchanged"
+            )
         identity_path = output / IDENTITY
         transaction_paths = (
             output / JOURNAL, output / RAW, output / STAGING,
@@ -2724,14 +2728,23 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             base = {key: value for key, value in saved.items() if key != "builds"}
             identity_digest = hashlib.sha256(canonical(base)).hexdigest()
             expected_values = base.get("expected_records")
+            case_values = base.get("cases")
+            repetitions = base.get("repetitions")
             if (not isinstance(expected_values, list)
                     or any(not isinstance(value, str) for value in expected_values)
-                    or expected_values != sorted(set(expected_values))):
+                    or expected_values != sorted(set(expected_values))
+                    or not isinstance(case_values, list)
+                    or any(not isinstance(value, str) for value in case_values)
+                    or case_values != sorted(set(case_values))
+                    or not isinstance(repetitions, int) or isinstance(repetitions, bool)
+                    or repetitions <= 0 or not case_values
+                    or not set(case_values) <= matrix()
+                    or expected_values != sorted(planned(set(case_values), repetitions))):
                 raise RunnerError("startup pause cannot validate the existing measurement plan")
             expected = set(expected_values)
             lock.set_identity_digest(identity_digest)
             records = recover(
-                output, identity_digest, expected, apply=False,
+                output, identity_digest, expected, cases=case_values, apply=False,
                 reject_pending=True,
                 require_provenance=(sys.platform == "darwin"),
             )
@@ -2742,6 +2755,15 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 )
             startup_cases = smoke_matrix() if args.smoke else matrix()
             expected = set(planned(startup_cases, args.repetitions))
+            state_path = output / LIFECYCLE_STATE
+            if state_path.exists() or state_path.is_symlink():
+                if state_path.is_symlink() or not state_path.is_file():
+                    raise RunnerError("startup pause found an unsafe lifecycle state path")
+                previous_state = read_json(state_path, "lifecycle state")
+                if (not isinstance(previous_state, dict)
+                        or previous_state.get("protocol_version") != VERSION
+                        or previous_state.get("identity_digest") is not None):
+                    raise RunnerError("startup pause found lifecycle state without its identity")
             identity_digest = None
             records = {}
         lifecycle.write_state(identity_digest, records, expected, "PAUSED")
