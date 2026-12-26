@@ -43,6 +43,9 @@ class ImportOutcome:
 class JobImport:
     job_id: UUID
     snapshot: dict[str, object]
+    run_link_id: UUID
+    created_at: str
+    started_at: str | None
 
 
 @dataclass(frozen=True)
@@ -211,7 +214,9 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
     return ("\0".join(values) + "\0").encode("utf-8")
 
 
-def _existing(root: Path, import_key: str, digest: str) -> str | None:
+def _existing(
+    root: Path, import_key: str, digest: str, job: JobImport | None
+) -> str | None:
     database = root / "performance-hub.sqlite3"
     if not database.exists():
         return None
@@ -221,16 +226,25 @@ def _existing(root: Path, import_key: str, digest: str) -> str | None:
         with closing(
             sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)
         ) as connection:
-            row = connection.execute(
-                "SELECT run_id FROM runs WHERE source='import' AND job_id=? "
-                "AND status='completed' LIMIT 1",
-                (import_key,),
-            ).fetchone()
+            if job is None:
+                rows = connection.execute(
+                    "SELECT run_id FROM runs WHERE source='import' AND import_key=? "
+                    "AND canonical_job_id IS NULL AND status='completed'",
+                    (import_key,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT run_id FROM runs WHERE canonical_job_id=? AND run_id=? "
+                    "AND status='completed'",
+                    (str(job.job_id), str(job.run_link_id)),
+                ).fetchall()
     except sqlite3.Error as error:
         raise ImportServiceError("storage_unavailable", str(error)) from error
-    if row is None:
+    if len(rows) > 1:
+        raise ImportServiceError("storage_unavailable", "Import identity resolves to multiple Runs")
+    if not rows:
         return None
-    run_id = str(row[0])
+    run_id = str(rows[0][0])
     artifact = root / "runs" / run_id / "reports" / "google-benchmark.json"
     if artifact.is_symlink() or not artifact.is_file():
         raise ImportServiceError("storage_unavailable", "Previously imported raw report is missing")
@@ -255,7 +269,7 @@ def import_report(
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        existing = _existing(root, import_key, digest)
+        existing = _existing(root, import_key, digest, job)
         if existing is not None:
             return ImportOutcome(existing, True)
         with tempfile.NamedTemporaryFile(dir=root, suffix=".json", delete=False) as snapshot:
@@ -263,6 +277,10 @@ def import_report(
             snapshot_path = Path(snapshot.name)
         try:
             command = [str(native_import), str(root), str(snapshot_path)]
+            if job is not None:
+                command.extend(
+                    (str(job.run_link_id), job.created_at, job.started_at or "")
+                )
             if job is not None:
                 command = [
                     sys.executable,
@@ -298,6 +316,8 @@ def import_report(
         run_id = process.stdout.decode("ascii", errors="strict").strip()
         if not run_id:
             raise ImportServiceError("import_failed", "Native importer did not return RunId")
+        if job is not None and run_id != str(job.run_link_id):
+            raise ImportServiceError("import_failed", "Native importer returned a different reserved RunId")
         return ImportOutcome(run_id, False)
     finally:
         # Unlock by closing the last reference to the shared file description.

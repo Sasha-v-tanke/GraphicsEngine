@@ -284,12 +284,19 @@ class JobRunner(JobsService):
                 step = FailureStep.IMPORT
             # An interrupted backend can replay this step against the same report.
             # The importer resolves already committed bytes to the original RunId.
+            current_row = self._job(job_id)
             outcome = await asyncio.to_thread(
                 import_report,
                 report,
                 self._settings.data_root,
                 self._native_import,
-                job=JobImport(job_id, json.loads(row["snapshot"])),
+                job=JobImport(
+                    job_id,
+                    json.loads(current_row["snapshot"]),
+                    UUID(current_row["run_link_id"]),
+                    current_row["created_at"],
+                    current_row["started_at"],
+                ),
             )
         except JobStopped:
             event = (
