@@ -790,7 +790,7 @@ int main() {
     image.TextFileOffset = 0;
     image.InstallId[0] = '/';
     image.InstallId[1] = 'x';
-    image.InstallId[2] = '\\0';
+    image.InstallId[2] = 0;
     image.InstallIdLength = 2;
     assert(metadata->RecordImage(image));
     assert(metadata->CopyEvents(events) && events.size() == 1);
@@ -1117,7 +1117,7 @@ int main() {
                         ["benchmark", "--benchmark_out=" + str(output / transaction["staging_path"])],
                         output, transaction, binary, build_provenance
                     )
-                    raw_result = read_json(output / transaction["staging_path"], "fake child output")
+                    raw_result = run.read_json(output / transaction["staging_path"], "fake child output")
                     run.commit_observed_result(
                         output, identity, expected, records, transaction, child.pid,
                         raw_result, provenance_info, [CASE], build_provenance,
@@ -1128,7 +1128,7 @@ int main() {
                 self.assertIn(measurement, records)
                 self.assertTrue((output / records[measurement]["path"]).is_file())
                 self.assertTrue((output / records[measurement]["provenance_path"]).is_file())
-                self.assertFalse((output / JOURNAL).exists())
+                self.assertFalse((output / run.JOURNAL).exists())
             finally:
                 run._PAUSE_SIGNAL = prior_pause
 
@@ -1182,7 +1182,7 @@ int main() {
                     require_provenance=True,
                 )
                 self.assertEqual(unchanged, {})
-                journal = json.loads((output / JOURNAL).read_text())
+                journal = json.loads((output / run.JOURNAL).read_text())
                 self.assertEqual(journal["state"], "RUNNING")
                 committed = recover(
                     output, identity, expected, cases=[CASE], apply=True,
@@ -1191,7 +1191,7 @@ int main() {
             entry = committed[measurement]
             self.assertTrue((output / entry["path"]).is_file())
             self.assertTrue((output / entry["provenance_path"]).is_file())
-            self.assertFalse((output / JOURNAL).exists())
+            self.assertFalse((output / run.JOURNAL).exists())
 
     def test_observed_running_intent_refuses_a_live_child_or_missing_sidecar(self):
         import run
@@ -1358,18 +1358,45 @@ class LifecycleContractTests(unittest.TestCase):
             self.assertEqual(request["protocol_version"], VERSION)
 
     def test_previous_protocol_manifest_version_is_rejected(self):
-        from run import VERSION, PREPARATION, IDENTITY, validate_preparation
+        from run import (
+            VERSION, PREPARATION, IDENTITY, commit_preparation_snapshot,
+            validate_preparation,
+        )
         self.assertGreater(VERSION, 1)
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
-            manifest = {
-                "protocol_version": VERSION - 1,
-                "identity_digest": IDENTITY_DIGEST,
-                "snapshots": {},
-            }
-            (output / PREPARATION).write_bytes(canonical(manifest))
-            (output / IDENTITY).write_bytes(canonical({"identity_digest": IDENTITY_DIGEST}))
-            with self.assertRaisesRegex(RunnerError, "identity/schema mismatch"):
+            labels = ("Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc")
+            builds = {}
+            for label in labels:
+                directory = output / label
+                build = directory / "build"
+                build.mkdir(parents=True)
+                for name in ("build.log", "CMakeCache.txt", "compile_commands.json",
+                             "runtime-inspection.txt"):
+                    (directory / name).write_text(label + ":" + name)
+                binary = build / "GraphicsEngineBenchmarks"
+                binary.write_text(label + ":binary")
+                binary.chmod(0o755)
+                builds[label] = {
+                    "configure": ["cmake", "--preset", "benchmark"],
+                    "build": ["cmake", "--build", str(build)],
+                    "compiler": {"path": "fixture-cxx"},
+                    "binary": {
+                        "path": str(binary),
+                        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                    },
+                }
+            (output / IDENTITY).write_bytes(canonical({"builds": builds}))
+            for label in labels:
+                commit_preparation_snapshot(output, IDENTITY_DIGEST, label)
+
+            valid_manifest = validate_preparation(output, IDENTITY_DIGEST)
+            self.assertEqual(set(valid_manifest["snapshots"]), set(labels))
+            valid_manifest["protocol_version"] = VERSION - 1
+            (output / PREPARATION).write_bytes(canonical(valid_manifest))
+            with self.assertRaisesRegex(
+                RunnerError, "^all four independently committed build snapshots are required$"
+            ):
                 validate_preparation(output, IDENTITY_DIGEST)
 
     def test_preparation_manifest_pins_four_snapshots_and_rejects_tampering(self):
