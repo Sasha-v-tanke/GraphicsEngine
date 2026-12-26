@@ -1993,8 +1993,7 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
     def test_startup_pause_stops_each_prepare_and_run_boundary_and_resumes(self):
         import run
 
-        previous_pause_signal = run._PAUSE_SIGNAL
-        self.addCleanup(setattr, run, "_PAUSE_SIGNAL", previous_pause_signal)
+        self.addCleanup(setattr, run, "_PAUSE_SIGNAL", False)
         run._PAUSE_SIGNAL = False
         host = json.loads(self.env["GE_FIXTURE_HOST"])
         git = json.loads(self.env["GE_FIXTURE_GIT"])
