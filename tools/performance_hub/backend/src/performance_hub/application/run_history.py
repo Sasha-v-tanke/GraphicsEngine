@@ -1,14 +1,13 @@
 """Read-only, bounded v2 Run history queries with signed snapshot cursors."""
 
 import base64
-import fcntl
 import binascii
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
-import stat
 import sqlite3
 import stat
 import unicodedata
