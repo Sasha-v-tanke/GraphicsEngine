@@ -1031,12 +1031,14 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft, const std::string_view 
         rollback();
         return std::unexpected(result.error());
     }
+    const std::string started_at = draft.started_at_utc.value_or("");
+    const std::string created_at = draft.created_at_utc.value_or("");
     const std::array<std::string_view, 13> values{run_id,
                                                   draft.source,
-                                                  draft.started_at_utc.value_or(""),
-                                                  draft.started_at_utc.value_or(""),
-                                                  draft.created_at_utc.value_or(""),
-                                                  draft.created_at_utc.value_or(""),
+                                                  started_at,
+                                                  started_at,
+                                                  created_at,
+                                                  created_at,
                                                   job_id,
                                                   draft.git_revision,
                                                   draft.environment_fingerprint,
