@@ -31,7 +31,9 @@ using Result = std::expected<T, Error>;
 enum class RunStatus {
     staged,
     completed,
-    failed
+    failed,
+    interrupted,
+    cancelled
 };
 struct RunDraft {
     std::string source;
@@ -116,6 +118,12 @@ public:
                                 const std::vector<ArtifactInput>& artifacts,
                                 const MeasurementsInput& measurements);
     Result<void> Fail(const std::string& run_id, std::string_view reason);
+    Result<Run> EnsureJobRun(const RunDraft& draft, std::string_view job_id, std::string_view run_id);
+    Result<void> ReconcileJobRunLink(std::string_view job_id,
+                                     std::string_view run_id,
+                                     std::string_view immutable_snapshot);
+    Result<void> FinalizeJobRun(std::string_view run_id, RunStatus status, std::string_view reason = {});
+
     // Completed runs are returned only after all recorded files pass size/hash verification.
     Result<Run> Read(std::string_view run_id) const;
     // Metadata-only pagination; use Read for artifact integrity verification.
