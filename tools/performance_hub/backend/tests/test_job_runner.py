@@ -26,6 +26,7 @@ from performance_hub.api.errors import ApiError
 from performance_hub.api.job_logs import CHUNK_BYTES, FRAME_BYTES, TAIL_BYTES
 from performance_hub.api.routes.jobs import event_stream
 from performance_hub.application import job_process
+from performance_hub.application.import_service import JobImport, finalize_job_run
 from performance_hub.application.presets import PresetInput, PresetsService
 from performance_hub.config import Settings
 from performance_hub.main import create_app
@@ -136,26 +137,26 @@ def runner_settings(tmp_path: Path) -> Settings:
         "    db=sqlite3.connect(root / 'performance-hub.sqlite3')\n"
         "    db.execute('CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY,job_id TEXT,canonical_job_id TEXT,run_config_json TEXT,status TEXT,source TEXT,failure_reason TEXT)')\n"
         "    return db\n"
-        "if sys.argv[1] == '--open':\n"
+        "if sys.argv[1] == '--open-v2':\n"
         "    root=pathlib.Path(sys.argv[2])\n"
         "    with connect(root): pass\n"
-        "elif sys.argv[1] == '--reconcile':\n"
+        "elif sys.argv[1] == '--reconcile-v2':\n"
         "    root=pathlib.Path(sys.argv[2])\n"
         "    with connect(root) as db: db.execute('UPDATE runs SET canonical_job_id=? WHERE run_id=? AND job_id=?',(sys.argv[3],sys.argv[4],sys.argv[3]))\n"
-        "elif sys.argv[1] == '--finalize-existing':\n"
+        "elif sys.argv[1] == '--finalize-existing-v2':\n"
         "    root=pathlib.Path(sys.argv[2])\n"
         "    with connect(root) as db: db.execute('UPDATE runs SET status=?,failure_reason=? WHERE run_id=? AND job_id=?',(sys.argv[5],sys.argv[6],sys.argv[4],sys.argv[3]))\n"
         "    with connect(root) as db: row=db.execute('SELECT status,failure_reason FROM runs WHERE run_id=?',(sys.argv[4],)).fetchone()\n"
-        "    print(sys.argv[4]+'\\\\n'+row[0]+'\\\\n'+(row[1] or ''))\n"
-        "elif sys.argv[1] == '--terminal':\n"
+        "    print(sys.argv[4]+'\\n'+row[0]+'\\n'+(row[1] or ''))\n"
+        "elif sys.argv[1] == '--terminal-v2':\n"
         "    root=pathlib.Path(sys.argv[2]); job_id=sys.argv[3]; run_id=sys.argv[4]\n"
-        "    status=sys.argv[7]; reason=sys.argv[8]; source='runner'\n"
-        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?,?)',(run_id,job_id,job_id,fields[0].decode(),status,source,reason))\n"
-        "if sys.argv[1] == '--terminal': print(run_id+'\\n'+status+'\\n'+(reason or ''))\n"
+        "    status=sys.argv[5]; reason=sys.argv[8]; source='runner'\n"
+        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?,?)',(run_id,job_id,job_id,fields[1].decode(),status,source,reason))\n"
+        "    print(run_id+'\\n'+status+'\\n'+(reason or ''))\n"
         "else:\n"
-        "    root=pathlib.Path(sys.argv[1]); job_id=fields[1].decode(); run_id=sys.argv[3] if len(sys.argv)>3 else str(uuid.uuid4())\n"
+        "    root=pathlib.Path(sys.argv[1]); config=fields[1].decode(); job_id=fields[2].decode(); run_id=sys.argv[3] if len(sys.argv)>3 else str(uuid.uuid4())\n"
         "    if (root / 'fail-import').exists(): sys.exit(2)\n"
-        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?,?)',(run_id,job_id,job_id,fields[0].decode(),'completed','import',None))\n"
+        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?,?)',(run_id,job_id,job_id,config,'completed','import',None))\n"
         "    print(run_id)\n",
     )
     return Settings(
@@ -516,7 +517,10 @@ asyncio.run(main())
             backend.wait(timeout=5)
 
 
-def test_backend_crash_terminates_process_group_before_restart(runner_settings: Settings) -> None:
+@pytest.mark.parametrize("native_status", ["failed", "interrupted"])
+def test_backend_crash_terminates_process_group_before_restart(
+    runner_settings: Settings, native_status: str
+) -> None:
     settings = runner_settings
     preset_id, revision = _preset(settings)
     root = settings.repository_root
@@ -525,15 +529,32 @@ def test_backend_crash_terminates_process_group_before_restart(runner_settings: 
         _wait((root / "benchmark-started").is_file)
         child = int((root / "benchmark-started").read_text())
         job_id = (root / "job-id").read_text()
+    row = _stored(settings, job_id)
+    assert row["status"] == "running"
+    assert settings.native_import is not None
+    outcome = finalize_job_run(
+        settings.data_root,
+        settings.native_import,
+        JobImport(
+            UUID(job_id),
+            json.loads(row["snapshot"]),
+            UUID(row["run_link_id"]),
+            row["created_at"],
+            row["started_at"],
+        ),
+        native_status,
+        "execution: simulated crash after native terminal commit",
+    )
+    assert outcome.status == native_status
     with TestClient(create_app(settings), base_url="http://localhost") as client:
-        assert _status(client, job_id) == "interrupted"
+        assert _status(client, job_id) == native_status
         row = _stored(settings, job_id)
         assert row["run_id"] == row["run_link_id"]
         with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db:
             assert db.execute(
                 "SELECT job_id,canonical_job_id,status FROM runs WHERE run_id=?",
                 (row["run_id"],),
-            ).fetchone() == (job_id, job_id, "interrupted")
+            ).fetchone() == (job_id, job_id, native_status)
         assert not _running_process(child)
 
 
@@ -548,21 +569,41 @@ def _install_crash_importer(settings: Settings, commit_before_crash: bool) -> No
 import json, os, pathlib, shutil, signal, sqlite3, subprocess, sys, time, uuid
 from contextlib import closing
 
-if sys.argv[1] == "--open":
+if sys.argv[1] == "--open-v2":
     root = pathlib.Path(sys.argv[2])
     root.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, job_id TEXT, "
-            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT)"
+            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT, failure_reason TEXT)"
         )
+    raise SystemExit(0)
+
+if sys.argv[1] == "--terminal-v2":
+    root = pathlib.Path(sys.argv[2])
+    job_id = sys.argv[3]
+    run_id = sys.argv[4]
+    status = sys.argv[5]
+    reason = sys.argv[8]
+    fields = sys.stdin.buffer.read().split(b"\0")
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, job_id TEXT, "
+            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT, "
+            "failure_reason TEXT)"
+        )
+        db.execute(
+            "INSERT INTO runs VALUES (?, ?, ?, ?, 'runner', ?, ?, ?)",
+            (run_id, job_id, job_id, job_id, status, fields[1].decode(), reason),
+        )
+    sys.stdout.write(run_id + "\n" + status + "\n" + reason)
     raise SystemExit(0)
 
 root, snapshot = map(pathlib.Path, sys.argv[1:3])
 reserved_run_id = sys.argv[3] if len(sys.argv) > 3 else None
 fields = sys.stdin.buffer.read().split(b"\0")
-metadata = fields[0].decode()
-job_id = fields[1].decode()
+metadata = fields[1].decode()
+job_id = fields[2].decode()
 run_id = reserved_run_id or str(uuid.uuid4())
 attempts = root / "import-attempts"
 first = not attempts.exists()
@@ -576,10 +617,10 @@ def publish():
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, job_id TEXT, "
-            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT)"
+            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT, failure_reason TEXT)"
         )
         db.execute(
-            "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', 'completed', ?)",
+            "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', 'completed', ?, NULL)",
             (run_id, job_id, job_id, job_id, metadata),
         )
 

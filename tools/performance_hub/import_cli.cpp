@@ -59,7 +59,9 @@ bool Number(double& number) {
 }
 
 bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
-    if (!Read(draft.run_config_json) || !Read(draft.job_id) || !Read(draft.git_revision) ||
+    std::string protocol_version;
+    if (!Read(protocol_version) || protocol_version != "2" || !Read(draft.run_config_json) ||
+        !Read(draft.job_id) || !Read(draft.git_revision) ||
         !Read(draft.environment_fingerprint) || !Read(draft.build_fingerprint))
         return false;
     draft.source = "import";
@@ -164,9 +166,9 @@ bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool terminal = argc == 9 && std::string_view(argv[1]) == "--terminal";
-    const bool reconcile = argc == 5 && std::string_view(argv[1]) == "--reconcile";
-    const bool open_storage = argc == 3 && std::string_view(argv[1]) == "--open";
+    const bool terminal = argc == 9 && std::string_view(argv[1]) == "--terminal-v2";
+    const bool reconcile = argc == 5 && std::string_view(argv[1]) == "--reconcile-v2";
+    const bool open_storage = argc == 3 && std::string_view(argv[1]) == "--open-v2";
     if (open_storage) {
         auto storage = ph::Storage::Open(std::filesystem::path(argv[2]));
         if (!storage) {
@@ -175,10 +177,12 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    const bool finalize_existing = argc == 7 && std::string_view(argv[1]) == "--finalize-existing";
+    const bool finalize_existing = argc == 7 && std::string_view(argv[1]) == "--finalize-existing-v2";
     if (finalize_existing) {
+        std::string protocol_version;
         std::string immutable_snapshot;
-        if (!Read(immutable_snapshot) || std::cin.peek() != std::char_traits<char>::eof())
+        if (!Read(protocol_version) || protocol_version != "2" || !Read(immutable_snapshot) ||
+            std::cin.peek() != std::char_traits<char>::eof())
             return 2;
         auto storage = ph::Storage::Open(std::filesystem::path(argv[2]));
         if (!storage) {
@@ -224,8 +228,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (reconcile) {
+        std::string protocol_version;
         std::string snapshot;
-        if (!Read(snapshot) || std::cin.peek() != std::char_traits<char>::eof())
+        if (!Read(protocol_version) || protocol_version != "2" || !Read(snapshot) ||
+            std::cin.peek() != std::char_traits<char>::eof())
             return 2;
         auto storage = ph::Storage::Open(std::filesystem::path(argv[2]));
         if (!storage) {
@@ -257,18 +263,18 @@ int main(int argc, char** argv) {
     ph::Result<ph::Run> run = std::unexpected(ph::Error{ph::ErrorCode::invalid_argument, "invalid import identity"});
     if (terminal) {
         draft.source = "runner";
-        draft.created_at_utc = std::string(argv[5]);
-        if (std::string_view(argv[6]).empty())
+        draft.created_at_utc = std::string(argv[6]);
+        if (std::string_view(argv[7]).empty())
             draft.started_at_utc = std::nullopt;
         else
-            draft.started_at_utc = std::string(argv[6]);
+            draft.started_at_utc = std::string(argv[7]);
         run = storage->EnsureJobRun(draft, argv[3], argv[4]);
         if (!run) {
             std::cerr << run.error().message << '\n';
             return 1;
         }
         ph::RunStatus status = ph::RunStatus::failed;
-        const std::string_view requested = argv[7];
+        const std::string_view requested = argv[5];
         if (requested == "interrupted")
             status = ph::RunStatus::interrupted;
         else if (requested == "cancelled")

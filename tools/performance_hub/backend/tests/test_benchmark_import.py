@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import subprocess
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -100,7 +101,12 @@ def test_native_import_persists_report_provenance_and_normalized_tags(
             "compiler": "clang",
             "cpu": "test-cpu",
             "gpu": "test-gpu",
-            "tags": {"team": "graphics", "host": "ci"},
+            "tags": {
+                "Team": "graphics",
+                " team ": " graphics ",
+                " Host ": " ci ",
+                "label": "Cafe\u0301",
+            },
         }
     )
     source.write_text(json.dumps(document))
@@ -123,12 +129,12 @@ def test_native_import_persists_report_provenance_and_normalized_tags(
             "clang",
             "test-cpu",
             "test-gpu",
-            '{"host":"ci","team":"graphics"}',
+            '{"host":["ci"],"label":["Café"],"team":["graphics"]}',
         )
         assert db.execute(
             "SELECT key,value FROM run_tags WHERE run_id=? ORDER BY key,value",
             (result.run_id,),
-        ).fetchall() == [("host", "ci"), ("team", "graphics")]
+        ).fetchall() == [("host", "ci"), ("label", "Café"), ("team", "graphics")]
 
 
 def test_native_terminal_job_run_is_reserved_idempotent_and_has_no_synthetic_data(
@@ -193,6 +199,20 @@ def test_native_terminal_job_run_is_reserved_idempotent_and_has_no_synthetic_dat
         assert db.execute(
             "SELECT count(*) FROM run_cases WHERE run_id=?", (str(run_id),)
         ).fetchone() == (0,)
+
+
+def test_native_import_rejects_unknown_wire_protocol(tmp_path: Path, native_import: Path) -> None:
+    source = tmp_path / "source.json"
+    report(source)
+    root = tmp_path / "storage"
+    process = subprocess.run(
+        [str(native_import), str(root), str(source)],
+        input=b"1\0",
+        capture_output=True,
+        check=False,
+    )
+    assert process.returncode == 2
+    assert not (root / "performance-hub.sqlite3").exists()
 
 
 def test_invalid_report_does_not_create_run(tmp_path: Path, native_import: Path) -> None:

@@ -783,8 +783,8 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(tmp_path: Path)
             )
         )
     assert "runs_started_at_idx" in history_plan
-    assert "run_cases" in case_plan
-    assert "run_tags" in tag_plan
+    assert "SEARCH run_cases" in case_plan
+    assert "SEARCH run_tags" in tag_plan
 
     app = create_app(Settings(repository_root=repository_root, data_root=data_root))
     seen: list[str] = []

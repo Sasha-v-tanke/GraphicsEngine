@@ -5,10 +5,12 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,7 +70,7 @@ def open_native_storage(root: Path, native_import: Path) -> None:
         raise ImportServiceError("storage_unavailable", "Native import executable unavailable")
     try:
         process = subprocess.run(
-            [str(native_import), "--open", str(root)],
+            [str(native_import), "--open-v2", str(root)],
             capture_output=True,
             timeout=_IMPORT_TIMEOUT_SECONDS,
             check=False,
@@ -113,8 +115,8 @@ def reconcile_legacy_job_link(
     if "\0" in immutable_snapshot:
         raise ImportServiceError("import_failed", "Run snapshot contains a NUL character")
     process = subprocess.run(
-        [str(native_import), "--reconcile", str(root), str(job_id), run_id],
-        input=immutable_snapshot.encode("utf-8") + b"\0",
+        [str(native_import), "--reconcile-v2", str(root), str(job_id), run_id],
+        input=b"2\0" + immutable_snapshot.encode("utf-8") + b"\0",
         capture_output=True,
         timeout=_IMPORT_TIMEOUT_SECONDS,
         check=False,
@@ -184,8 +186,6 @@ def finalize_job_run(
                 )
             if existing["status"] != "staged":
                 raise ImportServiceError("storage_unavailable", "Reserved Run has an unsupported lifecycle state")
-    lock_path = root / ".benchmark-import.lock"
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     metadata = {
         "version": 1,
         "origin": "runner-terminal",
@@ -196,6 +196,7 @@ def finalize_job_run(
     preset_id = job.snapshot.get("preset_id")
     preset_revision = job.snapshot.get("revision")
     fields = [
+        "2",
         json.dumps(metadata, separators=(",", ":")),
         str(job.job_id),
         "",
@@ -220,67 +221,53 @@ def finalize_job_run(
         "0",
     ]
     payload = ("\0".join(fields) + "\0").encode("utf-8")
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        command_input = payload
-        if existing is None:
-            command = [
-                str(native_import),
-                "--terminal",
-                str(root),
-                str(job.job_id),
-                str(job.run_link_id),
-                job.created_at,
-                job.started_at or "",
-                status,
-                reason,
-            ]
-        else:
-            command_input = existing["run_config_json"].encode("utf-8") + b"\0"
-            command = [
-                str(native_import),
-                "--finalize-existing",
-                str(root),
-                str(job.job_id),
-                str(job.run_link_id),
-                status,
-                reason,
-            ]
+    command_input = payload
+    if existing is None:
         command = [
-            sys.executable,
-            str(Path(job_process.__file__).resolve()),
-            "--import",
-            str(_IMPORT_TIMEOUT_SECONDS),
-            str(lock_fd),
-            *command,
+            str(native_import),
+            "--terminal-v2",
+            str(root),
+            str(job.job_id),
+            str(job.run_link_id),
+            status,
+            job.created_at,
+            job.started_at or "",
+            reason,
         ]
-        try:
-            process = subprocess.run(
-                command,
-                input=command_input,
-                capture_output=True,
-                timeout=None,
-                check=False,
-                start_new_session=True,
-                pass_fds=(lock_fd,),
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            raise ImportServiceError("storage_unavailable", str(error)) from error
-        if process.returncode != 0:
-            raise ImportServiceError(
-                "storage_unavailable",
-                process.stderr.decode("utf-8", errors="replace").strip()
-                or f"Native terminal publication exited with code {process.returncode}",
-            )
-        lines = process.stdout.decode("utf-8", errors="strict").splitlines()
-        if len(lines) != 3 or lines[0] != str(job.run_link_id):
-            raise ImportServiceError("storage_unavailable", "Native terminal publication returned invalid identity")
-        if lines[1] not in ("completed", "failed", "interrupted", "cancelled"):
-            raise ImportServiceError("storage_unavailable", "Native terminal publication returned invalid status")
-        return TerminalOutcome(lines[0], lines[1], lines[2] or None)
-    finally:
-        os.close(lock_fd)
-
+    else:
+        command_input = b"2\0" + existing["run_config_json"].encode("utf-8") + b"\0"
+        command = [
+            str(native_import),
+            "--finalize-existing-v2",
+            str(root),
+            str(job.job_id),
+            str(job.run_link_id),
+            status,
+            reason,
+        ]
+    try:
+        process = subprocess.run(
+            command,
+            input=command_input,
+            capture_output=True,
+            timeout=_IMPORT_TIMEOUT_SECONDS,
+            check=False,
+            start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ImportServiceError("storage_unavailable", str(error)) from error
+    if process.returncode != 0:
+        raise ImportServiceError(
+            "storage_unavailable",
+            process.stderr.decode("utf-8", errors="replace").strip()
+            or f"Native terminal publication exited with code {process.returncode}",
+        )
+    lines = process.stdout.decode("utf-8", errors="strict").splitlines()
+    if len(lines) != 3 or lines[0] != str(job.run_link_id):
+        raise ImportServiceError("storage_unavailable", "Native terminal publication returned invalid identity")
+    if lines[1] not in ("completed", "failed", "interrupted", "cancelled"):
+        raise ImportServiceError("storage_unavailable", "Native terminal publication returned invalid status")
+    return TerminalOutcome(lines[0], lines[1], lines[2] or None)
 
 def _storage_root(root: Path) -> Path:
     # Anchor relative paths without resolving away symlinks before validation.
@@ -375,16 +362,38 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
         return value if isinstance(value, str) else ""
     dirty_value = context.get("git_dirty")
     tags_value = context.get("tags")
-    tags = (
-        sorted(
-            (key, value)
-            for key, value in tags_value.items()
-            if isinstance(key, str) and key and isinstance(value, str) and value
+    if tags_value is not None and not isinstance(tags_value, dict):
+        raise ReportError("invalid_schema", "context tags must be an object")
+    tags_by_key: dict[str, set[str]] = {}
+    for raw_key, raw_value in (tags_value or {}).items():
+        if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+            raise ReportError("invalid_schema", "context tag keys and values must be strings")
+        key = raw_key.strip().lower()
+        value = unicodedata.normalize("NFC", raw_value.strip())
+        if (
+            not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", key)
+            or not value
+            or len(value.encode("utf-8")) > 256
+        ):
+            raise ReportError("invalid_schema", "context tag key or value is invalid")
+        tags_by_key.setdefault(key, set()).add(value)
+    tags = [
+        (key, value)
+        for key, values in sorted(tags_by_key.items())
+        for value in sorted(values)
+    ]
+    if len(tags) > 256:
+        raise ReportError("invalid_schema", "context contains too many tags")
+    tags_json = (
+        json.dumps(
+            {key: sorted(values) for key, values in sorted(tags_by_key.items())},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
         )
-        if isinstance(tags_value, dict)
-        else []
+        if tags
+        else ""
     )
-    tags_json = json.dumps(dict(tags), sort_keys=True, separators=(",", ":")) if tags else ""
     build_profile = snapshot.get("build_profile")
     if not isinstance(build_profile, str):
         build_profile = text_value("build_profile")
@@ -400,6 +409,7 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
     if type(preset_revision) is not int or preset_revision <= 0:
         preset_revision = ""
     values = [
+        "2",
         json.dumps(
             {
                 "version": 1,

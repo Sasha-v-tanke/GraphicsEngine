@@ -107,6 +107,9 @@ class JobRunner(JobsService):
                             "Another local Performance Hub runner is active"
                         ) from error
                     await asyncio.sleep(0.05)
+            await asyncio.to_thread(
+                open_native_storage, self._settings.data_root, self._native_import
+            )
             self._artifacts.mkdir(mode=0o700, exist_ok=True)
             if self._artifacts.is_symlink():
                 raise RuntimeError("Job artifacts directory must not be a symlink")
@@ -150,6 +153,7 @@ class JobRunner(JobsService):
         if (
             native["job_id"] != row["id"]
             or native["canonical_job_id"] != row["id"]
+            or native["source"] not in ("runner", "import")
             or snapshot != json.loads(row["snapshot"])
             or native["status"] != row["status"]
         ):
@@ -209,9 +213,6 @@ class JobRunner(JobsService):
         return self._store.record(self._job(job_id))
 
     async def _reconcile_startup(self) -> None:
-        await asyncio.to_thread(
-            open_native_storage, self._settings.data_root, self._native_import
-        )
         rows = self._store.measurement_reservations()
         jobs_by_id = {row["id"]: row for row in rows}
         legacy_links = await asyncio.to_thread(read_legacy_runner_links, self._settings.data_root)
@@ -221,23 +222,37 @@ class JobRunner(JobsService):
             canonical_job_id = native["canonical_job_id"]
             job_id = native["job_id"]
             row = jobs_by_id.get(job_id)
+            if canonical_job_id is None and row is None:
+                if native["source"] == "runner":
+                    raise RuntimeError("Orphaned runner Run has no matching JobStore record")
+                if native["source"] != "import":
+                    continue
+                try:
+                    UUID(job_id)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError("Orphaned runner import has no matching JobStore record")
             try:
                 config = json.loads(native["run_config_json"])
             except (TypeError, ValueError) as error:
-                if canonical_job_id is None and row is None:
+                if canonical_job_id is None and row is None and native["source"] == "import":
                     continue
                 raise RuntimeError("Run has invalid immutable config JSON") from error
             snapshot = config.get("runner_snapshot")
             if snapshot is None:
-                if canonical_job_id is not None or row is not None:
+                if canonical_job_id is not None or row is not None or native["source"] == "runner":
                     raise RuntimeError("Legacy Job Run is missing its immutable runner snapshot")
                 continue
             if row is None:
                 raise RuntimeError("Runner-backed Run has no matching JobStore record")
+            if native["source"] not in ("runner", "import"):
+                raise RuntimeError("Job Run has an unsupported native source")
             run_id = native["run_id"]
             if (
                 row["kind"] != "measurement"
                 or row["run_link_id"] != run_id
+                or native["source"] not in ("runner", "import")
                 or snapshot != json.loads(row["snapshot"])
                 or (row["run_id"] is not None and row["run_id"] != run_id)
                 or native["status"] not in (

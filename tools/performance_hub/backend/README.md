@@ -316,8 +316,11 @@ Jobs replay the same immutable import and reservation; native idempotency
 prevents a second Run.
 
 Startup opens native Storage first, so native schema migration and integrity
-checks remain authoritative. It then reconciles JobStore reservations against
-native Run metadata before admitting new work. A legacy import Run is promoted
+checks remain authoritative. Import, ensure, reconcile and terminal commands
+use the bounded NUL-delimited native protocol v2; the native CLI rejects an
+unknown protocol version before opening or mutating storage. Startup then
+reconciles JobStore reservations against native Run metadata before admitting
+new work. A legacy import Run is promoted
 to a canonical Job link only when JobId, RunId, source, terminal state and the
 entire immutable runner snapshot agree. Orphaned, duplicated or ambiguous
 runner-backed links fail closed. Offline imports without runner evidence remain
@@ -329,9 +332,12 @@ historical timestamps.
 Native Run creation writes provenance and normalized tags together with the
 Run row. Report context supplies git revision/branch/dirty state and available
 machine, OS, architecture, compiler, CPU and GPU metadata; the immutable
-RunConfig supplies preset identity, revision and build profile. Tags are stored
-both as the canonical JSON projection and normalized `run_tags` rows in the
-same native transaction. The v2 history filters consume those native tag rows.
+RunConfig supplies preset identity, revision and build profile. The import
+protocol trims and NFC-normalizes tag values; native Storage trims and
+lowercases ASCII keys, validates the bounded UTF-8 keys/values, collapses
+duplicate normalized pairs, and derives canonical JSON mapping each key to a
+sorted value array. It inserts the normalized `run_tags` rows in the same
+transaction as the Run. The v2 history filters consume those native tag rows.
 Unknown values are left null; no host, compiler, git state or tag is inferred.
 
 The v2 history/detail/sample/artifact reads remain read-only projections.
