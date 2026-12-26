@@ -490,6 +490,11 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "INSERT INTO run_cases VALUES (?, ?, 'measured')",
             (run_ids[0], case_key),
         )
+        skipped_case_key = json.dumps(["Skipped", "cpu"], separators=(",", ":"))
+        db.execute(
+            "INSERT INTO run_cases VALUES (?, ?, 'skipped')",
+            (run_ids[0], skipped_case_key),
+        )
         db.execute(
             "INSERT INTO metric_samples VALUES (?, ?, 'draw_calls', 0, 42)",
             (run_ids[0], case_key),
@@ -658,6 +663,13 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
         assert first_page.status_code == 200, first_page.text
         first = first_page.json()
         assert first["availability"] == "available"
+        absent_case_id = json.dumps(["Skipped", "cpu"], separators=(",", ":"))
+        absent_response = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{absent_case_id}/samples"
+        )
+        assert absent_response.status_code == 200
+        assert absent_response.json()["availability"] == "absent"
+        assert absent_response.json()["items"] == []
         assert first["items"][0]["metric_id"] == "draw_calls"
         second_page = client.get(
             f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples",
@@ -832,3 +844,39 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(tmp_path: Path)
     assert len(seen) == 10_000
     assert len(set(seen)) == 10_000
     assert set(seen) == set(expected_ids)
+
+
+def test_v2_artifact_missing_and_unsupported_states_are_typed(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    artifact_path = data_root / "runs" / run_ids[0] / "reports" / "report.json"
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        artifact_path.unlink()
+        inventory = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts").json()
+        artifact = inventory["items"][0]
+        assert artifact["availability"] == "missing"
+        missing = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
+        )
+        assert missing.status_code == 404
+
+        artifact_path.write_bytes(b'{"run":"evidence"}')
+        with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db, db:
+            db.execute(
+                "UPDATE artifacts SET type='archive' WHERE run_id=?",
+                (run_ids[0],),
+            )
+        unsupported_inventory = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts"
+        ).json()
+        unsupported = unsupported_inventory["items"][0]
+        assert unsupported["availability"] == "unsupported"
+        response = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts/{unsupported['artifact_id']}"
+        )
+        assert response.status_code == 422
