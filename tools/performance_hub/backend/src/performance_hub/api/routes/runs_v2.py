@@ -6,12 +6,18 @@ import sqlite3
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from performance_hub.api.dependencies import SettingsDep
 from performance_hub.api.errors import ApiError
-from performance_hub.application.run_history import list_runs_v2
+from performance_hub.application.run_history import (
+    download_artifact_v2,
+    list_runs_v2,
+    read_artifacts_v2,
+    read_case_samples_v2,
+    read_run_v2,
+)
 
 router = APIRouter(prefix="/runs", tags=["Run history v2"])
 
@@ -86,3 +92,76 @@ async def list_runs(
         raise
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
         raise ApiError(503, "storage_unavailable", "Run history storage is unavailable") from error
+
+
+@router.get("/{run_id}")
+async def get_run(settings: SettingsDep, run_id: UUID) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(read_run_v2, settings.data_root, run_id)
+    except ApiError:
+        raise
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+        raise ApiError(503, "storage_unavailable", "Run detail storage is unavailable") from error
+
+
+@router.get("/{run_id}/cases/{case_id:path}/samples")
+async def get_case_samples(
+    settings: SettingsDep,
+    run_id: UUID,
+    case_id: str,
+    limit: int = Query(default=200, ge=1, le=1000),
+    after_repetition: int | None = Query(default=None, ge=0),
+    after_metric_id: str | None = Query(default=None, max_length=128),
+) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(
+            read_case_samples_v2,
+            settings.data_root,
+            run_id,
+            case_id,
+            limit,
+            after_repetition,
+            after_metric_id,
+        )
+    except ApiError:
+        raise
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+        raise ApiError(503, "sample_storage_unavailable", "Run samples are unavailable") from error
+
+
+@router.get("/{run_id}/artifacts")
+async def get_artifacts(settings: SettingsDep, run_id: UUID) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(read_artifacts_v2, settings.data_root, run_id)
+    except ApiError:
+        raise
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+        raise ApiError(
+            503, "artifact_storage_unavailable", "Run artifacts are unavailable"
+        ) from error
+
+
+@router.get("/{run_id}/artifacts/{artifact_id}")
+async def get_artifact(
+    settings: SettingsDep, run_id: UUID, artifact_id: str
+) -> Response:
+    try:
+        payload, artifact_type, relative_path = await asyncio.to_thread(
+            download_artifact_v2, settings.data_root, run_id, artifact_id
+        )
+    except ApiError:
+        raise
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+        raise ApiError(
+            503, "artifact_storage_unavailable", "Run artifact is unavailable"
+        ) from error
+    filename = "run-artifact"
+    return Response(
+        content=payload,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Artifact-Type": artifact_type,
+            "X-Artifact-Hash-Algorithm": "FNV-1a-64",
+        },
+    )

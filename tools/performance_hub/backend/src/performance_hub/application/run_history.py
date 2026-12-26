@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import sqlite3
 import stat
 import unicodedata
@@ -184,7 +185,12 @@ def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
         result["tags"] = [
             {"key": key, "values": sorted(values)} for key, values in sorted(by_key.items())
         ]
-    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    encoded = json.dumps(
+        {"schema_version": 1, "filters": result},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return result, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -440,3 +446,316 @@ def list_runs_v2(
             },
         )
     return {"items": items, "next_cursor": next_cursor}
+
+
+def _run_row(root: Path, run_id: UUID) -> sqlite3.Row:
+    database = _database(root)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM runs WHERE run_id=?", (str(run_id),)).fetchone()
+        if row is None:
+            raise ApiError(404, "run_not_found", "Run does not exist")
+        if row["status"] not in _TERMINAL:
+            raise ApiError(404, "run_not_found", "Run is not a terminal measurement Run")
+        return row
+
+
+def read_run_v2(root: Path, run_id: UUID) -> dict[str, Any]:
+    row = _run_row(root, run_id)
+    database = _database(root)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        cases = db.execute(
+            "SELECT case_key,outcome FROM run_cases WHERE run_id=? ORDER BY case_key",
+            (str(run_id),),
+        ).fetchall()
+        metrics = db.execute(
+            "SELECT s.case_key,s.metric_id,d.group_path,d.unit,d.optimization,"
+            "COUNT(*) AS sample_count,MIN(s.value) AS minimum,MAX(s.value) AS maximum,"
+            "AVG(s.value) AS mean "
+            "FROM metric_samples s JOIN metric_descriptors d ON d.metric_id=s.metric_id "
+            "JOIN run_cases c ON c.run_id=s.run_id AND c.case_key=s.case_key "
+            "WHERE s.run_id=? AND c.outcome='measured' "
+            "GROUP BY s.case_key,s.metric_id,d.group_path,d.unit,d.optimization "
+            "ORDER BY s.case_key,s.metric_id",
+            (str(run_id),),
+        ).fetchall()
+        aggregate_rows = db.execute(
+            "SELECT case_key,metric_id,aggregate_name,value FROM metric_aggregates "
+            "WHERE run_id=? ORDER BY case_key,metric_id,aggregate_name",
+            (str(run_id),),
+        ).fetchall()
+        artifacts = db.execute(
+            "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
+            "WHERE run_id=? ORDER BY relative_path",
+            (str(run_id),),
+        ).fetchall()
+    config = json.loads(row["run_config_json"])
+    if not isinstance(config, dict):
+        raise ApiError(503, "run_metadata_corrupt", "Run config snapshot is invalid")
+    case_inventory = []
+    for case in cases:
+        case_metrics = [
+            dict(metric) for metric in metrics if metric["case_key"] == case["case_key"]
+        ]
+        case_aggregates = [
+            {
+                "metric_id": item["metric_id"],
+                "name": item["aggregate_name"],
+                "value": item["value"],
+            }
+            for item in aggregate_rows
+            if item["case_key"] == case["case_key"]
+        ]
+        case_inventory.append(
+            {
+                "case_id": case["case_key"],
+                "outcome": case["outcome"],
+                "sample_count": sum(metric["sample_count"] for metric in case_metrics),
+                "metrics": case_metrics,
+                "aggregates": case_aggregates,
+                "samples_available": bool(case_metrics),
+            }
+        )
+    artifact_inventory = [
+        _artifact_metadata(root, run_id, artifact) for artifact in artifacts
+    ]
+    tags = None if row["tags_json"] is None else json.loads(row["tags_json"])
+    runner_snapshot = config.get("runner_snapshot")
+    preset_id = row["preset_id"]
+    revision = row["preset_revision"]
+    if isinstance(runner_snapshot, dict):
+        preset_id = preset_id or runner_snapshot.get("preset_id")
+        revision = revision or runner_snapshot.get("revision")
+    return {
+        "run_id": UUID(row["run_id"]),
+        "job_id": UUID(row["canonical_job_id"]) if row["canonical_job_id"] else None,
+        "source": row["source"],
+        "status": row["status"],
+        "created_at": row["created_at_utc"],
+        "started_at": row["started_at_utc"],
+        "ended_at": row["ended_at_utc"],
+        "failure_reason": row["failure_reason"],
+        "config": config,
+        "preset": {"preset_id": preset_id, "revision": revision},
+        "provenance": {
+            "git_branch": row["git_branch"],
+            "git_revision": row["git_revision"] or None,
+            "git_dirty": None if row["git_dirty"] is None else bool(row["git_dirty"]),
+            "build_profile": row["build_profile"],
+            "machine_name": row["machine_name"],
+            "os": row["os"],
+            "architecture": row["architecture"],
+            "compiler": row["compiler"],
+            "cpu": row["cpu"],
+            "gpu": row["gpu"],
+            "tags": tags,
+        },
+        "cases": case_inventory,
+        "artifacts": artifact_inventory,
+        "availability": {
+            "cases": "available" if cases else "absent",
+            "artifacts": "available" if artifacts else "absent",
+        },
+    }
+
+
+def _open_artifact_fd(root: Path, run_id: UUID, relative: Path) -> int:
+    if (
+        not relative.parts
+        or relative.is_absolute()
+        or any(part in ("", ".", "..") for part in relative.parts)
+        or relative.as_posix() != str(relative)
+    ):
+        raise ApiError(422, "artifact_corrupt", "Registered artifact path is invalid")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    directory_flags = flags | getattr(os, "O_DIRECTORY", 0)
+    descriptors: list[int] = []
+    try:
+        root_fd = os.open(root, directory_flags)
+        descriptors.append(root_fd)
+        runs_fd = os.open("runs", directory_flags, dir_fd=root_fd)
+        descriptors.append(runs_fd)
+        run_fd = os.open(str(run_id), directory_flags, dir_fd=runs_fd)
+        descriptors.append(run_fd)
+        parent_fd = run_fd
+        for component in relative.parts[:-1]:
+            parent_fd = os.open(component, directory_flags, dir_fd=parent_fd)
+            descriptors.append(parent_fd)
+        return os.open(relative.parts[-1], flags, dir_fd=parent_fd)
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
+def _artifact_metadata(root: Path, run_id: UUID, row: sqlite3.Row) -> dict[str, Any]:
+    relative = Path(row["relative_path"])
+    artifact_id = hashlib.sha256(relative.as_posix().encode("utf-8")).hexdigest()
+    status = "available"
+    if row["type"] not in {"benchmark-json", "json", "log", "text"}:
+        status = "unsupported"
+    else:
+        descriptor = None
+        try:
+            descriptor = _open_artifact_fd(root, run_id, relative)
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > row["byte_size"]:
+                status = "corrupt"
+            elif metadata.st_size < row["byte_size"]:
+                status = "partial"
+            elif metadata.st_size > 64 * 1024 * 1024:
+                status = "unsupported"
+            else:
+                value = 0xCBF29CE484222325
+                while chunk := os.read(descriptor, 1024 * 1024):
+                    for byte in chunk:
+                        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+                if f"fnv1a64:{value:x}" != row["content_hash"]:
+                    status = "corrupt"
+        except FileNotFoundError:
+            status = "missing"
+        except (OSError, ApiError):
+            status = "corrupt"
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+    return {
+        "artifact_id": artifact_id,
+        "path": row["relative_path"],
+        "type": row["type"],
+        "byte_size": row["byte_size"],
+        "hash_algorithm": "FNV-1a-64",
+        "content_hash": row["content_hash"],
+        "availability": status,
+    }
+
+def read_case_samples_v2(
+    root: Path,
+    run_id: UUID,
+    case_id: str,
+    limit: int,
+    after_repetition: int | None,
+    after_metric_id: str | None,
+) -> dict[str, Any]:
+    if not 1 <= limit <= 1000:
+        raise ApiError(422, "invalid_limit", "sample limit must be between 1 and 1000")
+    if (after_repetition is None) != (after_metric_id is None):
+        raise ApiError(422, "invalid_cursor", "sample cursor requires repetition and metric_id")
+    if after_repetition is not None and after_repetition < 0:
+        raise ApiError(422, "invalid_cursor", "after_repetition must be non-negative")
+    _run_row(root, run_id)
+    database = _database(root)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        case = db.execute(
+            "SELECT outcome FROM run_cases WHERE run_id=? AND case_key=?",
+            (str(run_id), case_id),
+        ).fetchone()
+        if case is None:
+            raise ApiError(404, "case_not_found", "Run case does not exist")
+        rows = db.execute(
+            "SELECT s.metric_id,d.group_path,d.unit,d.optimization,s.repetition,s.value "
+            "FROM metric_samples s JOIN metric_descriptors d ON d.metric_id=s.metric_id "
+            "WHERE s.run_id=? AND s.case_key=? "
+            "AND (s.repetition>? OR (s.repetition=? AND s.metric_id>?)) "
+            "ORDER BY s.repetition,s.metric_id LIMIT ?",
+            (
+                str(run_id),
+                case_id,
+                -1 if after_repetition is None else after_repetition,
+                -1 if after_repetition is None else after_repetition,
+                "" if after_metric_id is None else after_metric_id,
+                limit + 1,
+            ),
+        ).fetchall()
+        aggregates = db.execute(
+            "SELECT a.metric_id,d.unit,a.aggregate_name,a.value "
+            "FROM metric_aggregates a JOIN metric_descriptors d ON d.metric_id=a.metric_id "
+            "WHERE a.run_id=? AND a.case_key=? ORDER BY a.metric_id,a.aggregate_name",
+            (str(run_id), case_id),
+        ).fetchall()
+    selected = rows[:limit]
+    return {
+        "run_id": run_id,
+        "case_id": case_id,
+        "outcome": case["outcome"],
+        "availability": "available" if rows else "absent",
+        "items": [dict(row) for row in selected],
+        "aggregates": [dict(row) for row in aggregates],
+        "next_after_repetition": selected[-1]["repetition"] if len(rows) > limit else None,
+        "next_after_metric_id": selected[-1]["metric_id"] if len(rows) > limit else None,
+    }
+
+
+def read_artifacts_v2(root: Path, run_id: UUID) -> dict[str, Any]:
+    _run_row(root, run_id)
+    database = _database(root)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
+            "WHERE run_id=? ORDER BY relative_path",
+            (str(run_id),),
+        ).fetchall()
+    return {
+        "run_id": run_id,
+        "items": [_artifact_metadata(root, run_id, row) for row in rows],
+        "availability": "available" if rows else "absent",
+    }
+
+
+def download_artifact_v2(root: Path, run_id: UUID, artifact_id: str) -> tuple[bytes, str, str]:
+    _run_row(root, run_id)
+    database = _database(root)
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            "SELECT relative_path,content_hash,byte_size,type FROM artifacts WHERE run_id=?",
+            (str(run_id),),
+        ).fetchall()
+    record = next(
+        (
+            row
+            for row in rows
+            if hmac.compare_digest(
+                hashlib.sha256(row["relative_path"].encode("utf-8")).hexdigest(), artifact_id
+            )
+        ),
+        None,
+    )
+    if record is None:
+        raise ApiError(404, "artifact_not_found", "Registered Run artifact does not exist")
+    relative = Path(record["relative_path"])
+    descriptor = None
+    try:
+        descriptor = _open_artifact_fd(root, run_id, relative)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != record["byte_size"]:
+            raise ApiError(422, "artifact_corrupt", "Artifact type or recorded size is invalid")
+        if metadata.st_size > 64 * 1024 * 1024:
+            raise ApiError(422, "artifact_too_large", "Artifact exceeds the 64 MiB limit")
+        chunks = []
+        remaining = metadata.st_size
+        while remaining:
+            chunk = os.read(descriptor, min(1024 * 1024, remaining))
+            if not chunk:
+                raise ApiError(422, "artifact_corrupt", "Artifact ended before its recorded size")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        payload = b"".join(chunks)
+        if os.read(descriptor, 1):
+            raise ApiError(422, "artifact_corrupt", "Artifact grew while it was being read")
+    except FileNotFoundError as error:
+        raise ApiError(404, "artifact_missing", "Registered artifact is missing") from error
+    except OSError as error:
+        raise ApiError(422, "artifact_corrupt", "Artifact path or file is unsafe") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    value = 0xCBF29CE484222325
+    for byte in payload:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    expected_hash = f"fnv1a64:{value:x}"
+    if not hmac.compare_digest(expected_hash, record["content_hash"]):
+        raise ApiError(422, "artifact_corrupt", "Artifact checksum does not match stored metadata")
+    return payload, record["type"], record["relative_path"]

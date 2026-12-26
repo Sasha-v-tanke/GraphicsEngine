@@ -364,19 +364,43 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "history_seq INTEGER NOT NULL UNIQUE,created_at_utc TEXT)"
         )
         db.execute(
-        "CREATE TABLE run_cases (run_id TEXT,case_key TEXT,outcome TEXT,"
-        "PRIMARY KEY(run_id,case_key))"
-    )
+            "CREATE TABLE run_cases (run_id TEXT,case_key TEXT,outcome TEXT,"
+            "PRIMARY KEY(run_id,case_key))"
+        )
         db.execute(
             "CREATE TABLE run_tags (key TEXT NOT NULL,value TEXT NOT NULL,run_id TEXT NOT NULL,"
             "PRIMARY KEY(key,value,run_id))"
+        )
+        db.execute(
+            "CREATE TABLE metric_descriptors (metric_id TEXT PRIMARY KEY,group_path TEXT NOT NULL,"
+            "unit TEXT NOT NULL,optimization TEXT NOT NULL,allowed_aggregates TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE metric_samples (run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
+            "metric_id TEXT NOT NULL,repetition INTEGER NOT NULL,value REAL NOT NULL,"
+            "PRIMARY KEY(run_id,case_key,metric_id,repetition))"
+        )
+        db.execute(
+            "CREATE TABLE metric_aggregates (run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
+            "metric_id TEXT NOT NULL,aggregate_name TEXT NOT NULL,value REAL NOT NULL,"
+            "PRIMARY KEY(run_id,case_key,metric_id,aggregate_name))"
+        )
+        db.execute(
+            "CREATE TABLE artifacts (run_id TEXT NOT NULL,relative_path TEXT NOT NULL,"
+            "content_hash TEXT NOT NULL,byte_size INTEGER NOT NULL,type TEXT NOT NULL,"
+            "PRIMARY KEY(run_id,relative_path))"
+        )
+        db.execute(
+            "INSERT INTO metric_descriptors VALUES "
+            "('draw_calls','render','count','minimize','mean'),"
+            "('frame_time','render','ns','minimize','mean')"
         )
         for index, run_id in enumerate(run_ids, 1):
             db.execute(
                 "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
-                    "completed" if index % 2 else "failed",
+                    "completed" if index in (1, 2, 3, 5) else "failed",
                     "runner" if index % 2 else "import",
                     f"2026-12-27T10:{index:02d}:00.000000Z",
                     None if index % 2 else f"2026-12-27T10:{index:02d}:30.000000Z",
@@ -413,6 +437,38 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
                 db.execute("INSERT INTO run_tags VALUES ('team','graphics',?)", (run_id,))
                 db.execute("INSERT INTO run_tags VALUES ('team','engine',?)", (run_id,))
                 db.execute("INSERT INTO run_tags VALUES ('host','linux',?)", (run_id,))
+        case_key = json.dumps(["Scene", "cpu"], separators=(",", ":"))
+        db.execute(
+            "INSERT INTO run_cases VALUES (?, ?, 'measured')",
+            (run_ids[0], case_key),
+        )
+        db.execute(
+            "INSERT INTO metric_samples VALUES (?, ?, 'draw_calls', 0, 42)",
+            (run_ids[0], case_key),
+        )
+        db.execute(
+            "INSERT INTO metric_samples VALUES (?, ?, 'frame_time', 0, 16000)",
+            (run_ids[0], case_key),
+        )
+        db.execute(
+            "INSERT INTO metric_samples VALUES (?, ?, 'frame_time', 1, 17000)",
+            (run_ids[0], case_key),
+        )
+        db.execute(
+            "INSERT INTO metric_aggregates VALUES (?, ?, 'frame_time', 'mean', 16500)",
+            (run_ids[0], case_key),
+        )
+        artifact_bytes = b'{"run":"evidence"}'
+        artifact_hash = 0xCBF29CE484222325
+        for byte in artifact_bytes:
+            artifact_hash = ((artifact_hash ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        artifact_path = root / "runs" / run_ids[0] / "reports" / "report.json"
+        artifact_path.parent.mkdir(parents=True)
+        artifact_path.write_bytes(artifact_bytes)
+        db.execute(
+            "INSERT INTO artifacts VALUES (?, 'reports/report.json', ?, ?, 'benchmark-json')",
+            (run_ids[0], f"fnv1a64:{artifact_hash:x}", len(artifact_bytes)),
+        )
     return run_ids
 
 
@@ -503,3 +559,102 @@ def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -
             == 422
         )
         assert client.get("/api/v2/runs?filters=%7B%22unknown%22%3A1%7D").status_code == 422
+
+
+def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        detail_response = client.get(f"/api/v2/runs/{run_ids[0]}")
+        assert detail_response.status_code == 200, detail_response.text
+        detail = detail_response.json()
+        assert detail["run_id"] == run_ids[0]
+        assert detail["status"] == "completed"
+        assert detail["provenance"]["git_branch"] == "main"
+        assert detail["cases"][0]["outcome"] == "measured"
+        assert detail["cases"][0]["sample_count"] == 3
+        assert detail["cases"][0]["metrics"][0]["unit"] == "count"
+
+        case_id = json.dumps(["Scene", "cpu"], separators=(",", ":"))
+        first_page = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples?limit=1"
+        )
+        assert first_page.status_code == 200, first_page.text
+        first = first_page.json()
+        assert first["availability"] == "available"
+        assert first["items"][0]["metric_id"] == "draw_calls"
+        second_page = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples",
+            params={
+                "limit": 1,
+                "after_repetition": first["next_after_repetition"],
+                "after_metric_id": first["next_after_metric_id"],
+            },
+        )
+        assert second_page.status_code == 200, second_page.text
+        assert second_page.json()["items"][0]["metric_id"] == "frame_time"
+
+        inventory_response = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts")
+        assert inventory_response.status_code == 200, inventory_response.text
+        inventory = inventory_response.json()
+        artifact = inventory["items"][0]
+        assert artifact["availability"] == "available"
+        assert artifact["hash_algorithm"] == "FNV-1a-64"
+        download = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
+        )
+        assert download.status_code == 200
+        assert download.content == b'{"run":"evidence"}'
+        assert download.headers["x-artifact-hash-algorithm"] == "FNV-1a-64"
+
+
+def test_v2_run_artifact_download_rejects_symlink_and_unknown_id(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    run_directory = data_root / "runs" / run_ids[0]
+    target = tmp_path / "outside.json"
+    target.write_text("outside")
+    artifact = run_directory / "reports" / "report.json"
+    artifact.unlink()
+    artifact.symlink_to(target)
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        inventory = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts").json()
+        artifact_id = inventory["items"][0]["artifact_id"]
+        response = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact_id}"
+        )
+        assert response.status_code == 422
+        missing = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/not-registered")
+        assert missing.status_code == 404
+
+
+def test_v1_completed_import_projection_is_unchanged_on_v2_schema(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    app = create_app(Settings(repository_root=repository_root, data_root=data_root))
+    app.dependency_overrides[get_jobs] = lambda: RunReader(data_root)
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.get("/api/v1/runs")
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert [item["run_id"] for item in page["items"]] == [run_ids[1]]
+        item = page["items"][0]
+        assert item["status"] == "completed"
+        assert item["job_id"] is None
+        assert item["preset_id"] is None
+        assert item["revision"] is None
+        assert item["build_profile"] is None
+        assert item["git_commit"] is None
+        assert page["next_cursor"] is None
