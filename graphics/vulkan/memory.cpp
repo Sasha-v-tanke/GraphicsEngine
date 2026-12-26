@@ -492,6 +492,17 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
     }
 
     const VkBufferUsageFlags usage = ToVulkanBufferUsage(descriptor.Usage);
+    VmaAllocationCreateFlags allocationFlags = MakeAllocationFlags(descriptor.Access);
+    if ((usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0 &&
+        (descriptor.Access & NGraphics::BufferAccess(NGraphics::EBufferAccess::CpuWrite)) != 0) {
+        const VkPhysicalDeviceProperties* properties = nullptr;
+        vmaGetPhysicalDeviceProperties(allocator.GetHandle(), &properties);
+        // On Apple Paravirtual, indexed draws can lose coverage when the index buffer is
+        // suballocated after image upload staging. Dedicated memory binds it at offset zero.
+        if (std::string_view{properties->deviceName} == "Apple Paravirtual device") {
+            allocationFlags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        }
+    }
     const VkBufferCreateInfo bufferInfo{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .pNext = nullptr,
@@ -503,7 +514,7 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
             .pQueueFamilyIndices = nullptr,
     };
     const VmaAllocationCreateInfo allocationInfo{
-            .flags = MakeAllocationFlags(descriptor.Access),
+            .flags = allocationFlags,
             .usage = MakeBufferMemoryUsage(descriptor.Access),
             .requiredFlags = 0,
             .preferredFlags = 0,
