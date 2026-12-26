@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <utility>
@@ -491,7 +493,16 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan buffer allocation size must be non-zero");
     }
 
-    const VkBufferUsageFlags usage = ToVulkanBufferUsage(descriptor.Usage);
+    VkBufferUsageFlags usage = ToVulkanBufferUsage(descriptor.Usage);
+    const bool mesh = (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) != 0;
+    const bool diagnostic = mesh && std::getenv("GE_RASTER_TRACE_MESH") != nullptr;
+    if (diagnostic) {
+        usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    }
+    VmaAllocationCreateFlags allocationFlags = MakeAllocationFlags(descriptor.Access);
+    if (diagnostic && std::getenv("GE_RASTER_DEDICATED_MESH") != nullptr) {
+        allocationFlags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    }
     const VkBufferCreateInfo bufferInfo{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .pNext = nullptr,
@@ -503,7 +514,7 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
             .pQueueFamilyIndices = nullptr,
     };
     const VmaAllocationCreateInfo allocationInfo{
-            .flags = MakeAllocationFlags(descriptor.Access),
+            .flags = allocationFlags,
             .usage = MakeBufferMemoryUsage(descriptor.Access),
             .requiredFlags = 0,
             .preferredFlags = 0,
@@ -522,6 +533,17 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
                               "Failed to allocate Vulkan buffer: {}",
                               GetVkResultName(result));
+    }
+
+    if (diagnostic) {
+        VmaAllocationInfo native{};
+        vmaGetAllocationInfo(allocator.GetHandle(), allocation, &native);
+        std::fprintf(stderr,
+                     "mesh buffer usage=%u size=%llu memoryType=%u offset=%llu\n",
+                     usage,
+                     static_cast<unsigned long long>(descriptor.SizeBytes),
+                     native.memoryType,
+                     static_cast<unsigned long long>(native.offset));
     }
 
     VulkanBufferAllocationGuard allocationGuard{allocator.GetHandle(), buffer, allocation};

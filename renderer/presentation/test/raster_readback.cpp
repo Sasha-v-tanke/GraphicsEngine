@@ -2,6 +2,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -9,6 +11,7 @@
 
 #include <gtest/gtest.h>
 #include <math/camera.h>
+#include <samples/sample_5_triangle/scenario.h>
 #include <samples/sample_7_model/scenario.h>
 
 namespace {
@@ -25,13 +28,18 @@ void Require(VkResult result) {
 struct RasterPixels {
     std::vector<std::uint8_t> Bytes;
     std::uint64_t Samples = 0;
+    VkResult QueryStatus = VK_NOT_READY;
     std::size_t SecondaryBegins = 0;
+    bool MeshBytesMatch = false;
 };
 
 class RasterCapture final {
 public:
-    RasterCapture()
-        : m_device(volkGetLoadedDevice()) {
+    RasterCapture(std::span<const std::byte> vertices, std::span<const std::byte> indices)
+        : m_device(volkGetLoadedDevice())
+        , m_vertexBytes(vertices)
+        , m_indexBytes(indices)
+        , m_traceMesh(std::getenv("GE_RASTER_TRACE_MESH") != nullptr) {
         try {
             Allocate();
             VkQueryPoolCreateInfo query{};
@@ -48,12 +56,16 @@ public:
         m_endRendering = vkCmdEndRendering;
         m_beginCommands = vkBeginCommandBuffer;
         m_drawIndexed = vkCmdDrawIndexed;
+        m_bindVertices = vkCmdBindVertexBuffers;
+        m_bindIndices = vkCmdBindIndexBuffer;
         s_active = this;
         vkCreateImageView = CreateView;
         vkCmdBeginRendering = BeginRendering;
         vkCmdEndRendering = EndRendering;
         vkBeginCommandBuffer = BeginCommands;
         vkCmdDrawIndexed = DrawIndexed;
+        vkCmdBindVertexBuffers = BindVertices;
+        vkCmdBindIndexBuffer = BindIndices;
     }
 
     ~RasterCapture() {
@@ -62,6 +74,8 @@ public:
         vkCmdEndRendering = m_endRendering;
         vkBeginCommandBuffer = m_beginCommands;
         vkCmdDrawIndexed = m_drawIndexed;
+        vkCmdBindVertexBuffers = m_bindVertices;
+        vkCmdBindIndexBuffer = m_bindIndices;
         s_active = nullptr;
         if (m_copied && !m_completed) {
             const VkResult idle = vkDeviceWaitIdle(m_device);
@@ -78,29 +92,39 @@ public:
             throw std::runtime_error("No offscreen attachment was copied");
         }
         void* mapped = nullptr;
-        Require(vkMapMemory(m_device, m_memory, 0, BYTES, 0, &mapped));
+        Require(vkMapMemory(m_device, m_memory, 0, GetBufferSize(), 0, &mapped));
         RasterPixels result;
         try {
             const auto* begin = static_cast<const std::uint8_t*>(mapped);
             result.Bytes.assign(begin, begin + BYTES);
+            if (m_traceMesh) {
+                const auto* mesh = static_cast<const std::byte*>(mapped) + BYTES;
+                result.MeshBytesMatch =
+                        std::equal(m_vertexBytes.begin(), m_vertexBytes.end(), mesh) &&
+                        std::equal(m_indexBytes.begin(), m_indexBytes.end(), mesh + m_vertexBytes.size());
+            }
         } catch (...) {
             vkUnmapMemory(m_device, m_memory);
             throw;
         }
         vkUnmapMemory(m_device, m_memory);
         result.SecondaryBegins = m_secondaries.load();
-        Require(vkGetQueryPoolResults(m_device,
-                                      m_query,
-                                      0,
-                                      1,
-                                      sizeof(result.Samples),
-                                      &result.Samples,
-                                      sizeof(result.Samples),
-                                      VK_QUERY_RESULT_64_BIT));
+        result.QueryStatus = vkGetQueryPoolResults(m_device,
+                                                   m_query,
+                                                   0,
+                                                   1,
+                                                   sizeof(result.Samples),
+                                                   &result.Samples,
+                                                   sizeof(result.Samples),
+                                                   VK_QUERY_RESULT_64_BIT);
         return result;
     }
 
 private:
+    VkDeviceSize GetBufferSize() const {
+        return BYTES + (m_traceMesh ? m_vertexBytes.size() + m_indexBytes.size() : 0U);
+    }
+
     void Allocate() {
         const VkInstance instance = volkGetLoadedInstance();
         std::uint32_t count = 0;
@@ -117,7 +141,7 @@ private:
 
         VkBufferCreateInfo buffer{};
         buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        buffer.size = BYTES;
+        buffer.size = GetBufferSize();
         buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         Require(vkCreateBuffer(m_device, &buffer, nullptr, &m_buffer));
         VkMemoryRequirements requirements{};
@@ -174,6 +198,25 @@ private:
         }
     }
 
+    static VKAPI_ATTR void VKAPI_CALL BindVertices(VkCommandBuffer command,
+                                                   std::uint32_t binding,
+                                                   std::uint32_t count,
+                                                   const VkBuffer* buffers,
+                                                   const VkDeviceSize* offsets) {
+        if (binding == 0 && count != 0) {
+            s_active->m_vertexBuffer.store(buffers[0]);
+        }
+        s_active->m_bindVertices(command, binding, count, buffers, offsets);
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL BindIndices(VkCommandBuffer command,
+                                                  VkBuffer buffer,
+                                                  VkDeviceSize offset,
+                                                  VkIndexType type) {
+        s_active->m_indexBuffer.store(buffer);
+        s_active->m_bindIndices(command, buffer, offset, type);
+    }
+
     static VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice device,
                                                      const VkImageViewCreateInfo* info,
                                                      const VkAllocationCallbacks* allocator,
@@ -223,6 +266,17 @@ private:
         region.imageExtent = {SIZE, SIZE, 1};
         vkCmdCopyImageToBuffer(command, m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_buffer, 1, &region);
 
+        if (m_traceMesh) {
+            const VkBuffer vertex = m_vertexBuffer.load();
+            const VkBuffer index = m_indexBuffer.load();
+            if (vertex != VK_NULL_HANDLE && index != VK_NULL_HANDLE) {
+                const VkBufferCopy vertexCopy{0, BYTES, m_vertexBytes.size()};
+                const VkBufferCopy indexCopy{0, BYTES + m_vertexBytes.size(), m_indexBytes.size()};
+                vkCmdCopyBuffer(command, vertex, m_buffer, 1, &vertexCopy);
+                vkCmdCopyBuffer(command, index, m_buffer, 1, &indexCopy);
+            }
+        }
+
         VkMemoryBarrier2 host{};
         host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         host.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -238,6 +292,9 @@ private:
 
     inline static RasterCapture* s_active = nullptr;
     VkDevice m_device;
+    std::span<const std::byte> m_vertexBytes;
+    std::span<const std::byte> m_indexBytes;
+    bool m_traceMesh;
     VkBuffer m_buffer = VK_NULL_HANDLE;
     VkDeviceMemory m_memory = VK_NULL_HANDLE;
     VkQueryPool m_query = VK_NULL_HANDLE;
@@ -248,6 +305,10 @@ private:
     PFN_vkCmdEndRendering m_endRendering;
     PFN_vkBeginCommandBuffer m_beginCommands;
     PFN_vkCmdDrawIndexed m_drawIndexed;
+    PFN_vkCmdBindVertexBuffers m_bindVertices;
+    PFN_vkCmdBindIndexBuffer m_bindIndices;
+    std::atomic<VkBuffer> m_vertexBuffer{VK_NULL_HANDLE};
+    std::atomic<VkBuffer> m_indexBuffer{VK_NULL_HANDLE};
     std::atomic_size_t m_secondaries{0};
     std::atomic_bool m_drawObserved{false};
     bool m_captureScope = false;
@@ -278,16 +339,38 @@ RasterPixels ReadFace(NWindow::Window& window,
                                                                         std::vector<std::uint32_t>(first, first + 6),
                                                                         (*source)->GetAttributeMasks()));
     auto pipeline = scene.Pipeline(format);
+    auto material = scene.Material;
+    if (std::getenv("GE_RASTER_CONSTANT_FRAGMENT") != nullptr) {
+        const auto shader = scene.Resources.Request<NResources::ShaderArtifact>({"shader", "readback-constant"});
+        scene.Resources.PublishReady(scene.Resources.BeginLoading(shader),
+                                     std::make_shared<NResources::ShaderArtifact>(NResources::EShaderStage::FRAGMENT,
+                                                                                  NTriangle::FRAG_WORDS));
+        pipeline.Shaders[1] = NGraphics::Shader{scene.Resources, shader};
+        material = scene.Resources.Request<NGraphics::Material>({"material", "readback-constant"});
+        scene.Resources.PublishReady(
+                scene.Resources.BeginLoading(material),
+                std::make_shared<NGraphics::Material>(NResources::ResourceIdentity{"pipeline", "readback-constant"}));
+    }
     if (flipped) {
         pipeline.RasterState.FrontFace = pipeline.RasterState.FrontFace == NGraphics::EFrontFace::COUNTER_CLOCKWISE
                                                ? NGraphics::EFrontFace::CLOCKWISE
                                                : NGraphics::EFrontFace::COUNTER_CLOCKWISE;
     }
-    presentation.PrepareImage(scene.Resources, scene.Image);
+    const bool meshFirst = std::getenv("GE_RASTER_MESH_FIRST") != nullptr;
+    const auto faceMesh = scene.Resources.TryAcquire(mesh);
+    if (meshFirst) {
+        presentation.PrepareMesh(std::move(*scene.Resources.TryAcquire(mesh)));
+    }
+    if (std::getenv("GE_RASTER_NO_UPLOAD") == nullptr) {
+        presentation.PrepareImage(scene.Resources, scene.Image);
+    }
     presentation.PrepareSampler(scene.Resources, scene.Sampler);
-    presentation.PrepareMesh(*scene.Resources.TryAcquire(mesh));
-    presentation.PrepareMaterial(*scene.Resources.TryAcquire(scene.Material), std::move(pipeline));
-    RasterCapture capture;
+    if (!meshFirst) {
+        presentation.PrepareMesh(std::move(*scene.Resources.TryAcquire(mesh)));
+    }
+    presentation.PrepareMaterial(*scene.Resources.TryAcquire(material), std::move(pipeline));
+    RasterCapture capture{std::as_bytes(std::span{(*faceMesh)->GetVertices()}),
+                          std::as_bytes(std::span{(*faceMesh)->GetIndices()})};
     const NRenderer::RenderFrameIdentity frame{.Generation = 1};
     const NRenderer::DrawCommandData draw{
             .ViewId = {},
@@ -295,8 +378,8 @@ RasterPixels ReadFace(NWindow::Window& window,
             .WorldTransform = {.Rotation = NMath::AngleAxis(0.5F, {0, 1, 0}) * NMath::AngleAxis(-0.35F, {1, 0, 0})},
             .Mesh = mesh,
             .MeshVersion = scene.Resources.TryAcquire(mesh)->GetVersion(),
-            .Material = scene.Material,
-            .MaterialVersion = scene.Resources.TryAcquire(scene.Material)->GetVersion(),
+            .Material = material,
+            .MaterialVersion = scene.Resources.TryAcquire(material)->GetVersion(),
             .ViewProjection = NMath::Perspective({1.04719755F, 1.0F, 0.1F, 100.0F}) *
                               NMath::LookAt({0, 0, 4}, {0, 0, 0}, {0, 1, 0}),
     };
@@ -357,6 +440,14 @@ TEST(GraphPresentation, OffscreenCubeFacesReadBackWithSerialAndParallelRecording
             }
             std::cout << "Offscreen readback flipped=" << flipped << " face=" << face << " pixels=" << covered
                       << " serial_samples=" << serial.Samples << " parallel_samples=" << parallel.Samples << '\n';
+            if (std::getenv("GE_RASTER_TRACE_MESH") != nullptr) {
+                std::cout << "Offscreen mesh readback serial_match=" << serial.MeshBytesMatch
+                          << " parallel_match=" << parallel.MeshBytesMatch << '\n';
+                EXPECT_TRUE(serial.MeshBytesMatch);
+                EXPECT_TRUE(parallel.MeshBytesMatch);
+            }
+            EXPECT_EQ(serial.QueryStatus, VK_SUCCESS);
+            EXPECT_EQ(parallel.QueryStatus, VK_SUCCESS);
             EXPECT_EQ(serial.Samples > 0, covered > 0);
             EXPECT_EQ(parallel.Samples > 0, covered > 0);
             if (face == (flipped ? 1U : 0U)) {
