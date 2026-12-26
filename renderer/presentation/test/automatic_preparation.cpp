@@ -178,11 +178,11 @@ public:
             return true;
         }
         const VkSemaphoreWaitInfo wait{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                                        .pNext = nullptr,
-                                        .flags = 0,
-                                        .semaphoreCount = 1,
-                                        .pSemaphores = &m_gatedTimeline,
-                                        .pValues = &m_gatedValue};
+                                       .pNext = nullptr,
+                                       .flags = 0,
+                                       .semaphoreCount = 1,
+                                       .pSemaphores = &m_gatedTimeline,
+                                       .pValues = &m_gatedValue};
         const VkResult result = vkWaitSemaphores(Device, &wait, static_cast<std::uint64_t>(timeout.count()));
         if (result != VK_SUCCESS) {
             return false;
@@ -464,9 +464,9 @@ private:
         EXPECT_TRUE(m_active->IsFramePending());
         if (!m_active->m_gateSignaled) {
             const VkSemaphoreSignalInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
-                                                .pNext = nullptr,
-                                                .semaphore = m_active->m_gate,
-                                                .value = 1};
+                                               .pNext = nullptr,
+                                               .semaphore = m_active->m_gate,
+                                               .value = 1};
             EXPECT_EQ(vkSignalSemaphore(device, &signal), VK_SUCCESS);
             m_active->m_gateSignaled = true;
         }
@@ -1535,14 +1535,11 @@ TEST(GraphPresentation, AutomaticAndExplicitPreparationShareStagingAndDrainAnUnf
     EXPECT_EQ(validationErrors, 0U);
 }
 
-
 // Keep SceneRuntime's immutable publication and PresentationRuntime's registered completion,
 // while using this file's deterministic test-only pipeline provider for real GraphPresentation submits.
 class ProbeGameOutput final: public NApplication::NRuntime::IGameOutput {
 public:
-    ProbeGameOutput(NWindow::Window& window,
-                    const NGraphics::PresentationConfig& config,
-                    AutomaticScene& scene)
+    ProbeGameOutput(NWindow::Window& window, const NGraphics::PresentationConfig& config, AutomaticScene& scene)
         : m_presentation(window, config)
         , m_scene(scene) {
     }
@@ -1559,10 +1556,9 @@ public:
         m_submittedWorlds.push_back(&world);
         EXPECT_EQ(world.GetFrame(), plan.GetFrame());
         const NRenderer::GraphRenderResult result =
-                m_presentation.Render(world,
-                                      m_scene.Shared.Resources,
-                                      m_scene.GetProvider(),
-                                      [&](const auto& target) { return BuildColor(world, target, false); });
+                m_presentation.Render(world, m_scene.Shared.Resources, m_scene.GetProvider(), [&](const auto& target) {
+                    return BuildColor(world, target, false);
+                });
         return {.Status = result.Submission.Status,
                 .Completion = NGraphics::CompletionSet{result.Submission.Completion},
                 .Failure = result.Submission.Failure};
@@ -1658,10 +1654,9 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         };
         const auto createMaterial = [&](const char* key) {
             const auto handle = scene.Shared.Resources.Request<NGraphics::Material>({"material", key});
-            scene.Shared.Resources.PublishReady(
-                    scene.Shared.Resources.BeginLoading(handle),
-                    std::make_shared<NGraphics::Material>(
-                            *scene.Shared.Resources.GetCpuResource(scene.Shared.Material)));
+            scene.Shared.Resources.PublishReady(scene.Shared.Resources.BeginLoading(handle),
+                                                std::make_shared<NGraphics::Material>(
+                                                        *scene.Shared.Resources.GetCpuResource(scene.Shared.Material)));
             return handle;
         };
 
@@ -1669,10 +1664,8 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         const auto materialA = createMaterial("scene-a-native-lifetime");
         const auto meshB = createMesh("scene-b-native-lifetime");
         const auto materialB = createMaterial("scene-b-native-lifetime");
-        const std::weak_ptr<const NResources::MeshData> oldMesh =
-                scene.Shared.Resources.GetCpuResource(meshA);
-        const std::weak_ptr<const NGraphics::Material> oldMaterial =
-                scene.Shared.Resources.GetCpuResource(materialA);
+        const std::weak_ptr<const NResources::MeshData> oldMesh = scene.Shared.Resources.GetCpuResource(meshA);
+        const std::weak_ptr<const NGraphics::Material> oldMaterial = scene.Shared.Resources.GetCpuResource(materialA);
 
         const NScene::SceneHandle sceneA = scenes.CreateScene("native-lifetime-A");
         std::shared_ptr<NScene::Scene> sourceA = scenes.Acquire(sceneA);
@@ -1680,7 +1673,8 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         const NEcs::Entity objectA = sourceA->GetWorld().CreateEntity();
         sourceA->GetWorld().AddComponent<NRenderer::TransformComponent>(objectA);
         sourceA->GetWorld().AddComponent<NRenderer::RenderableComponent>(
-                objectA, NRenderer::RenderableComponent{meshA, materialA});
+                objectA,
+                NRenderer::RenderableComponent{meshA, materialA});
         const std::weak_ptr<const NScene::Scene> sceneALifetime = sourceA;
 
         const NScene::SceneHandle sceneB = scenes.CreateScene("native-lifetime-B");
@@ -1688,7 +1682,8 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         const NEcs::Entity objectB = sourceB->GetWorld().CreateEntity();
         sourceB->GetWorld().AddComponent<NRenderer::TransformComponent>(objectB);
         sourceB->GetWorld().AddComponent<NRenderer::RenderableComponent>(
-                objectB, NRenderer::RenderableComponent{meshB, materialB});
+                objectB,
+                NRenderer::RenderableComponent{meshB, materialB});
 
         auto frameRuntime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
                 scene.Shared.Resources,
@@ -1703,12 +1698,12 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
 
         const auto pumpUntilSubmitted = [&](std::uint64_t expected) {
             return WaitUntil(
-                       [&] {
-                           presentation.Pump(160, 120);
-                           return presentation.GetDiagnostics().Submitted >= expected ||
-                                  engine->GetLastError().has_value();
-                       },
-                       std::chrono::seconds{5}) &&
+                           [&] {
+                               presentation.Pump(160, 120);
+                               return presentation.GetDiagnostics().Submitted >= expected ||
+                                      engine->GetLastError().has_value();
+                           },
+                           std::chrono::seconds{5}) &&
                    presentation.GetDiagnostics().Submitted >= expected && !engine->GetLastError();
         };
         const auto submitFrame = [&](std::function<void(NScene::SceneManager&)> publish, std::uint64_t expected) {
@@ -1727,12 +1722,12 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         };
         const auto waitForCompletion = [&](std::uint64_t expected) {
             return WaitUntil(
-                       [&] {
-                           presentation.Pump(160, 120);
-                           return presentation.GetDiagnostics().Completed >= expected ||
-                                  engine->GetLastError().has_value();
-                       },
-                       std::chrono::seconds{5}) &&
+                           [&] {
+                               presentation.Pump(160, 120);
+                               return presentation.GetDiagnostics().Completed >= expected ||
+                                      engine->GetLastError().has_value();
+                           },
+                           std::chrono::seconds{5}) &&
                    presentation.GetDiagnostics().Completed >= expected && !engine->GetLastError();
         };
 
@@ -1807,8 +1802,7 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         EXPECT_TRUE(probe.IsGatedCompletionPending());
         EXPECT_FALSE(probe.FreedBeforeDrain);
         EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);
-        EXPECT_EQ(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer),
-                  probe.FreedBuffers.end());
+        EXPECT_EQ(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer), probe.FreedBuffers.end());
         EXPECT_EQ(std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet), probe.FreedSets.end());
         EXPECT_NE(probe.VertexBuffers.back(), oldBuffer);
         (void)engine->CanAcceptUpdate();
@@ -1837,8 +1831,7 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
                 std::chrono::seconds{5}));
         EXPECT_TRUE(oldMesh.expired());
         EXPECT_TRUE(oldMaterial.expired());
-        EXPECT_NE(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer),
-                  probe.FreedBuffers.end());
+        EXPECT_NE(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer), probe.FreedBuffers.end());
         EXPECT_NE(std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet), probe.FreedSets.end());
         EXPECT_FALSE(probe.FreedBeforeDrain);
         EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);
