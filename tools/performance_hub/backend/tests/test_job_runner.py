@@ -133,7 +133,7 @@ def runner_settings(tmp_path: Path) -> Settings:
         "import pathlib,sys,uuid\n"
         "sys.stdin.buffer.read()\n"
         "if (pathlib.Path(sys.argv[1]) / 'fail-import').exists(): sys.exit(2)\n"
-        "print(uuid.uuid4())\n",
+        "print(sys.argv[3] if len(sys.argv) > 3 else uuid.uuid4())\n",
     )
     return Settings(
         repository_root=repository,
@@ -454,9 +454,10 @@ def _install_crash_importer(settings: Settings, commit_before_crash: bool) -> No
 import json, os, pathlib, shutil, signal, sqlite3, subprocess, sys, time, uuid
 from contextlib import closing
 
-root, snapshot = map(pathlib.Path, sys.argv[1:])
+root, snapshot = map(pathlib.Path, sys.argv[1:3])
+reserved_run_id = sys.argv[3] if len(sys.argv) > 3 else None
 job_id = sys.stdin.buffer.read().split(b"\0")[1].decode()
-run_id = str(uuid.uuid4())
+run_id = reserved_run_id or str(uuid.uuid4())
 attempts = root / "import-attempts"
 first = not attempts.exists()
 with attempts.open("a") as log:
@@ -467,8 +468,13 @@ def publish():
     report.parent.mkdir(parents=True)
     shutil.copyfile(snapshot, report)
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS runs (run_id, job_id, source, status)")
-        db.execute("INSERT INTO runs VALUES (?, ?, 'import', 'completed')", (run_id, job_id))
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS runs (run_id, job_id, canonical_job_id, import_key, source, status)"
+        )
+        db.execute(
+            "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', 'completed')",
+            (run_id, job_id, job_id, job_id),
+        )
 
 hang = first and (root / "hang-first").exists()
 commit_first = first and (root / "commit-first").exists()

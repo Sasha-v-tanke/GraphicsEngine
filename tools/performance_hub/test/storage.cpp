@@ -185,24 +185,25 @@ void RejectsUnsafeArtifacts(const std::filesystem::path& root) {
     CHECK(unchanged->status == ph::RunStatus::staged);
 }
 
-
-
 void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     auto storage = ph::Storage::Open(root);
     CHECK(storage.has_value());
-    if (!storage) return;
+    if (!storage)
+        return;
     auto draft = Draft();
     draft.source = "import";
     draft.job_id = "job-verified-001";
     const std::string run_id = "run-stable-001";
     auto first = storage->EnsureJobRun(draft, draft.job_id, run_id);
     CHECK(first.has_value());
-    if (!first) return;
+    if (!first)
+        return;
     CHECK(first->id == run_id);
     CHECK(first->started_at_utc.empty());
     auto repeated = storage->EnsureJobRun(draft, draft.job_id, run_id);
     CHECK(repeated.has_value());
-    if (repeated) CHECK(repeated->id == run_id);
+    if (repeated)
+        CHECK(repeated->id == run_id);
     auto conflicting = draft;
     conflicting.run_config_json = "{\"repetitions\":9}";
     CHECK(!storage->EnsureJobRun(conflicting, draft.job_id, run_id).has_value());
@@ -225,16 +226,16 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     if (other) {
         auto observed = storage->Read(other->id);
         CHECK(observed.has_value());
-        if (observed) CHECK(observed->started_at_utc == "2026-12-27T10:01:00Z");
+        if (observed)
+            CHECK(observed->started_at_utc == "2026-12-27T10:01:00Z");
         sqlite3* raw = nullptr;
         CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &raw) == SQLITE_OK);
         sqlite3_stmt* statement = nullptr;
-        CHECK(sqlite3_prepare_v2(raw, "SELECT created_at_utc FROM runs WHERE run_id=?", -1,
-                                 &statement, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_prepare_v2(raw, "SELECT created_at_utc FROM runs WHERE run_id=?", -1, &statement, nullptr) ==
+              SQLITE_OK);
         CHECK(sqlite3_bind_text(statement, 1, "run-stable-002", -1, SQLITE_STATIC) == SQLITE_OK);
         CHECK(sqlite3_step(statement) == SQLITE_ROW);
-        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) ==
-              "2026-12-27T10:00:00Z");
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "2026-12-27T10:00:00Z");
         sqlite3_finalize(statement);
         sqlite3_close(raw);
         CHECK(storage->FinalizeJobRun(other->id, ph::RunStatus::cancelled).has_value());
@@ -244,11 +245,15 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
 void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path& root) {
     std::filesystem::create_directories(root / "runs" / "legacy-run");
     const auto artifact = root / "runs" / "legacy-run" / "legacy.txt";
-    { std::ofstream file(artifact, std::ios::binary); file << "legacy-bytes"; }
+    {
+        std::ofstream file(artifact, std::ios::binary);
+        file << "legacy-bytes";
+    }
     sqlite3* raw = nullptr;
     const auto database = root / "performance-hub.sqlite3";
     CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
-    const char* schema = "CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY, "
+    const char* schema =
+            "CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY, "
             "status TEXT NOT NULL CHECK(status IN ('staged','completed','failed')), source TEXT NOT NULL, "
             "started_at_utc TEXT NOT NULL, ended_at_utc TEXT, job_id TEXT NOT NULL, git_revision TEXT NOT NULL, "
             "environment_fingerprint TEXT NOT NULL, build_fingerprint TEXT NOT NULL, run_config_json TEXT NOT NULL, "
@@ -270,18 +275,24 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
             "run_id DESC); CREATE INDEX IF NOT EXISTS run_cases_lookup_idx ON run_cases(run_id, case_key); CREATE "
             "INDEX IF NOT EXISTS metric_samples_lookup_idx ON metric_samples(run_id, case_key, metric_id);";
     CHECK(sqlite3_exec(raw,
-        "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);"
-        "INSERT INTO schema_migrations VALUES(1,'legacy');",
-        nullptr,nullptr,nullptr) == SQLITE_OK);
-    CHECK(sqlite3_exec(raw,schema,nullptr,nullptr,nullptr) == SQLITE_OK);
-    CHECK(sqlite3_exec(raw,
-        "INSERT INTO runs(run_id,status,source,started_at_utc,job_id,git_revision,environment_fingerprint,"
-        "build_fingerprint,run_config_json,failure_reason) VALUES("
-        "'legacy-run','completed','import','2026-01-02T03:04:05Z','sha256:legacy-digest','rev','env','build','{}',NULL);"
-        "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
-        "VALUES('legacy-run','legacy.txt','fnv1a64:0',12,'text');"
-        "CREATE TABLE runs_v2(blocker TEXT);",
-        nullptr,nullptr,nullptr) == SQLITE_OK);
+                       "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_utc TEXT NOT NULL);"
+                       "INSERT INTO schema_migrations VALUES(1,'legacy');",
+                       nullptr,
+                       nullptr,
+                       nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, schema, nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(
+                  raw,
+                  "INSERT INTO runs(run_id,status,source,started_at_utc,job_id,git_revision,environment_fingerprint,"
+                  "build_fingerprint,run_config_json,failure_reason) VALUES("
+                  "'legacy-run','completed','import','2026-01-02T03:04:05Z','sha256:legacy-digest','rev','env','build',"
+                  "'{}',NULL);"
+                  "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+                  "VALUES('legacy-run','legacy.txt','fnv1a64:0',12,'text');"
+                  "CREATE TABLE runs_v2(blocker TEXT);",
+                  nullptr,
+                  nullptr,
+                  nullptr) == SQLITE_OK);
     sqlite3_close(raw);
 
     auto rejected = ph::Storage::Open(root);
@@ -290,35 +301,41 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
     CHECK(std::filesystem::file_size(artifact) == 12);
     CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
     sqlite3_stmt* statement = nullptr;
-    CHECK(sqlite3_prepare_v2(raw,"SELECT MAX(version) FROM schema_migrations",-1,&statement,nullptr)==SQLITE_OK);
-    CHECK(sqlite3_step(statement)==SQLITE_ROW);
-    CHECK(sqlite3_column_int(statement,0)==1);
+    CHECK(sqlite3_prepare_v2(raw, "SELECT MAX(version) FROM schema_migrations", -1, &statement, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(statement, 0) == 1);
     sqlite3_finalize(statement);
-    CHECK(sqlite3_prepare_v2(raw,"SELECT job_id FROM runs WHERE run_id='legacy-run'",-1,&statement,nullptr)==SQLITE_OK);
-    CHECK(sqlite3_step(statement)==SQLITE_ROW);
-    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement,0)))=="sha256:legacy-digest");
+    CHECK(sqlite3_prepare_v2(raw, "SELECT job_id FROM runs WHERE run_id='legacy-run'", -1, &statement, nullptr) ==
+          SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "sha256:legacy-digest");
     sqlite3_finalize(statement);
-    CHECK(sqlite3_exec(raw,"DROP TABLE runs_v2",nullptr,nullptr,nullptr)==SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "DROP TABLE runs_v2", nullptr, nullptr, nullptr) == SQLITE_OK);
     sqlite3_close(raw);
 
     auto migrated = ph::Storage::Open(root);
     CHECK(migrated.has_value());
     CHECK(std::filesystem::exists(artifact));
-    CHECK(std::filesystem::file_size(artifact)==12);
-    CHECK(sqlite3_open(database.c_str(), &raw)==SQLITE_OK);
-    CHECK(sqlite3_prepare_v2(raw,
-        "SELECT job_id,import_key,legacy_import_key,canonical_job_id,history_seq,started_at_utc,created_at_utc "
-        "FROM runs WHERE run_id='legacy-run'",-1,&statement,nullptr)==SQLITE_OK);
-    CHECK(sqlite3_step(statement)==SQLITE_ROW);
-    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement,0)))=="sha256:legacy-digest");
-    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement,1)))=="sha256:legacy-digest");
-    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement,2)))=="sha256:legacy-digest");
-    CHECK(sqlite3_column_type(statement,3)==SQLITE_NULL);
-    CHECK(sqlite3_column_int64(statement,4)==1);
-    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement,5)))=="2026-01-02T03:04:05Z");
-    CHECK(sqlite3_column_type(statement,6)==SQLITE_NULL);
+    CHECK(std::filesystem::file_size(artifact) == 12);
+    CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(
+                  raw,
+                  "SELECT "
+                  "job_id,import_key,legacy_import_key,canonical_job_id,history_seq,started_at_utc,created_at_utc "
+                  "FROM runs WHERE run_id='legacy-run'",
+                  -1,
+                  &statement,
+                  nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "sha256:legacy-digest");
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 1))) == "sha256:legacy-digest");
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 2))) == "sha256:legacy-digest");
+    CHECK(sqlite3_column_type(statement, 3) == SQLITE_NULL);
+    CHECK(sqlite3_column_int64(statement, 4) == 1);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 5))) == "2026-01-02T03:04:05Z");
+    CHECK(sqlite3_column_type(statement, 6) == SQLITE_NULL);
     sqlite3_finalize(statement);
-    CHECK(sqlite3_close(raw)==SQLITE_OK);
+    CHECK(sqlite3_close(raw) == SQLITE_OK);
 }
 
 void OldSchemaMigrationAndForeignKeys(const std::filesystem::path& root) {

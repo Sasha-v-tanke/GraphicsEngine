@@ -195,4 +195,4 @@ def test_metric_snapshot_reopens_with_exact_units_and_case_filter(
     )
     assert import_report(source, root, native_import).run_id == result.run_id
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
-        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (1,)
+        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (2,)

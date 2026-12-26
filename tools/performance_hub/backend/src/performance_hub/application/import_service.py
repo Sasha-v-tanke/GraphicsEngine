@@ -305,7 +305,7 @@ def import_report(
             snapshot_path.unlink(missing_ok=True)
         if process.returncode != 0:
             if job is not None:
-                existing = _existing(root, import_key, digest)
+                existing = _existing(root, import_key, digest, job)
                 if existing is not None:
                     return ImportOutcome(existing, True)
             raise ImportServiceError(
