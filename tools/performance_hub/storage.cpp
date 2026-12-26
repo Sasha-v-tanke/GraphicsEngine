@@ -291,9 +291,9 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     for (const auto column: columns)
         if (!present.contains(std::string(column)))
             return std::unexpected(MakeError(ErrorCode::migration, "missing v2 runs column: " + std::string(column)));
-    constexpr std::array<std::string_view, 6> indexes{
+    constexpr std::array<std::string_view, 10> indexes{
         "runs_canonical_job_id_idx", "runs_history_seq_idx", "runs_started_at_idx",
-        "runs_status_source_idx", "runs_branch_revision_dirty_idx", "runs_build_profile_idx"};
+        "runs_status_source_idx", "runs_branch_revision_dirty_idx", "runs_build_profile_idx",\n        "runs_preset_idx", "runs_machine_idx", "run_tags_lookup_idx", "run_cases_lookup_idx"};
     for (const auto index: indexes) {
         Statement statement(database, "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?");
         if (!statement.ready() || !Bind(database, statement.get(), 1, index) ||
@@ -306,6 +306,13 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     Statement foreign_keys(database, "PRAGMA foreign_key_check");
     if (!foreign_keys.ready() || sqlite3_step(foreign_keys.get()) != SQLITE_DONE)
         return std::unexpected(MakeError(ErrorCode::migration, "v2 foreign-key integrity check failed"));
+    Statement integrity(database, "PRAGMA integrity_check");
+    if (!integrity.ready() || sqlite3_step(integrity.get()) != SQLITE_ROW)
+        return std::unexpected(MakeError(ErrorCode::migration, "v2 integrity check failed"));
+    const auto* integrityText = sqlite3_column_text(integrity.get(), 0);
+    if (integrityText == nullptr || std::string_view(reinterpret_cast<const char*>(integrityText)) != "ok" ||
+        sqlite3_step(integrity.get()) != SQLITE_DONE)
+        return std::unexpected(MakeError(ErrorCode::migration, "v2 integrity check failed"));
     return {};
 }
 
@@ -351,7 +358,7 @@ Result<void> MigrateV1ToV2(sqlite3* database) {
         "compiler TEXT,"
         "cpu TEXT,"
         "gpu TEXT,"
-        "history_seq INTEGER NOT NULL UNIQUE,"
+        "history_seq INTEGER NOT NULL UNIQUE CHECK(history_seq > 0),"
         "created_at_utc TEXT"
         ");"
         "INSERT INTO runs_v2("
