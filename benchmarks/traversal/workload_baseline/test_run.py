@@ -147,6 +147,46 @@ class TransactionTests(TransactionFixture):
         self.store()
         self.assertEqual(self.recover(), self.recover())
 
+    def test_final_regular_journal_recovery_is_complete_and_read_only_verifiable(self):
+        self.expected = {"Debug-alloc/000-00.json"}
+        write_manifest(self.output, IDENTITY_DIGEST, self.records, self.expected)
+
+        def fail(point):
+            if point == "journal-durable":
+                raise RuntimeError("injected crash")
+
+        with self.assertRaisesRegex(RuntimeError, "injected crash"):
+            self.store(fail)
+        self.assertTrue((self.output / "transaction.json").is_file())
+        committed = self.recover()
+        self.assertEqual(set(committed), self.expected)
+        self.assertFalse((self.output / "transaction.json").exists())
+        manifest_path = self.output / "completion.json"
+        raw_path = self.output / committed["Debug-alloc/000-00.json"]["path"]
+        before = {
+            path: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (manifest_path, raw_path)
+        }
+        verified = recover(
+            self.output, IDENTITY_DIGEST, self.expected,
+            allow_completed=True, reject_pending=True,
+        )
+        self.assertEqual(verified, committed)
+        self.assertEqual(
+            recover(
+                self.output, IDENTITY_DIGEST, self.expected,
+                allow_completed=True, reject_pending=True,
+            ),
+            committed,
+        )
+        after = {
+            path: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (manifest_path, raw_path)
+        }
+        self.assertEqual(after, before)
+        with self.assertRaisesRegex(RunnerError, "cannot be resumed or extended"):
+            self.recover()
+
     def test_corrupt_manifest_and_raw_are_rejected(self):
         self.store()
         manifest = self.output / "completion.json"
@@ -1192,6 +1232,35 @@ int main() {
             self.assertTrue((output / entry["path"]).is_file())
             self.assertTrue((output / entry["provenance_path"]).is_file())
             self.assertFalse((output / run.JOURNAL).exists())
+            manifest_path = output / run.MANIFEST
+            raw_path = output / entry["path"]
+            provenance_path = output / entry["provenance_path"]
+            before = {
+                path: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in (manifest_path, raw_path, provenance_path)
+            }
+            verified = recover(
+                output, identity, expected, cases=[CASE], apply=False,
+                allow_completed=True, reject_pending=True, require_provenance=True,
+            )
+            self.assertEqual(verified, committed)
+            self.assertEqual(
+                recover(
+                    output, identity, expected, cases=[CASE], apply=False,
+                    allow_completed=True, reject_pending=True, require_provenance=True,
+                ),
+                committed,
+            )
+            after = {
+                path: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in (manifest_path, raw_path, provenance_path)
+            }
+            self.assertEqual(after, before)
+            with self.assertRaisesRegex(RunnerError, "cannot be resumed or extended"):
+                recover(
+                    output, identity, expected, cases=[CASE],
+                    require_provenance=True,
+                )
 
     def test_observed_running_intent_refuses_a_live_child_or_missing_sidecar(self):
         import run

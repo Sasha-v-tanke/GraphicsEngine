@@ -2102,6 +2102,9 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
             )
             if apply:
                 commit_transaction(output, journal, records, expected, fault)
+                if journal_path.exists():
+                    raise RunnerError("recovered transaction journal was not durably removed")
+                journal_was_present = False
                 document = read_json(manifest_path, "recovered manifest")
         else:
             if require_provenance:
@@ -2171,6 +2174,9 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
                     raise RunnerError("pending child provenance identity/status mismatch")
             if apply:
                 commit_transaction(output, journal, records, expected, fault)
+                if journal_path.exists():
+                    raise RunnerError("recovered transaction journal was not durably removed")
+                journal_was_present = False
                 document = read_json(manifest_path, "recovered manifest")
 
     elif any(staging.iterdir()):
