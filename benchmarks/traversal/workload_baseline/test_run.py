@@ -571,9 +571,11 @@ class DarwinFormatParserTests(unittest.TestCase):
 
     def test_cache_parser_rejects_macho_flag_uuid_mapping_and_suffix_errors(self):
         from run import parse_dyld_cache_blob
+        mismatched_uuid = bytearray(self.cache_blob(b"C" * 16, image_uuid=b"X" * 16))
+        mismatched_uuid[1064:1080] = b"Y" * 16
         cases = [
             (self.cache_blob(b"C" * 16, image_flags=0), "MH_DYLIB_IN_CACHE"),
-            (self.cache_blob(b"C" * 16, image_uuid=b"X" * 16), "LC_UUID does not match"),
+            (bytes(mismatched_uuid), "LC_UUID does not match"),
             (self.cache_blob(b"C" * 16, text_size=8192), "text mapping is incomplete"),
             (self.cache_blob(b"C" * 16, cache_type=2, subcache=(b"S" * 16, "../escape")),
              "suffix/UUID/VM offset"),
@@ -609,8 +611,18 @@ class DarwinFormatParserTests(unittest.TestCase):
             require_observed_darwin_child_provenance(100, 101, ["image"], ["mapping"], {"files": [1]}, {})
         with self.assertRaisesRegex(RunnerError, "DYLD_PRINT_LIBRARIES evidence is missing"):
             require_observed_darwin_child_provenance(100, 100, [], ["mapping"], {"files": [1]}, {})
+        with self.assertRaisesRegex(RunnerError, "vmmap mappings are missing or belong to another PID"):
+            require_observed_darwin_child_provenance(
+                100, 100, ["image"], ["mapping"], {"files": [1]}, {}
+            )
+        valid_same_child_mapping = [{
+            "pid": 100, "path": "/tmp/fixture-cache", "start": 0x1000,
+            "end": 0x2000, "file_offset": 0,
+        }]
         with self.assertRaisesRegex(RunnerError, "lacks runtime identity"):
-            require_observed_darwin_child_provenance(100, 100, ["image"], ["mapping"], {"files": [1]}, {})
+            require_observed_darwin_child_provenance(
+                100, 100, ["image"], valid_same_child_mapping, {"files": [1]}, {}
+            )
 
     def test_child_provenance_requires_full_same_pid_cache_mapping_and_runtime_identity(self):
         from run import inspect_dyld_cache_set, require_observed_darwin_child_provenance
