@@ -29,7 +29,7 @@ extern char** environ;
 #include <graphics/vulkan/frame_context.h>
 #include <graphics/vulkan/glfw_surface.h>
 #include <graphics/vulkan/instance.h>
-#include <graphics/vulkan/memory.h>
+#include <graphics/vulkan/memory/memory.h>
 #include <graphics/vulkan/physical_device.h>
 #include <graphics/vulkan/submission_manager.h>
 #include <gtest/gtest.h>

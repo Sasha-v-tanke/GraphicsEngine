@@ -2,7 +2,7 @@
 
 `NGraphics::Graphics` предоставляет backend-independent дескрипторы, операции с ресурсами
 и наблюдение за отправленной работой. Для подготовки команд сцены используйте [Renderer](renderer.md),
-для исполнения оконных проходов — [RenderGraph и GraphPresentation](render_graph.md).
+для исполнения оконных проходов — [RenderGraph и GraphPresentation](render_graph.md). [Внутренняя структура Vulkan backend](vulkan_backend.md) описывает границы подмодулей, их зависимости и регистрацию сборки.
 
 ## Быстрый старт и возможности
 
