@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from contextlib import closing
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -372,6 +373,32 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "PRIMARY KEY(key,value,run_id))"
         )
         db.execute(
+            "CREATE INDEX runs_history_seq_idx ON runs(history_seq DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_started_at_idx "
+            "ON runs(started_at_utc DESC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_status_source_idx ON runs(status,source,history_seq DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_branch_revision_dirty_idx "
+            "ON runs(git_branch,git_revision,git_dirty,history_seq DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_build_profile_idx ON runs(build_profile,history_seq DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_preset_idx ON runs(preset_id,preset_revision,history_seq DESC)"
+        )
+        db.execute(
+            "CREATE INDEX run_tags_lookup_idx ON run_tags(key,value,run_id)"
+        )
+        db.execute(
+            "CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key)"
+        )
+        db.execute(
             "CREATE TABLE metric_descriptors (metric_id TEXT PRIMARY KEY,group_path TEXT NOT NULL,"
             "unit TEXT NOT NULL,optimization TEXT NOT NULL,allowed_aggregates TEXT NOT NULL)"
         )
@@ -396,14 +423,27 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "('frame_time','render','ns','minimize','mean')"
         )
         for index, run_id in enumerate(run_ids, 1):
+            started_at = (
+                datetime(2026, 12, 27, tzinfo=UTC) + timedelta(minutes=index)
+            ).isoformat(timespec="microseconds").replace("+00:00", "Z")
+            ended_at = (
+                (datetime(2026, 12, 27, tzinfo=UTC) + timedelta(minutes=index, seconds=30))
+                .isoformat(timespec="microseconds")
+                .replace("+00:00", "Z")
+                if index % 2 == 0
+                else None
+            )
+            created_at = (
+                datetime(2026, 12, 27, tzinfo=UTC) + timedelta(minutes=index - 1)
+            ).isoformat(timespec="microseconds").replace("+00:00", "Z")
             db.execute(
                 "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     "completed" if index in (1, 2, 3, 5) else "failed",
                     "runner" if index % 2 else "import",
-                    f"2026-12-27T10:{index:02d}:00.000000Z",
-                    None if index % 2 else f"2026-12-27T10:{index:02d}:30.000000Z",
+                    started_at,
+                    ended_at,
                     f"job-{index}",
                     f"revision-{index}",
                     "env",
@@ -430,7 +470,7 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
                     "cpu-a" if index % 2 else None,
                     None,
                     index,
-                    f"2026-12-27T09:{index:02d}:00.000000Z",
+                    created_at,
                 ),
             )
             if index % 2:
@@ -611,6 +651,16 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
         assert download.status_code == 200
         assert download.content == b'{"run":"evidence"}'
         assert download.headers["x-artifact-hash-algorithm"] == "FNV-1a-64"
+        artifact_path = data_root / "runs" / run_ids[0] / "reports" / "report.json"
+        artifact_path.write_bytes(b'{"run":"evidencE"}')
+        corrupt_inventory = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts"
+        ).json()
+        assert corrupt_inventory["items"][0]["availability"] == "corrupt"
+        corrupt_download = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
+        )
+        assert corrupt_download.status_code == 422
 
 
 def test_v2_run_artifact_download_rejects_symlink_and_unknown_id(tmp_path: Path) -> None:
@@ -658,3 +708,96 @@ def test_v1_completed_import_projection_is_unchanged_on_v2_schema(tmp_path: Path
         assert item["build_profile"] is None
         assert item["git_commit"] is None
         assert page["next_cursor"] is None
+
+
+def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    expected_ids = _create_v2_database(data_root, count=10_000)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db:
+        history_plan = " ".join(
+            str(row[3])
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                "ORDER BY started_at_utc DESC,history_seq DESC,run_id DESC LIMIT 100"
+            )
+        )
+        case_plan = " ".join(
+            str(row[3])
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT run_id FROM run_cases "
+                "WHERE run_id=? AND case_key=?",
+                (expected_ids[0], '["Scene","cpu"]'),
+            )
+        )
+        tag_plan = " ".join(
+            str(row[3])
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT run_id FROM run_tags WHERE key=? AND value=?",
+                ("team", "graphics"),
+            )
+        )
+    assert "runs_started_at_idx" in history_plan
+    assert "run_cases_history_idx" in case_plan
+    assert "run_tags_lookup_idx" in tag_plan
+
+    app = create_app(Settings(repository_root=repository_root, data_root=data_root))
+    seen: list[str] = []
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.get("/api/v2/runs?limit=100&sort=-started_at")
+        assert response.status_code == 200, response.text
+        page = response.json()
+        seen.extend(item["run_id"] for item in page["items"])
+        cursor = page["next_cursor"]
+        assert cursor is not None
+
+        with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db, db:
+            new_id = str(uuid4())
+            db.execute(
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    new_id,
+                    "completed",
+                    "runner",
+                    "2027-01-01T00:00:00Z",
+                    None,
+                    "job-new",
+                    "revision-new",
+                    "env",
+                    "build",
+                    "{}",
+                    None,
+                    str(uuid4()),
+                    None,
+                    None,
+                    "main",
+                    0,
+                    "[]",
+                    "benchmark",
+                    None,
+                    None,
+                    "machine-a",
+                    "linux",
+                    "x86_64",
+                    "clang",
+                    "cpu-a",
+                    None,
+                    10_001,
+                    "2026-12-31T23:59:00Z",
+                ),
+            )
+
+        while cursor is not None:
+            response = client.get(
+                "/api/v2/runs",
+                params={"limit": 100, "sort": "-started_at", "cursor": cursor},
+            )
+            assert response.status_code == 200, response.text
+            page = response.json()
+            seen.extend(item["run_id"] for item in page["items"])
+            cursor = page["next_cursor"]
+
+    assert len(seen) == 10_000
+    assert len(set(seen)) == 10_000
+    assert set(seen) == set(expected_ids)

@@ -481,8 +481,10 @@ def read_run_v2(root: Path, run_id: UUID) -> dict[str, Any]:
             (str(run_id),),
         ).fetchall()
         aggregate_rows = db.execute(
-            "SELECT case_key,metric_id,aggregate_name,value FROM metric_aggregates "
-            "WHERE run_id=? ORDER BY case_key,metric_id,aggregate_name",
+            "SELECT a.case_key,a.metric_id,a.aggregate_name,a.value FROM metric_aggregates a "
+            "JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
+            "WHERE a.run_id=? AND c.outcome='measured' "
+            "ORDER BY a.case_key,a.metric_id,a.aggregate_name",
             (str(run_id),),
         ).fetchall()
         artifacts = db.execute(
@@ -607,10 +609,18 @@ def _artifact_metadata(root: Path, run_id: UUID, row: sqlite3.Row) -> dict[str, 
                 status = "unsupported"
             else:
                 value = 0xCBF29CE484222325
-                while chunk := os.read(descriptor, 1024 * 1024):
+                remaining = metadata.st_size
+                while remaining:
+                    chunk = os.read(descriptor, min(1024 * 1024, remaining))
+                    if not chunk:
+                        status = "partial"
+                        break
+                    remaining -= len(chunk)
                     for byte in chunk:
                         value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-                if f"fnv1a64:{value:x}" != row["content_hash"]:
+                if status == "available" and os.read(descriptor, 1):
+                    status = "corrupt"
+                if status == "available" and f"fnv1a64:{value:x}" != row["content_hash"]:
                     status = "corrupt"
         except FileNotFoundError:
             status = "missing"
@@ -656,7 +666,8 @@ def read_case_samples_v2(
         rows = db.execute(
             "SELECT s.metric_id,d.group_path,d.unit,d.optimization,s.repetition,s.value "
             "FROM metric_samples s JOIN metric_descriptors d ON d.metric_id=s.metric_id "
-            "WHERE s.run_id=? AND s.case_key=? "
+            "JOIN run_cases c ON c.run_id=s.run_id AND c.case_key=s.case_key "
+            "WHERE s.run_id=? AND s.case_key=? AND c.outcome='measured' "
             "AND (s.repetition>? OR (s.repetition=? AND s.metric_id>?)) "
             "ORDER BY s.repetition,s.metric_id LIMIT ?",
             (
@@ -671,7 +682,9 @@ def read_case_samples_v2(
         aggregates = db.execute(
             "SELECT a.metric_id,d.unit,a.aggregate_name,a.value "
             "FROM metric_aggregates a JOIN metric_descriptors d ON d.metric_id=a.metric_id "
-            "WHERE a.run_id=? AND a.case_key=? ORDER BY a.metric_id,a.aggregate_name",
+            "JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
+            "WHERE a.run_id=? AND a.case_key=? AND c.outcome='measured' "
+            "ORDER BY a.metric_id,a.aggregate_name",
             (str(run_id), case_id),
         ).fetchall()
     selected = rows[:limit]
@@ -725,6 +738,8 @@ def download_artifact_v2(root: Path, run_id: UUID, artifact_id: str) -> tuple[by
     )
     if record is None:
         raise ApiError(404, "artifact_not_found", "Registered Run artifact does not exist")
+    if record["type"] not in {"benchmark-json", "json", "log", "text"}:
+        raise ApiError(422, "artifact_unsupported", "Artifact type is not supported for download")
     relative = Path(record["relative_path"])
     descriptor = None
     try:

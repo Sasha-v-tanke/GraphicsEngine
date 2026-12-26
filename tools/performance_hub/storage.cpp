@@ -318,12 +318,16 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     for (const auto column: columns)
         if (!present.contains(std::string(column)))
             return std::unexpected(MakeError(ErrorCode::migration, "missing v2 runs column: " + std::string(column)));
-    constexpr std::array<std::string_view, 6> indexes{"runs_canonical_job_id_idx",
-                                                      "runs_history_seq_idx",
-                                                      "runs_started_at_idx",
-                                                      "runs_status_source_idx",
-                                                      "runs_branch_revision_dirty_idx",
-                                                      "runs_build_profile_idx"};
+    constexpr std::array<std::string_view, 10> indexes{"runs_canonical_job_id_idx",
+                                                       "runs_history_seq_idx",
+                                                       "runs_started_at_idx",
+                                                       "runs_status_source_idx",
+                                                       "runs_branch_revision_dirty_idx",
+                                                       "runs_build_profile_idx",
+                                                       "runs_preset_idx",
+                                                       "runs_machine_idx",
+                                                       "run_tags_lookup_idx",
+                                                       "run_tags_run_idx"};
     for (const auto index: indexes) {
         Statement statement(database, "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?");
         if (!statement.ready() || !Bind(database, statement.get(), 1, index) ||
@@ -347,6 +351,19 @@ Result<void> ValidateV2Schema(sqlite3* database) {
         NormalizeSql(reinterpret_cast<const char*>(artifact_sql)) != NormalizeSql(expected_artifacts)) {
         return std::unexpected(
                 MakeError(ErrorCode::migration, "v2 artifacts constraints or foreign key differ from contract"));
+    }
+    Statement tag_schema(database, "SELECT sql FROM sqlite_master WHERE type='table' AND name='run_tags'");
+    if (!tag_schema.ready() || sqlite3_step(tag_schema.get()) != SQLITE_ROW) {
+        return std::unexpected(MakeError(ErrorCode::migration, "missing v2 run_tags table"));
+    }
+    const auto* tag_sql = sqlite3_column_text(tag_schema.get(), 0);
+    constexpr std::string_view expected_tags =
+            "CREATE TABLE run_tags(key TEXT NOT NULL,value TEXT NOT NULL,"
+            "run_id TEXT NOT NULL REFERENCES runs(run_id),PRIMARY KEY(key,value,run_id))";
+    if (tag_sql == nullptr ||
+        NormalizeSql(reinterpret_cast<const char*>(tag_sql)) != NormalizeSql(expected_tags)) {
+        return std::unexpected(
+                MakeError(ErrorCode::migration, "v2 run_tags constraints or foreign key differ from contract"));
     }
     Statement foreign_keys(database, "PRAGMA foreign_key_check");
     if (!foreign_keys.ready() || sqlite3_step(foreign_keys.get()) != SQLITE_DONE)

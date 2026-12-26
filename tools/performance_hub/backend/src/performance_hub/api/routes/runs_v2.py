@@ -23,8 +23,14 @@ router = APIRouter(prefix="/runs", tags=["Run history v2"])
 
 RunStatusV2 = Literal["completed", "failed", "interrupted", "cancelled"]
 RunSortV2 = Literal[
-    "started_at", "-started_at", "ended_at", "-ended_at",
-    "status", "-status", "source", "-source",
+    "started_at",
+    "-started_at",
+    "ended_at",
+    "-ended_at",
+    "status",
+    "-status",
+    "source",
+    "-source",
 ]
 
 
@@ -146,7 +152,7 @@ async def get_artifact(
     settings: SettingsDep, run_id: UUID, artifact_id: str
 ) -> Response:
     try:
-        payload, artifact_type, relative_path = await asyncio.to_thread(
+        payload, artifact_type, _ = await asyncio.to_thread(
             download_artifact_v2, settings.data_root, run_id, artifact_id
         )
     except ApiError:
@@ -155,12 +161,11 @@ async def get_artifact(
         raise ApiError(
             503, "artifact_storage_unavailable", "Run artifact is unavailable"
         ) from error
-    filename = "run-artifact"
     return Response(
         content=payload,
         media_type="application/octet-stream",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": 'attachment; filename="run-artifact"',
             "X-Artifact-Type": artifact_type,
             "X-Artifact-Hash-Algorithm": "FNV-1a-64",
         },
