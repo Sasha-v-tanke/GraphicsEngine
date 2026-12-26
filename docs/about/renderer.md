@@ -99,3 +99,4 @@ Renderer готовит CPU-данные для рисования из неиз
 [Публичный контракт PrepareImage и PrepareSampler](../../renderer/presentation/presentation.h)
 
 [Создать собственный проход RenderGraph](../how_to/custom_render_pass.md)
+[Загрузить ресурс и отобразить 3D-модель](../how_to/load_and_render_model.md)

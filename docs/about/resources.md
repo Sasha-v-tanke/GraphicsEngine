@@ -286,3 +286,4 @@ bool PublishCpuVersion(NResources::ResourceManager& resources, NResources::Resou
 ## Связанные сценарии
 
 - [Создать асинхронную пользовательскую систему](../how_to/custom_async_system.md).
+- [Загрузить ресурс и отобразить 3D-модель](../how_to/load_and_render_model.md).
