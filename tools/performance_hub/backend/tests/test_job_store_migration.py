@@ -54,11 +54,13 @@ def test_v1_jobs_migrate_as_measurements_and_preserve_rowid(tmp_path: Path) -> N
         store.close()
 
     with closing(sqlite3.connect(database)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         migrated = db.execute(
-            "SELECT rowid, id, status, run_id, kind FROM jobs WHERE id=?", (job_id,)
+            "SELECT rowid, id, status, run_id, kind, run_link_id, started_at, ended_at FROM jobs WHERE id=?", (job_id,)
         ).fetchone()
-        assert migrated == (original_rowid, job_id, "queued", None, "measurement")
+        assert migrated[:5] == (original_rowid, job_id, "queued", None, "measurement")
+        assert UUID(migrated[5])
+        assert migrated[6:] == (None, None)
         assert (
             db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='jobs_v1'"
@@ -79,6 +81,48 @@ def test_failed_v1_migration_rolls_back_rename_and_version(tmp_path: Path) -> No
         assert db.execute("SELECT id FROM jobs").fetchone() == (job_id,)
         assert db.execute("SELECT sentinel FROM jobs_v1").fetchone() == ("keep",)
 
+
+
+def test_v2_jobs_migrate_to_stable_reservations(tmp_path: Path) -> None:
+    database = tmp_path / "jobs.sqlite3"
+    job_id = str(uuid4())
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            """
+            CREATE TABLE jobs (
+                id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                snapshot TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'measurement',
+                failure_step TEXT,
+                failure_message TEXT,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                run_id TEXT,
+                CHECK (kind IN ('measurement', 'build')),
+                CHECK ((status = 'completed' AND kind = 'measurement') = (run_id IS NOT NULL)),
+                CHECK (kind != 'build' OR status NOT IN ('running', 'importing')),
+                CHECK ((status = 'failed') = (failure_step IS NOT NULL))
+            )
+            """
+        )
+        db.execute(
+            "INSERT INTO jobs(id,created_at,status,snapshot) VALUES(?,?,'queued',?)",
+            (job_id, "2026-02-03T04:05:06+00:00", '{"build_profile":"benchmark"}'),
+        )
+        db.execute("PRAGMA user_version=2")
+    store = JobStore(tmp_path)
+    try:
+        row = store.get(UUID(job_id))
+        assert row is not None
+        assert UUID(row["run_link_id"])
+        assert row["started_at"] is None
+        assert row["ended_at"] is None
+    finally:
+        store.close()
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("SELECT COUNT(DISTINCT run_link_id) FROM jobs").fetchone()[0] == 1
 
 def test_job_record_exposes_preset_identity_and_safe_structured_failure(tmp_path: Path) -> None:
     from performance_hub.application.job_state import FailureStep, JobFailure, JobState

@@ -60,7 +60,32 @@ class JobStore:
                         )
                         self._db.execute("DROP TABLE jobs_v1")
                     self._db.execute("PRAGMA user_version = 2")
-                elif version != 2:
+                    version = 2
+                if version == 2:
+                    self._db.execute("ALTER TABLE jobs ADD COLUMN run_link_id TEXT")
+                    self._db.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT")
+                    self._db.execute("ALTER TABLE jobs ADD COLUMN ended_at TEXT")
+                    rows = self._db.execute(
+                        "SELECT id, kind, run_id FROM jobs ORDER BY rowid"
+                    ).fetchall()
+                    for row in rows:
+                        if row["kind"] == "measurement":
+                            link_id = row["run_id"] or str(uuid4())
+                            self._db.execute(
+                                "UPDATE jobs SET run_link_id=? WHERE id=?",
+                                (link_id, row["id"]),
+                            )
+                    self._db.execute(
+                        "CREATE UNIQUE INDEX jobs_run_link_id_idx "
+                        "ON jobs(run_link_id) WHERE run_link_id IS NOT NULL"
+                    )
+                    self._db.execute(
+                        "CREATE UNIQUE INDEX jobs_run_id_idx "
+                        "ON jobs(run_id) WHERE run_id IS NOT NULL"
+                    )
+                    self._db.execute("PRAGMA user_version = 3")
+                    version = 3
+                if version != 3:
                     raise RuntimeError("Unsupported job database schema")
         except BaseException:
             self.close()
@@ -118,12 +143,13 @@ class JobStore:
         )
         with self._db:
             self._db.execute(
-                "INSERT INTO jobs(id, created_at, status, snapshot) VALUES (?, ?, ?, ?)",
+                "INSERT INTO jobs(id, created_at, status, snapshot, run_link_id) VALUES (?, ?, ?, ?, ?)",
                 (
                     str(record.id),
                     record.created_at.isoformat(),
                     record.status,
                     snapshot.model_dump_json(),
+                    str(uuid4()),
                 ),
             )
         return record
@@ -175,16 +201,33 @@ class JobStore:
     def update(self, job_id: UUID, state: JobState, run_id: str | None) -> None:
         failure = state.failure
         with self._db:
+            row = self.get(job_id)
+            if row is None:
+                raise KeyError(job_id)
+            now = datetime.now(UTC).isoformat()
+            started_at = now if state.status in ("running", "importing") else None
+            ended_at = now if state.status in (
+                "completed", "failed", "interrupted", "cancelled", "unsupported"
+            ) else None
             self._db.execute(
-                "UPDATE jobs SET status=?, failure_step=?, failure_message=?, run_id=? WHERE id=?",
+                "UPDATE jobs SET status=?, failure_step=?, failure_message=?, "
+                "run_id=COALESCE(?,run_id), started_at=COALESCE(started_at,?), "
+                "ended_at=COALESCE(ended_at,?) WHERE id=?",
                 (
                     state.status,
                     failure.step if failure else None,
                     failure.message if failure else None,
                     run_id,
+                    started_at,
+                    ended_at,
                     str(job_id),
                 ),
             )
+
+    def measurement_reservations(self) -> list[sqlite3.Row]:
+        return self._db.execute(
+            "SELECT * FROM jobs WHERE kind='measurement' ORDER BY rowid"
+        ).fetchall()
 
     def request_cancel(self, job_id: UUID) -> None:
         with self._db:
