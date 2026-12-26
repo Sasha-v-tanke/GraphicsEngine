@@ -22,14 +22,43 @@ an existing lock guard without creating lock metadata, does not update lifecycle
 and can validate a completed session. Run still rejects a completed session; verification
 never applies a pending transaction journal.
 
-Darwin qualification is fail-closed. The runner contains a bounded parser for the
-public dyld cache formatVersion 10 (main/subcache UUIDs, mappings, image-text paths,
-Mach-O LC_UUID and MH_DYLIB_IN_CACHE) and a version/size-checked TASK_DYLD_INFO
-reader for the runner process itself. Runner-process dyld metadata is not evidence
-for a separate benchmark child. Until actual DYLD_PRINT_LIBRARIES and vmmap mappings
-are captured for the same live benchmark PID and independently validated without
-perturbing measured workload timing, Darwin shared-cache runtime provenance is
-unsupported and preparation must stop. Rosetta/AOT and unknown cache formats fail closed.
+Darwin runtime provenance is collected inside each actual benchmark child by the
+compiled-in benchmark main and public dyld observer. The observer registers public add/remove
+image callbacks before benchmark initialization. Callbacks append only bounded header/slide/
+UUID/kind/sequence/timestamp records to a fixed 1,024-slot lock-free journal; they do not
+allocate, lock, enumerate dyld images, perform file I/O or hash files. Overlapping callbacks,
+sequence gaps, overflow, unmatched lifecycle events and any image event during the complete
+RunSpecifiedBenchmarks invocation make that child UNQUALIFIED.
+
+The callback never enumerates images. After callbacks quiesce, the observer brackets
+public _dyld_image_count/_dyld_get_image_header/_dyld_get_image_vmaddr_slide/
+_dyld_get_image_name enumeration with callback-entrant and journal-sequence snapshots.
+Any entrant, sequence change, duplicate or unmatched identity invalidates reconciliation;
+the observer does not assume those enumeration APIs are safe during concurrent dyld loads.
+Each event has a fixed 1,024-byte path slot populated only after reconciliation: ADD paths
+come from the matching current image, REMOVE paths from the previously active-image set.
+The same-process mach_vm_region and PROC_PIDREGIONPATHINFO evidence then binds Mach-O
+__TEXT ranges to actual backing files. TASK_DYLD_INFO and version-checked
+dyld_all_image_infos are read inside the child itself. The parent verifies the Popen PID,
+executable hash and file identity, build snapshot, session digest, measurement ID, callback
+replay, cache UUID/base/slide, main/subcache formatVersion 10, LC_UUID, MH_DYLIB_IN_CACHE,
+file identities and mapping coverage.
+
+Each observed measurement writes a durable RUNNING transaction intent before spawning
+the child, then records the actual child PID. The original Google Benchmark JSON is kept
+unchanged. After the child exits, the parent validates the child sidecar and hashes every
+mapped backing file outside the measured invocation, then atomically wraps the child record
+with those file hashes, resolved install names and cache-file identities. The raw JSON and
+wrapped sidecar are committed as one journaled transaction. A crash after child completion
+can recover the exact pair; a possibly live child or incomplete pair blocks resume instead
+of launching the same measurement again. Catalog listing, allocation probe and each
+single-case/one-repetition measurement are separate process invocations. Linux continues
+without the Darwin observer. Rosetta/AOT, unknown dyld structures, unsupported file-backed
+mappings, callback overlap and incomplete evidence fail closed.
+
+The observer is implemented but has not been natively qualified on macOS. No real benchmark
+or Stage B measurement is run by implementation tests. The owner operates the script and
+controls pause/shutdown; there is no daemon, agent or automatic restart.
 
 The optional time budget is a soft bound. Active child operations run in separate process
 sessions and finish naturally; the runner validates and commits their completed result
@@ -109,12 +138,11 @@ cpufreq policy (governor/min/max); current frequencies and free-memory counters 
 The runner does not depend on lscpu output. If required policy metadata is unavailable, the
 host is not qualified and the runner fails closed.
 
-On macOS, the current implementation rejects @rpath/@loader_path install names, framework
-link inputs and dyld shared-cache system libraries. It does not infer a resolved path or
-represent an install name/shared-cache stub as proven runtime provenance. Package receipts
-are required for absolute third-party dependencies whose version cannot otherwise be
-established. This is intentionally fail-closed rather than a claim of complete macOS
-dependency support.
+On macOS, otool -L is retained only as a static install-name inventory and diagnostic;
+it is not accepted as runtime proof. Each actual child sidecar must resolve every pinned
+install name to exactly one mapped image, with cache image-text identity or a file-backed
+Mach-O UUID and hash. Ambiguous @rpath/@loader_path resolution, unsupported framework
+mapping, unknown package identity or missing child mapping evidence fails closed.
 
 ## Lock, journal and recovery
 
@@ -167,5 +195,7 @@ RSS is process-lifetime high-water resident memory, not incremental ECS memory. 
 builds count replaceable C++ new calls while the measured operation is active; their latency
 is not comparable to ordinary timing builds. No performance threshold is imposed.
 
-This task does not run Stage B. No matrix reduction, sharding, seed change, workload
-modification, CI/CMake/production change or performance measurement is included.
+This task does not run Stage B. No matrix reduction, sharding, seed change, workload modification, CI/settings change,
+production change or performance measurement is included. CMake changes are limited to
+replacing the external benchmark main with the approved custom main and linking the same
+Google Benchmark library without its default main.
