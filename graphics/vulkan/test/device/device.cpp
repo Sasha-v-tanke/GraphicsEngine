@@ -31,10 +31,10 @@ extern char** environ;
 #include <graphics/vulkan/descriptor_manager.h>
 #include <graphics/vulkan/device.h>
 #include <graphics/vulkan/glfw_surface.h>
-#include <graphics/vulkan/pipeline/graphics_pipeline.h>
 #include <graphics/vulkan/instance.h>
 #include <graphics/vulkan/memory/memory.h>
 #include <graphics/vulkan/physical_device.h>
+#include <graphics/vulkan/pipeline/graphics_pipeline.h>
 #include <graphics/vulkan/pipeline/pipeline_manager.h>
 #include <graphics/vulkan/resource_conversion.h>
 #include <graphics/vulkan/submission_manager.h>
