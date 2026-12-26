@@ -17,7 +17,10 @@ only at a configuration without a committed snapshot. Each snapshot pins build i
 the executable, CMake cache, compile database, build log and runtime-inspection hashes.
 Run requires all four snapshots and never invokes CMake; it resumes at the first
 uncommitted measurement ID. Verify checks the pinned snapshots, runtime provenance and
-transaction recovery state without launching measurements.
+transaction recovery state without launching measurements. Verify is read-only: it uses
+an existing lock guard without creating lock metadata, does not update lifecycle state,
+and can validate a completed session. Run still rejects a completed session; verification
+never applies a pending transaction journal.
 
 The optional time budget is a soft bound. Active child operations run in separate process
 sessions and finish naturally; the runner validates and commits their completed result

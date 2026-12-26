@@ -502,6 +502,31 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
             self.assertEqual(persisted["next_record_id"], "a")
 
 class LifecycleContractTests(unittest.TestCase):
+    def test_read_only_output_lock_never_creates_or_changes_session_metadata(self):
+        from run import ReadOnlyOutputLock, RunnerError, LOCK
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            guard = output / (LOCK + ".guard")
+            with self.assertRaisesRegex(RunnerError, "existing regular lock guard"):
+                with ReadOnlyOutputLock(output, "0" * 64):
+                    pass
+            self.assertEqual(list(output.iterdir()), [])
+            guard.write_bytes(b"")
+            before = (guard.stat().st_ino, guard.stat().st_size, guard.stat().st_mtime_ns)
+            lock_path = output / LOCK
+            with ReadOnlyOutputLock(output, "0" * 64):
+                self.assertFalse(lock_path.exists())
+                self.assertEqual(
+                    (guard.stat().st_ino, guard.stat().st_size, guard.stat().st_mtime_ns),
+                    before,
+                )
+            self.assertFalse(lock_path.exists())
+            self.assertEqual(
+                (guard.stat().st_ino, guard.stat().st_size, guard.stat().st_mtime_ns),
+                before,
+            )
+
+
     def test_time_budget_parser_is_strict(self):
         import argparse
         from run import parse_duration
@@ -1124,12 +1149,34 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             resumed_args = [call.args[0] for call in resumed_children.call_args_list]
             self.assertFalse(any("--preset" in command or "--build" in command for command in resumed_args))
 
+            def session_digest():
+                return {
+                    path.relative_to(self.output).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in sorted(self.output.rglob("*"))
+                    if path.is_file() and not path.is_symlink()
+                }
+
+            before_verify = session_digest()
+            guard = self.output / (run.LOCK + ".guard")
+            guard_stat = guard.stat()
+            self.assertFalse((self.output / run.LOCK).exists())
             verified = run._main_legacy(
                 args + ["--resume"], **providers, lifecycle_mode="verify",
                 lifecycle=run.Lifecycle(self.output, None),
             )
             self.assertEqual(verified["status"], "VERIFIED")
+            self.assertEqual(session_digest(), before_verify)
+            self.assertEqual((guard.stat().st_ino, guard.stat().st_size, guard.stat().st_mtime_ns),
+                             (guard_stat.st_ino, guard_stat.st_size, guard_stat.st_mtime_ns))
+            self.assertFalse((self.output / run.LOCK).exists())
             self.assertEqual(len(self.invocations.read_text().splitlines()), 38)
+
+            with self.assertRaisesRegex(run.RunnerError, "completed experiment cannot be resumed or extended"):
+                run._main_legacy(
+                    args + ["--resume"], **providers, lifecycle_mode="run",
+                    lifecycle=run.Lifecycle(self.output, None),
+                )
+            self.assertEqual(session_digest(), before_verify)
 
 
 
@@ -1265,9 +1312,26 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                 )
         self.assertEqual(prepared["status"], "PREPARED")
         resumed = [call.args[0] for call in resumed_children.call_args_list]
-        self.assertFalse(any("--preset" in command or
-                             ("--build" in command and "Debug-timing" in " ".join(command))
-                             for command in resumed))
+        committed = "Debug-timing"
+        remaining = ("Debug-alloc", "Release-timing", "Release-alloc")
+        configure_commands = [
+            command for command in resumed
+            if "--preset" in command and any(label in " ".join(command) for label in remaining)
+        ]
+        build_commands = [
+            command for command in resumed
+            if "--build" in command and any(label in " ".join(command) for label in remaining)
+        ]
+        self.assertFalse(any(
+            ("--preset" in command or "--build" in command)
+            and committed in " ".join(command)
+            for command in resumed
+        ))
+        for label in remaining:
+            self.assertEqual(sum(label in " ".join(command) for command in configure_commands), 1)
+            self.assertEqual(sum(label in " ".join(command) for command in build_commands), 1)
+        self.assertEqual(len(configure_commands), 3)
+        self.assertEqual(len(build_commands), 3)
 
 
     def test_stale_pause_request_is_acknowledged_only_after_durable_state(self):

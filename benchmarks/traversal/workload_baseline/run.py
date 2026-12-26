@@ -848,7 +848,8 @@ def validate_record_for_id(record_id, document, cases):
     validate_record(document, cases[index], match.group(2) == "alloc")
 
 
-def recover(output, identity_digest, expected, fault=None, cases=None, apply=True):
+def recover(output, identity_digest, expected, fault=None, cases=None, apply=True,
+            allow_completed=False):
     output = Path(output)
     manifest_path = output / MANIFEST
     if not manifest_path.is_file():
@@ -923,8 +924,11 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
             raise RunnerError(f"orphan staging file: {path}")
     if document.get("complete") != (set(records) == expected):
         raise RunnerError("manifest completion flag inconsistent")
-    if document["complete"] and not journal_path.exists() and not journal_was_present:
-        raise RunnerError("completed experiment cannot be resumed or extended")
+    if document["complete"]:
+        if journal_path.exists() or journal_was_present:
+            raise RunnerError("completed experiment has an unexpected pending transaction")
+        if not allow_completed:
+            raise RunnerError("completed experiment cannot be resumed or extended")
     return records
 
 
@@ -1059,6 +1063,59 @@ class OutputLock:
                 self.owned = False
         finally:
             fcntl.flock(self.guard_fd, fcntl.LOCK_UN)
+            os.close(self.guard_fd)
+            self.guard_fd = None
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.release()
+
+
+class ReadOnlyOutputLock:
+    """Serialize verification without creating or changing session lock metadata."""
+
+    def __init__(self, output, identity_digest, recover_stale=False):
+        self.output = Path(output)
+        self.guard_path = self.output / (LOCK + ".guard")
+        self.lock_path = self.output / LOCK
+        self.digest = identity_digest
+        self.guard_fd = None
+
+    def acquire(self):
+        if self.guard_path.is_symlink() or not self.guard_path.is_file():
+            raise RunnerError("read-only verification requires an existing regular lock guard")
+        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            self.guard_fd = os.open(self.guard_path, flags)
+            fcntl.flock(self.guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            if self.guard_fd is not None:
+                os.close(self.guard_fd)
+                self.guard_fd = None
+            raise RunnerError("output directory already has an active owner") from error
+        except OSError as error:
+            if self.guard_fd is not None:
+                os.close(self.guard_fd)
+                self.guard_fd = None
+            raise RunnerError("cannot acquire existing read-only verification guard") from error
+        if self.lock_path.exists() or self.lock_path.is_symlink():
+            self.release()
+            raise RunnerError("output lock metadata exists; read-only verification refused")
+
+    def set_identity_digest(self, identity_digest):
+        if not isinstance(identity_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", identity_digest):
+            raise RunnerError("experiment identity digest is invalid")
+        self.digest = identity_digest
+
+    def release(self):
+        if self.guard_fd is None:
+            return
+        try:
+            fcntl.flock(self.guard_fd, fcntl.LOCK_UN)
+        finally:
             os.close(self.guard_fd)
             self.guard_fd = None
 
@@ -1301,7 +1358,8 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             except PauseRequested:
                 startup_paused = True
 
-    with OutputLock(output, "0" * 64, args.recover_stale_lock) as lock:
+    lock_type = ReadOnlyOutputLock if lifecycle_mode == "verify" else OutputLock
+    with lock_type(output, "0" * 64, args.recover_stale_lock) as lock:
         verify_layout(output)
         startup_boundary()
         host = host_provider() if host_provider else host_state()
@@ -1414,8 +1472,11 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             if set(preparation.get("snapshots", {})) != set(labels):
                 raise RunnerError("preparation incomplete; all four snapshots must commit")
         if lifecycle_mode in (None, "run", "verify") and not paused:
-            records = recover(output, identity_digest, expected,
-                              cases=sorted(cases), apply=(lifecycle_mode != "verify"))
+            records = recover(
+                output, identity_digest, expected, cases=sorted(cases),
+                apply=(lifecycle_mode != "verify"),
+                allow_completed=(lifecycle_mode == "verify"),
+            )
         if lifecycle_mode in (None, "run") and not paused:
             for config, alloc in configurations:
                 try:
@@ -1433,9 +1494,11 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             except PauseRequested:
                 paused = True
         if paused:
-            records = recover(output, identity_digest, expected,
-                              cases=sorted(cases),
-                              apply=(catalog_complete and lifecycle_mode != "verify"))
+            records = recover(
+                output, identity_digest, expected, cases=sorted(cases),
+                apply=(catalog_complete and lifecycle_mode != "verify"),
+                allow_completed=(lifecycle_mode == "verify"),
+            )
             result = {"complete": False, "actual_count": len(records),
                       "expected_count": len(expected), "status": "PAUSED"}
         elif lifecycle_mode in ("prepare", "verify"):
@@ -1444,14 +1507,12 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                       "status": "PREPARED" if lifecycle_mode == "prepare" else "VERIFIED"}
         else:
             result = write_manifest(output, identity_digest, records, expected)
-        if lifecycle is not None:
+        if lifecycle is not None and lifecycle_mode != "verify":
             if paused:
                 lifecycle.write_state(identity_digest, records, expected, "PAUSED")
                 lifecycle.consume_request()
             elif lifecycle_mode == "prepare":
                 lifecycle.write_state(identity_digest, records, expected, "PREPARED")
-            elif lifecycle_mode == "verify":
-                lifecycle.write_state(identity_digest, records, expected, "VERIFIED")
             else:
                 lifecycle.write_state(identity_digest, records, expected,
                                       "COMPLETE" if result["complete"] else "IN_PROGRESS")
