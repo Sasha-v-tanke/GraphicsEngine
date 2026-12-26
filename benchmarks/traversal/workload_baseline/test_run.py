@@ -1993,6 +1993,8 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
     def test_startup_pause_stops_each_prepare_and_run_boundary_and_resumes(self):
         import run
 
+        previous_pause_signal = run._PAUSE_SIGNAL
+        self.addCleanup(setattr, run, "_PAUSE_SIGNAL", previous_pause_signal)
         run._PAUSE_SIGNAL = False
         host = json.loads(self.env["GE_FIXTURE_HOST"])
         git = json.loads(self.env["GE_FIXTURE_GIT"])
@@ -2037,12 +2039,20 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                 cli_args.append("--resume")
             with mock.patch.dict(os.environ, self.env):
                 with mock.patch("run.command", wraps=run.command) as cmake_command:
-                    with mock.patch("run.run_isolated") as child_process:
+                    with mock.patch(
+                        "run.run_isolated", wraps=run.run_isolated
+                    ) as child_process:
                         result = run._main_legacy(
                             cli_args, **mode_providers,
                             lifecycle_mode=mode, lifecycle=lifecycle,
                         )
-            child_process.assert_not_called()
+            if target == 4:
+                self.assertEqual(child_process.call_count, 1)
+                self.assertEqual(
+                    child_process.call_args.args[0], ["cmake", "--version"]
+                )
+            else:
+                child_process.assert_not_called()
             self.assertEqual(lifecycle.calls, target)
             self.assertEqual(calls["host"], int(target >= 2))
             self.assertEqual(calls["git"], int(target >= 3))
