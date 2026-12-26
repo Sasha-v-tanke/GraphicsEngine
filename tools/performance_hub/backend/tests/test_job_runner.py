@@ -130,10 +130,33 @@ def runner_settings(tmp_path: Path) -> Settings:
     native = tmp_path / "native-import"
     _script(
         native,
-        "import pathlib,sys,uuid\n"
-        "sys.stdin.buffer.read()\n"
-        "if (pathlib.Path(sys.argv[1]) / 'fail-import').exists(): sys.exit(2)\n"
-        "print(sys.argv[3] if len(sys.argv) > 3 else uuid.uuid4())\n",
+        "import pathlib,sqlite3,sys,uuid\n"
+        "fields=sys.stdin.buffer.read().split(b'\\0')\n"
+        "def connect(root):\n"
+        "    db=sqlite3.connect(root / 'performance-hub.sqlite3')\n"
+        "    db.execute('CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY,job_id TEXT,canonical_job_id TEXT,run_config_json TEXT,status TEXT,source TEXT,failure_reason TEXT)')\n"
+        "    return db\n"
+        "if sys.argv[1] == '--open':\n"
+        "    root=pathlib.Path(sys.argv[2])\n"
+        "    with connect(root): pass\n"
+        "elif sys.argv[1] == '--reconcile':\n"
+        "    root=pathlib.Path(sys.argv[2])\n"
+        "    with connect(root) as db: db.execute('UPDATE runs SET canonical_job_id=? WHERE run_id=? AND job_id=?',(sys.argv[3],sys.argv[4],sys.argv[3]))\n"
+        "elif sys.argv[1] == '--finalize-existing':\n"
+        "    root=pathlib.Path(sys.argv[2])\n"
+        "    with connect(root) as db: db.execute('UPDATE runs SET status=?,failure_reason=? WHERE run_id=? AND job_id=?',(sys.argv[5],sys.argv[6],sys.argv[4],sys.argv[3]))\n"
+        "    with connect(root) as db: row=db.execute('SELECT status,failure_reason FROM runs WHERE run_id=?',(sys.argv[4],)).fetchone()\n"
+        "    print(sys.argv[4]+'\\\\n'+row[0]+'\\\\n'+(row[1] or ''))\n"
+        "elif sys.argv[1] == '--terminal':\n"
+        "    root=pathlib.Path(sys.argv[2]); job_id=sys.argv[3]; run_id=sys.argv[4]\n"
+        "    status=sys.argv[7]; reason=sys.argv[8]; source='runner'\n"
+        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?,?)',(run_id,job_id,job_id,fields[0].decode(),status,source,reason))\n"
+        "if sys.argv[1] == '--terminal': print(run_id+'\\n'+status+'\\n'+(reason or ''))\n"
+        "else:\n"
+        "    root=pathlib.Path(sys.argv[1]); job_id=fields[1].decode(); run_id=sys.argv[3] if len(sys.argv)>3 else str(uuid.uuid4())\n"
+        "    if (root / 'fail-import').exists(): sys.exit(2)\n"
+        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?,?)',(run_id,job_id,job_id,fields[0].decode(),'completed','import',None))\n"
+        "    print(run_id)\n",
     )
     return Settings(
         repository_root=repository,
@@ -331,8 +354,72 @@ def test_failures_never_complete(runner_settings: Settings, failure: str, step: 
         row = _stored(settings, job_id)
         assert row["failure_step"] == step
         assert row["failure_message"]
-        assert row["run_id"] is None
-        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] is None
+        assert row["run_id"] == row["run_link_id"]
+        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] == row["run_link_id"]
+
+
+def test_queued_measurement_cancel_publishes_terminal_run(runner_settings: Settings) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    (settings.repository_root / "slow").touch()
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        active_id = _create(client, preset_id, revision)
+        _wait((settings.repository_root / "benchmark-started").is_file)
+        queued_id = _create(client, preset_id, revision)
+        assert _status(client, queued_id) == "queued"
+        assert client.post(f"/api/v1/jobs/{queued_id}/cancel").status_code == 200
+        _wait(lambda: _status(client, queued_id) == "cancelled")
+        queued = _stored(settings, queued_id)
+        assert queued["run_id"] == queued["run_link_id"]
+        with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db:
+            native = db.execute(
+                "SELECT job_id,canonical_job_id,status FROM runs WHERE run_id=?",
+                (queued["run_id"],),
+            ).fetchone()
+        assert native == (queued_id, queued_id, "cancelled")
+        assert client.post(f"/api/v1/jobs/{active_id}/cancel").status_code == 200
+        _wait(lambda: _status(client, active_id) == "cancelled")
+
+
+def test_completed_legacy_run_link_reconciles_only_with_exact_snapshot(
+    runner_settings: Settings,
+) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        job_id = _create(client, preset_id, revision)
+        _wait(lambda: _status(client, job_id) == "completed")
+        completed = _stored(settings, job_id)
+        run_id = completed["run_id"]
+        assert run_id == completed["run_link_id"]
+    with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db, db:
+        db.execute("UPDATE runs SET canonical_job_id=NULL WHERE run_id=?", (run_id,))
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        assert _status(client, job_id) == "completed"
+        assert client.get(f"/api/v1/jobs/{job_id}").json()["run_id"] == run_id
+    with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db:
+        assert db.execute(
+            "SELECT canonical_job_id FROM runs WHERE run_id=?", (run_id,)
+        ).fetchone() == (job_id,)
+
+
+def test_legacy_run_with_mismatched_snapshot_fails_startup_closed(
+    runner_settings: Settings,
+) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        job_id = _create(client, preset_id, revision)
+        _wait(lambda: _status(client, job_id) == "completed")
+        run_id = _stored(settings, job_id)["run_id"]
+    with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE runs SET canonical_job_id=NULL,run_config_json='{}' WHERE run_id=?",
+            (run_id,),
+        )
+    with pytest.raises(RuntimeError, match="immutable lifecycle evidence"):
+        with TestClient(create_app(settings), base_url="http://localhost"):
+            pass
 
 
 @pytest.mark.parametrize("cancel", [True, False])
@@ -440,6 +527,13 @@ def test_backend_crash_terminates_process_group_before_restart(runner_settings: 
         job_id = (root / "job-id").read_text()
     with TestClient(create_app(settings), base_url="http://localhost") as client:
         assert _status(client, job_id) == "interrupted"
+        row = _stored(settings, job_id)
+        assert row["run_id"] == row["run_link_id"]
+        with closing(sqlite3.connect(settings.data_root / "performance-hub.sqlite3")) as db:
+            assert db.execute(
+                "SELECT job_id,canonical_job_id,status FROM runs WHERE run_id=?",
+                (row["run_id"],),
+            ).fetchone() == (job_id, job_id, "interrupted")
         assert not _running_process(child)
 
 
@@ -454,9 +548,21 @@ def _install_crash_importer(settings: Settings, commit_before_crash: bool) -> No
 import json, os, pathlib, shutil, signal, sqlite3, subprocess, sys, time, uuid
 from contextlib import closing
 
+if sys.argv[1] == "--open":
+    root = pathlib.Path(sys.argv[2])
+    root.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, job_id TEXT, "
+            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT)"
+        )
+    raise SystemExit(0)
+
 root, snapshot = map(pathlib.Path, sys.argv[1:3])
 reserved_run_id = sys.argv[3] if len(sys.argv) > 3 else None
-job_id = sys.stdin.buffer.read().split(b"\0")[1].decode()
+fields = sys.stdin.buffer.read().split(b"\0")
+metadata = fields[0].decode()
+job_id = fields[1].decode()
 run_id = reserved_run_id or str(uuid.uuid4())
 attempts = root / "import-attempts"
 first = not attempts.exists()
@@ -469,12 +575,12 @@ def publish():
     shutil.copyfile(snapshot, report)
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
         db.execute(
-            "CREATE TABLE IF NOT EXISTS runs (run_id, job_id, canonical_job_id, import_key, "
-            "source, status)"
+            "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, job_id TEXT, "
+            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT)"
         )
         db.execute(
-            "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', 'completed')",
-            (run_id, job_id, job_id, job_id),
+            "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', 'completed', ?)",
+            (run_id, job_id, job_id, job_id, metadata),
         )
 
 hang = first and (root / "hang-first").exists()

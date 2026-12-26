@@ -356,11 +356,11 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "run_id TEXT PRIMARY KEY,status TEXT NOT NULL,source TEXT NOT NULL,"
             "started_at_utc TEXT,ended_at_utc TEXT,job_id TEXT NOT NULL,git_revision TEXT NOT NULL,"
             "environment_fingerprint TEXT NOT NULL,build_fingerprint TEXT NOT NULL,"
-        "run_config_json TEXT NOT NULL,"
+            "run_config_json TEXT NOT NULL,"
             "failure_reason TEXT,canonical_job_id TEXT,import_key TEXT,legacy_import_key TEXT,"
-        "git_branch TEXT,"
+            "git_branch TEXT,"
             "git_dirty INTEGER,tags_json TEXT,build_profile TEXT,preset_id TEXT,"
-        "preset_revision INTEGER,"
+            "preset_revision INTEGER,"
             "machine_name TEXT,os TEXT,architecture TEXT,compiler TEXT,cpu TEXT,gpu TEXT,"
             "history_seq INTEGER NOT NULL UNIQUE,created_at_utc TEXT)"
         )
@@ -372,32 +372,22 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "CREATE TABLE run_tags (key TEXT NOT NULL,value TEXT NOT NULL,run_id TEXT NOT NULL,"
             "PRIMARY KEY(key,value,run_id))"
         )
-        db.execute(
-            "CREATE INDEX runs_history_seq_idx ON runs(history_seq DESC)"
-        )
+        db.execute("CREATE INDEX runs_history_seq_idx ON runs(history_seq DESC)")
         db.execute(
             "CREATE INDEX runs_started_at_idx "
             "ON runs(started_at_utc DESC,history_seq DESC,run_id DESC)"
         )
-        db.execute(
-            "CREATE INDEX runs_status_source_idx ON runs(status,source,history_seq DESC)"
-        )
+        db.execute("CREATE INDEX runs_status_source_idx ON runs(status,source,history_seq DESC)")
         db.execute(
             "CREATE INDEX runs_branch_revision_dirty_idx "
             "ON runs(git_branch,git_revision,git_dirty,history_seq DESC)"
         )
-        db.execute(
-            "CREATE INDEX runs_build_profile_idx ON runs(build_profile,history_seq DESC)"
-        )
+        db.execute("CREATE INDEX runs_build_profile_idx ON runs(build_profile,history_seq DESC)")
         db.execute(
             "CREATE INDEX runs_preset_idx ON runs(preset_id,preset_revision,history_seq DESC)"
         )
-        db.execute(
-            "CREATE INDEX run_tags_lookup_idx ON run_tags(key,value,run_id)"
-        )
-        db.execute(
-            "CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key)"
-        )
+        db.execute("CREATE INDEX run_tags_lookup_idx ON run_tags(key,value,run_id)")
+        db.execute("CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key)")
         db.execute(
             "CREATE TABLE metric_descriptors (metric_id TEXT PRIMARY KEY,group_path TEXT NOT NULL,"
             "unit TEXT NOT NULL,optimization TEXT NOT NULL,allowed_aggregates TEXT NOT NULL)"
@@ -424,8 +414,10 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
         )
         for index, run_id in enumerate(run_ids, 1):
             started_at = (
-                datetime(2026, 12, 27, tzinfo=UTC) + timedelta(minutes=index)
-            ).isoformat(timespec="microseconds").replace("+00:00", "Z")
+                (datetime(2026, 12, 27, tzinfo=UTC) + timedelta(minutes=index))
+                .isoformat(timespec="microseconds")
+                .replace("+00:00", "Z")
+            )
             ended_at = (
                 (datetime(2026, 12, 27, tzinfo=UTC) + timedelta(minutes=index, seconds=30))
                 .isoformat(timespec="microseconds")
@@ -434,8 +426,10 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
                 else None
             )
             created_at = (
-                datetime(2026, 12, 27, tzinfo=UTC) + timedelta(minutes=index - 1)
-            ).isoformat(timespec="microseconds").replace("+00:00", "Z")
+                (datetime(2026, 12, 27, tzinfo=UTC) + timedelta(minutes=index - 1))
+                .isoformat(timespec="microseconds")
+                .replace("+00:00", "Z")
+            )
             db.execute(
                 "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
@@ -546,10 +540,34 @@ def test_v2_history_cursor_is_signed_query_bound_and_high_water_stable(tmp_path:
             db.execute(
                 "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    new_id, "completed", "runner", "2026-12-27T23:59:00Z", None, "job-new",
-                    "revision-new", "env", "build", "{}", None, str(uuid4()), None, None,
-                    "main", 0, "[]", "benchmark", None, None, "machine-a", "linux",
-                    "x86_64", "clang", "cpu-a", None, 6, "2026-12-27T23:00:00Z",
+                    new_id,
+                    "completed",
+                    "runner",
+                    "2026-12-27T23:59:00Z",
+                    None,
+                    "job-new",
+                    "revision-new",
+                    "env",
+                    "build",
+                    "{}",
+                    None,
+                    str(uuid4()),
+                    None,
+                    None,
+                    "main",
+                    0,
+                    "[]",
+                    "benchmark",
+                    None,
+                    None,
+                    "machine-a",
+                    "linux",
+                    "x86_64",
+                    "clang",
+                    "cpu-a",
+                    None,
+                    6,
+                    "2026-12-27T23:00:00Z",
                 ),
             )
 
@@ -564,10 +582,7 @@ def test_v2_history_cursor_is_signed_query_bound_and_high_water_stable(tmp_path:
             client.get(f"/api/v2/runs?limit=2&sort=-started_at&cursor={tampered}").status_code
             == 422
         )
-        assert (
-            client.get(f"/api/v2/runs?limit=3&sort=-started_at&cursor={cursor}").status_code
-            == 422
-        )
+        assert client.get(f"/api/v2/runs?limit=3&sort=-started_at&cursor={cursor}").status_code == 422
         assert client.get(f"/api/v2/runs?limit=2&sort=source&cursor={cursor}").status_code == 422
 
 
@@ -630,10 +645,7 @@ def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -
                 "to": "2026-12-27T00:00:00Z",
             }
         }
-        assert (
-            client.get("/api/v2/runs", params={"filters": json.dumps(invalid)}).status_code
-            == 422
-        )
+        assert client.get("/api/v2/runs", params={"filters": json.dumps(invalid)}).status_code == 422
         assert client.get("/api/v2/runs?filters=%7B%22unknown%22%3A1%7D").status_code == 422
 
 
@@ -657,16 +669,12 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
         assert detail["cases"][0]["metrics"][0]["unit"] == "count"
 
         case_id = json.dumps(["Scene", "cpu"], separators=(",", ":"))
-        first_page = client.get(
-            f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples?limit=1"
-        )
+        first_page = client.get(f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples?limit=1")
         assert first_page.status_code == 200, first_page.text
         first = first_page.json()
         assert first["availability"] == "available"
         absent_case_id = json.dumps(["Skipped", "cpu"], separators=(",", ":"))
-        absent_response = client.get(
-            f"/api/v2/runs/{run_ids[0]}/cases/{absent_case_id}/samples"
-        )
+        absent_response = client.get(f"/api/v2/runs/{run_ids[0]}/cases/{absent_case_id}/samples")
         assert absent_response.status_code == 200
         assert absent_response.json()["availability"] == "absent"
         assert absent_response.json()["items"] == []
@@ -688,17 +696,13 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
         artifact = inventory["items"][0]
         assert artifact["availability"] == "available"
         assert artifact["hash_algorithm"] == "FNV-1a-64"
-        download = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
-        )
+        download = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}")
         assert download.status_code == 200
         assert download.content == b'{"run":"evidence"}'
         assert download.headers["x-artifact-hash-algorithm"] == "FNV-1a-64"
         artifact_path = data_root / "runs" / run_ids[0] / "reports" / "report.json"
         artifact_path.write_bytes(b'{"run":"evidencE"}')
-        corrupt_inventory = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts"
-        ).json()
+        corrupt_inventory = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts").json()
         assert corrupt_inventory["items"][0]["availability"] == "corrupt"
         corrupt_download = client.get(
             f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
@@ -723,9 +727,7 @@ def test_v2_run_artifact_download_rejects_symlink_and_unknown_id(tmp_path: Path)
     ) as client:
         inventory = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts").json()
         artifact_id = inventory["items"][0]["artifact_id"]
-        response = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact_id}"
-        )
+        response = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact_id}")
         assert response.status_code == 422
         missing = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/not-registered")
         assert missing.status_code == 404
@@ -769,8 +771,7 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(tmp_path: Path)
         case_plan = " ".join(
             str(row[3])
             for row in db.execute(
-                "EXPLAIN QUERY PLAN SELECT run_id FROM run_cases "
-                "WHERE run_id=? AND case_key=?",
+                "EXPLAIN QUERY PLAN SELECT run_id FROM run_cases WHERE run_id=? AND case_key=?",
                 (expected_ids[0], '["Scene","cpu"]'),
             )
         )
@@ -860,9 +861,7 @@ def test_v2_artifact_missing_and_unsupported_states_are_typed(tmp_path: Path) ->
         inventory = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts").json()
         artifact = inventory["items"][0]
         assert artifact["availability"] == "missing"
-        missing = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
-        )
+        missing = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}")
         assert missing.status_code == 404
 
         artifact_path.write_bytes(b'{"run":"evidence"}')
@@ -871,12 +870,8 @@ def test_v2_artifact_missing_and_unsupported_states_are_typed(tmp_path: Path) ->
                 "UPDATE artifacts SET type='archive' WHERE run_id=?",
                 (run_ids[0],),
             )
-        unsupported_inventory = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts"
-        ).json()
+        unsupported_inventory = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts").json()
         unsupported = unsupported_inventory["items"][0]
         assert unsupported["availability"] == "unsupported"
-        response = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts/{unsupported['artifact_id']}"
-        )
+        response = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/{unsupported['artifact_id']}")
         assert response.status_code == 422

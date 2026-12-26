@@ -44,12 +44,7 @@ def _database(root: Path) -> Path:
 
 def _cursor_key(root: Path) -> bytes:
     key_path = root.absolute() / ".run-history-cursor.key"
-    flags = (
-        os.O_RDONLY
-        | os.O_NONBLOCK
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     created = False
     try:
         fd = os.open(
@@ -94,6 +89,7 @@ def _cursor_key(root: Path) -> bytes:
         finally:
             os.close(fd)
 
+
 def _utc(value: object, field: str) -> str:
     if not isinstance(value, str) or not value:
         raise ApiError(422, "invalid_filter", f"{field} must be an RFC3339 UTC timestamp")
@@ -112,8 +108,17 @@ def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
     if not isinstance(filters, dict):
         raise ApiError(422, "invalid_filter", "filters must be a JSON object")
     allowed = {
-        "started_at", "source", "status", "preset_id", "preset_revision", "case",
-        "git_branch", "git_revision", "git_dirty", "build_profile", "tags",
+        "started_at",
+        "source",
+        "status",
+        "preset_id",
+        "preset_revision",
+        "case",
+        "git_branch",
+        "git_revision",
+        "git_dirty",
+        "build_profile",
+        "tags",
     }
     unknown = set(filters) - allowed
     if unknown:
@@ -258,9 +263,16 @@ def _verify_cursor(root: Path, token: str | None) -> dict[str, Any] | None:
             or not isinstance(payload["sort"], str)
             or not isinstance(payload["last"], list)
             or len(payload["last"]) != 4
-            or payload["sort"] not in {
-                "started_at", "-started_at", "ended_at", "-ended_at",
-                "status", "-status", "source", "-source",
+            or payload["sort"]
+            not in {
+                "started_at",
+                "-started_at",
+                "ended_at",
+                "-ended_at",
+                "status",
+                "-status",
+                "source",
+                "-source",
             }
         ):
             raise ValueError("shape")
@@ -289,9 +301,9 @@ def _summary(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at_utc"],
         "started_at": row["started_at_utc"],
         "ended_at": row["ended_at_utc"],
-        "preset_id": UUID(row["preset_id"]) if row["preset_id"] else (
-            UUID(str(preset_id)) if preset_id else None
-        ),
+        "preset_id": UUID(row["preset_id"])
+        if row["preset_id"]
+        else (UUID(str(preset_id)) if preset_id else None),
         "revision": row["preset_revision"] if row["preset_revision"] is not None else revision,
         "git_branch": row["git_branch"],
         "git_revision": row["git_revision"] or None,
@@ -343,9 +355,13 @@ def list_runs_v2(
             clauses.append("r.started_at_utc <= ?")
             parameters.append(value["to"])
     for key, column in (
-        ("source", "source"), ("status", "status"), ("preset_id", "preset_id"),
-        ("preset_revision", "preset_revision"), ("git_branch", "git_branch"),
-        ("git_revision", "git_revision"), ("git_dirty", "git_dirty"),
+        ("source", "source"),
+        ("status", "status"),
+        ("preset_id", "preset_id"),
+        ("preset_revision", "preset_revision"),
+        ("git_branch", "git_branch"),
+        ("git_revision", "git_revision"),
+        ("git_dirty", "git_dirty"),
         ("build_profile", "build_profile"),
     ):
         if key in canonical:
@@ -539,9 +555,7 @@ def read_run_v2(root: Path, run_id: UUID) -> dict[str, Any]:
                 "samples_available": bool(case_metrics),
             }
         )
-    artifact_inventory = [
-        _artifact_metadata(root, run_id, artifact) for artifact in artifacts
-    ]
+    artifact_inventory = [_artifact_metadata(root, run_id, artifact) for artifact in artifacts]
     tags = None if row["tags_json"] is None else json.loads(row["tags_json"])
     runner_snapshot = config.get("runner_snapshot")
     preset_id = row["preset_id"]
@@ -658,6 +672,7 @@ def _artifact_metadata(root: Path, run_id: UUID, row: sqlite3.Row) -> dict[str, 
         "content_hash": row["content_hash"],
         "availability": status,
     }
+
 
 def read_case_samples_v2(
     root: Path,

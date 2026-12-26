@@ -2,13 +2,17 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from performance_hub.application.benchmark_report import ReportError
 from performance_hub.application.import_service import (
     ImportServiceError,
+    JobImport,
+    finalize_job_run,
     import_report,
     read_import_snapshot,
 )
@@ -77,6 +81,118 @@ def test_native_import_roundtrip_and_idempotency(tmp_path: Path, native_import: 
             "SELECT optimization FROM metric_descriptors WHERE metric_id LIKE '%/unknown_counter'"
         ).fetchone() == ("neutral",)
     assert (root / "runs" / first.run_id / "reports" / "google-benchmark.json").read_bytes() == raw
+
+
+def test_native_import_persists_report_provenance_and_normalized_tags(
+    tmp_path: Path, native_import: Path
+) -> None:
+    source = tmp_path / "source.json"
+    report(source)
+    document = json.loads(source.read_bytes())
+    document["context"].update(
+        {
+            "git_commit": "revision-123",
+            "git_branch": "feature/provenance",
+            "git_dirty": True,
+            "build_profile": "optimized",
+            "os": "Linux",
+            "architecture": "x86_64",
+            "compiler": "clang",
+            "cpu": "test-cpu",
+            "gpu": "test-gpu",
+            "tags": {"team": "graphics", "host": "ci"},
+        }
+    )
+    source.write_text(json.dumps(document))
+    root = tmp_path / "storage"
+    result = import_report(source, root, native_import)
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+        row = db.execute(
+            "SELECT git_revision,git_branch,git_dirty,build_profile,machine_name,os,architecture,"
+            "compiler,cpu,gpu,tags_json FROM runs WHERE run_id=?",
+            (result.run_id,),
+        ).fetchone()
+        assert row == (
+            "revision-123",
+            "feature/provenance",
+            1,
+            "optimized",
+            "cpu",
+            "Linux",
+            "x86_64",
+            "clang",
+            "test-cpu",
+            "test-gpu",
+            '{"host":"ci","team":"graphics"}',
+        )
+        assert db.execute(
+            "SELECT key,value FROM run_tags WHERE run_id=? ORDER BY key,value",
+            (result.run_id,),
+        ).fetchall() == [("host", "ci"), ("team", "graphics")]
+
+
+def test_native_terminal_job_run_is_reserved_idempotent_and_has_no_synthetic_data(
+    tmp_path: Path, native_import: Path
+) -> None:
+    job_id = uuid4()
+    run_id = uuid4()
+    preset_id = uuid4()
+    job = JobImport(
+        job_id,
+        {
+            "build_profile": "benchmark",
+            "preset_id": str(preset_id),
+            "revision": 7,
+        },
+        run_id,
+        datetime(2026, 12, 27, tzinfo=UTC).isoformat(),
+        None,
+    )
+    root = tmp_path / "storage"
+    first = finalize_job_run(
+        root, native_import, job, "failed", "execution: process exited with code 7"
+    )
+    assert (first.run_id, first.status) == (str(run_id), "failed")
+    repeated = finalize_job_run(root, native_import, job, "interrupted", "later recovery")
+    assert (repeated.run_id, repeated.status) == (str(run_id), "failed")
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+        row = db.execute(
+            "SELECT status,source,job_id,canonical_job_id,started_at_utc,created_at_utc,"
+            "ended_at_utc,failure_reason,build_profile,preset_id,preset_revision,git_revision,"
+            "git_branch,git_dirty,tags_json FROM runs WHERE run_id=?",
+            (str(run_id),),
+        ).fetchone()
+        assert row[:6] == (
+            "failed",
+            "runner",
+            str(job_id),
+            str(job_id),
+            None,
+            job.created_at,
+        )
+        assert row[6] is not None
+        assert row[7:] == (
+            "execution: process exited with code 7",
+            "benchmark",
+            str(preset_id),
+            7,
+            "",
+            None,
+            None,
+            None,
+        )
+        assert db.execute(
+            "SELECT count(*) FROM metric_samples WHERE run_id=?", (str(run_id),)
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM metric_aggregates WHERE run_id=?", (str(run_id),)
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM artifacts WHERE run_id=?", (str(run_id),)
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM run_cases WHERE run_id=?", (str(run_id),)
+        ).fetchone() == (0,)
 
 
 def test_invalid_report_does_not_create_run(tmp_path: Path, native_import: Path) -> None:

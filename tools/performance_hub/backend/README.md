@@ -278,3 +278,62 @@ signing key is created with private permissions in the configured data root;
 deleting or moving it invalidates existing cursors. The backend opens this
 database read-only. Native C++ Storage::Open remains the sole owner of schema
 migration and Run writes.
+
+## Job and native Run lifecycle
+
+Every measurement Job reserves a stable `run_link_id` when the JobStore row is
+created. The reservation is not itself a Run and is never exposed as a published
+`run_id` until native Storage has committed the matching Run. JobStore schema
+v4 permits a terminal measurement Job to publish that reserved RunId for
+`completed`, `failed`, `interrupted` and `cancelled`; build and unsupported Jobs
+do not acquire synthetic Runs.
+
+Native Storage owns the Run lifecycle. A normal import creates or resumes the
+reserved staged Run and commits the report, samples, aggregates, registered
+artifact and terminal `completed` status in the native transaction. A failure
+before import, a queued cancellation, or recovery of abandoned work uses the
+native terminal operation to ensure the same reservation and finalize it as
+`failed`, `cancelled` or `interrupted`. These terminal Runs contain no invented
+cases, samples, aggregates or artifacts. Missing provenance remains SQL NULL;
+a terminal Run records only its immutable Job snapshot and provenance actually
+known from that snapshot.
+
+The cross-database order is deliberate:
+
+1. JobStore commits the reservation.
+2. Native Storage ensures the reserved Run and commits its terminal/import
+   state.
+3. JobStore atomically publishes the same RunId with the observed terminal
+   Job state.
+
+A crash after step 1 leaves an unpublished reservation that startup can safely
+reconcile. A crash after native Run creation but before finalization leaves a
+staged Run; startup finalizes it according to the observed Job outcome. A crash
+after native terminal/import commit but before step 3 is recovered from the
+native Run's canonical JobId, RunId, immutable runner snapshot and terminal
+status. A completed native Run is never downgraded or rewritten. `importing`
+Jobs replay the same immutable import and reservation; native idempotency
+prevents a second Run.
+
+Startup opens native Storage first, so native schema migration and integrity
+checks remain authoritative. It then reconciles JobStore reservations against
+native Run metadata before admitting new work. A legacy import Run is promoted
+to a canonical Job link only when JobId, RunId, source, terminal state and the
+entire immutable runner snapshot agree. Orphaned, duplicated or ambiguous
+runner-backed links fail closed. Offline imports without runner evidence remain
+offline imports and are not guessed to be Jobs. The JobStore v3-to-v4 table
+rebuild is transactional, preserves row identities and reservations, and
+allows RunId publication for terminal measurement outcomes without changing
+historical timestamps.
+
+Native Run creation writes provenance and normalized tags together with the
+Run row. Report context supplies git revision/branch/dirty state and available
+machine, OS, architecture, compiler, CPU and GPU metadata; the immutable
+RunConfig supplies preset identity, revision and build profile. Tags are stored
+both as the canonical JSON projection and normalized `run_tags` rows in the
+same native transaction. The v2 history filters consume those native tag rows.
+Unknown values are left null; no host, compiler, git state or tag is inferred.
+
+The v2 history/detail/sample/artifact reads remain read-only projections.
+The legacy v1 Runs projection remains unchanged; Job lifecycle publication does
+not backfill or synthesize fields in old Runs.

@@ -75,6 +75,7 @@ async def list_runs(
 ) -> RunPageV2:
     parsed_filters: object = None
     if filters is not None:
+
         def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             result: dict[str, Any] = {}
             for key, value in pairs:
@@ -148,9 +149,7 @@ async def get_artifacts(settings: SettingsDep, run_id: UUID) -> dict[str, Any]:
 
 
 @router.get("/{run_id}/artifacts/{artifact_id}")
-async def get_artifact(
-    settings: SettingsDep, run_id: UUID, artifact_id: str
-) -> Response:
+async def get_artifact(settings: SettingsDep, run_id: UUID, artifact_id: str) -> Response:
     try:
         payload, artifact_type, _ = await asyncio.to_thread(
             download_artifact_v2, settings.data_root, run_id, artifact_id

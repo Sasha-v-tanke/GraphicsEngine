@@ -63,7 +63,69 @@ bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
         !Read(draft.environment_fingerprint) || !Read(draft.build_fingerprint))
         return false;
     draft.source = "import";
+    std::string git_branch;
+    std::string git_dirty;
+    std::string build_profile;
+    std::string preset_id;
+    std::string preset_revision;
+    std::string machine_name;
+    std::string os;
+    std::string architecture;
+    std::string compiler;
+    std::string cpu;
+    std::string gpu;
+    std::string tags_json;
+    if (!Read(git_branch) || !Read(git_dirty) || !Read(build_profile) || !Read(preset_id) ||
+        !Read(preset_revision) || !Read(machine_name) || !Read(os) || !Read(architecture) ||
+        !Read(compiler) || !Read(cpu) || !Read(gpu) || !Read(tags_json))
+        return false;
+    if (!git_branch.empty())
+        draft.git_branch = std::move(git_branch);
+    if (git_dirty == "0")
+        draft.git_dirty = false;
+    else if (git_dirty == "1")
+        draft.git_dirty = true;
+    else if (!git_dirty.empty())
+        return false;
+    if (!build_profile.empty())
+        draft.build_profile = std::move(build_profile);
+    if (!preset_id.empty())
+        draft.preset_id = std::move(preset_id);
+    if (!preset_revision.empty()) {
+        try {
+            std::size_t consumed = 0;
+            const auto parsed = std::stoll(preset_revision, &consumed);
+            if (consumed != preset_revision.size() || parsed <= 0 ||
+                parsed > std::numeric_limits<int>::max())
+                return false;
+            draft.preset_revision = static_cast<int>(parsed);
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+    if (!machine_name.empty())
+        draft.machine_name = std::move(machine_name);
+    if (!os.empty())
+        draft.os = std::move(os);
+    if (!architecture.empty())
+        draft.architecture = std::move(architecture);
+    if (!compiler.empty())
+        draft.compiler = std::move(compiler);
+    if (!cpu.empty())
+        draft.cpu = std::move(cpu);
+    if (!gpu.empty())
+        draft.gpu = std::move(gpu);
+    if (!tags_json.empty())
+        draft.tags_json = std::move(tags_json);
     std::size_t count = 0;
+    if (!Count(count))
+        return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        ph::RunTag tag;
+        if (!Read(tag.key) || !Read(tag.value))
+            return false;
+        draft.tags.push_back(std::move(tag));
+    }
     if (!Count(count))
         return false;
     for (std::size_t i = 0; i < count; ++i) {
@@ -102,20 +164,145 @@ bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3 && argc != 6)
+    const bool terminal = argc == 9 && std::string_view(argv[1]) == "--terminal";
+    const bool reconcile = argc == 5 && std::string_view(argv[1]) == "--reconcile";
+    const bool open_storage = argc == 3 && std::string_view(argv[1]) == "--open";
+    if (open_storage) {
+        auto storage = ph::Storage::Open(std::filesystem::path(argv[2]));
+        if (!storage) {
+            std::cerr << storage.error().message << '\n';
+            return 1;
+        }
+        return 0;
+    }
+    const bool finalize_existing = argc == 7 && std::string_view(argv[1]) == "--finalize-existing";
+    if (finalize_existing) {
+        std::string immutable_snapshot;
+        if (!Read(immutable_snapshot) || std::cin.peek() != std::char_traits<char>::eof())
+            return 2;
+        auto storage = ph::Storage::Open(std::filesystem::path(argv[2]));
+        if (!storage) {
+            std::cerr << storage.error().message << '\n';
+            return 1;
+        }
+        auto run = storage->Read(argv[4]);
+        if (!run || run->job_id != argv[3] || run->run_config_json != immutable_snapshot) {
+            std::cerr << "reserved Run does not match JobId\n";
+            return 1;
+        }
+        ph::RunStatus status = ph::RunStatus::failed;
+        const std::string_view requested = argv[5];
+        if (requested == "interrupted")
+            status = ph::RunStatus::interrupted;
+        else if (requested == "cancelled")
+            status = ph::RunStatus::cancelled;
+        else if (requested != "failed") {
+            std::cerr << "invalid terminal status\n";
+            return 2;
+        }
+        if (auto result = storage->FinalizeJobRun(run->id, status, argv[6]); !result) {
+            std::cerr << result.error().message << '\n';
+            return 1;
+        }
+        auto finalized = storage->Read(run->id);
+        if (!finalized) {
+            std::cerr << finalized.error().message << '\n';
+            return 1;
+        }
+        const auto status_name = [](const ph::RunStatus value) -> std::string_view {
+            switch (value) {
+            case ph::RunStatus::staged: return "staged";
+            case ph::RunStatus::completed: return "completed";
+            case ph::RunStatus::failed: return "failed";
+            case ph::RunStatus::interrupted: return "interrupted";
+            case ph::RunStatus::cancelled: return "cancelled";
+            }
+            return "unknown";
+        };
+        std::cout << finalized->id << '\n' << status_name(finalized->status) << '\n'
+                  << finalized->failure_reason.value_or("") << '\n';
+        return 0;
+    }
+    if (reconcile) {
+        std::string snapshot;
+        if (!Read(snapshot) || std::cin.peek() != std::char_traits<char>::eof())
+            return 2;
+        auto storage = ph::Storage::Open(std::filesystem::path(argv[2]));
+        if (!storage) {
+            std::cerr << storage.error().message << '\n';
+            return 1;
+        }
+        if (auto result = storage->ReconcileJobRunLink(argv[3], argv[4], snapshot); !result) {
+            std::cerr << result.error().message << '\n';
+            return 1;
+        }
+        return 0;
+    }
+    if (!terminal && argc != 3 && argc != 6)
         return 2;
+
     ph::RunDraft draft;
     ph::MeasurementsInput measurements;
     if (!Parse(draft, measurements)) {
         std::cerr << "invalid import payload\n";
         return 2;
     }
-    auto storage = ph::Storage::Open(std::filesystem::path(argv[1]));
+    const auto root = terminal ? std::filesystem::path(argv[2]) : std::filesystem::path(argv[1]);
+    auto storage = ph::Storage::Open(root);
     if (!storage) {
         std::cerr << storage.error().message << '\n';
         return 1;
     }
+
     ph::Result<ph::Run> run = std::unexpected(ph::Error{ph::ErrorCode::invalid_argument, "invalid import identity"});
+    if (terminal) {
+        draft.source = "runner";
+        draft.created_at_utc = std::string(argv[5]);
+        if (std::string_view(argv[6]).empty())
+            draft.started_at_utc = std::nullopt;
+        else
+            draft.started_at_utc = std::string(argv[6]);
+        run = storage->EnsureJobRun(draft, argv[3], argv[4]);
+        if (!run) {
+            std::cerr << run.error().message << '\n';
+            return 1;
+        }
+        ph::RunStatus status = ph::RunStatus::failed;
+        const std::string_view requested = argv[7];
+        if (requested == "interrupted")
+            status = ph::RunStatus::interrupted;
+        else if (requested == "cancelled")
+            status = ph::RunStatus::cancelled;
+        else if (requested != "failed") {
+            std::cerr << "invalid terminal status\n";
+            return 2;
+        }
+        if (run->status == ph::RunStatus::staged) {
+            if (auto result = storage->FinalizeJobRun(run->id, status, argv[8]); !result) {
+                std::cerr << result.error().message << '\n';
+                return 1;
+            }
+            run = storage->Read(run->id);
+            if (!run) {
+                std::cerr << run.error().message << '\n';
+                return 1;
+            }
+        }
+        const auto status_name = [](const ph::RunStatus value) -> std::string_view {
+            switch (value) {
+            case ph::RunStatus::staged: return "staged";
+            case ph::RunStatus::completed: return "completed";
+            case ph::RunStatus::failed: return "failed";
+            case ph::RunStatus::interrupted: return "interrupted";
+            case ph::RunStatus::cancelled: return "cancelled";
+            }
+            return "unknown";
+        };
+        std::cout << run->id << '\n' << status_name(run->status) << '\n'
+                  << run->failure_reason.value_or("") << '\n';
+        return 0;
+    }
+
     if (argc == 6) {
         draft.created_at_utc = std::string(argv[4]);
         if (std::string_view(argv[5]).empty())

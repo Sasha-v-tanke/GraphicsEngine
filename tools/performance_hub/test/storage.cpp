@@ -193,6 +193,19 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     auto draft = Draft();
     draft.source = "import";
     draft.job_id = "job-verified-001";
+    draft.git_branch = "feature/provenance";
+    draft.git_dirty = true;
+    draft.tags_json = R"({"team":"graphics"})";
+    draft.build_profile = "benchmark";
+    draft.preset_id = "11111111-1111-4111-8111-111111111111";
+    draft.preset_revision = 7;
+    draft.machine_name = "ci-host";
+    draft.os = "Linux";
+    draft.architecture = "x86_64";
+    draft.compiler = "clang";
+    draft.cpu = "test-cpu";
+    draft.gpu = "test-gpu";
+    draft.tags = {{"team", "graphics"}};
     const std::string run_id = "run-stable-001";
     auto first = storage->EnsureJobRun(draft, draft.job_id, run_id);
     CHECK(first.has_value());
@@ -200,6 +213,40 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
         return;
     CHECK(first->id == run_id);
     CHECK(first->started_at_utc.empty());
+    sqlite3* provenance_db = nullptr;
+    CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &provenance_db) == SQLITE_OK);
+    sqlite3_stmt* provenance = nullptr;
+    CHECK(sqlite3_prepare_v2(
+                  provenance_db,
+                  "SELECT git_branch,git_dirty,tags_json,build_profile,preset_id,preset_revision,machine_name,"
+                  "os,architecture,compiler,cpu,gpu FROM runs WHERE run_id=?",
+                  -1,
+                  &provenance,
+                  nullptr) == SQLITE_OK);
+    CHECK(sqlite3_bind_text(provenance, 1, run_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    CHECK(sqlite3_step(provenance) == SQLITE_ROW);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 0))) == "feature/provenance");
+    CHECK(sqlite3_column_int(provenance, 1) == 1);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 2))) == *draft.tags_json);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 3))) == "benchmark");
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 4))) == *draft.preset_id);
+    CHECK(sqlite3_column_int(provenance, 5) == 7);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 6))) == "ci-host");
+    sqlite3_finalize(provenance);
+    sqlite3_stmt* tag = nullptr;
+    CHECK(sqlite3_prepare_v2(
+                  provenance_db,
+                  "SELECT key,value FROM run_tags WHERE run_id=?",
+                  -1,
+                  &tag,
+                  nullptr) == SQLITE_OK);
+    CHECK(sqlite3_bind_text(tag, 1, run_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    CHECK(sqlite3_step(tag) == SQLITE_ROW);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(tag, 0))) == "team");
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(tag, 1))) == "graphics");
+    CHECK(sqlite3_step(tag) == SQLITE_DONE);
+    sqlite3_finalize(tag);
+    sqlite3_close(provenance_db);
     auto repeated = storage->EnsureJobRun(draft, draft.job_id, run_id);
     CHECK(repeated.has_value());
     if (repeated)
@@ -207,8 +254,6 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     auto conflicting = draft;
     conflicting.run_config_json = "{\"repetitions\":9}";
     CHECK(!storage->EnsureJobRun(conflicting, draft.job_id, run_id).has_value());
-    CHECK(storage->ReconcileJobRunLink(draft.job_id, run_id, draft.run_config_json).has_value());
-    CHECK(storage->ReconcileJobRunLink(draft.job_id, run_id, draft.run_config_json).has_value());
     CHECK(storage->FinalizeJobRun(run_id, ph::RunStatus::interrupted, "backend stopped").has_value());
     auto terminal = storage->Read(run_id);
     CHECK(terminal.has_value());
@@ -216,7 +261,20 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
         CHECK(terminal->status == ph::RunStatus::interrupted);
         CHECK(terminal->ended_at_utc.has_value());
     }
+    CHECK(storage->FinalizeJobRun(run_id, ph::RunStatus::interrupted, "backend stopped").has_value());
+    CHECK(!storage->FinalizeJobRun(run_id, ph::RunStatus::interrupted, "different evidence").has_value());
     CHECK(!storage->FinalizeJobRun(run_id, ph::RunStatus::cancelled).has_value());
+    CHECK(storage->EnsureJobRun(draft, draft.job_id, run_id).has_value());
+    sqlite3* changed_tags_db = nullptr;
+    CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &changed_tags_db) == SQLITE_OK);
+    CHECK(sqlite3_exec(
+                  changed_tags_db,
+                  "DELETE FROM run_tags WHERE run_id='run-stable-001'",
+                  nullptr,
+                  nullptr,
+                  nullptr) == SQLITE_OK);
+    sqlite3_close(changed_tags_db);
+    CHECK(!storage->EnsureJobRun(draft, draft.job_id, run_id).has_value());
     auto other_draft = draft;
     other_draft.job_id = "job-verified-002";
     other_draft.created_at_utc = "2026-12-27T10:00:00Z";
@@ -240,6 +298,73 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
         sqlite3_close(raw);
         CHECK(storage->FinalizeJobRun(other->id, ph::RunStatus::cancelled).has_value());
     }
+}
+
+void CreatesOfflineStageWithNativeProvenanceAndTags(const std::filesystem::path& root) {
+    auto storage = ph::Storage::Open(root);
+    CHECK(storage.has_value());
+    if (!storage)
+        return;
+    auto draft = Draft();
+    draft.source = "import";
+    draft.git_branch = "release";
+    draft.git_dirty = false;
+    draft.tags_json = R"({"host":"lab"})";
+    draft.tags = {{"host", "lab"}};
+    draft.machine_name = "worker";
+    draft.os = "Linux";
+    draft.architecture = "aarch64";
+    draft.compiler = "gcc";
+    draft.cpu = "arm64";
+    auto staged = storage->CreateStage(draft);
+    CHECK(staged.has_value());
+    if (!staged)
+        return;
+    sqlite3* database = nullptr;
+    CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &database) == SQLITE_OK);
+    sqlite3_stmt* statement = nullptr;
+    CHECK(sqlite3_prepare_v2(
+                  database,
+                  "SELECT git_branch,git_dirty,tags_json,machine_name,os,architecture,compiler,cpu "
+                  "FROM runs WHERE run_id=?",
+                  -1,
+                  &statement,
+                  nullptr) == SQLITE_OK);
+    CHECK(sqlite3_bind_text(statement, 1, staged->id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "release");
+    CHECK(sqlite3_column_int(statement, 1) == 0);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 2))) == *draft.tags_json);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 3))) == "worker");
+    sqlite3_finalize(statement);
+    sqlite3_close(database);
+}
+
+void ReconcilesOnlyCompletedLegacyImportWithExactSnapshot(const std::filesystem::path& root) {
+    auto storage = ph::Storage::Open(root);
+    CHECK(storage.has_value());
+    if (!storage)
+        return;
+    auto draft = Draft();
+    draft.source = "import";
+    draft.job_id = "legacy-job-verified";
+    draft.run_config_json = R"({"runner_snapshot":{"preset":"immutable"}})";
+    auto staged = storage->CreateStage(draft);
+    CHECK(staged.has_value());
+    if (!staged)
+        return;
+    const auto source = root / "legacy-report.json";
+    {
+        std::ofstream file(source);
+        file << "{}";
+    }
+    const std::vector<ph::ArtifactInput> artifacts{
+            {.source_file = source, .relative_path = "reports/google-benchmark.json", .type = "benchmark-json"}};
+    CHECK(storage->Complete(staged->id, artifacts).has_value());
+    CHECK(storage->ReconcileJobRunLink(draft.job_id, staged->id, draft.run_config_json).has_value());
+    CHECK(storage->ReconcileJobRunLink(draft.job_id, staged->id, draft.run_config_json).has_value());
+    CHECK(!storage->ReconcileJobRunLink(draft.job_id, staged->id, "{}").has_value());
+    CHECK(!storage->ReconcileJobRunLink("other-job", staged->id, draft.run_config_json).has_value());
 }
 
 void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path& root) {
@@ -513,6 +638,8 @@ int main() {
     OldSchemaMigrationAndForeignKeys(root / "migration");
     LegacyV1MigrationPreservesImportKeyAndRollsBack(root / "legacy-v1");
     EnsuredJobRunIsIdempotentAndTerminal(root / "ensured-job-run");
+    CreatesOfflineStageWithNativeProvenanceAndTags(root / "offline-provenance");
+    ReconcilesOnlyCompletedLegacyImportWithExactSnapshot(root / "legacy-job-reconcile");
     RecoversPublishedDirectoryAfterInterruptedCompletion(root / "recovery");
     RejectsIncompatibleLegacySchema(root / "incompatible");
     RejectsCorruptedCurrentSchema(root / "corrupted-current");

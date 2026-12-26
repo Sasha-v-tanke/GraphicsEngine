@@ -1,6 +1,7 @@
 #include "tools/performance_hub/storage.h"
 #include "tools/performance_hub/storage_internal.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -109,6 +110,105 @@ Result<void> Bind(sqlite3* database, sqlite3_stmt* statement, const int index, s
     return Sql(database,
                sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT),
                "bind text");
+}
+
+Result<void> BindOptionalText(sqlite3* database,
+                              sqlite3_stmt* statement,
+                              const int index,
+                              const std::optional<std::string>& value) {
+    if (!value)
+        return Sql(database, sqlite3_bind_null(statement, index), "bind null text");
+    return Bind(database, statement, index, *value);
+}
+
+Result<void> BindOptionalBool(sqlite3* database,
+                              sqlite3_stmt* statement,
+                              const int index,
+                              const std::optional<bool>& value) {
+    if (!value)
+        return Sql(database, sqlite3_bind_null(statement, index), "bind null boolean");
+    return Sql(database, sqlite3_bind_int(statement, index, *value ? 1 : 0), "bind boolean");
+}
+
+Result<void> BindOptionalInt(sqlite3* database,
+                             sqlite3_stmt* statement,
+                             const int index,
+                             const std::optional<int>& value) {
+    if (!value)
+        return Sql(database, sqlite3_bind_null(statement, index), "bind null integer");
+    return Sql(database, sqlite3_bind_int(statement, index, *value), "bind integer");
+}
+
+Result<void> ValidateRunDraftProvenance(const RunDraft& draft) {
+    const auto valid_text = [](const std::optional<std::string>& value, const std::size_t maximum) {
+        return !value || (!value->empty() && value->size() <= maximum && value->find('\0') == std::string::npos);
+    };
+    if (!valid_text(draft.git_branch, 256) || !valid_text(draft.tags_json, 65536) ||
+        !valid_text(draft.build_profile, 128) || !valid_text(draft.preset_id, 64) ||
+        !valid_text(draft.machine_name, 256) || !valid_text(draft.os, 128) ||
+        !valid_text(draft.architecture, 128) || !valid_text(draft.compiler, 256) ||
+        !valid_text(draft.cpu, 256) || !valid_text(draft.gpu, 256) ||
+        (draft.preset_id.has_value() != draft.preset_revision.has_value()) ||
+        (draft.preset_revision && *draft.preset_revision <= 0) ||
+        (!draft.tags.empty() && !draft.tags_json)) {
+        return std::unexpected(MakeError(ErrorCode::invalid_argument, "invalid Run provenance or tag metadata"));
+    }
+    std::unordered_set<std::string> unique;
+    for (const auto& tag: draft.tags) {
+        if (tag.key.empty() || tag.key.size() > 128 || tag.value.empty() || tag.value.size() > 256 ||
+            tag.key.find('\0') != std::string::npos || tag.value.find('\0') != std::string::npos ||
+            !unique.insert(tag.key + '\0' + tag.value).second) {
+            return std::unexpected(MakeError(ErrorCode::invalid_argument, "invalid or duplicate Run tag"));
+        }
+    }
+    return {};
+}
+
+Result<void> InsertRunTags(sqlite3* database, const std::string_view run_id, const std::vector<RunTag>& tags) {
+    Statement statement(database, "INSERT INTO run_tags(key,value,run_id) VALUES(?,?,?)");
+    if (auto result = statement.ready(); !result)
+        return result;
+    for (const auto& tag: tags) {
+        sqlite3_reset(statement.get());
+        sqlite3_clear_bindings(statement.get());
+        if (auto result = Bind(database, statement.get(), 1, tag.key); !result)
+            return result;
+        if (auto result = Bind(database, statement.get(), 2, tag.value); !result)
+            return result;
+        if (auto result = Bind(database, statement.get(), 3, run_id); !result)
+            return result;
+        if (auto result = Sql(database, sqlite3_step(statement.get()), "insert Run tag"); !result)
+            return result;
+    }
+    return {};
+}
+
+bool RunTagsMatch(sqlite3* database, const std::string_view run_id, const std::vector<RunTag>& expected) {
+    Statement statement(database, "SELECT key,value FROM run_tags WHERE run_id=? ORDER BY key,value");
+    if (!statement.ready() || !Bind(database, statement.get(), 1, run_id))
+        return false;
+    std::vector<RunTag> actual;
+    int result = SQLITE_ROW;
+    while ((result = sqlite3_step(statement.get())) == SQLITE_ROW) {
+        actual.push_back({
+                reinterpret_cast<const char*>(sqlite3_column_text(statement.get(), 0)),
+                reinterpret_cast<const char*>(sqlite3_column_text(statement.get(), 1)),
+        });
+    }
+    if (result != SQLITE_DONE)
+        return false;
+    auto sorted = expected;
+    const auto less = [](const RunTag& left, const RunTag& right) {
+        return left.key < right.key || (left.key == right.key && left.value < right.value);
+    };
+    std::sort(actual.begin(), actual.end(), less);
+    std::sort(sorted.begin(), sorted.end(), less);
+    if (actual.size() != sorted.size())
+        return false;
+    for (std::size_t index = 0; index < actual.size(); ++index)
+        if (actual[index].key != sorted[index].key || actual[index].value != sorted[index].value)
+            return false;
+    return true;
 }
 
 RunStatus ToStatus(const unsigned char* value) {
@@ -743,6 +843,14 @@ Result<Storage> Storage::Open(const std::filesystem::path& root) {
 Result<Run> Storage::CreateStage(const RunDraft& draft) {
     if (draft.source.empty() || draft.run_config_json.empty())
         return std::unexpected(MakeError(ErrorCode::invalid_argument, "source and run config are required"));
+    if (auto result = ValidateRunDraftProvenance(draft); !result)
+        return std::unexpected(result.error());
+    if (auto result = Sql(impl_->database,
+                          sqlite3_exec(impl_->database, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr),
+                          "begin staged Run creation");
+        !result)
+        return std::unexpected(result.error());
+    const auto rollback = [&] { sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr); };
     const Run run{.id = NewId(),
                   .status = RunStatus::staged,
                   .source = draft.source,
@@ -754,30 +862,68 @@ Result<Run> Storage::CreateStage(const RunDraft& draft) {
                   .environment_fingerprint = draft.environment_fingerprint,
                   .build_fingerprint = draft.build_fingerprint,
                   .failure_reason = std::nullopt};
-    Statement statement(impl_->database,
-                        "INSERT INTO "
-                        "runs(run_id,status,source,started_at_utc,job_id,git_revision,environment_fingerprint,build_"
-                        "fingerprint,run_config_json,import_key,history_seq) VALUES(?,?,?,?,?,?,?,?,?,CASE WHEN "
-                        "?='import' THEN ? ELSE NULL END,"
-                        "(SELECT COALESCE(MAX(history_seq),0)+1 FROM runs))");
-    if (auto result = statement.ready(); !result)
+    Statement statement(
+            impl_->database,
+            "INSERT INTO runs(run_id,status,source,started_at_utc,job_id,git_revision,environment_fingerprint,"
+            "build_fingerprint,run_config_json,git_branch,git_dirty,tags_json,build_profile,preset_id,preset_revision,"
+            "machine_name,os,architecture,compiler,cpu,gpu,import_key,history_seq) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(history_seq),0)+1 FROM runs))");
+    if (auto result = statement.ready(); !result) {
+        rollback();
         return std::unexpected(result.error());
-    const std::array<std::string_view, 11> values{run.id,
-                                                  "staged",
-                                                  draft.source,
-                                                  run.started_at_utc,
-                                                  draft.job_id,
-                                                  draft.git_revision,
-                                                  draft.environment_fingerprint,
-                                                  draft.build_fingerprint,
-                                                  draft.run_config_json,
-                                                  draft.source,
-                                                  draft.job_id};
-    for (std::size_t index = 0; index < values.size(); ++index)
-        if (auto result = Bind(impl_->database, statement.get(), static_cast<int>(index + 1U), values[index]); !result)
+    }
+    const std::optional<std::string> import_key =
+            draft.source == "import" ? std::optional<std::string>(draft.job_id) : std::nullopt;
+    const auto bind_text = [&](const int index, const std::string_view value) {
+        return Bind(impl_->database, statement.get(), index, value);
+    };
+    const auto bind_optional_text = [&](const int index, const std::optional<std::string>& value) {
+        return BindOptionalText(impl_->database, statement.get(), index, value);
+    };
+    const std::array<Result<void>, 22> bindings{
+            bind_text(1, run.id),
+            bind_text(2, "staged"),
+            bind_text(3, draft.source),
+            bind_text(4, run.started_at_utc),
+            bind_text(5, draft.job_id),
+            bind_text(6, draft.git_revision),
+            bind_text(7, draft.environment_fingerprint),
+            bind_text(8, draft.build_fingerprint),
+            bind_text(9, draft.run_config_json),
+            bind_optional_text(10, draft.git_branch),
+            BindOptionalBool(impl_->database, statement.get(), 11, draft.git_dirty),
+            bind_optional_text(12, draft.tags_json),
+            bind_optional_text(13, draft.build_profile),
+            bind_optional_text(14, draft.preset_id),
+            BindOptionalInt(impl_->database, statement.get(), 15, draft.preset_revision),
+            bind_optional_text(16, draft.machine_name),
+            bind_optional_text(17, draft.os),
+            bind_optional_text(18, draft.architecture),
+            bind_optional_text(19, draft.compiler),
+            bind_optional_text(20, draft.cpu),
+            bind_optional_text(21, draft.gpu),
+            bind_optional_text(22, import_key),
+    };
+    for (const auto& result: bindings)
+        if (!result) {
+            rollback();
             return std::unexpected(result.error());
-    if (auto result = Sql(impl_->database, sqlite3_step(statement.get()), "insert staged run"); !result)
+        }
+    if (auto result = Sql(impl_->database, sqlite3_step(statement.get()), "insert staged Run"); !result) {
+        rollback();
         return std::unexpected(result.error());
+    }
+    if (auto result = InsertRunTags(impl_->database, run.id, draft.tags); !result) {
+        rollback();
+        return std::unexpected(result.error());
+    }
+    if (auto result = Sql(impl_->database,
+                          sqlite3_exec(impl_->database, "COMMIT", nullptr, nullptr, nullptr),
+                          "commit staged Run creation");
+        !result) {
+        rollback();
+        return std::unexpected(result.error());
+    }
     return run;
 }
 
@@ -993,21 +1139,27 @@ Result<void> Storage::CompleteImport(const std::string& runId,
     return {};
 }
 
-Result<Run> Storage::EnsureJobRun(const RunDraft& draft, const std::string_view job_id, const std::string_view run_id) {
+Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
+                                         const std::string_view job_id,
+                                         const std::string_view run_id) {
     if (job_id.empty() || run_id.empty() || draft.source.empty() || draft.run_config_json.empty() ||
         draft.job_id != job_id)
         return std::unexpected(
                 MakeError(ErrorCode::invalid_argument, "job identity and immutable snapshot are required"));
+    if (auto result = ValidateRunDraftProvenance(draft); !result)
+        return std::unexpected(result.error());
     if (auto result = Sql(impl_->database,
                           sqlite3_exec(impl_->database, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr),
                           "begin ensure job run");
         !result)
         return std::unexpected(result.error());
-    auto rollback = [&] { sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr); };
-    Statement existing(impl_->database,
-                       "SELECT run_id,status,source,started_at_utc,ended_at_utc,run_config_json,job_id,git_revision,"
-                       "environment_fingerprint,build_fingerprint,failure_reason,canonical_job_id,created_at_utc "
-                       "FROM runs WHERE run_id=? OR canonical_job_id=?");
+    const auto rollback = [&] { sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr); };
+    Statement existing(
+            impl_->database,
+            "SELECT run_id,status,source,started_at_utc,ended_at_utc,run_config_json,job_id,git_revision,"
+            "environment_fingerprint,build_fingerprint,failure_reason,canonical_job_id,created_at_utc,git_branch,"
+            "git_dirty,tags_json,build_profile,preset_id,preset_revision,machine_name,os,architecture,compiler,cpu,gpu "
+            "FROM runs WHERE run_id=? OR canonical_job_id=?");
     if (auto result = existing.ready(); !result) {
         rollback();
         return std::unexpected(result.error());
@@ -1022,27 +1174,59 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft, const std::string_view 
     }
     const int found = sqlite3_step(existing.get());
     if (found == SQLITE_ROW) {
-        auto columnText = [&](const int index) {
+        const auto column_text = [&](const int index) {
             const auto* value = sqlite3_column_text(existing.get(), index);
             return value == nullptr ? std::string{} : std::string(reinterpret_cast<const char*>(value));
         };
+        const auto optional_text = [&](const int index) -> std::optional<std::string> {
+            if (sqlite3_column_type(existing.get(), index) == SQLITE_NULL)
+                return std::nullopt;
+            return column_text(index);
+        };
         auto run = ReadRow(existing.get());
-        const std::string stored_run = columnText(0);
-        const std::string stored_source = columnText(2);
-        const std::string stored_started = columnText(3);
-        const std::string stored_snapshot = columnText(5);
-        const std::string stored_legacy = columnText(6);
-        const std::string stored_revision = columnText(7);
-        const std::string stored_environment = columnText(8);
-        const std::string stored_build = columnText(9);
-        const std::string stored_job = columnText(11);
-        const std::string stored_created = columnText(12);
+        const std::string stored_run = column_text(0);
+        const std::string stored_source = column_text(2);
+        const std::string stored_started = column_text(3);
+        const std::string stored_snapshot = column_text(5);
+        const std::string stored_legacy_job = column_text(6);
+        const std::string stored_revision = column_text(7);
+        const std::string stored_environment = column_text(8);
+        const std::string stored_build = column_text(9);
+        const std::string stored_canonical_job = column_text(11);
+        const std::string stored_created = column_text(12);
+        const auto stored_git_branch = optional_text(13);
+        const auto stored_git_dirty = sqlite3_column_type(existing.get(), 14) == SQLITE_NULL
+                                              ? std::optional<bool>{}
+                                              : std::optional<bool>{sqlite3_column_int(existing.get(), 14) != 0};
+        const auto stored_tags_json = optional_text(15);
+        const auto stored_build_profile = optional_text(16);
+        const auto stored_preset_id = optional_text(17);
+        const auto stored_preset_revision = sqlite3_column_type(existing.get(), 18) == SQLITE_NULL
+                                                    ? std::optional<int>{}
+                                                    : std::optional<int>{sqlite3_column_int(existing.get(), 18)};
+        const auto stored_machine_name = optional_text(19);
+        const auto stored_os = optional_text(20);
+        const auto stored_architecture = optional_text(21);
+        const auto stored_compiler = optional_text(22);
+        const auto stored_cpu = optional_text(23);
+        const auto stored_gpu = optional_text(24);
         const int duplicate = sqlite3_step(existing.get());
-        if (duplicate != SQLITE_DONE || stored_run != run_id || stored_source != draft.source || stored_job != job_id ||
-            stored_legacy != job_id || stored_snapshot != draft.run_config_json ||
-            stored_started != draft.started_at_utc.value_or("") ||
-            stored_created != draft.created_at_utc.value_or("") || stored_revision != draft.git_revision ||
-            stored_environment != draft.environment_fingerprint || stored_build != draft.build_fingerprint) {
+        const bool same = duplicate == SQLITE_DONE && stored_run == run_id && stored_source == draft.source &&
+                          stored_legacy_job == job_id && stored_canonical_job == job_id &&
+                          stored_snapshot == draft.run_config_json &&
+                          stored_started == draft.started_at_utc.value_or("") &&
+                          stored_created == draft.created_at_utc.value_or("") &&
+                          stored_revision == draft.git_revision &&
+                          stored_environment == draft.environment_fingerprint &&
+                          stored_build == draft.build_fingerprint && stored_git_branch == draft.git_branch &&
+                          stored_git_dirty == draft.git_dirty && stored_tags_json == draft.tags_json &&
+                          stored_build_profile == draft.build_profile && stored_preset_id == draft.preset_id &&
+                          stored_preset_revision == draft.preset_revision &&
+                          stored_machine_name == draft.machine_name && stored_os == draft.os &&
+                          stored_architecture == draft.architecture && stored_compiler == draft.compiler &&
+                          stored_cpu == draft.cpu && stored_gpu == draft.gpu &&
+                          RunTagsMatch(impl_->database, run_id, draft.tags);
+        if (!same) {
             rollback();
             return std::unexpected(
                     MakeError(ErrorCode::conflict, "JobId is already linked to a different immutable Run"));
@@ -1065,34 +1249,60 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft, const std::string_view 
     Statement insert(
             impl_->database,
             "INSERT INTO runs(run_id,status,source,started_at_utc,created_at_utc,job_id,git_revision,"
-            "environment_fingerprint,build_fingerprint,run_config_json,canonical_job_id,import_key,history_seq) "
+            "environment_fingerprint,build_fingerprint,run_config_json,canonical_job_id,import_key,git_branch,git_dirty,"
+            "tags_json,build_profile,preset_id,preset_revision,machine_name,os,architecture,compiler,cpu,gpu,history_seq) "
             "VALUES(?,'staged',?,CASE WHEN ?='' THEN NULL ELSE ? END,CASE WHEN ?='' THEN NULL ELSE ? END,"
-            "?,?,?,?,?,?,?,(SELECT COALESCE(MAX(history_seq),0)+1 FROM runs))");
+            "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(history_seq),0)+1 FROM runs))");
     if (auto result = insert.ready(); !result) {
         rollback();
         return std::unexpected(result.error());
     }
     const std::string started_at = draft.started_at_utc.value_or("");
     const std::string created_at = draft.created_at_utc.value_or("");
-    const std::array<std::string_view, 13> values{run_id,
-                                                  draft.source,
-                                                  started_at,
-                                                  started_at,
-                                                  created_at,
-                                                  created_at,
-                                                  job_id,
-                                                  draft.git_revision,
-                                                  draft.environment_fingerprint,
-                                                  draft.build_fingerprint,
-                                                  draft.run_config_json,
-                                                  job_id,
-                                                  job_id};
-    for (std::size_t index = 0; index < values.size(); ++index)
-        if (auto result = Bind(impl_->database, insert.get(), static_cast<int>(index + 1), values[index]); !result) {
+    int index = 1;
+    const auto bind_text = [&](const std::string_view value) {
+        return Bind(impl_->database, insert.get(), index++, value);
+    };
+    const auto bind_optional_text = [&](const std::optional<std::string>& value) {
+        return BindOptionalText(impl_->database, insert.get(), index++, value);
+    };
+    const std::array<Result<void>, 25> bindings{
+            bind_text(run_id),
+            bind_text(draft.source),
+            bind_text(started_at),
+            bind_text(started_at),
+            bind_text(created_at),
+            bind_text(created_at),
+            bind_text(job_id),
+            bind_text(draft.git_revision),
+            bind_text(draft.environment_fingerprint),
+            bind_text(draft.build_fingerprint),
+            bind_text(draft.run_config_json),
+            bind_text(job_id),
+            bind_text(job_id),
+            bind_optional_text(draft.git_branch),
+            BindOptionalBool(impl_->database, insert.get(), index++, draft.git_dirty),
+            bind_optional_text(draft.tags_json),
+            bind_optional_text(draft.build_profile),
+            bind_optional_text(draft.preset_id),
+            BindOptionalInt(impl_->database, insert.get(), index++, draft.preset_revision),
+            bind_optional_text(draft.machine_name),
+            bind_optional_text(draft.os),
+            bind_optional_text(draft.architecture),
+            bind_optional_text(draft.compiler),
+            bind_optional_text(draft.cpu),
+            bind_optional_text(draft.gpu),
+    };
+    for (const auto& result: bindings)
+        if (!result) {
             rollback();
             return std::unexpected(result.error());
         }
     if (auto result = Sql(impl_->database, sqlite3_step(insert.get()), "insert ensured Run"); !result) {
+        rollback();
+        return std::unexpected(result.error());
+    }
+    if (auto result = InsertRunTags(impl_->database, run_id, draft.tags); !result) {
         rollback();
         return std::unexpected(result.error());
     }
@@ -1121,20 +1331,64 @@ Result<void> Storage::ReconcileJobRunLink(const std::string_view job_id,
                                           const std::string_view immutable_snapshot) {
     if (job_id.empty() || run_id.empty() || immutable_snapshot.empty())
         return std::unexpected(MakeError(ErrorCode::invalid_argument, "verified legacy link evidence is incomplete"));
-    Statement update(impl_->database,
-                     "UPDATE runs SET canonical_job_id=? WHERE run_id=? AND job_id=? AND run_config_json=? "
-                     "AND (canonical_job_id IS NULL OR canonical_job_id=?)");
-    if (auto result = update.ready(); !result)
+    if (auto result = Sql(impl_->database,
+                          sqlite3_exec(impl_->database, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr),
+                          "begin legacy Job link reconciliation");
+        !result)
         return std::unexpected(result.error());
+    const auto rollback = [&] { sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr); };
+    Statement existing(impl_->database,
+                       "SELECT canonical_job_id FROM runs WHERE run_id=? AND job_id=? AND run_config_json=? "
+                       "AND source='import' AND status IN ('completed','failed')");
+    if (auto result = existing.ready(); !result) {
+        rollback();
+        return std::unexpected(result.error());
+    }
+    const std::array<std::string_view, 3> lookup{run_id, job_id, immutable_snapshot};
+    for (std::size_t index = 0; index < lookup.size(); ++index)
+        if (auto result = Bind(impl_->database, existing.get(), static_cast<int>(index + 1U), lookup[index]); !result) {
+            rollback();
+            return std::unexpected(result.error());
+        }
+    if (sqlite3_step(existing.get()) != SQLITE_ROW) {
+        rollback();
+        return std::unexpected(MakeError(ErrorCode::conflict, "legacy Run does not match verified Job evidence"));
+    }
+    const auto* canonical = sqlite3_column_text(existing.get(), 0);
+    if (canonical != nullptr &&
+        std::string_view(reinterpret_cast<const char*>(canonical)) != job_id) {
+        rollback();
+        return std::unexpected(MakeError(ErrorCode::conflict, "legacy Run is already linked to another Job"));
+    }
+    if (sqlite3_reset(existing.get()) != SQLITE_OK) {
+        rollback();
+        return std::unexpected(MakeError(ErrorCode::database, "cannot release legacy Run lookup"));
+    }
+    Statement update(impl_->database,
+                     "UPDATE runs SET canonical_job_id=? WHERE run_id=? AND job_id=? "
+                     "AND run_config_json=? AND source='import' AND status IN ('completed','failed') "
+                     "AND (canonical_job_id IS NULL OR canonical_job_id=?)");
+    if (auto result = update.ready(); !result) {
+        rollback();
+        return std::unexpected(result.error());
+    }
     const std::array<std::string_view, 5> values{job_id, run_id, job_id, immutable_snapshot, job_id};
     for (std::size_t index = 0; index < values.size(); ++index)
-        if (auto result = Bind(impl_->database, update.get(), static_cast<int>(index + 1), values[index]); !result)
+        if (auto result = Bind(impl_->database, update.get(), static_cast<int>(index + 1), values[index]); !result) {
+            rollback();
             return std::unexpected(result.error());
-    if (auto result = Sql(impl_->database, sqlite3_step(update.get()), "reconcile legacy Job link"); !result)
+        }
+    if (auto result = Sql(impl_->database, sqlite3_step(update.get()), "reconcile legacy Job link"); !result) {
+        rollback();
         return std::unexpected(result.error());
-    if (sqlite3_changes(impl_->database) != 1)
-        return std::unexpected(MakeError(ErrorCode::conflict, "legacy Run link does not match verified Job evidence"));
-    return {};
+    }
+    if (sqlite3_changes(impl_->database) != 1) {
+        rollback();
+        return std::unexpected(MakeError(ErrorCode::conflict, "legacy Run link was not reconciled"));
+    }
+    return Sql(impl_->database,
+               sqlite3_exec(impl_->database, "COMMIT", nullptr, nullptr, nullptr),
+               "commit legacy Job link reconciliation");
 }
 
 Result<void>
@@ -1157,24 +1411,68 @@ Storage::FinalizeJobRun(const std::string_view run_id, const RunStatus status, c
     if (run_id.empty() || (status == RunStatus::failed && reason.empty()))
         return std::unexpected(
                 MakeError(ErrorCode::invalid_argument, "terminal Run identity and failure reason are required"));
+    if (auto result = Sql(impl_->database,
+                          sqlite3_exec(impl_->database, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr),
+                          "begin terminal Run finalization");
+        !result)
+        return std::unexpected(result.error());
+    const auto rollback = [&] { sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr); };
+    Statement current(impl_->database, "SELECT status,failure_reason FROM runs WHERE run_id=?");
+    if (auto result = current.ready(); !result) {
+        rollback();
+        return std::unexpected(result.error());
+    }
+    if (auto result = Bind(impl_->database, current.get(), 1, run_id); !result) {
+        rollback();
+        return std::unexpected(result.error());
+    }
+    if (sqlite3_step(current.get()) != SQLITE_ROW) {
+        rollback();
+        return std::unexpected(MakeError(ErrorCode::not_found, "Run to finalize does not exist"));
+    }
+    const auto* current_status = sqlite3_column_text(current.get(), 0);
+    const auto* current_reason = sqlite3_column_text(current.get(), 1);
+    const std::string stored_status =
+            current_status == nullptr ? "" : reinterpret_cast<const char*>(current_status);
+    const std::string stored_reason =
+            current_reason == nullptr ? "" : reinterpret_cast<const char*>(current_reason);
+    if (sqlite3_reset(current.get()) != SQLITE_OK) {
+        rollback();
+        return std::unexpected(MakeError(ErrorCode::database, "cannot release terminal Run lookup"));
+    }
+    if (stored_status == state && stored_reason == reason) {
+        return Sql(impl_->database,
+                   sqlite3_exec(impl_->database, "COMMIT", nullptr, nullptr, nullptr),
+                   "commit idempotent terminal Run finalization");
+    }
+    if (stored_status != "staged") {
+        rollback();
+        return std::unexpected(MakeError(ErrorCode::conflict, "only staged Runs can be finalized"));
+    }
     Statement update(impl_->database,
                      "UPDATE runs SET status=?,ended_at_utc=?,failure_reason=? WHERE run_id=? AND status='staged'");
-    if (auto result = update.ready(); !result)
+    if (auto result = update.ready(); !result) {
+        rollback();
         return std::unexpected(result.error());
+    }
     const auto now = NowUtc();
     const std::array<std::string_view, 4> values{state, now, reason, run_id};
     for (std::size_t index = 0; index < values.size(); ++index)
-        if (auto result = Bind(impl_->database, update.get(), static_cast<int>(index + 1), values[index]); !result)
+        if (auto result = Bind(impl_->database, update.get(), static_cast<int>(index + 1), values[index]); !result) {
+            rollback();
             return std::unexpected(result.error());
-    if (auto result = Sql(impl_->database, sqlite3_step(update.get()), "finalize terminal Run"); !result)
+        }
+    if (auto result = Sql(impl_->database, sqlite3_step(update.get()), "finalize terminal Run"); !result) {
+        rollback();
         return std::unexpected(result.error());
-    if (sqlite3_changes(impl_->database) != 1)
-        return std::unexpected(MakeError(ErrorCode::conflict, "only staged Runs can be finalized"));
-    return {};
-}
-
-Result<void> Storage::Fail(const std::string& run_id, std::string_view reason) {
-    return FinalizeJobRun(run_id, RunStatus::failed, reason);
+    }
+    if (sqlite3_changes(impl_->database) != 1) {
+        rollback();
+        return std::unexpected(MakeError(ErrorCode::conflict, "terminal Run transition was not applied"));
+    }
+    return Sql(impl_->database,
+               sqlite3_exec(impl_->database, "COMMIT", nullptr, nullptr, nullptr),
+               "commit terminal Run finalization");
 }
 
 Result<Run> Storage::Read(std::string_view run_id) const {

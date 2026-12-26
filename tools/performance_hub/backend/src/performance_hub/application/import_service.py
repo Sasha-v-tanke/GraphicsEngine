@@ -55,6 +55,233 @@ class ImportSnapshot:
     aggregates: tuple[MetricValue, ...]
 
 
+@dataclass(frozen=True)
+class TerminalOutcome:
+    run_id: str
+    status: Literal["completed", "failed", "interrupted", "cancelled"]
+    failure_reason: str | None
+
+
+def open_native_storage(root: Path, native_import: Path) -> None:
+    root = _storage_root(root)
+    if not native_import.is_file():
+        raise ImportServiceError("storage_unavailable", "Native import executable unavailable")
+    try:
+        process = subprocess.run(
+            [str(native_import), "--open", str(root)],
+            capture_output=True,
+            timeout=_IMPORT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ImportServiceError("storage_unavailable", str(error)) from error
+    if process.returncode != 0:
+        raise ImportServiceError(
+            "storage_unavailable",
+            process.stderr.decode("utf-8", errors="replace").strip()
+            or "Native Storage::Open failed",
+        )
+
+
+def read_legacy_runner_links(root: Path) -> list[sqlite3.Row]:
+    database = _storage_root(root) / "performance-hub.sqlite3"
+    if not database.exists():
+        return []
+    if database.is_symlink() or not database.is_file():
+        raise ImportServiceError("storage_unavailable", "Storage database is not a regular file")
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            return db.execute(
+                "SELECT run_id,job_id,canonical_job_id,run_config_json,status,source "
+                "FROM runs ORDER BY run_id"
+            ).fetchall()
+    except sqlite3.Error as error:
+        raise ImportServiceError("storage_unavailable", str(error)) from error
+
+
+def reconcile_legacy_job_link(
+    root: Path,
+    native_import: Path,
+    job_id: UUID,
+    run_id: str,
+    immutable_snapshot: str,
+) -> None:
+    root = _storage_root(root)
+    if not native_import.is_file():
+        raise ImportServiceError("storage_unavailable", "Native import executable unavailable")
+    if "\0" in immutable_snapshot:
+        raise ImportServiceError("import_failed", "Run snapshot contains a NUL character")
+    process = subprocess.run(
+        [str(native_import), "--reconcile", str(root), str(job_id), run_id],
+        input=immutable_snapshot.encode("utf-8") + b"\0",
+        capture_output=True,
+        timeout=_IMPORT_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if process.returncode != 0:
+        raise ImportServiceError(
+            "storage_unavailable",
+            process.stderr.decode("utf-8", errors="replace").strip()
+            or "Native legacy Run reconciliation failed",
+        )
+
+
+def finalize_job_run(
+    root: Path,
+    native_import: Path,
+    job: JobImport,
+    status: Literal["failed", "interrupted", "cancelled"],
+    reason: str,
+) -> TerminalOutcome:
+    """Idempotently publish a terminal measurement Run through native Storage."""
+    reason = " ".join(reason.split())[:4096]
+    if status == "failed" and not reason:
+        raise ImportServiceError("import_failed", "Failed Run requires an observed reason")
+    if any("\0" in value for value in (reason, job.created_at, job.started_at or "")):
+        raise ImportServiceError("import_failed", "Terminal Run metadata contains a NUL character")
+    root = _storage_root(root)
+    if not native_import.is_file():
+        raise ImportServiceError("storage_unavailable", "Native import executable unavailable")
+    root.mkdir(parents=True, exist_ok=True)
+    open_native_storage(root, native_import)
+    database = root / "performance-hub.sqlite3"
+    existing: sqlite3.Row | None = None
+    if database.exists():
+        if database.is_symlink() or not database.is_file():
+            raise ImportServiceError("storage_unavailable", "Storage database is not a regular file")
+        try:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+                db.row_factory = sqlite3.Row
+                rows = db.execute(
+                    "SELECT run_id,job_id,canonical_job_id,run_config_json,status,failure_reason,source "
+                    "FROM runs WHERE run_id=? OR canonical_job_id=?",
+                    (str(job.run_link_id), str(job.job_id)),
+                ).fetchall()
+        except sqlite3.Error as error:
+            raise ImportServiceError("storage_unavailable", str(error)) from error
+        if len(rows) > 1:
+            raise ImportServiceError("storage_unavailable", "Job identity resolves to multiple Runs")
+        if rows:
+            existing = rows[0]
+            try:
+                stored_config = json.loads(existing["run_config_json"])
+            except (TypeError, ValueError) as error:
+                raise ImportServiceError("storage_unavailable", "Stored Run snapshot is invalid") from error
+            if (
+                existing["run_id"] != str(job.run_link_id)
+                or existing["job_id"] != str(job.job_id)
+                or existing["canonical_job_id"] != str(job.job_id)
+                or existing["source"] not in ("runner", "import")
+                or stored_config.get("runner_snapshot") != job.snapshot
+            ):
+                raise ImportServiceError("storage_unavailable", "Reserved Run does not match immutable Job evidence")
+            if existing["status"] in ("completed", "failed", "interrupted", "cancelled"):
+                return TerminalOutcome(
+                    str(existing["run_id"]),
+                    existing["status"],
+                    existing["failure_reason"],
+                )
+            if existing["status"] != "staged":
+                raise ImportServiceError("storage_unavailable", "Reserved Run has an unsupported lifecycle state")
+    lock_path = root / ".benchmark-import.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    metadata = {
+        "version": 1,
+        "origin": "runner-terminal",
+        "runner_snapshot": job.snapshot,
+        "metric_snapshot": {"version": 1, "descriptors": {}, "original_units": []},
+    }
+    build_profile = job.snapshot.get("build_profile")
+    preset_id = job.snapshot.get("preset_id")
+    preset_revision = job.snapshot.get("revision")
+    fields = [
+        json.dumps(metadata, separators=(",", ":")),
+        str(job.job_id),
+        "",
+        "{}",
+        "{}",
+        "",
+        "",
+        build_profile if isinstance(build_profile, str) else "",
+        preset_id if isinstance(preset_id, str) else "",
+        str(preset_revision) if type(preset_revision) is int and preset_revision > 0 else "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+    ]
+    payload = ("\0".join(fields) + "\0").encode("utf-8")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        command_input = payload
+        if existing is None:
+            command = [
+                str(native_import),
+                "--terminal",
+                str(root),
+                str(job.job_id),
+                str(job.run_link_id),
+                job.created_at,
+                job.started_at or "",
+                status,
+                reason,
+            ]
+        else:
+            command_input = existing["run_config_json"].encode("utf-8") + b"\0"
+            command = [
+                str(native_import),
+                "--finalize-existing",
+                str(root),
+                str(job.job_id),
+                str(job.run_link_id),
+                status,
+                reason,
+            ]
+        command = [
+            sys.executable,
+            str(Path(job_process.__file__).resolve()),
+            "--import",
+            str(_IMPORT_TIMEOUT_SECONDS),
+            str(lock_fd),
+            *command,
+        ]
+        try:
+            process = subprocess.run(
+                command,
+                input=command_input,
+                capture_output=True,
+                timeout=None,
+                check=False,
+                start_new_session=True,
+                pass_fds=(lock_fd,),
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ImportServiceError("storage_unavailable", str(error)) from error
+        if process.returncode != 0:
+            raise ImportServiceError(
+                "storage_unavailable",
+                process.stderr.decode("utf-8", errors="replace").strip()
+                or f"Native terminal publication exited with code {process.returncode}",
+            )
+        lines = process.stdout.decode("utf-8", errors="strict").splitlines()
+        if len(lines) != 3 or lines[0] != str(job.run_link_id):
+            raise ImportServiceError("storage_unavailable", "Native terminal publication returned invalid identity")
+        if lines[1] not in ("completed", "failed", "interrupted", "cancelled"):
+            raise ImportServiceError("storage_unavailable", "Native terminal publication returned invalid status")
+        return TerminalOutcome(lines[0], lines[1], lines[2] or None)
+    finally:
+        os.close(lock_fd)
+
+
 def _storage_root(root: Path) -> Path:
     # Anchor relative paths without resolving away symlinks before validation.
     path = root.absolute()
@@ -141,6 +368,37 @@ def read_import_snapshot(
 
 def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes:
     context = report.context
+    snapshot = job.snapshot if job is not None else {}
+
+    def text_value(key: str) -> str:
+        value = context.get(key)
+        return value if isinstance(value, str) else ""
+    dirty_value = context.get("git_dirty")
+    tags_value = context.get("tags")
+    tags = (
+        sorted(
+            (key, value)
+            for key, value in tags_value.items()
+            if isinstance(key, str) and key and isinstance(value, str) and value
+        )
+        if isinstance(tags_value, dict)
+        else []
+    )
+    tags_json = json.dumps(dict(tags), sort_keys=True, separators=(",", ":")) if tags else ""
+    build_profile = snapshot.get("build_profile")
+    if not isinstance(build_profile, str):
+        build_profile = text_value("build_profile")
+    preset_id = snapshot.get("preset_id")
+    if not isinstance(preset_id, str):
+        preset_id = ""
+    elif preset_id:
+        try:
+            UUID(preset_id)
+        except ValueError as error:
+            raise ReportError("invalid_schema", "runner preset_id is not a UUID") from error
+    preset_revision = snapshot.get("revision")
+    if type(preset_revision) is not int or preset_revision <= 0:
+        preset_revision = ""
     values = [
         json.dumps(
             {
@@ -170,7 +428,7 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
             separators=(",", ":"),
         ),
         import_key,
-        str(context.get("git_commit", context.get("git", ""))),
+        text_value("git_commit") or text_value("git"),
         json.dumps(
             {key: context[key] for key in ("host_name", "os", "architecture") if key in context},
             separators=(",", ":"),
@@ -179,8 +437,25 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
             {key: context[key] for key in ("build_type", "compiler") if key in context},
             separators=(",", ":"),
         ),
-        str(len(report.cases)),
+        text_value("git_branch"),
+        "1" if isinstance(dirty_value, bool) and dirty_value else (
+            "0" if isinstance(dirty_value, bool) else ""
+        ),
+        build_profile,
+        preset_id,
+        str(preset_revision) if preset_revision else "",
+        text_value("host_name"),
+        text_value("os"),
+        text_value("architecture"),
+        text_value("compiler"),
+        text_value("cpu"),
+        text_value("gpu"),
+        tags_json,
+        str(len(tags)),
     ]
+    for key, value in tags:
+        values.extend((key, value))
+    values.append(str(len(report.cases)))
     for case in report.cases:
         values.extend((case.case_key, case.outcome))
     values.append(str(len(report.descriptors)))
@@ -214,9 +489,7 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
     return ("\0".join(values) + "\0").encode("utf-8")
 
 
-def _existing(
-    root: Path, import_key: str, digest: str, job: JobImport | None
-) -> str | None:
+def _existing(root: Path, import_key: str, digest: str, job: JobImport | None) -> str | None:
     database = root / "performance-hub.sqlite3"
     if not database.exists():
         return None
@@ -278,9 +551,7 @@ def import_report(
         try:
             command = [str(native_import), str(root), str(snapshot_path)]
             if job is not None:
-                command.extend(
-                    (str(job.run_link_id), job.created_at, job.started_at or "")
-                )
+                command.extend((str(job.run_link_id), job.created_at, job.started_at or ""))
             if job is not None:
                 command = [
                     sys.executable,

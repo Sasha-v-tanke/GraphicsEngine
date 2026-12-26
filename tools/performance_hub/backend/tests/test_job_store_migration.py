@@ -54,7 +54,7 @@ def test_v1_jobs_migrate_as_measurements_and_preserve_rowid(tmp_path: Path) -> N
         store.close()
 
     with closing(sqlite3.connect(database)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         migrated = db.execute(
             "SELECT rowid, id, status, run_id, kind, run_link_id, started_at, ended_at "
             "FROM jobs WHERE id=?",
@@ -82,6 +82,7 @@ def test_failed_v1_migration_rolls_back_rename_and_version(tmp_path: Path) -> No
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
         assert db.execute("SELECT id FROM jobs").fetchone() == (job_id,)
         assert db.execute("SELECT sentinel FROM jobs_v1").fetchone() == ("keep",)
+
 
 
 
@@ -135,8 +136,64 @@ def test_v2_jobs_migrate_to_stable_reservations(tmp_path: Path) -> None:
     finally:
         store.close()
     with closing(sqlite3.connect(database)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert db.execute("SELECT COUNT(DISTINCT run_link_id) FROM jobs").fetchone()[0] == 1
+
+
+def test_v3_schema_allows_terminal_run_publication_without_rewriting_history(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "jobs.sqlite3"
+    job_id = str(uuid4())
+    run_link_id = str(uuid4())
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            """
+            CREATE TABLE jobs (
+                id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                snapshot TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'measurement',
+                failure_step TEXT,
+                failure_message TEXT,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                run_id TEXT,
+                run_link_id TEXT,
+                started_at TEXT,
+                ended_at TEXT,
+                CHECK (kind IN ('measurement', 'build')),
+                CHECK ((status = 'completed' AND kind = 'measurement') = (run_id IS NOT NULL)),
+                CHECK (kind != 'build' OR status NOT IN ('running', 'importing')),
+                CHECK ((status = 'failed') = (failure_step IS NOT NULL))
+            )
+            """
+        )
+        db.execute(
+            "INSERT INTO jobs(id,created_at,status,snapshot,failure_step,failure_message,run_link_id) "
+            "VALUES(?,?,'failed',?,'execution','observed failure',?)",
+            (job_id, "2026-03-04T05:06:07+00:00", '{"build_profile":"benchmark"}', run_link_id),
+        )
+        db.execute("CREATE UNIQUE INDEX jobs_run_link_id_idx ON jobs(run_link_id)")
+        db.execute("PRAGMA user_version=3")
+    store = JobStore(tmp_path)
+    try:
+        row = store.get(UUID(job_id))
+        assert row is not None
+        assert row["run_id"] is None
+        assert row["ended_at"] is None
+        store.publish_run(UUID(job_id), run_link_id)
+        published = store.get(UUID(job_id))
+        assert published is not None
+        assert published["status"] == "failed"
+        assert published["run_id"] == run_link_id
+        with pytest.raises(ValueError, match="different RunId"):
+            store.publish_run(UUID(job_id), str(uuid4()))
+    finally:
+        store.close()
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+
 
 def test_job_record_exposes_preset_identity_and_safe_structured_failure(tmp_path: Path) -> None:
     from performance_hub.application.job_state import FailureStep, JobFailure, JobState
