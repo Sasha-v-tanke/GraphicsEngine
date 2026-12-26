@@ -1,3 +1,7 @@
+#include "raster_passthrough.h"
+
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -18,6 +22,7 @@ namespace {
 
 constexpr std::uint32_t SIZE = 64;
 constexpr VkDeviceSize BYTES = SIZE * SIZE * 4;
+constexpr std::array<std::uint8_t, 4> CLEAR_BYTES = {17, 43, 91, 64};
 
 void Require(VkResult result) {
     if (result != VK_SUCCESS) {
@@ -332,14 +337,39 @@ RasterPixels ReadFace(NWindow::Window& window,
     if (!source || (*source)->GetIndices().size() != 36) {
         throw std::runtime_error("Unexpected sample cube mesh");
     }
+    const auto world = NMath::AngleAxis(0.5F, {0, 1, 0}) * NMath::AngleAxis(-0.35F, {1, 0, 0});
+    const auto projection =
+            NMath::Perspective({1.04719755F, 1.0F, 0.1F, 100.0F}) * NMath::LookAt({0, 0, 4}, {0, 0, 0}, {0, 1, 0});
+    auto vertices = (*source)->GetVertices();
+    const bool passthrough = std::getenv("GE_RASTER_PASSTHROUGH") != nullptr;
+    if (passthrough) {
+        const auto matrix = projection * NMath::ComposeTransform({.Rotation = world});
+        for (auto& vertex: vertices) {
+            const auto [x, y, z] = vertex.Position;
+            const auto clip = matrix * NMath::Vec4{x, y, z, 1};
+            vertex.Position = {clip.X / clip.W, -clip.Y / clip.W, clip.Z / clip.W};
+        }
+    }
     const auto mesh = scene.Resources.Request<NResources::MeshData>({"mesh", "readback-face"});
     const auto first = (*source)->GetIndices().begin() + static_cast<std::ptrdiff_t>(face * 6);
     scene.Resources.PublishReady(scene.Resources.BeginLoading(mesh),
-                                 std::make_shared<NResources::MeshData>((*source)->GetVertices(),
+                                 std::make_shared<NResources::MeshData>(std::move(vertices),
                                                                         std::vector<std::uint32_t>(first, first + 6),
                                                                         (*source)->GetAttributeMasks()));
     auto pipeline = scene.Pipeline(format);
     auto material = scene.Material;
+    if (passthrough) {
+        const auto shader = scene.Resources.Request<NResources::ShaderArtifact>({"shader", "readback-passthrough"});
+        scene.Resources.PublishReady(scene.Resources.BeginLoading(shader),
+                                     std::make_shared<NResources::ShaderArtifact>(NResources::EShaderStage::VERTEX,
+                                                                                  RASTER_PASSTHROUGH_WORDS));
+        pipeline.Shaders[0] = NGraphics::Shader{scene.Resources, shader};
+        pipeline.VertexPushConstantBytes = 0;
+        pipeline.VertexLayout.Attributes.resize(1);
+    }
+    if (std::getenv("GE_RASTER_NO_CULL") != nullptr) {
+        pipeline.RasterState.CullMode = NGraphics::ECullMode::NONE;
+    }
     if (std::getenv("GE_RASTER_CONSTANT_FRAGMENT") != nullptr) {
         const auto shader = scene.Resources.Request<NResources::ShaderArtifact>({"shader", "readback-constant"});
         scene.Resources.PublishReady(scene.Resources.BeginLoading(shader),
@@ -375,13 +405,12 @@ RasterPixels ReadFace(NWindow::Window& window,
     const NRenderer::DrawCommandData draw{
             .ViewId = {},
             .ObjectId = {},
-            .WorldTransform = {.Rotation = NMath::AngleAxis(0.5F, {0, 1, 0}) * NMath::AngleAxis(-0.35F, {1, 0, 0})},
+            .WorldTransform = {.Rotation = world},
             .Mesh = mesh,
             .MeshVersion = scene.Resources.TryAcquire(mesh)->GetVersion(),
             .Material = material,
             .MaterialVersion = scene.Resources.TryAcquire(material)->GetVersion(),
-            .ViewProjection = NMath::Perspective({1.04719755F, 1.0F, 0.1F, 100.0F}) *
-                              NMath::LookAt({0, 0, 4}, {0, 0, 0}, {0, 1, 0}),
+            .ViewProjection = projection,
     };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
     NGraphics::FrameSubmissionResult submission;
@@ -397,7 +426,11 @@ RasterPixels ReadFace(NWindow::Window& window,
             NRenderer::GraphicsPassDescription pass;
             pass.HasSideEffects = true;
             pass.Writes = {{offscreen, NRenderer::EResourceUsage::COLOR_ATTACHMENT_WRITE}};
-            pass.ColorAttachments = {{.Resource = offscreen, .ClearColor = {0, 0, 0, 0}}};
+            pass.ColorAttachments = {{.Resource = offscreen,
+                                      .ClearColor = {CLEAR_BYTES[0] / 255.0F,
+                                                     CLEAR_BYTES[1] / 255.0F,
+                                                     CLEAR_BYTES[2] / 255.0F,
+                                                     CLEAR_BYTES[3] / 255.0F}}};
             pass.DrawCommands.assign(193, draw);
             (void)builder.AddGraphicsPass(std::move(pass));
             NRenderer::GraphicsPassDescription present;
@@ -432,11 +465,13 @@ TEST(GraphPresentation, OffscreenCubeFacesReadBackWithSerialAndParallelRecording
             const auto serial = ReadFace(window, tasks, NRenderer::EGraphRecordingMode::SERIAL, flipped, face);
             const auto parallel = ReadFace(window, tasks, NRenderer::EGraphRecordingMode::PARALLEL, flipped, face);
             EXPECT_EQ(serial.Bytes, parallel.Bytes);
+            EXPECT_TRUE(std::equal(CLEAR_BYTES.begin(), CLEAR_BYTES.end(), serial.Bytes.begin()));
+            EXPECT_TRUE(std::equal(CLEAR_BYTES.begin(), CLEAR_BYTES.end(), parallel.Bytes.begin()));
             EXPECT_EQ(serial.SecondaryBegins, 0U);
             EXPECT_GT(parallel.SecondaryBegins, 0U);
             std::size_t covered = 0;
             for (std::size_t alpha = 3; alpha < serial.Bytes.size(); alpha += 4) {
-                covered += serial.Bytes[alpha] != 0 ? 1U : 0U;
+                covered += serial.Bytes[alpha] != CLEAR_BYTES[3] ? 1U : 0U;
             }
             std::cout << "Offscreen readback flipped=" << flipped << " face=" << face << " pixels=" << covered
                       << " serial_samples=" << serial.Samples << " parallel_samples=" << parallel.Samples << '\n';
@@ -450,7 +485,7 @@ TEST(GraphPresentation, OffscreenCubeFacesReadBackWithSerialAndParallelRecording
             EXPECT_EQ(parallel.QueryStatus, VK_SUCCESS);
             EXPECT_EQ(serial.Samples > 0, covered > 0);
             EXPECT_EQ(parallel.Samples > 0, covered > 0);
-            if (face == (flipped ? 1U : 0U)) {
+            if (std::getenv("GE_RASTER_NO_CULL") != nullptr || face == (flipped ? 1U : 0U)) {
                 EXPECT_GT(covered, 0U);
             } else {
                 EXPECT_EQ(covered, 0U);
