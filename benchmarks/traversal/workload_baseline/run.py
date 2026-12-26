@@ -2705,26 +2705,87 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
     else:
         output.mkdir(parents=True, exist_ok=False)
 
-    startup_paused = False
+    def startup_pause_result():
+        if lifecycle is None:
+            raise RunnerError("startup pause requires an owner lifecycle")
+        identity_path = output / IDENTITY
+        transaction_paths = (
+            output / JOURNAL, output / RAW, output / STAGING,
+            output / PREPARATION, output / "host-observations.json",
+            output / "Debug-timing", output / "Debug-alloc",
+            output / "Release-timing", output / "Release-alloc",
+        )
+        if identity_path.exists() or identity_path.is_symlink():
+            if identity_path.is_symlink() or not identity_path.is_file():
+                raise RunnerError("startup pause found an unsafe identity path")
+            saved = read_json(identity_path, "identity")
+            if not isinstance(saved, dict) or "builds" not in saved:
+                raise RunnerError("startup pause found an invalid existing identity")
+            base = {key: value for key, value in saved.items() if key != "builds"}
+            identity_digest = hashlib.sha256(canonical(base)).hexdigest()
+            expected_values = base.get("expected_records")
+            if (not isinstance(expected_values, list)
+                    or any(not isinstance(value, str) for value in expected_values)
+                    or expected_values != sorted(set(expected_values))):
+                raise RunnerError("startup pause cannot validate the existing measurement plan")
+            expected = set(expected_values)
+            lock.set_identity_digest(identity_digest)
+            records = recover(
+                output, identity_digest, expected, apply=False,
+                reject_pending=True,
+                require_provenance=(sys.platform == "darwin"),
+            )
+        else:
+            if any(path.exists() or path.is_symlink() for path in transaction_paths):
+                raise RunnerError(
+                    "startup pause found session evidence without its pinned identity"
+                )
+            startup_cases = smoke_matrix() if args.smoke else matrix()
+            expected = set(planned(startup_cases, args.repetitions))
+            identity_digest = None
+            records = {}
+        lifecycle.write_state(identity_digest, records, expected, "PAUSED")
+        verify_layout(output)
+        lifecycle.consume_request()
+        result = {
+            "complete": False, "actual_count": len(records),
+            "expected_count": len(expected), "status": "PAUSED",
+        }
+        print("PAUSED_SAFE_TO_SHUT_DOWN")
+        print(f"session={output}")
+        print(f"identity={identity_digest or 'not-initialized'}")
+        print(f"committed={len(records)}/{len(expected)}")
+        print(f"next={next((key for key in sorted(expected) if key not in records), 'none')}")
+        print(f"reason={lifecycle.reason}")
+        return result
 
     def startup_boundary():
-        nonlocal startup_paused
-        if lifecycle is not None:
-            try:
-                lifecycle.boundary()
-            except PauseRequested:
-                startup_paused = True
+        if lifecycle is None:
+            return None
+        try:
+            lifecycle.boundary()
+        except PauseRequested:
+            return startup_pause_result()
+        return None
 
     lock_type = ReadOnlyOutputLock if lifecycle_mode == "verify" else OutputLock
     with lock_type(output, "0" * 64, args.recover_stale_lock) as lock:
         verify_layout(output)
-        startup_boundary()
+        startup_result = startup_boundary()
+        if startup_result is not None:
+            return startup_result
         host = host_provider() if host_provider else host_state()
-        startup_boundary()
+        startup_result = startup_boundary()
+        if startup_result is not None:
+            return startup_result
         git = git_provider(root) if git_provider else git_state(root)
-        startup_boundary()
+        startup_result = startup_boundary()
+        if startup_result is not None:
+            return startup_result
         cmake_version = command(["cmake", "--version"])
-        startup_boundary()
+        startup_result = startup_boundary()
+        if startup_result is not None:
+            return startup_result
         if not cmake_version.strip():
             raise RunnerError("CMake version metadata unavailable")
         cases = smoke_matrix() if args.smoke else matrix()
@@ -2786,7 +2847,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
         def boundary():
             if lifecycle is not None:
                 lifecycle.boundary()
-        paused = startup_paused
+        paused = False
         catalog_complete = False
         if lifecycle_mode in (None, "prepare") and not paused:
             for (config, alloc), label in zip(configurations, labels):

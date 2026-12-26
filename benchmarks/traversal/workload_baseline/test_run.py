@@ -1990,6 +1990,141 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                  observations_provider=lambda: {})
 
 
+    def test_startup_pause_stops_each_prepare_and_run_boundary_and_resumes(self):
+        import run
+
+        run._PAUSE_SIGNAL = False
+        host = json.loads(self.env["GE_FIXTURE_HOST"])
+        git = json.loads(self.env["GE_FIXTURE_GIT"])
+        providers = {
+            "root_override": self.root,
+            "host_provider": lambda: host,
+            "git_provider": lambda ignored: git,
+            "observations_provider": lambda: {"meminfo": "MemFree: 1"},
+        }
+        args = ["--smoke", "--repetitions", "1", "--min-time", "0.001s"]
+
+        class PauseAtBoundary(run.Lifecycle):
+            def __init__(self, path, target):
+                super().__init__(path, None)
+                self.target = target
+                self.calls = 0
+
+            def boundary(self):
+                self.calls += 1
+                if self.calls == self.target:
+                    run._PAUSE_SIGNAL = True
+                super().boundary()
+
+        def invoke(mode, output, target, resume=False):
+            run._PAUSE_SIGNAL = False
+            calls = {"host": 0, "git": 0}
+            mode_providers = dict(providers)
+
+            def host_provider():
+                calls["host"] += 1
+                return host
+
+            def git_provider(root):
+                calls["git"] += 1
+                return git
+
+            mode_providers["host_provider"] = host_provider
+            mode_providers["git_provider"] = git_provider
+            lifecycle = PauseAtBoundary(output, target)
+            cli_args = [str(output)] + args
+            if resume:
+                cli_args.append("--resume")
+            with mock.patch.dict(os.environ, self.env):
+                with mock.patch("run.command", wraps=run.command) as cmake_command:
+                    with mock.patch("run.run_isolated") as child_process:
+                        result = run._main_legacy(
+                            cli_args, **mode_providers,
+                            lifecycle_mode=mode, lifecycle=lifecycle,
+                        )
+            child_process.assert_not_called()
+            self.assertEqual(lifecycle.calls, target)
+            self.assertEqual(calls["host"], int(target >= 2))
+            self.assertEqual(calls["git"], int(target >= 3))
+            self.assertEqual(cmake_command.call_count, int(target >= 4))
+            self.assertEqual(result["status"], "PAUSED")
+            self.assertFalse((output / run.PAUSE_REQUEST).exists())
+            self.assertFalse((output / run.LOCK).exists())
+            state = run.read_json(output / run.LIFECYCLE_STATE, "lifecycle state")
+            self.assertEqual(state["status"], "PAUSED")
+            return result
+
+        fresh = self.root / "startup-prepare"
+        first = invoke("prepare", fresh, 1)
+        self.assertEqual(first["actual_count"], 0)
+        self.assertEqual(first["expected_count"], 38)
+        self.assertFalse((fresh / run.IDENTITY).exists())
+        self.assertIsNone(
+            run.read_json(fresh / run.LIFECYCLE_STATE, "startup lifecycle state")[
+                "identity_digest"
+            ]
+        )
+
+        run._PAUSE_SIGNAL = False
+        with mock.patch.dict(os.environ, self.env):
+            prepared = run._main_legacy(
+                [str(fresh)] + args, **providers,
+                lifecycle_mode="prepare", lifecycle=run.Lifecycle(fresh, None),
+            )
+        self.assertEqual(prepared["status"], "PREPARED")
+        identity_before = hashlib.sha256((fresh / run.IDENTITY).read_bytes()).hexdigest()
+
+        for target in range(1, 5):
+            invoke("prepare", fresh, target, resume=True)
+            self.assertEqual(
+                hashlib.sha256((fresh / run.IDENTITY).read_bytes()).hexdigest(),
+                identity_before,
+            )
+
+        invocations_before = (
+            self.invocations.read_text().splitlines() if self.invocations.exists() else []
+        )
+        for target in range(1, 5):
+            invoke("run", fresh, target, resume=True)
+            self.assertEqual(
+                hashlib.sha256((fresh / run.IDENTITY).read_bytes()).hexdigest(),
+                identity_before,
+            )
+            current = (
+                self.invocations.read_text().splitlines() if self.invocations.exists() else []
+            )
+            self.assertEqual(current, invocations_before)
+
+        journal = fresh / run.JOURNAL
+        journal.write_text("{}")
+        prior_state = (fresh / run.LIFECYCLE_STATE).read_bytes()
+        lifecycle = PauseAtBoundary(fresh, 1)
+        with mock.patch.dict(os.environ, self.env):
+            with self.assertRaisesRegex(
+                run.RunnerError, "ambiguous pending transaction journal"
+            ):
+                run._main_legacy(
+                    [str(fresh)] + args + ["--resume"], **providers,
+                    lifecycle_mode="run", lifecycle=lifecycle,
+                )
+        self.assertEqual(journal.read_text(), "{}")
+        self.assertEqual((fresh / run.LIFECYCLE_STATE).read_bytes(), prior_state)
+        journal.unlink()
+
+        run._PAUSE_SIGNAL = False
+        with mock.patch.dict(os.environ, self.env):
+            completed = run._main_legacy(
+                [str(fresh)] + args + ["--resume"], **providers,
+                lifecycle_mode="run", lifecycle=run.Lifecycle(fresh, None),
+            )
+        self.assertTrue(completed["complete"])
+        self.assertEqual(completed["actual_count"], 38)
+        self.assertEqual(
+            hashlib.sha256((fresh / run.IDENTITY).read_bytes()).hexdigest(),
+            identity_before,
+        )
+
+
     def test_owner_lifecycle_prepare_pause_resume_verify_uses_pinned_builds(self):
         import run
         run._PAUSE_SIGNAL = False

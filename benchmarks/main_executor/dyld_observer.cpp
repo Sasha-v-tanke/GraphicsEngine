@@ -21,7 +21,6 @@
 #include <mach/task_info.h>
 #include <mach-o/dyld.h>
 #include <mach-o/dyld_images.h>
-#include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <sys/proc_info.h>
 #include <sys/stat.h>
@@ -237,6 +236,7 @@ std::string Hex(const uint8_t* bytes, std::size_t size) {
     }
     return result;
 }
+
 
 bool ParseCallbackImage(const mach_header* header, intptr_t slide, SEvent& event) noexcept {
     if (header == nullptr || header->magic != MH_MAGIC_64) {
@@ -794,8 +794,7 @@ bool CObserver::CollectImage(const SEvent& event, SImage& image,
         return false;
     }
     image.BackingPath = mapping.Path;
-    image.RuntimePath = image.InstallId.empty() || image.InstallId.front() != '/'
-        ? mapping.Path : image.InstallId;
+    image.RuntimePath = image.InstallId.empty() ? mapping.Path : image.InstallId;
     image.FileIdentity = mapping.FileIdentity;
     return CollectMappings(image, mappings);
 }
