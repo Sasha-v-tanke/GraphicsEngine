@@ -25,8 +25,9 @@ namespace {
 // restored before any referenced state dies. Only metadata uses the probe mutex.
 class RecordingProbe final {
 public:
-    explicit RecordingProbe(std::size_t draws, bool reorder = false, bool fail = false)
+    RecordingProbe(std::size_t draws, std::size_t slots, bool reorder, bool fail)
         : Draws(draws)
+        , m_slots(slots)
         , Reorder(reorder)
         , Fail(fail) {
         Active = this;
@@ -46,9 +47,8 @@ public:
         vkQueueSubmit2 = Submit;
     }
     ~RecordingProbe() {
-        // The test destroys presentation first, so GPU consumers have drained.
+        // Finish drains query consumers while the native device is still alive.
         if (Pool != VK_NULL_HANDLE) {
-            // Destroyed explicitly by Finish before presentation's native device disappears.
             std::terminate();
         }
         vkAllocateCommandBuffers = OriginalAllocate;
@@ -62,23 +62,38 @@ public:
     }
     void Finish() {
         if (Pool != VK_NULL_HANDLE) {
-            ASSERT_EQ(vkDeviceWaitIdle(Device), VK_SUCCESS);
-            if (!Fail && Submits > 0) {
+            const VkResult idle = vkDeviceWaitIdle(Device);
+            ASSERT_TRUE(idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST);
+            EXPECT_EQ(idle, VK_SUCCESS);
+            if (idle == VK_SUCCESS && !Fail && Submits > 0) {
                 Samples.resize(Draws);
-                EXPECT_EQ(vkGetQueryPoolResults(Device,
-                                                Pool,
-                                                0,
-                                                static_cast<std::uint32_t>(Draws),
-                                                Samples.size() * sizeof(std::uint64_t),
-                                                Samples.data(),
-                                                sizeof(std::uint64_t),
-                                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
-                          VK_SUCCESS);
+                std::vector<std::uint64_t> slotSamples(Draws);
+                for (std::size_t slot = 0; slot < m_slots; ++slot) {
+                    const VkResult result = vkGetQueryPoolResults(Device,
+                                                                  Pool,
+                                                                  static_cast<std::uint32_t>(slot * Draws),
+                                                                  static_cast<std::uint32_t>(Draws),
+                                                                  slotSamples.size() * sizeof(std::uint64_t),
+                                                                  slotSamples.data(),
+                                                                  sizeof(std::uint64_t),
+                                                                  VK_QUERY_RESULT_64_BIT);
+                    EXPECT_EQ(result, VK_SUCCESS) << "Frame slot " << slot;
+                    if (slot == 0) {
+                        Samples = slotSamples;
+                    } else {
+                        EXPECT_EQ(slotSamples, Samples) << "Frame slot " << slot;
+                    }
+                }
             }
             vkDestroyQueryPool(Device, Pool, nullptr);
             Pool = VK_NULL_HANDLE;
         }
     }
+
+    void SetFrameSlot(std::size_t slot) {
+        m_frameSlot = slot;
+    }
+
     std::vector<std::uint64_t> Samples;
     std::vector<std::size_t> Execution;
     std::vector<std::size_t> FinishedChunks;
@@ -89,6 +104,12 @@ public:
     std::atomic_bool ProbeFailure{false};
 
 private:
+    // The presentation ring acquires a slot only after its previous submission completes.
+    // Use that same slot for the reset and all primary/secondary queries of this frame.
+    std::uint32_t QueryBase() const {
+        return static_cast<std::uint32_t>(m_frameSlot * Draws);
+    }
+
     static VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice device,
                                                    const VkCommandBufferAllocateInfo* info,
                                                    VkCommandBuffer* buffers) {
@@ -97,7 +118,7 @@ private:
             VkQueryPoolCreateInfo query{};
             query.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
             query.queryType = VK_QUERY_TYPE_OCCLUSION;
-            query.queryCount = static_cast<std::uint32_t>(Active->Draws);
+            query.queryCount = static_cast<std::uint32_t>(Active->Draws * Active->m_slots);
             if (vkCreateQueryPool(device, &query, nullptr, &Active->Pool) != VK_SUCCESS) {
                 Active->ProbeFailure = true;
             }
@@ -125,7 +146,7 @@ private:
             ++Active->SecondaryBegins;
             ++Active->ActiveRecordings;
         } else if (Active->Pool != VK_NULL_HANDLE) {
-            vkCmdResetQueryPool(command, Active->Pool, 0, static_cast<std::uint32_t>(Active->Draws));
+            vkCmdResetQueryPool(command, Active->Pool, Active->QueryBase(), static_cast<std::uint32_t>(Active->Draws));
         }
         return result;
     }
@@ -183,9 +204,10 @@ private:
             }
         }
         if (Active->Pool != VK_NULL_HANDLE && DrawId < Active->Draws) {
-            vkCmdBeginQuery(command, Active->Pool, static_cast<std::uint32_t>(DrawId), 0);
+            const std::uint32_t query = Active->QueryBase() + static_cast<std::uint32_t>(DrawId);
+            vkCmdBeginQuery(command, Active->Pool, query, 0);
             Active->OriginalDraw(command, count, instances, first, offset, instance);
-            vkCmdEndQuery(command, Active->Pool, static_cast<std::uint32_t>(DrawId));
+            vkCmdEndQuery(command, Active->Pool, query);
         } else {
             Active->ProbeFailure = true;
         }
@@ -213,6 +235,8 @@ private:
     inline static RecordingProbe* Active = nullptr;
     inline static thread_local std::size_t DrawId = 0;
     const std::size_t Draws;
+    const std::size_t m_slots;
+    std::size_t m_frameSlot = 0;
     const bool Reorder;
     const bool Fail;
     bool LaterChunk = false;
@@ -252,6 +276,7 @@ std::vector<std::uint64_t> RunRecording(NWindow::Window& window,
     scene.Prepare(presentation);
     const std::size_t totalDraws = largeDraws + 3;
     RecordingProbe probe{totalDraws,
+                         slots,
                          mode == NRenderer::EGraphRecordingMode::PARALLEL && tasks.GetWorkerCount() > 1 &&
                                  largeDraws > 64,
                          fail};
@@ -268,6 +293,7 @@ std::vector<std::uint64_t> RunRecording(NWindow::Window& window,
                                                    .SimulationIndex = index,
                                                    .FrameSlotIndex = index % slots,
                                                    .Generation = index / slots + 1};
+        probe.SetFrameSlot(frame.FrameSlotIndex);
         bool submitted = false;
         for (std::size_t retry = 0; retry < 100000 && !submitted; ++retry) {
             const auto result = presentation.Render(frame, [&](const auto& target) {
@@ -350,6 +376,7 @@ TEST(GraphPresentation, ParallelSecondariesPreserveDrawOrderAndRasterSamplesAcro
             NCommon::TaskSystem tasks{workers};
             EXPECT_FALSE(RunRecording(window, tasks, NRenderer::EGraphRecordingMode::PARALLEL, 1, 32, errors).empty());
             for (const std::size_t slots: {1U, 3U}) {
+                SCOPED_TRACE(::testing::Message() << "Workers " << workers << ", frame slots " << slots);
                 const std::size_t draws = workers == 1 ? 193 : 1025;
                 const auto serial =
                         RunRecording(window, tasks, NRenderer::EGraphRecordingMode::SERIAL, slots, draws, errors);

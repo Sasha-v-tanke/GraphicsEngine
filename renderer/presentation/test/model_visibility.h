@@ -19,12 +19,10 @@ public:
         OriginalCreate = vkCreateGraphicsPipelines;
         OriginalBegin = vkBeginCommandBuffer;
         OriginalDraw = vkCmdDrawIndexed;
-        OriginalPresent = vkQueuePresentKHR;
         OriginalDestroy = vkDestroyDevice;
         vkCreateGraphicsPipelines = Create;
         vkBeginCommandBuffer = Begin;
         vkCmdDrawIndexed = Draw;
-        vkQueuePresentKHR = Present;
         vkDestroyDevice = Destroy;
     }
 
@@ -44,7 +42,6 @@ private:
         vkCreateGraphicsPipelines = OriginalCreate;
         vkBeginCommandBuffer = OriginalBegin;
         vkCmdDrawIndexed = OriginalDraw;
-        vkQueuePresentKHR = OriginalPresent;
         vkDestroyDevice = OriginalDestroy;
         Active = nullptr;
     }
@@ -73,7 +70,6 @@ private:
                                               .queryType = VK_QUERY_TYPE_OCCLUSION,
                                               .queryCount = 2,
                                               .pipelineStatistics = 0};
-            Active->Device = device;
             Active->Failed = vkCreateQueryPool(device, &query, nullptr, &Active->Pool) != VK_SUCCESS;
         }
         return result;
@@ -106,26 +102,20 @@ private:
         Active->OriginalDraw(command, 24, instances, 12, vertexOffset, firstInstance);
     }
 
-    static VKAPI_ATTR VkResult VKAPI_CALL Present(VkQueue queue, const VkPresentInfoKHR* info) {
-        const VkResult result = Active->OriginalPresent(queue, info);
-        if (Active->Pool != VK_NULL_HANDLE) {
-            const VkResult query = vkGetQueryPoolResults(Active->Device,
-                                                         Active->Pool,
-                                                         0,
-                                                         2,
-                                                         sizeof(Active->Samples),
-                                                         Active->Samples.data(),
-                                                         sizeof(std::uint64_t),
-                                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            Active->Failed = Active->Failed || query != VK_SUCCESS;
-            Active->Observed = true;
-        }
-        return result;
-    }
-
     static VKAPI_ATTR void VKAPI_CALL Destroy(VkDevice device, const VkAllocationCallbacks* allocator) {
-        // GraphPresentation has already drained the submitted query consumers.
+        // GraphPresentation drains the device before destroying it. An unsubmitted draw
+        // leaves its query unavailable; reading without WAIT reports that instead of hanging.
         if (Active->Pool != VK_NULL_HANDLE) {
+            const VkResult result = vkGetQueryPoolResults(device,
+                                                          Active->Pool,
+                                                          0,
+                                                          2,
+                                                          sizeof(Active->Samples),
+                                                          Active->Samples.data(),
+                                                          sizeof(std::uint64_t),
+                                                          VK_QUERY_RESULT_64_BIT);
+            Active->Failed = Active->Failed || result != VK_SUCCESS;
+            Active->Observed = result == VK_SUCCESS;
             vkDestroyQueryPool(device, Active->Pool, nullptr);
             Active->Pool = VK_NULL_HANDLE;
         }
@@ -135,12 +125,10 @@ private:
     }
 
     inline static VisibilityProbe* Active = nullptr;
-    VkDevice Device = VK_NULL_HANDLE;
     VkQueryPool Pool = VK_NULL_HANDLE;
     PFN_vkCreateGraphicsPipelines OriginalCreate = nullptr;
     PFN_vkBeginCommandBuffer OriginalBegin = nullptr;
     PFN_vkCmdDrawIndexed OriginalDraw = nullptr;
-    PFN_vkQueuePresentKHR OriginalPresent = nullptr;
     PFN_vkDestroyDevice OriginalDestroy = nullptr;
 };
 
