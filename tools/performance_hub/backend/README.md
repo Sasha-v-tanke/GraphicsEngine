@@ -244,4 +244,37 @@ The additive history API is mounted at `/api/v2/runs`; the existing `/api/v1/run
 
 Sorts are allowlisted (`started_at`, `ended_at`, `status`, `source`, optionally prefixed with `-` for descending); `history_seq` and `run_id` provide stable tie-breakers and unknown timestamps sort last. Pages are bounded to 1–100 items. Continuation cursors are HMAC-SHA256 signed, bind the canonical filter digest, sort and page size, and carry a high-water `history_seq` captured with the first page. Later Runs cannot enter an existing traversal. The cursor key is created once in the configured data root as `.run-history-cursor.key` with private file permissions; do not copy it between data roots or delete it while clients hold cursors.
 
-This v2 listing is a read-only projection of the native-owned Run database. It does not modify native schema, infer missing provenance, or synthesize timestamps/tags. Detail, raw-sample and artifact endpoints are added only when their bounded data and integrity contracts are implemented.
+The v2 API is a read-only projection of the native-owned Run database. It does
+not modify native schema, infer missing provenance, or synthesize timestamps,
+tags, samples, aggregates or artifacts.
+
+`GET /api/v2/runs/{run_id}` returns the immutable stored config snapshot,
+recorded provenance, terminal outcome, case inventory, measured-sample metric
+overview and artifact inventory. Failed, interrupted and cancelled Runs retain
+their terminal status; only validated cases with outcome `measured` contribute
+to metric overviews and aggregates. Unknown provenance remains null.
+
+`GET /api/v2/runs/{run_id}/cases/{case_id}/samples` returns raw repetitions
+ordered by `(repetition, metric_id)`, original metric units, and stored
+aggregates. `case_id` is the canonical JSON case identity. Pages are bounded
+to 1–1000 records and use the composite `after_repetition` plus
+`after_metric_id` continuation pair; both values must be supplied together.
+An absent sample set is reported as `availability: absent`, not zero-filled.
+
+`GET /api/v2/runs/{run_id}/artifacts` lists only native-registered artifacts.
+Availability is `available`, `missing`, `partial`, `corrupt`, or `unsupported`.
+The opaque artifact ID is a SHA-256 identifier of the normalized registered
+relative path; it is not the artifact content checksum.
+`GET /api/v2/runs/{run_id}/artifacts/{artifact_id}` downloads only that
+registered file, with a 64 MiB ceiling, no-follow directory traversal,
+regular-file checks, recorded-size validation and FNV-1a-64 checksum
+verification. The response identifies the checksum algorithm explicitly;
+FNV-1a-64 is not cryptographic. Unknown IDs, missing files, unsafe paths and
+corrupt content return typed errors.
+
+Continuation cursors are bound to API version 2, the canonical filter schema
+and digest, sort, page size and first-page high-water sequence. The local
+signing key is created with private permissions in the configured data root;
+deleting or moving it invalidates existing cursors. The backend opens this
+database read-only. Native C++ Storage::Open remains the sole owner of schema
+migration and Run writes.

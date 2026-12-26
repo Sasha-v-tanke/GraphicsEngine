@@ -440,7 +440,15 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
                 "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
-                    "completed" if index in (1, 2, 3, 5) else "failed",
+                    (
+                        "completed"
+                        if index in (1, 2, 3, 5)
+                        else "interrupted"
+                        if index == 4
+                        else "cancelled"
+                        if index % 2 == 0
+                        else "failed"
+                    ),
                     "runner" if index % 2 else "import",
                     started_at,
                     ended_at,
@@ -556,6 +564,29 @@ def test_v2_history_cursor_is_signed_query_bound_and_high_water_stable(tmp_path:
             == 422
         )
         assert client.get(f"/api/v2/runs?limit=2&sort=source&cursor={cursor}").status_code == 422
+
+
+def test_v2_history_sort_directions_and_null_ordering(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        ascending = client.get("/api/v2/runs?limit=5&sort=started_at")
+        assert ascending.status_code == 200
+        assert [item["run_id"] for item in ascending.json()["items"]] == run_ids
+        ended_desc = client.get("/api/v2/runs?limit=5&sort=-ended_at")
+        assert ended_desc.status_code == 200
+        ended_items = ended_desc.json()["items"]
+        assert [item["run_id"] for item in ended_items[:2]] == [run_ids[3], run_ids[1]]
+        assert all(item["ended_at"] is None for item in ended_items[2:])
+        interrupted = client.get(
+            "/api/v2/runs", params={"filters": json.dumps({"status": "interrupted"})}
+        )
+        assert [item["run_id"] for item in interrupted.json()["items"]] == [run_ids[3]]
 
 
 def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -> None:

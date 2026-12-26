@@ -1,6 +1,7 @@
 """Read-only, bounded v2 Run history queries with signed snapshot cursors."""
 
 import base64
+import fcntl
 import binascii
 import hashlib
 import hmac
@@ -44,39 +45,55 @@ def _database(root: Path) -> Path:
 
 def _cursor_key(root: Path) -> bytes:
     key_path = root.absolute() / ".run-history-cursor.key"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | os.O_NONBLOCK
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    created = False
     try:
+        fd = os.open(
+            key_path,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        created = True
+    except FileExistsError:
         fd = os.open(key_path, flags)
-    except FileNotFoundError:
-        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(key_path, create_flags, 0o600)
-        except FileExistsError:
-            fd = os.open(key_path, flags)
-        else:
-            try:
-                key = os.urandom(32)
-                remaining = memoryview(key)
-                while remaining:
-                    written = os.write(fd, remaining)
-                    if written <= 0:
-                        raise OSError("Cannot persist Run history cursor key")
-                    remaining = remaining[written:]
-                os.fsync(fd)
-                return key
-            finally:
-                os.close(fd)
     try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         metadata = os.fstat(fd)
         if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) & 0o077:
             raise OSError("Run history cursor key must be a private regular file")
+        if created:
+            key = os.urandom(32)
+            remaining = memoryview(key)
+            while remaining:
+                written = os.write(fd, remaining)
+                if written <= 0:
+                    raise OSError("Cannot persist Run history cursor key")
+                remaining = remaining[written:]
+            os.fsync(fd)
+            directory_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            return key
         key = os.read(fd, 33)
         if len(key) != 32:
             raise OSError("Run history cursor key has an invalid size")
         return key
     finally:
-        os.close(fd)
-
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 def _utc(value: object, field: str) -> str:
     if not isinstance(value, str) or not value:
@@ -229,9 +246,12 @@ def _verify_cursor(root: Path, token: str | None) -> dict[str, Any] | None:
             raise ValueError("non-canonical JSON")
         if (
             not isinstance(payload, dict)
-            or set(payload) != {"v", "filters", "sort", "limit", "high_water", "last"}
+            or set(payload)
+            != {"v", "api_version", "filters", "sort", "limit", "high_water", "last"}
             or type(payload["v"]) is not int
             or payload["v"] != _CURSOR_VERSION
+            or type(payload["api_version"]) is not int
+            or payload["api_version"] != 2
             or type(payload["limit"]) is not int
             or type(payload["high_water"]) is not int
             or payload["high_water"] < 0
@@ -433,6 +453,7 @@ def list_runs_v2(
             root,
             {
                 "v": _CURSOR_VERSION,
+                "api_version": 2,
                 "filters": digest,
                 "sort": sort,
                 "limit": limit,
