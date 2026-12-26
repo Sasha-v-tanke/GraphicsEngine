@@ -6,6 +6,8 @@ import fcntl
 import hashlib
 import itertools
 import json
+import mmap
+import ctypes
 import math
 import os
 import platform
@@ -13,6 +15,8 @@ import re
 import shlex
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -682,6 +686,454 @@ def local_link_origin(path, build, compiler):
                 "source_path": str(source.resolve()), "source_tree_sha256": source_tree_digest(source)}
     raise RunnerError("linked file inside build tree has no verifiable source provenance: " + str(path))
 
+# The offsets and record sizes below match Apple's current public
+# dyld_cache_format.h layout (dyld cache formatVersion 10). Unknown layouts
+# are deliberately rejected rather than interpreted using guessed offsets.
+_DYLD_CACHE_HEADER_SIZE = 552
+_DYLD_CACHE_FORMAT_VERSION = 10
+_DYLD_CACHE_MAPPING_SIZE = 32
+_DYLD_CACHE_IMAGE_TEXT_SIZE = 32
+_DYLD_SUBCACHE_ENTRY_SIZE = 56
+_DYLD_MH_DYLIB = 6
+_DYLD_MH_DYLIB_IN_CACHE = 0x80000000
+_DYLD_LC_UUID = 0x1B
+
+
+def _dyld_range(data, offset, size, label):
+    if (type(offset) is not int or type(size) is not int or offset < 0 or size < 0
+            or offset > len(data) or size > len(data) - offset):
+        raise RunnerError("dyld cache " + label + " is outside file bounds")
+    return data[offset:offset + size]
+
+
+def _dyld_u32(data, offset, label):
+    return struct.unpack("<I", _dyld_range(data, offset, 4, label))[0]
+
+
+def _dyld_u64(data, offset, label):
+    return struct.unpack("<Q", _dyld_range(data, offset, 8, label))[0]
+
+
+def _dyld_uuid(value, label):
+    if not isinstance(value, bytes) or len(value) != 16 or value == bytes(16):
+        raise RunnerError("dyld cache " + label + " UUID is invalid")
+    return value.hex()
+
+
+def _dyld_range_covered(mappings, address, size):
+    if size <= 0 or address < 0 or address > (1 << 64) - size:
+        return False
+    cursor, end = address, address + size
+    for mapping in mappings:
+        start = mapping["address"]
+        limit = start + mapping["size"]
+        if limit <= cursor:
+            continue
+        if start > cursor:
+            return False
+        cursor = min(end, limit)
+        if cursor == end:
+            return True
+    return False
+
+
+def _parse_dyld_cache_image(data, file_offset, expected_uuid):
+    header = _dyld_range(data, file_offset, 32, "Mach-O image header")
+    magic = struct.unpack_from("<I", header, 0)[0]
+    if magic == 0xFEEDFACF:
+        header_size, flags_offset = 32, 24
+    elif magic == 0xFEEDFACE:
+        header_size, flags_offset = 28, 24
+    else:
+        raise RunnerError("dyld cache image has unsupported Mach-O magic")
+    mach = _dyld_range(data, file_offset, header_size, "Mach-O header")
+    filetype = _dyld_u32(mach, 12, "Mach-O filetype")
+    ncmds = _dyld_u32(mach, 16, "Mach-O load-command count")
+    sizeofcmds = _dyld_u32(mach, 20, "Mach-O load-command size")
+    flags = _dyld_u32(mach, flags_offset, "Mach-O flags")
+    if filetype != _DYLD_MH_DYLIB or not (flags & _DYLD_MH_DYLIB_IN_CACHE):
+        raise RunnerError("dyld cache image lacks MH_DYLIB_IN_CACHE")
+    if ncmds <= 0 or ncmds > 65536 or sizeofcmds < ncmds * 8 or sizeofcmds > 16 * 1024 * 1024:
+        raise RunnerError("dyld cache Mach-O load-command bounds are invalid")
+    commands = _dyld_range(data, file_offset + header_size, sizeofcmds,
+                           "Mach-O load-command table")
+    cursor, found = 0, []
+    for _ in range(ncmds):
+        if cursor > len(commands) - 8:
+            raise RunnerError("dyld cache Mach-O load-command header is truncated")
+        command, command_size = struct.unpack_from("<II", commands, cursor)
+        if command_size < 8 or command_size % (8 if header_size == 32 else 4):
+            raise RunnerError("dyld cache Mach-O load-command size/alignment invalid")
+        if command_size > len(commands) - cursor:
+            raise RunnerError("dyld cache Mach-O load command exceeds table")
+        if command == _DYLD_LC_UUID:
+            if command_size != 24:
+                raise RunnerError("dyld cache LC_UUID command has unexpected size")
+            found.append(commands[cursor + 8:cursor + 24])
+        cursor += command_size
+    if cursor != sizeofcmds or len(found) != 1:
+        raise RunnerError("dyld cache Mach-O must contain exactly one bounded LC_UUID")
+    actual_uuid = _dyld_uuid(found[0], "Mach-O image")
+    if actual_uuid != expected_uuid:
+        raise RunnerError("dyld cache image LC_UUID does not match image-text table")
+    return {"uuid": actual_uuid, "filetype": filetype, "flags": flags}
+
+
+def parse_dyld_cache_blob(data, expected_uuid=None, require_images=True):
+    """Parse only the explicitly supported Apple dyld cache formatVersion 10."""
+    if len(data) < _DYLD_CACHE_HEADER_SIZE:
+        raise RunnerError("dyld cache header is truncated or unsupported")
+    magic = bytes(data[:16])
+    try:
+        magic_text = magic.rstrip(bytes([0, 32])).decode("ascii", "strict")
+    except UnicodeError as error:
+        raise RunnerError("dyld cache magic/architecture is not ASCII") from error
+    if not magic_text.startswith("dyld_v1 ") or len(magic_text) <= 8:
+        raise RunnerError("dyld cache magic/architecture is unsupported")
+    mapping_offset = _dyld_u32(data, 16, "mapping table offset")
+    mapping_count = _dyld_u32(data, 20, "mapping count")
+    cache_uuid_raw = bytes(_dyld_range(data, 88, 16, "cache UUID"))
+    cache_uuid = _dyld_uuid(cache_uuid_raw, "main/subcache")
+    if expected_uuid is not None and cache_uuid != expected_uuid:
+        raise RunnerError("dyld subcache UUID does not match main-cache subcache entry")
+    format_word = _dyld_u32(data, 220, "format version")
+    format_version = format_word & 0xFF
+    if format_version != _DYLD_CACHE_FORMAT_VERSION:
+        raise RunnerError("unsupported dyld cache formatVersion: " + str(format_version))
+    if mapping_offset != _DYLD_CACHE_HEADER_SIZE or mapping_count <= 0 or mapping_count > 4096:
+        raise RunnerError("dyld cache mapping table layout/count is unsupported")
+    _dyld_range(data, mapping_offset, mapping_count * _DYLD_CACHE_MAPPING_SIZE,
+                "mapping table")
+    mappings = []
+    previous_end = 0
+    for index in range(mapping_count):
+        offset = mapping_offset + index * _DYLD_CACHE_MAPPING_SIZE
+        address, size, file_offset, max_prot, init_prot = struct.unpack_from(
+            "<QQQII", data, offset
+        )
+        if (size <= 0 or address > (1 << 64) - size or file_offset > len(data)
+                or size > len(data) - file_offset or address < previous_end
+                or max_prot & ~7 or init_prot & ~7 or init_prot & ~max_prot):
+            raise RunnerError("dyld cache mapping is invalid, overlapping or out of bounds")
+        mappings.append({"address": address, "size": size, "file_offset": file_offset,
+                         "max_prot": max_prot, "init_prot": init_prot})
+        previous_end = address + size
+
+    images_text_offset = _dyld_u64(data, 136, "image-text table offset")
+    images_text_count = _dyld_u64(data, 144, "image-text count")
+    if images_text_count > 100000 or (require_images and images_text_count == 0):
+        raise RunnerError("dyld cache image-text table is empty or excessive")
+    if images_text_count:
+        _dyld_range(data, images_text_offset, images_text_count * _DYLD_CACHE_IMAGE_TEXT_SIZE,
+                    "image-text table")
+    elif images_text_offset:
+        raise RunnerError("dyld cache has image-text offset but zero count")
+    images, seen_paths, seen_uuids = [], set(), set()
+    for index in range(images_text_count):
+        offset = images_text_offset + index * _DYLD_CACHE_IMAGE_TEXT_SIZE
+        image_uuid = _dyld_uuid(bytes(data[offset:offset + 16]), "image-text")
+        load_address, text_size, path_offset = struct.unpack_from("<QII", data, offset + 16)
+        if image_uuid in seen_uuids or not _dyld_range_covered(mappings, load_address, text_size):
+            raise RunnerError("dyld cache image-text UUID is duplicate or text mapping is incomplete")
+        if path_offset >= len(data):
+            raise RunnerError("dyld cache image path offset is outside file")
+        path_end = data.find(b"\0", path_offset, min(len(data), path_offset + 4096))
+        if path_end < 0:
+            raise RunnerError("dyld cache image path is unterminated or too long")
+        try:
+            image_path = bytes(data[path_offset:path_end]).decode("utf-8", "strict")
+        except UnicodeError as error:
+            raise RunnerError("dyld cache image path is not UTF-8") from error
+        if not image_path.startswith("/") or image_path in seen_paths:
+            raise RunnerError("dyld cache image path is not absolute or is duplicated")
+        mapping = next((item for item in mappings
+                        if item["address"] <= load_address < item["address"] + item["size"]), None)
+        if mapping is None:
+            raise RunnerError("dyld cache image header has no file-backed mapping")
+        image_file_offset = mapping["file_offset"] + load_address - mapping["address"]
+        macho = _parse_dyld_cache_image(data, image_file_offset, image_uuid)
+        images.append({"path": image_path, "uuid": image_uuid,
+                       "load_address": load_address, "text_size": text_size,
+                       "macho": macho})
+        seen_paths.add(image_path)
+        seen_uuids.add(image_uuid)
+
+    shared_region_start = _dyld_u64(data, 224, "shared region start")
+    shared_region_size = _dyld_u64(data, 232, "shared region size")
+    max_slide = _dyld_u64(data, 240, "maximum cache slide")
+    if (shared_region_start == 0 or shared_region_size == 0
+            or shared_region_start > (1 << 64) - shared_region_size
+            or max_slide > shared_region_size):
+        raise RunnerError("dyld cache shared-region bounds are invalid")
+    subcache_offset = _dyld_u32(data, 392, "subcache array offset")
+    subcache_count = _dyld_u32(data, 396, "subcache array count")
+    cache_type = _dyld_u64(data, 104, "cache type")
+    if subcache_count > 256 or (subcache_count and cache_type != 2):
+        raise RunnerError("dyld cache subcache metadata is unsupported")
+    subcaches = []
+    if subcache_count:
+        _dyld_range(data, subcache_offset, subcache_count * _DYLD_SUBCACHE_ENTRY_SIZE,
+                    "subcache array")
+        suffixes, uuids, vm_offsets = set(), {cache_uuid}, set()
+        for index in range(subcache_count):
+            offset = subcache_offset + index * _DYLD_SUBCACHE_ENTRY_SIZE
+            sub_uuid = _dyld_uuid(bytes(data[offset:offset + 16]), "subcache")
+            vm_offset = _dyld_u64(data, offset + 16, "subcache VM offset")
+            raw_suffix = bytes(data[offset + 24:offset + 56])
+            if b"\0" not in raw_suffix:
+                raise RunnerError("dyld subcache suffix is not NUL terminated")
+            try:
+                suffix = raw_suffix.split(b"\0", 1)[0].decode("ascii", "strict")
+            except UnicodeError as error:
+                raise RunnerError("dyld subcache suffix is not ASCII") from error
+            if (not suffix.startswith(".") or "/" in suffix or "\\" in suffix
+                    or ".." in suffix or suffix in suffixes or sub_uuid in uuids
+                    or vm_offset == 0 or vm_offset >= shared_region_size
+                    or vm_offset in vm_offsets):
+                raise RunnerError("dyld subcache suffix/UUID/VM offset is invalid or duplicated")
+            suffixes.add(suffix)
+            uuids.add(sub_uuid)
+            vm_offsets.add(vm_offset)
+            subcaches.append({"uuid": sub_uuid, "vm_offset": vm_offset, "suffix": suffix})
+    elif subcache_offset != 0:
+        raise RunnerError("dyld cache has subcache offset but zero subcache count")
+    return {"format_version": format_version, "magic": magic_text,
+            "uuid": cache_uuid, "shared_region_start": shared_region_start,
+            "shared_region_size": shared_region_size, "max_slide": max_slide,
+            "mappings": mappings, "images": images, "subcaches": subcaches}
+
+
+def inspect_dyld_cache_set(main_cache_path):
+    """Hash and parse the main cache plus only suffix-named subcaches it declares."""
+    main_path = Path(main_cache_path)
+    if main_path.is_symlink() or not main_path.is_file():
+        raise RunnerError("dyld cache path is not a regular file")
+    cache_paths = [(main_path, None)]
+    inventories, seen_uuids = [], set()
+    for path, expected_uuid in cache_paths:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_size < _DYLD_CACHE_HEADER_SIZE:
+                raise RunnerError("dyld cache file is not regular or is truncated")
+            with os.fdopen(fd, "rb", closefd=True) as stream:
+                fd = -1
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                    parsed = parse_dyld_cache_blob(mapped, expected_uuid, require_images=(expected_uuid is None))
+                stream.seek(0)
+                hasher = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+                after = os.fstat(stream.fileno())
+            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+                raise RunnerError("dyld cache file changed while being inspected")
+        except OSError as error:
+            raise RunnerError("cannot inspect dyld cache file: " + str(path)) from error
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if parsed["uuid"] in seen_uuids:
+            raise RunnerError("duplicate UUID across main/subcache files")
+        seen_uuids.add(parsed["uuid"])
+        inventories.append({
+            "path": str(path.resolve()), "uuid": parsed["uuid"],
+            "sha256": hasher.hexdigest(), "device": before.st_dev, "inode": before.st_ino,
+            "size": before.st_size, "mtime_ns": before.st_mtime_ns,
+            "shared_region_start": parsed["shared_region_start"],
+            "shared_region_size": parsed["shared_region_size"], "max_slide": parsed["max_slide"],
+            "mappings": parsed["mappings"], "images": parsed["images"],
+        })
+        if len(inventories) == 1:
+            cache_paths.extend((Path(str(main_path) + item["suffix"]), item["uuid"])
+                               for item in parsed["subcaches"])
+    main_region_start = inventories[0]["shared_region_start"]
+    main_region_end = main_region_start + inventories[0]["shared_region_size"]
+    all_mappings, image_paths, image_uuids = [], set(), set()
+    for item in inventories:
+        if (item["shared_region_start"] != main_region_start
+                or item["shared_region_size"] != inventories[0]["shared_region_size"]
+                or item["max_slide"] != inventories[0]["max_slide"]):
+            raise RunnerError("main/subcache shared-region identity/bounds disagree")
+        for mapping in item["mappings"]:
+            if (mapping["address"] < main_region_start
+                    or mapping["address"] + mapping["size"] > main_region_end):
+                raise RunnerError("main/subcache mapping escapes declared shared-region bounds")
+            all_mappings.append((mapping["address"], mapping["address"] + mapping["size"]))
+        for image in item["images"]:
+            if image["path"] in image_paths or image["uuid"] in image_uuids:
+                raise RunnerError("duplicate image path/UUID across main/subcache files")
+            image_paths.add(image["path"])
+            image_uuids.add(image["uuid"])
+    all_mappings.sort()
+    if any(current[0] < previous[1] for previous, current in zip(all_mappings, all_mappings[1:])):
+        raise RunnerError("main/subcache VM mappings overlap")
+    return {
+        "files": inventories,
+        "images": [
+            {**image, "cache_path": item["path"]}
+            for item in inventories for image in item["images"]
+        ],
+    }
+
+
+def parse_dyld_all_image_infos(data, pointer_size=8):
+    """Parse the public dyld_all_image_infos prefix for version 15+."""
+    if pointer_size != 8:
+        raise RunnerError("32-bit dyld_all_image_infos is unsupported")
+    if len(data) < 184:
+        raise RunnerError("dyld_all_image_infos is truncated before shared-cache identity")
+    version = _dyld_u32(data, 0, "dyld_all_image_infos version")
+    if version < 15:
+        raise RunnerError("dyld_all_image_infos version lacks sharedCacheBaseAddress")
+    detached = data[24]
+    if detached not in (0, 1):
+        raise RunnerError("dyld_all_image_infos detached flag is invalid")
+    cache_slide = _dyld_u64(data, 152, "sharedCacheSlide")
+    cache_uuid = _dyld_uuid(bytes(_dyld_range(data, 160, 16, "sharedCacheUUID")), "runtime shared-cache")
+    cache_base = _dyld_u64(data, 176, "sharedCacheBaseAddress")
+    if detached or cache_base == 0:
+        raise RunnerError("process is detached from dyld shared cache or has no cache base")
+    return {"version": version, "shared_cache_uuid": cache_uuid, "shared_cache_base_address": cache_base,
+            "shared_cache_slide": cache_slide, "process_detached_from_shared_region": bool(detached)}
+
+
+def current_process_task_dyld_info():
+    """Read TASK_DYLD_INFO for this Python process only; never use as child evidence."""
+    if sys.platform != "darwin" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise RunnerError("TASK_DYLD_INFO current-process adapter requires 64-bit macOS")
+    try:
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        task_self = ctypes.c_uint32.in_dll(libsystem, "mach_task_self_").value
+        task_info = libsystem.task_info
+        task_info.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
+        task_info.restype = ctypes.c_int
+        words = (ctypes.c_uint32 * 6)()
+        count = ctypes.c_uint32(6)
+        result = task_info(task_self, 17, words, ctypes.byref(count))
+        if result != 0 or count.value != 6:
+            raise RunnerError("TASK_DYLD_INFO failed or returned an unexpected structure size")
+        address = words[0] | (words[1] << 32)
+        size = words[2] | (words[3] << 32)
+        info_format = words[4]
+        if info_format != 0 or address == 0 or size < 184 or size > 65536:
+            raise RunnerError("TASK_DYLD_INFO address/size/format is unsupported")
+        parsed = parse_dyld_all_image_infos(ctypes.string_at(address, size), 8)
+        return {"scope": "current-process-only", "all_image_info_address": address,
+                "all_image_info_size": size, "all_image_info_format": info_format, **parsed}
+    except (OSError, ValueError, ctypes.ArgumentError) as error:
+        raise RunnerError("public TASK_DYLD_INFO current-process inspection failed") from error
+
+
+def require_observed_darwin_child_provenance(child_pid, observed_pid, image_evidence,
+                                            mapping_evidence, cache_inventory, runtime_identity):
+    """Validate already captured evidence; this function never attaches to or profiles a child."""
+    if type(child_pid) is not int or child_pid <= 0 or observed_pid != child_pid:
+        raise RunnerError("Darwin benchmark child PID was not observed unambiguously")
+    if not isinstance(image_evidence, list) or not image_evidence:
+        raise RunnerError("Darwin benchmark child DYLD_PRINT_LIBRARIES evidence is missing")
+    if (not isinstance(mapping_evidence, list) or not mapping_evidence
+            or any(not isinstance(item, dict) or item.get("pid") != child_pid
+                   for item in mapping_evidence)):
+        raise RunnerError("Darwin benchmark child vmmap mappings are missing or belong to another PID")
+    if not isinstance(cache_inventory, dict) or not cache_inventory.get("files"):
+        raise RunnerError("Darwin benchmark child shared-cache file inventory is missing")
+    if (not isinstance(runtime_identity, dict)
+            or runtime_identity.get("process_detached_from_shared_region") is not False
+            or runtime_identity.get("translated") is not False
+            or runtime_identity.get("aot") is not False):
+        raise RunnerError("Darwin child is detached, translated/Rosetta, AOT, or lacks runtime identity")
+    files = {item.get("path"): item for item in cache_inventory["files"]}
+    if not files or runtime_identity.get("shared_cache_uuid") != cache_inventory["files"][0].get("uuid"):
+        raise RunnerError("runtime shared-cache UUID does not match the main cache file")
+    slide = runtime_identity.get("shared_cache_slide")
+    runtime_base = runtime_identity.get("shared_cache_base_address")
+    main_cache = cache_inventory["files"][0]
+    if (type(slide) is not int or type(runtime_base) is not int
+            or slide < 0 or slide > main_cache["max_slide"]
+            or runtime_base != main_cache["shared_region_start"] + slide):
+        raise RunnerError("runtime shared-cache base/slide does not match cache header bounds")
+    mappings = []
+    seen = set()
+    for item in mapping_evidence:
+        path = item.get("path")
+        start, end, offset = item.get("start"), item.get("end"), item.get("file_offset")
+        if (not isinstance(path, str) or not path.startswith("/")
+                or type(start) is not int or type(end) is not int or type(offset) is not int
+                or start < 0 or end <= start or offset < 0):
+            raise RunnerError("Darwin vmmap record has invalid file-backed range")
+        key = (path, start, end, offset)
+        if key in seen:
+            raise RunnerError("duplicate Darwin vmmap mapping record")
+        seen.add(key)
+        mappings.append(item)
+    for cache_path, cache_file in files.items():
+        cache_stat = os.stat(cache_path, follow_symlinks=False)
+        if (not stat.S_ISREG(cache_stat.st_mode)
+                or (cache_stat.st_dev, cache_stat.st_ino, cache_stat.st_size,
+                    cache_stat.st_mtime_ns)
+                != (cache_file["device"], cache_file["inode"], cache_file["size"],
+                    cache_file["mtime_ns"])
+                or digest(cache_path) != cache_file["sha256"]):
+            raise RunnerError("main/subcache file identity or SHA256 changed after inventory")
+        cache_records = [item for item in mappings if item["path"] == cache_path]
+        if not cache_records:
+            raise RunnerError("Darwin vmmap does not show a declared main/subcache file mapping")
+        if any((item.get("device"), item.get("inode"), item.get("size"), item.get("sha256"))
+               != (cache_file["device"], cache_file["inode"], cache_file["size"],
+                   cache_file["sha256"]) for item in cache_records):
+            raise RunnerError("Darwin vmmap cache mapping file identity/hash mismatch")
+        for expected in cache_file["mappings"]:
+            target_start = expected["address"] + slide
+            target_end = target_start + expected["size"]
+            cursor = target_start
+            candidates = sorted((item for item in mappings if item["path"] == cache_path
+                                 and item["start"] < target_end and item["end"] > target_start),
+                                key=lambda item: item["start"])
+            for item in candidates:
+                overlap_start = max(cursor, item["start"])
+                overlap_end = min(target_end, item["end"])
+                expected_offset = expected["file_offset"] + overlap_start - target_start
+                actual_offset = item["file_offset"] + overlap_start - item["start"]
+                if overlap_start > cursor or actual_offset != expected_offset:
+                    break
+                cursor = max(cursor, overlap_end)
+                if cursor == target_end:
+                    break
+            if cursor != target_end:
+                raise RunnerError("Darwin vmmap does not fully cover cache mapping at its actual slide")
+    image_paths = set()
+    cache_images = {item["path"]: item for item in cache_inventory.get("images", [])}
+    for path in image_evidence:
+        if not isinstance(path, str) or not path.startswith("/") or path in image_paths:
+            raise RunnerError("DYLD_PRINT_LIBRARIES image path is invalid or duplicated")
+        image_paths.add(path)
+        cached = cache_images.get(path)
+        if cached:
+            if not (cached["macho"]["flags"] & _DYLD_MH_DYLIB_IN_CACHE):
+                raise RunnerError("runtime cache image lacks MH_DYLIB_IN_CACHE")
+            address = cached["load_address"] + slide
+            if not any(item["path"] == cached.get("cache_path")
+                       and item["start"] <= address < item["end"] for item in mappings):
+                raise RunnerError("runtime cached image has no matching cache-file vmmap address coverage")
+        else:
+            candidates = [item for item in mappings if item["path"] == path]
+            if not candidates or not Path(path).is_file() or Path(path).is_symlink():
+                raise RunnerError("runtime-loaded non-cache image has no file-backed vmmap mapping")
+            resolved = Path(path).resolve(strict=True)
+            actual = os.stat(resolved, follow_symlinks=False)
+            if not stat.S_ISREG(actual.st_mode):
+                raise RunnerError("runtime-loaded non-cache image is not a regular file")
+            if any(item.get("device") != actual.st_dev or item.get("inode") != actual.st_ino
+                   or item.get("size") != actual.st_size or item.get("sha256") != digest(resolved)
+                   for item in candidates):
+                raise RunnerError("runtime-loaded non-cache image file identity/hash mismatch")
+    return {"child_pid": child_pid, "shared_cache_uuid": runtime_identity["shared_cache_uuid"],
+            "shared_cache_slide": slide, "loaded_image_count": len(image_paths),
+            "cache_file_count": len(files), "mapping_count": len(mappings)}
+
+
 def dependency_state(build, binary):
     link_files = list(build.rglob("CMakeFiles/GraphicsEngineBenchmarks.dir/link.txt"))
     if len(link_files) != 1:
@@ -716,8 +1168,16 @@ def dependency_state(build, binary):
             if value.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
                 raise RunnerError("macOS @rpath dependency cannot be proven: " + value)
             path = Path(value)
-            if value.startswith(("/System/Library/", "/usr/lib/")) or not path.is_file():
-                raise RunnerError("macOS dyld shared-cache/system dependency cannot be hashed: " + value)
+            if value.startswith(("/System/Library/", "/usr/lib/")):
+                raise RunnerError(
+                    "Darwin runtime provenance is not qualified: otool -L identifies a dependency, "
+                    "but does not prove that the actual benchmark child mapped it from the dyld "
+                    "shared cache; TASK_DYLD_INFO here would inspect only the runner process, "
+                    "and live vmmap child capture is not yet available without timing perturbation: "
+                    + value
+                )
+            if not path.is_file():
+                raise RunnerError("macOS runtime dependency file is missing: " + value)
             loaded.append(value)
     else:
         raise RunnerError("runtime dependency inspection unsupported")
@@ -849,7 +1309,7 @@ def validate_record_for_id(record_id, document, cases):
 
 
 def recover(output, identity_digest, expected, fault=None, cases=None, apply=True,
-            allow_completed=False):
+            allow_completed=False, reject_pending=False):
     output = Path(output)
     manifest_path = output / MANIFEST
     if not manifest_path.is_file():
@@ -872,6 +1332,8 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
         raise RunnerError("transaction directories missing or symlinked")
     journal_path = output / JOURNAL
     journal_was_present = journal_path.exists()
+    if reject_pending and journal_was_present:
+        raise RunnerError("read-only verification refuses an ambiguous pending transaction journal")
     if journal_was_present:
         journal = read_json(journal_path, "journal")
         fields = {"protocol_version", "transaction_id", "identity_digest", "record_id",
@@ -1087,10 +1549,10 @@ class ReadOnlyOutputLock:
     def acquire(self):
         if self.guard_path.is_symlink() or not self.guard_path.is_file():
             raise RunnerError("read-only verification requires an existing regular lock guard")
-        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
             self.guard_fd = os.open(self.guard_path, flags)
-            fcntl.flock(self.guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(self.guard_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError as error:
             if self.guard_fd is not None:
                 os.close(self.guard_fd)
@@ -1407,8 +1869,11 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 raise RunnerError("identity/build provenance schema invalid")
             if {key: value for key, value in saved.items() if key != "builds"} != base:
                 raise RunnerError("revision/host/environment/workload identity mismatch")
-            records = recover(output, identity_digest, expected,
-                              cases=sorted(cases), apply=False)
+            records = recover(
+                output, identity_digest, expected, cases=sorted(cases), apply=False,
+                allow_completed=(lifecycle_mode == "verify"),
+                reject_pending=(lifecycle_mode == "verify"),
+            )
         else:
             (output / RAW).mkdir()
             (output / STAGING).mkdir()
@@ -1476,6 +1941,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 output, identity_digest, expected, cases=sorted(cases),
                 apply=(lifecycle_mode != "verify"),
                 allow_completed=(lifecycle_mode == "verify"),
+                reject_pending=(lifecycle_mode == "verify"),
             )
         if lifecycle_mode in (None, "run") and not paused:
             for config, alloc in configurations:
@@ -1498,13 +1964,17 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 output, identity_digest, expected, cases=sorted(cases),
                 apply=(catalog_complete and lifecycle_mode != "verify"),
                 allow_completed=(lifecycle_mode == "verify"),
+                reject_pending=(lifecycle_mode == "verify"),
             )
             result = {"complete": False, "actual_count": len(records),
                       "expected_count": len(expected), "status": "PAUSED"}
         elif lifecycle_mode in ("prepare", "verify"):
-            result = {"complete": False, "actual_count": len(records),
-                      "expected_count": len(expected),
-                      "status": "PREPARED" if lifecycle_mode == "prepare" else "VERIFIED"}
+            result = {
+                "complete": (lifecycle_mode == "verify" and set(records) == expected),
+                "actual_count": len(records),
+                "expected_count": len(expected),
+                "status": "PREPARED" if lifecycle_mode == "prepare" else "VERIFIED",
+            }
         else:
             result = write_manifest(output, identity_digest, records, expected)
         if lifecycle is not None and lifecycle_mode != "verify":

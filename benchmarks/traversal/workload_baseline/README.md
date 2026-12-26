@@ -22,6 +22,15 @@ an existing lock guard without creating lock metadata, does not update lifecycle
 and can validate a completed session. Run still rejects a completed session; verification
 never applies a pending transaction journal.
 
+Darwin qualification is fail-closed. The runner contains a bounded parser for the
+public dyld cache formatVersion 10 (main/subcache UUIDs, mappings, image-text paths,
+Mach-O LC_UUID and MH_DYLIB_IN_CACHE) and a version/size-checked TASK_DYLD_INFO
+reader for the runner process itself. Runner-process dyld metadata is not evidence
+for a separate benchmark child. Until actual DYLD_PRINT_LIBRARIES and vmmap mappings
+are captured for the same live benchmark PID and independently validated without
+perturbing measured workload timing, Darwin shared-cache runtime provenance is
+unsupported and preparation must stop. Rosetta/AOT and unknown cache formats fail closed.
+
 The optional time budget is a soft bound. Active child operations run in separate process
 sessions and finish naturally; the runner validates and commits their completed result
 before reporting PAUSED. SIGINT/SIGTERM handlers only request pause. The separate pause

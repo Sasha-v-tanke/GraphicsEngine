@@ -3,6 +3,7 @@ import json
 import multiprocessing
 import os
 import subprocess
+import struct
 import sys
 import tempfile
 import textwrap
@@ -500,6 +501,161 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
             persisted = json.loads((output / LIFECYCLE_STATE).read_text())
             self.assertEqual(persisted["status"], "PAUSED")
             self.assertEqual(persisted["next_record_id"], "a")
+
+class DarwinFormatParserTests(unittest.TestCase):
+    @staticmethod
+    def cache_blob(cache_uuid, *, cache_type=1, subcache=None, image=True, format_version=10,
+                   image_flags=0x80000000, image_uuid=None, text_size=256, mapping_base=None):
+        data = bytearray(4096)
+        data[:16] = b"dyld_v1  arm64e\0"
+        struct.pack_into("<II", data, 16, 552, 1)
+        data[88:104] = cache_uuid
+        struct.pack_into("<Q", data, 104, cache_type)
+        struct.pack_into("<I", data, 220, format_version)
+        base = 0x100000000
+        mapping_base = mapping_base or base
+        struct.pack_into("<QQQ", data, 224, base, 0x100000, 0x10000)
+        struct.pack_into("<QQQII", data, 552, mapping_base, 4096, 0, 7, 5)
+        if image:
+            image_uuid = image_uuid or (b"I" * 16)
+            struct.pack_into("<QQ", data, 136, 600, 1)
+            data[600:616] = image_uuid
+            struct.pack_into("<QII", data, 616, mapping_base + 1024, text_size, 700)
+            data[700:700 + len(b"/usr/lib/libfixture.dylib\0")] = b"/usr/lib/libfixture.dylib\0"
+            struct.pack_into("<IiiIIII", data, 1024, 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, image_flags)
+            struct.pack_into("<I", data, 1024 + 28, 0)
+            struct.pack_into("<II", data, 1056, 0x1B, 24)
+            data[1064:1080] = image_uuid
+        if subcache:
+            struct.pack_into("<II", data, 392, 800, 1)
+            data[800:816] = subcache[0]
+            struct.pack_into("<Q", data, 816, 0x1000)
+            suffix = subcache[1].encode("ascii")
+            data[824:824 + len(suffix)] = suffix
+        return bytes(data)
+
+    def test_parse_current_supported_cache_and_macho_uuid(self):
+        from run import parse_dyld_cache_blob
+        parsed = parse_dyld_cache_blob(self.cache_blob(b"C" * 16))
+        self.assertEqual(parsed["format_version"], 10)
+        self.assertEqual(parsed["uuid"], (b"C" * 16).hex())
+        self.assertEqual(parsed["images"][0]["uuid"], (b"I" * 16).hex())
+        self.assertEqual(parsed["images"][0]["macho"]["filetype"], 6)
+        self.assertTrue(parsed["images"][0]["macho"]["flags"] & 0x80000000)
+
+    def test_parse_main_and_declared_subcache_inventory_with_file_identity(self):
+        from run import inspect_dyld_cache_set
+        with tempfile.TemporaryDirectory() as temporary:
+            main = Path(temporary) / "dyld_shared_cache_arm64e"
+            sub_uuid = b"S" * 16
+            main.write_bytes(self.cache_blob(b"C" * 16, cache_type=2, subcache=(sub_uuid, ".01")))
+            Path(str(main) + ".01").write_bytes(
+                self.cache_blob(sub_uuid, cache_type=2, image=False, mapping_base=0x100001000)
+            )
+            result = inspect_dyld_cache_set(main)
+            self.assertEqual([item["uuid"] for item in result["files"]],
+                             [(b"C" * 16).hex(), sub_uuid.hex()])
+            self.assertEqual(len(result["images"]), 1)
+            self.assertEqual(len(result["files"][0]["sha256"]), 64)
+
+    def test_cache_parser_rejects_unknown_version_truncation_and_mapping_overflow(self):
+        from run import parse_dyld_cache_blob
+        with self.assertRaisesRegex(RunnerError, "unsupported dyld cache formatVersion"):
+            parse_dyld_cache_blob(self.cache_blob(b"C" * 16, format_version=11))
+        with self.assertRaisesRegex(RunnerError, "truncated or unsupported"):
+            parse_dyld_cache_blob(b"dyld_v1")
+        malformed = bytearray(self.cache_blob(b"C" * 16))
+        struct.pack_into("<I", malformed, 20, 0xFFFFFFFF)
+        with self.assertRaisesRegex(RunnerError, "mapping table layout/count is unsupported"):
+            parse_dyld_cache_blob(malformed)
+
+    def test_cache_parser_rejects_macho_flag_uuid_mapping_and_suffix_errors(self):
+        from run import parse_dyld_cache_blob
+        cases = [
+            (self.cache_blob(b"C" * 16, image_flags=0), "MH_DYLIB_IN_CACHE"),
+            (self.cache_blob(b"C" * 16, image_uuid=b"X" * 16), "LC_UUID does not match"),
+            (self.cache_blob(b"C" * 16, text_size=8192), "text mapping is incomplete"),
+            (self.cache_blob(b"C" * 16, cache_type=2, subcache=(b"S" * 16, "../escape")),
+             "suffix/UUID/VM offset"),
+        ]
+        for blob, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(RunnerError, message):
+                parse_dyld_cache_blob(blob)
+
+    def test_dyld_all_image_infos_version_size_uuid_base_and_detached_checks(self):
+        from run import parse_dyld_all_image_infos
+        payload = bytearray(184)
+        struct.pack_into("<I", payload, 0, 15)
+        struct.pack_into("<Q", payload, 152, 0x4000)
+        payload[160:176] = b"U" * 16
+        struct.pack_into("<Q", payload, 176, 0x180000000)
+        parsed = parse_dyld_all_image_infos(payload)
+        self.assertEqual(parsed["shared_cache_uuid"], (b"U" * 16).hex())
+        self.assertEqual(parsed["shared_cache_base_address"], 0x180000000)
+        self.assertEqual(parsed["shared_cache_slide"], 0x4000)
+        with self.assertRaisesRegex(RunnerError, "truncated"):
+            parse_dyld_all_image_infos(payload[:180])
+        struct.pack_into("<I", payload, 0, 14)
+        with self.assertRaisesRegex(RunnerError, "lacks sharedCacheBaseAddress"):
+            parse_dyld_all_image_infos(payload)
+        struct.pack_into("<I", payload, 0, 15)
+        payload[24] = 1
+        with self.assertRaisesRegex(RunnerError, "detached from dyld shared cache"):
+            parse_dyld_all_image_infos(payload)
+
+    def test_child_provenance_never_substitutes_current_process_or_partial_evidence(self):
+        from run import require_observed_darwin_child_provenance
+        with self.assertRaisesRegex(RunnerError, "PID was not observed unambiguously"):
+            require_observed_darwin_child_provenance(100, 101, ["image"], ["mapping"], {"files": [1]}, {})
+        with self.assertRaisesRegex(RunnerError, "DYLD_PRINT_LIBRARIES evidence is missing"):
+            require_observed_darwin_child_provenance(100, 100, [], ["mapping"], {"files": [1]}, {})
+        with self.assertRaisesRegex(RunnerError, "lacks runtime identity"):
+            require_observed_darwin_child_provenance(100, 100, ["image"], ["mapping"], {"files": [1]}, {})
+
+    def test_child_provenance_requires_full_same_pid_cache_mapping_and_runtime_identity(self):
+        from run import inspect_dyld_cache_set, require_observed_darwin_child_provenance
+        with tempfile.TemporaryDirectory() as temporary:
+            cache_path = Path(temporary) / "dyld_shared_cache_arm64e"
+            cache_path.write_bytes(self.cache_blob(b"C" * 16))
+            inventory = inspect_dyld_cache_set(cache_path)
+            mapping = inventory["files"][0]["mappings"][0]
+            runtime = {
+                "shared_cache_uuid": (b"C" * 16).hex(),
+                "shared_cache_base_address": 0x100000000 + 0x4000,
+                "shared_cache_slide": 0x4000,
+                "process_detached_from_shared_region": False,
+                "translated": False, "aot": False,
+            }
+            evidence = [{
+                "pid": 700, "path": str(cache_path),
+                "start": mapping["address"] + runtime["shared_cache_slide"],
+                "end": mapping["address"] + runtime["shared_cache_slide"] + mapping["size"],
+                "file_offset": mapping["file_offset"],
+                "device": inventory["files"][0]["device"],
+                "inode": inventory["files"][0]["inode"],
+                "size": inventory["files"][0]["size"],
+                "sha256": inventory["files"][0]["sha256"],
+            }]
+            proof = require_observed_darwin_child_provenance(
+                700, 700, ["/usr/lib/libfixture.dylib"], evidence, inventory, runtime
+            )
+            self.assertEqual(proof["child_pid"], 700)
+            self.assertEqual(proof["cache_file_count"], 1)
+            with self.assertRaisesRegex(RunnerError, "does not fully cover cache mapping"):
+                require_observed_darwin_child_provenance(
+                    700, 700, ["/usr/lib/libfixture.dylib"],
+                    [{**evidence[0], "end": evidence[0]["end"] - 1}], inventory, runtime
+                )
+            with self.assertRaisesRegex(RunnerError, "base/slide does not match"):
+                require_observed_darwin_child_provenance(
+                    700, 700, ["/usr/lib/libfixture.dylib"], evidence, inventory,
+                    {**runtime, "shared_cache_slide": 0x20000}
+                )
+    def test_current_process_task_adapter_fails_closed_off_macos(self):
+        from run import current_process_task_dyld_info
+        if sys.platform != "darwin":
+            with self.assertRaisesRegex(RunnerError, "requires 64-bit macOS"):
+                current_process_task_dyld_info()
 
 class LifecycleContractTests(unittest.TestCase):
     def test_read_only_output_lock_never_creates_or_changes_session_metadata(self):
@@ -1160,10 +1316,21 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             guard = self.output / (run.LOCK + ".guard")
             guard_stat = guard.stat()
             self.assertFalse((self.output / run.LOCK).exists())
+            journal = self.output / run.JOURNAL
+            journal.write_text("{}")
+            with self.assertRaisesRegex(run.RunnerError, "ambiguous pending transaction journal"):
+                run._main_legacy(
+                    args + ["--resume"], **providers, lifecycle_mode="verify",
+                    lifecycle=run.Lifecycle(self.output, None),
+                )
+            journal.unlink()
+            self.assertEqual(session_digest(), before_verify)
             verified = run._main_legacy(
                 args + ["--resume"], **providers, lifecycle_mode="verify",
                 lifecycle=run.Lifecycle(self.output, None),
             )
+            self.assertTrue(verified["complete"])
+            self.assertEqual(verified["actual_count"], 38)
             self.assertEqual(verified["status"], "VERIFIED")
             self.assertEqual(session_digest(), before_verify)
             self.assertEqual((guard.stat().st_ino, guard.stat().st_size, guard.stat().st_mtime_ns),
