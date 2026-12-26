@@ -1,5 +1,5 @@
 TEST_SUITE(GraphPresentation)
-SOURCES(automatic_preparation.cpp parallel_recording.cpp presentation.cpp model_visibility.h scene_switching.cpp)
+SOURCES(automatic_preparation.cpp parallel_recording.cpp presentation.cpp model_visibility.h scene_switching.cpp raster_readback.cpp)
 PRIVATE_DEPENDS(Application GraphPresentation Engine Ecs VulkanBackend)
 TEST_LABELS(heavy cpp renderer vulkan)
 set_tests_properties(GraphicsEngineGraphPresentationTests PROPERTIES TIMEOUT 80
@@ -17,3 +17,4 @@ add_raster_probe(GraphRasterPair "GraphPresentation.ParallelSecondariesPreserve*
 add_raster_probe(GraphRasterPairAfterPreparation
     "GraphPresentation.Automatic*:GraphPresentation.ParallelSecondariesPreserve*:GraphPresentation.TexturedObjCulls*")
 add_raster_probe(GraphRasterShuffled "GraphPresentation.*" "--gtest_shuffle" "--gtest_random_seed=2718")
+add_raster_probe(GraphRasterReadbackAlone "GraphPresentation.OffscreenCubeFaces*")
