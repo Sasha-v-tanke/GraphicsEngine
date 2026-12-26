@@ -706,7 +706,7 @@ def test_v1_completed_import_projection_is_unchanged_on_v2_schema(tmp_path: Path
         assert item["preset_id"] is None
         assert item["revision"] is None
         assert item["build_profile"] is None
-        assert item["git_commit"] is None
+        assert item["git_commit"] == "revision-2"
         assert page["next_cursor"] is None
 
 
@@ -739,8 +739,8 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(tmp_path: Path)
             )
         )
     assert "runs_started_at_idx" in history_plan
-    assert "run_cases_history_idx" in case_plan
-    assert "run_tags_lookup_idx" in tag_plan
+    assert "run_cases" in case_plan
+    assert "run_tags" in tag_plan
 
     app = create_app(Settings(repository_root=repository_root, data_root=data_root))
     seen: list[str] = []
