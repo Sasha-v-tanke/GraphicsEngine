@@ -6,43 +6,73 @@
 
 ## Подмодули и зависимости
 
+Направление ребра `A → B` означает, что production-исходник или заголовок модуля A
+непосредственно включает заголовок модуля B. Аудит выполнен по всем 40 production-файлам
+`.h/.cpp` под `graphics/vulkan/`, без каталога `test/`. Корневые API-заголовки отнесены
+к модулю по назначению: `descriptor_manager.h` — `descriptor`; `device.h`,
+`instance.h`, `physical_device.h` — `device`; `clear_present_path.h`,
+`glfw_surface.h`, `swapchain.h` — `presentation`; `frame_context.h` и
+`submission_manager.h` — `submission`; `resource_conversion.h` и
+`resource_state.h` — `resource`. Остальные файлы относятся к модулю по первому
+каталогу после `graphics/vulkan/`.
+
 ```mermaid
 flowchart TD
+    command --> resource
+    device --> descriptor
+    device --> resource
+    memory --> device
+    memory --> resource
+    pipeline --> descriptor
+    pipeline --> device
     presentation --> command
     presentation --> device
     presentation --> memory
     presentation --> resource
     presentation --> submission
     presentation --> transfer
+    submission --> command
+    submission --> device
     transfer --> device
     transfer --> memory
     transfer --> resource
     transfer --> submission
-    memory --> device
-    memory --> resource
-    device --> descriptor
-    device --> resource
-    pipeline --> descriptor
-    submission --> command
-    submission --> device
 ```
 
-Граф ацикличен. Вершины без внутренних исходящих рёбер: `command`, `descriptor` и `resource`.
-Зависимости подтверждаются include-графом текущих production-файлов:
+Граф ацикличен. Единственные вершины без исходящих рёбер (sink vertices) — `descriptor`
+и `resource`. В частности, `command → resource` следует из compute recording contract,
+а `pipeline → device` — из публичной сигнатуры `VulkanGraphicsPipeline`, принимающей
+`VulkanDevice`.
 
-- `device` — instance, physical-device и logical-device bootstrap; `device.h` использует
-  descriptor contracts, а `device.cpp` — resource conversion.
-- `memory` — allocation; использует `device` и `resource`.
-- `pipeline` — graphics pipeline и cache; использует `descriptor`.
-- `presentation` — clear/present, swapchain и GLFW surface; использует `command`, `device`,
-  `memory`, `resource`, `submission` и `transfer`.
-- `submission` — frame context и queue submission; frame context использует `command` и `device`.
-- `transfer` — upload/readback; использует `device`, `memory`, `resource` и `submission`.
-- `command`, `descriptor`, `resource` — command recording scopes, descriptor management,
-  resource conversion/state tracking соответственно.
+Полный перечень обнаруженных прямых межмодульных production includes (путь и номер строки
+относительно соответствующего файла на проверенном HEAD):
 
-Рёбра — зависимости включения/компиляции, а не утверждение о runtime ownership. Публичный
-backend-independent слой Graphics не зависит от этих внутренних Vulkan-подмодулей.
+| Ребро | Прямые include sites |
+| --- | --- |
+| `command → resource` | `command/compute_scope.h:12` |
+| `device → descriptor` | `device.h:13`; `physical_device.h:11` |
+| `device → resource` | `device/device.cpp:2` |
+| `memory → device` | `memory/memory.cpp:12` |
+| `memory → resource` | `memory/memory.h:12`; `memory/memory.cpp:13` |
+| `pipeline → descriptor` | `pipeline/graphics_pipeline.cpp:9`; `pipeline/pipeline_manager.h:9` |
+| `pipeline → device` | `pipeline/graphics_pipeline.h:6` |
+| `presentation → command` | `presentation/clear_present_path.cpp:8` |
+| `presentation → device` | `glfw_surface.h:8`; `swapchain.h:8,9` |
+| `presentation → memory` | `presentation/presentation.cpp:25` |
+| `presentation → resource` | `presentation/clear_present_path.cpp:7`; `presentation/presentation.cpp:27` |
+| `presentation → submission` | `clear_present_path.h:12,13` |
+| `presentation → transfer` | `presentation/presentation.cpp:28,29` |
+| `submission → command` | `submission/frame_context.cpp:7` |
+| `submission → device` | `frame_context.h:13`; `submission_manager.h:10` |
+| `transfer → device` | `transfer/upload_manager.h:12` |
+| `transfer → memory` | `transfer/readback_manager.cpp:17`; `transfer/upload_manager.h:13` |
+| `transfer → resource` | `transfer/readback_manager.cpp:18`; `transfer/upload_manager.h:14` |
+| `transfer → submission` | `transfer/readback_manager.cpp:19`; `transfer/upload_manager.h:15` |
+
+Этот список фиксирует только прямые include-зависимости между Vulkan-модулями; общие
+Graphics/Common/Vulkan/Window и сторонние библиотеки исключены. Внутримодульные includes
+не создают рёбер графа. Зависимости не являются утверждением о runtime ownership.
+Публичный backend-independent слой Graphics не зависит от этих внутренних Vulkan-подмодулей.
 
 ## SDK header manifest
 
