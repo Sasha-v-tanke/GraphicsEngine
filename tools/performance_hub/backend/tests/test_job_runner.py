@@ -469,7 +469,8 @@ def publish():
     shutil.copyfile(snapshot, report)
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
         db.execute(
-            "CREATE TABLE IF NOT EXISTS runs (run_id, job_id, canonical_job_id, import_key, source, status)"
+            "CREATE TABLE IF NOT EXISTS runs (run_id, job_id, canonical_job_id, import_key, "
+            "source, status)"
         )
         db.execute(
             "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', 'completed')",

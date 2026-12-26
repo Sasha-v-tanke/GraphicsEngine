@@ -317,7 +317,9 @@ def import_report(
         if not run_id:
             raise ImportServiceError("import_failed", "Native importer did not return RunId")
         if job is not None and run_id != str(job.run_link_id):
-            raise ImportServiceError("import_failed", "Native importer returned a different reserved RunId")
+            raise ImportServiceError(
+                "import_failed", "Native importer returned a different reserved RunId"
+            )
         return ImportOutcome(run_id, False)
     finally:
         # Unlock by closing the last reference to the shared file description.

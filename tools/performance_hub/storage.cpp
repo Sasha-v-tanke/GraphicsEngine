@@ -2,6 +2,7 @@
 #include "tools/performance_hub/storage_internal.h"
 
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -272,6 +273,15 @@ Result<void> ValidateV1Schema(sqlite3* database, const char* schema) {
     return {};
 }
 
+std::string NormalizeSql(std::string_view sql) {
+    std::string normalized;
+    normalized.reserve(sql.size());
+    for (const char character: sql)
+        if (!std::isspace(static_cast<unsigned char>(character)))
+            normalized.push_back(character);
+    return normalized;
+}
+
 Result<void> ValidateV2Schema(sqlite3* database) {
     constexpr std::array<std::string_view, 20> columns{"canonical_job_id",
                                                        "import_key",
@@ -323,6 +333,21 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     Statement tags(database, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_tags'");
     if (!tags.ready() || sqlite3_step(tags.get()) != SQLITE_ROW)
         return std::unexpected(MakeError(ErrorCode::migration, "missing v2 run_tags projection"));
+    Statement artifact_schema(database, "SELECT sql FROM sqlite_master WHERE type='table' AND name='artifacts'");
+    if (!artifact_schema.ready() || sqlite3_step(artifact_schema.get()) != SQLITE_ROW) {
+        return std::unexpected(MakeError(ErrorCode::migration, "missing v2 artifacts table"));
+    }
+    const auto* artifact_sql = sqlite3_column_text(artifact_schema.get(), 0);
+    constexpr std::string_view expected_artifacts =
+            "CREATE TABLE artifacts(run_id TEXT NOT NULL REFERENCES runs(run_id), "
+            "relative_path TEXT NOT NULL, content_hash TEXT NOT NULL, "
+            "byte_size INTEGER NOT NULL CHECK(byte_size >= 0), type TEXT NOT NULL, "
+            "PRIMARY KEY(run_id, relative_path))";
+    if (artifact_sql == nullptr ||
+        NormalizeSql(reinterpret_cast<const char*>(artifact_sql)) != NormalizeSql(expected_artifacts)) {
+        return std::unexpected(
+                MakeError(ErrorCode::migration, "v2 artifacts constraints or foreign key differ from contract"));
+    }
     Statement foreign_keys(database, "PRAGMA foreign_key_check");
     if (!foreign_keys.ready() || sqlite3_step(foreign_keys.get()) != SQLITE_DONE)
         return std::unexpected(MakeError(ErrorCode::migration, "v2 foreign-key integrity check failed"));

@@ -143,7 +143,8 @@ class JobStore:
         )
         with self._db:
             self._db.execute(
-                "INSERT INTO jobs(id, created_at, status, snapshot, run_link_id) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO jobs(id, created_at, status, snapshot, run_link_id) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     str(record.id),
                     record.created_at.isoformat(),

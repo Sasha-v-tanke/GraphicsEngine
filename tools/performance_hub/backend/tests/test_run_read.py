@@ -354,13 +354,19 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "CREATE TABLE runs ("
             "run_id TEXT PRIMARY KEY,status TEXT NOT NULL,source TEXT NOT NULL,"
             "started_at_utc TEXT,ended_at_utc TEXT,job_id TEXT NOT NULL,git_revision TEXT NOT NULL,"
-            "environment_fingerprint TEXT NOT NULL,build_fingerprint TEXT NOT NULL,run_config_json TEXT NOT NULL,"
-            "failure_reason TEXT,canonical_job_id TEXT,import_key TEXT,legacy_import_key TEXT,git_branch TEXT,"
-            "git_dirty INTEGER,tags_json TEXT,build_profile TEXT,preset_id TEXT,preset_revision INTEGER,"
+            "environment_fingerprint TEXT NOT NULL,build_fingerprint TEXT NOT NULL,"
+        "run_config_json TEXT NOT NULL,"
+            "failure_reason TEXT,canonical_job_id TEXT,import_key TEXT,legacy_import_key TEXT,"
+        "git_branch TEXT,"
+            "git_dirty INTEGER,tags_json TEXT,build_profile TEXT,preset_id TEXT,"
+        "preset_revision INTEGER,"
             "machine_name TEXT,os TEXT,architecture TEXT,compiler TEXT,cpu TEXT,gpu TEXT,"
             "history_seq INTEGER NOT NULL UNIQUE,created_at_utc TEXT)"
         )
-        db.execute("CREATE TABLE run_cases (run_id TEXT,case_key TEXT,outcome TEXT,PRIMARY KEY(run_id,case_key))")
+        db.execute(
+        "CREATE TABLE run_cases (run_id TEXT,case_key TEXT,outcome TEXT,"
+        "PRIMARY KEY(run_id,case_key))"
+    )
         db.execute(
             "CREATE TABLE run_tags (key TEXT NOT NULL,value TEXT NOT NULL,run_id TEXT NOT NULL,"
             "PRIMARY KEY(key,value,run_id))"
@@ -385,7 +391,11 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
                     None,
                     "main" if index % 2 else None,
                     0 if index % 2 else None,
-                    json.dumps({"team": ["engine", "graphics"], "host": ["linux"]}) if index % 2 else None,
+                    (
+                        json.dumps({"team": ["engine", "graphics"], "host": ["linux"]})
+                        if index % 2
+                        else None
+                    ),
                     "benchmark" if index % 2 else None,
                     None,
                     None,
@@ -441,8 +451,14 @@ def test_v2_history_cursor_is_signed_query_bound_and_high_water_stable(tmp_path:
         assert new_id not in {item["run_id"] for item in first["items"] + second["items"]}
 
         tampered = cursor[:-1] + ("A" if cursor[-1] != "A" else "B")
-        assert client.get(f"/api/v2/runs?limit=2&sort=-started_at&cursor={tampered}").status_code == 422
-        assert client.get(f"/api/v2/runs?limit=3&sort=-started_at&cursor={cursor}").status_code == 422
+        assert (
+            client.get(f"/api/v2/runs?limit=2&sort=-started_at&cursor={tampered}").status_code
+            == 422
+        )
+        assert (
+            client.get(f"/api/v2/runs?limit=3&sort=-started_at&cursor={cursor}").status_code
+            == 422
+        )
         assert client.get(f"/api/v2/runs?limit=2&sort=source&cursor={cursor}").status_code == 422
 
 
@@ -466,9 +482,24 @@ def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -
         }
         response = client.get("/api/v2/runs", params={"filters": json.dumps(filters), "limit": 10})
         assert response.status_code == 200, response.text
-        assert [item["run_id"] for item in response.json()["items"]] == [run_ids[4], run_ids[2], run_ids[0]]
-        assert all(item["tags"] == {"team": ["engine", "graphics"], "host": ["linux"]} for item in response.json()["items"])
+        assert [item["run_id"] for item in response.json()["items"]] == [
+            run_ids[4],
+            run_ids[2],
+            run_ids[0],
+        ]
+        assert all(
+            item["tags"] == {"team": ["engine", "graphics"], "host": ["linux"]}
+            for item in response.json()["items"]
+        )
 
-        invalid = filters | {"started_at": {"from": "2026-12-28T00:00:00Z", "to": "2026-12-27T00:00:00Z"}}
-        assert client.get("/api/v2/runs", params={"filters": json.dumps(invalid)}).status_code == 422
+        invalid = filters | {
+            "started_at": {
+                "from": "2026-12-28T00:00:00Z",
+                "to": "2026-12-27T00:00:00Z",
+            }
+        }
+        assert (
+            client.get("/api/v2/runs", params={"filters": json.dumps(invalid)}).status_code
+            == 422
+        )
         assert client.get("/api/v2/runs?filters=%7B%22unknown%22%3A1%7D").status_code == 422

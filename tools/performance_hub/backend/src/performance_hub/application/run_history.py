@@ -150,7 +150,9 @@ def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
             ):
                 raise ValueError
         except (ValueError, TypeError):
-            raise ApiError(422, "invalid_filter", "case must be a canonical case identity") from None
+            raise ApiError(
+                422, "invalid_filter", "case must be a canonical case identity"
+            ) from None
         result["case"] = case
     if "tags" in filters:
         tags = filters["tags"]
@@ -174,7 +176,9 @@ def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
                     raise ApiError(422, "invalid_filter", "tag values must be strings")
                 normalized = unicodedata.normalize("NFC", value.strip())
                 if not normalized or len(normalized.encode("utf-8")) > 256:
-                    raise ApiError(422, "invalid_filter", "tag values must be non-empty and at most 256 bytes")
+                    raise ApiError(
+                        422, "invalid_filter", "tag values must be non-empty and at most 256 bytes"
+                    )
                 normalized_values.add(normalized)
             by_key.setdefault(key, set()).update(normalized_values)
         result["tags"] = [
@@ -237,7 +241,9 @@ def _verify_cursor(root: Path, token: str | None) -> dict[str, Any] | None:
             raise ValueError("shape")
         return payload
     except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError, binascii.Error):
-        raise ApiError(422, "invalid_cursor", "Run history cursor is invalid or has been modified") from None
+        raise ApiError(
+            422, "invalid_cursor", "Run history cursor is invalid or has been modified"
+        ) from None
 
 
 def _summary(row: sqlite3.Row) -> dict[str, Any]:
@@ -297,7 +303,9 @@ def list_runs_v2(
     if position is not None and (
         position["filters"] != digest or position["sort"] != sort or position["limit"] != limit
     ):
-        raise ApiError(422, "cursor_mismatch", "Cursor belongs to a different filter, sort or page size")
+        raise ApiError(
+            422, "cursor_mismatch", "Cursor belongs to a different filter, sort or page size"
+        )
 
     clauses = ["r.status IN ('completed','failed','interrupted','cancelled')"]
     parameters: list[object] = []
@@ -322,7 +330,9 @@ def list_runs_v2(
                 clauses.append(f"r.{column} = ?")
                 parameters.append(canonical[key])
     if "case" in canonical:
-        clauses.append("EXISTS (SELECT 1 FROM run_cases c WHERE c.run_id=r.run_id AND c.case_key=?)")
+        clauses.append(
+            "EXISTS (SELECT 1 FROM run_cases c WHERE c.run_id=r.run_id AND c.case_key=?)"
+        )
         parameters.append(canonical["case"])
     for tag in canonical.get("tags", []):
         values = tag["values"]
@@ -342,9 +352,12 @@ def list_runs_v2(
             db.execute("BEGIN")
             high_water = db.execute("SELECT COALESCE(MAX(history_seq),0) FROM runs").fetchone()[0]
             rows = db.execute(
-                "SELECT r.run_id,r.canonical_job_id,r.source,r.status,r.created_at_utc,r.started_at_utc,"
-                "r.ended_at_utc,r.preset_id,r.preset_revision,r.git_branch,r.git_revision,r.git_dirty,"
-                "r.build_profile,r.machine_name,r.os,r.architecture,r.compiler,r.cpu,r.gpu,r.tags_json,"
+                "SELECT r.run_id,r.canonical_job_id,r.source,r.status,r.created_at_utc,"
+                "r.started_at_utc,"
+                "r.ended_at_utc,r.preset_id,r.preset_revision,r.git_branch,"
+                "r.git_revision,r.git_dirty,"
+                "r.build_profile,r.machine_name,r.os,r.architecture,r.compiler,"
+                "r.cpu,r.gpu,r.tags_json,"
                 "(SELECT COUNT(*) FROM run_cases c WHERE c.run_id=r.run_id) AS case_count,"
                 "r.run_config_json,r.history_seq "
                 f"FROM runs r WHERE {query_filter} AND r.history_seq<=? "
@@ -369,7 +382,9 @@ def list_runs_v2(
             if str(parsed_last_id) != last_id:
                 raise ValueError("non-canonical UUID")
         except ValueError:
-            raise ApiError(422, "invalid_cursor", "Run history cursor position is invalid") from None
+            raise ApiError(
+                422, "invalid_cursor", "Run history cursor position is invalid"
+            ) from None
         if last_null:
             seek_clause = (
                 f" AND r.{field} IS NULL AND (r.history_seq < ? OR "
@@ -388,9 +403,12 @@ def list_runs_v2(
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
             rows = db.execute(
-                "SELECT r.run_id,r.canonical_job_id,r.source,r.status,r.created_at_utc,r.started_at_utc,"
-                "r.ended_at_utc,r.preset_id,r.preset_revision,r.git_branch,r.git_revision,r.git_dirty,"
-                "r.build_profile,r.machine_name,r.os,r.architecture,r.compiler,r.cpu,r.gpu,r.tags_json,"
+                "SELECT r.run_id,r.canonical_job_id,r.source,r.status,r.created_at_utc,"
+                "r.started_at_utc,"
+                "r.ended_at_utc,r.preset_id,r.preset_revision,r.git_branch,"
+                "r.git_revision,r.git_dirty,"
+                "r.build_profile,r.machine_name,r.os,r.architecture,r.compiler,"
+                "r.cpu,r.gpu,r.tags_json,"
                 "(SELECT COUNT(*) FROM run_cases c WHERE c.run_id=r.run_id) AS case_count,"
                 "r.run_config_json,r.history_seq "
                 f"FROM runs r WHERE {query_filter} AND r.history_seq<=? {seek_clause} "

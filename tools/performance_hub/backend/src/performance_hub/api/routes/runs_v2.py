@@ -74,7 +74,9 @@ async def list_runs(
         try:
             parsed_filters = json.loads(filters, object_pairs_hook=unique_object)
         except (json.JSONDecodeError, TypeError, ValueError):
-            raise ApiError(422, "invalid_filter", "filters must be valid JSON without duplicate keys") from None
+            raise ApiError(
+                422, "invalid_filter", "filters must be valid JSON without duplicate keys"
+            ) from None
     try:
         page = await asyncio.to_thread(
             list_runs_v2, settings.data_root, limit, sort, parsed_filters, cursor

@@ -56,7 +56,9 @@ def test_v1_jobs_migrate_as_measurements_and_preserve_rowid(tmp_path: Path) -> N
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         migrated = db.execute(
-            "SELECT rowid, id, status, run_id, kind, run_link_id, started_at, ended_at FROM jobs WHERE id=?", (job_id,)
+            "SELECT rowid, id, status, run_id, kind, run_link_id, started_at, ended_at "
+            "FROM jobs WHERE id=?",
+            (job_id,),
         ).fetchone()
         assert migrated[:5] == (original_rowid, job_id, "queued", None, "measurement")
         assert UUID(migrated[5])
