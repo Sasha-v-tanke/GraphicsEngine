@@ -1092,6 +1092,17 @@ def copy_immutable(source, destination):
     write_immutable(destination, Path(source).read_bytes())
 
 
+def preserve_build_snapshot(source, destination, committed):
+    source = Path(source)
+    destination = Path(destination)
+    if committed:
+        if (not destination.is_file() or destination.is_symlink()
+                or digest(destination) != digest(source)):
+            raise RunnerError("trusted build evidence snapshot missing or changed: " + str(destination))
+        return
+    copy_immutable(source, destination)
+
+
 def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
               identity_digest, records, expected, phase="execute", resume=False,
               fault_hook=None, boundary=None, allow_unprepared=False):
@@ -1189,11 +1200,7 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
     for trusted_source, snapshot in (
             (cache, directory / "CMakeCache.txt"),
             (compile_db, directory / "compile_commands.json")):
-        if resume and not allow_unprepared:
-            if not snapshot.is_file() or digest(snapshot) != digest(trusted_source):
-                raise RunnerError("trusted build evidence snapshot missing or changed: " + str(snapshot))
-        else:
-            copy_immutable(trusted_source, snapshot)
+        preserve_build_snapshot(trusted_source, snapshot, committed=(old is not None))
 
     if old is None:
         atomic_write(identity_path, canonical(saved))
@@ -1284,11 +1291,25 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
     else:
         output.mkdir(parents=True, exist_ok=False)
 
+    startup_paused = False
+
+    def startup_boundary():
+        nonlocal startup_paused
+        if lifecycle is not None:
+            try:
+                lifecycle.boundary()
+            except PauseRequested:
+                startup_paused = True
+
     with OutputLock(output, "0" * 64, args.recover_stale_lock) as lock:
         verify_layout(output)
+        startup_boundary()
         host = host_provider() if host_provider else host_state()
+        startup_boundary()
         git = git_provider(root) if git_provider else git_state(root)
+        startup_boundary()
         cmake_version = command(["cmake", "--version"])
+        startup_boundary()
         if not cmake_version.strip():
             raise RunnerError("CMake version metadata unavailable")
         cases = smoke_matrix() if args.smoke else matrix()
@@ -1345,8 +1366,9 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
         def boundary():
             if lifecycle is not None:
                 lifecycle.boundary()
-        paused = False
-        if lifecycle_mode in (None, "prepare"):
+        paused = startup_paused
+        catalog_complete = False
+        if lifecycle_mode in (None, "prepare") and not paused:
             for (config, alloc), label in zip(configurations, labels):
                 try:
                     boundary()
@@ -1371,7 +1393,9 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                     except PauseRequested:
                         paused = True
                         break
-        elif lifecycle_mode in ("run", "verify"):
+                if not paused:
+                    catalog_complete = True
+        elif lifecycle_mode in ("run", "verify") and not paused:
             validate_preparation(output, identity_digest)
             for config, alloc in configurations:
                 try:
@@ -1383,14 +1407,16 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 except PauseRequested:
                     paused = True
                     break
+            if not paused:
+                catalog_complete = True
         if lifecycle_mode == "prepare" and not paused:
             preparation = read_json(output / PREPARATION, "preparation manifest")
             if set(preparation.get("snapshots", {})) != set(labels):
                 raise RunnerError("preparation incomplete; all four snapshots must commit")
-        if lifecycle_mode in ("run", "verify") and not paused:
+        if lifecycle_mode in (None, "run", "verify") and not paused:
             records = recover(output, identity_digest, expected,
-                              cases=sorted(cases), apply=(lifecycle_mode == "run"))
-        if lifecycle_mode == "run" and not paused:
+                              cases=sorted(cases), apply=(lifecycle_mode != "verify"))
+        if lifecycle_mode in (None, "run") and not paused:
             for config, alloc in configurations:
                 try:
                     boundary()
@@ -1401,11 +1427,15 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 except PauseRequested:
                     paused = True
                     break
+        if not paused:
+            try:
+                boundary()
+            except PauseRequested:
+                paused = True
         if paused:
-            if lifecycle is not None:
-                lifecycle.consume_request()
             records = recover(output, identity_digest, expected,
-                              cases=sorted(cases), apply=True)
+                              cases=sorted(cases),
+                              apply=(catalog_complete and lifecycle_mode != "verify"))
             result = {"complete": False, "actual_count": len(records),
                       "expected_count": len(expected), "status": "PAUSED"}
         elif lifecycle_mode in ("prepare", "verify"):
@@ -1417,6 +1447,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
         if lifecycle is not None:
             if paused:
                 lifecycle.write_state(identity_digest, records, expected, "PAUSED")
+                lifecycle.consume_request()
             elif lifecycle_mode == "prepare":
                 lifecycle.write_state(identity_digest, records, expected, "PREPARED")
             elif lifecycle_mode == "verify":

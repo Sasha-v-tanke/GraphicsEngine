@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -459,75 +461,45 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
 
 
 
-    def test_owner_lifecycle_prepare_pause_resume_verify_uses_pinned_builds(self):
-        import run
-        host = json.loads(self.env["GE_FIXTURE_HOST"])
-        git = json.loads(self.env["GE_FIXTURE_GIT"])
-        observations = {"meminfo": "MemFree: 1"}
-        args = [str(self.output), "--smoke", "--repetitions", "1", "--min-time", "0.001s"]
-        providers = {
-            "root_override": self.root,
-            "host_provider": lambda: host,
-            "git_provider": lambda ignored: git,
-            "observations_provider": lambda: observations,
-        }
-        with mock.patch.dict(os.environ, self.env):
-            with mock.patch("run.run_isolated", wraps=run.run_isolated) as prepare_children:
-                prepared = run._main_legacy(
-                    args, **providers, lifecycle_mode="prepare",
-                    lifecycle=run.Lifecycle(self.output, None),
-                )
-            self.assertEqual(prepared["status"], "PREPARED")
-            prepare_args = [call.args[0] for call in prepare_children.call_args_list]
-            self.assertEqual(sum("--preset" in command for command in prepare_args), 4)
-            self.assertEqual(sum("--build" in command for command in prepare_args), 4)
-            self.assertEqual(set(json.loads((self.output / "preparation.json").read_text())["snapshots"]), {
-                "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"
-            })
-            self.assertFalse(self.invocations.exists())
 
-            class PauseAfterFirstCommit(run.Lifecycle):
-                def __init__(self, output):
-                    super().__init__(output, None)
-                    self.boundaries = 0
+    def test_committed_build_snapshot_is_never_recreated_or_overwritten(self):
+        from run import preserve_build_snapshot, RunnerError
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "build-cache"
+            snapshot = root / "committed-cache"
+            source.write_bytes(b"current build cache")
+            with self.assertRaisesRegex(RunnerError, "snapshot missing or changed"):
+                preserve_build_snapshot(source, snapshot, committed=True)
+            self.assertFalse(snapshot.exists())
+            snapshot.write_bytes(b"tampered committed snapshot")
+            with self.assertRaisesRegex(RunnerError, "snapshot missing or changed"):
+                preserve_build_snapshot(source, snapshot, committed=True)
+            self.assertEqual(snapshot.read_bytes(), b"tampered committed snapshot")
+            snapshot.unlink()
+            preserve_build_snapshot(source, snapshot, committed=False)
+            self.assertEqual(snapshot.read_bytes(), source.read_bytes())
+            source.write_bytes(b"later build cache")
+            with self.assertRaisesRegex(RunnerError, "trusted evidence would be overwritten"):
+                preserve_build_snapshot(source, snapshot, committed=False)
+            self.assertEqual(snapshot.read_bytes(), b"current build cache")
 
-                def boundary(self):
-                    self.boundaries += 1
-                    if self.boundaries == 15:
-                        self.reason = "fixture-pause"
-                        raise run.PauseRequested(self.reason)
-
-            with mock.patch("run.run_isolated", wraps=run.run_isolated) as run_children:
-                paused = run._main_legacy(
-                    args + ["--resume"], **providers, lifecycle_mode="run",
-                    lifecycle=PauseAfterFirstCommit(self.output),
-                )
-            self.assertEqual(paused["status"], "PAUSED")
-            self.assertEqual(paused["actual_count"], 1)
-            self.assertEqual(len(self.invocations.read_text().splitlines()), 1)
-            run_args = [call.args[0] for call in run_children.call_args_list]
-            self.assertFalse(any("--preset" in command or "--build" in command for command in run_args))
-
-            with mock.patch("run.run_isolated", wraps=run.run_isolated) as resumed_children:
-                completed = run._main_legacy(
-                    args + ["--resume"], **providers, lifecycle_mode="run",
-                    lifecycle=run.Lifecycle(self.output, None),
-                )
-            self.assertTrue(completed["complete"])
-            self.assertEqual(completed["actual_count"], 38)
-            invocation_ids = self.invocations.read_text().splitlines()
-            self.assertEqual(len(invocation_ids), 38)
-            self.assertEqual(len(set(invocation_ids)), 38)
-            resumed_args = [call.args[0] for call in resumed_children.call_args_list]
-            self.assertFalse(any("--preset" in command or "--build" in command for command in resumed_args))
-
-            verified = run._main_legacy(
-                args + ["--resume"], **providers, lifecycle_mode="verify",
-                lifecycle=run.Lifecycle(self.output, None),
-            )
-            self.assertEqual(verified["status"], "VERIFIED")
-            self.assertEqual(len(self.invocations.read_text().splitlines()), 38)
-
+    def test_pause_request_survives_until_paused_state_is_durable(self):
+        from run import Lifecycle, pause_session, PAUSE_REQUEST, LIFECYCLE_STATE
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            (output / "identity.json").write_text("{}")
+            pause_session(output)
+            lifecycle = Lifecycle(output, None)
+            lifecycle.write_state("0" * 64, {}, {"a", "b"}, "PAUSED")
+            state = json.loads((output / LIFECYCLE_STATE).read_text())
+            self.assertEqual(state["status"], "PAUSED")
+            self.assertTrue((output / PAUSE_REQUEST).exists())
+            lifecycle.consume_request()
+            self.assertFalse((output / PAUSE_REQUEST).exists())
+            persisted = json.loads((output / LIFECYCLE_STATE).read_text())
+            self.assertEqual(persisted["status"], "PAUSED")
+            self.assertEqual(persisted["next_record_id"], "a")
 
 class LifecycleContractTests(unittest.TestCase):
     def test_time_budget_parser_is_strict(self):
@@ -614,8 +586,6 @@ class LifecycleContractTests(unittest.TestCase):
             self.assertTrue(mocked.call_args.kwargs["start_new_session"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 def _stale_takeover_worker(output, barrier, release, results):
@@ -722,6 +692,31 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
 
 
 class FullRunnerFixtureIntegrationTests(unittest.TestCase):
+    def _pause_while_fake_child_is_running(self, phase):
+        marker = self.root / (phase + ".pid")
+        release = self.root / (phase + ".release")
+        self.env["GE_FIXTURE_CHILD_PHASE"] = phase
+        self.env["GE_FIXTURE_CHILD_STARTED"] = str(marker)
+        self.env["GE_FIXTURE_CHILD_RELEASE"] = str(release)
+        observed = threading.Event()
+
+        def request_pause():
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            if not marker.exists():
+                return
+            child_pid = int(marker.read_text())
+            os.kill(child_pid, 0)
+            import run
+            run._PAUSE_SIGNAL = True
+            observed.set()
+            release.touch()
+
+        thread = threading.Thread(target=request_pause, daemon=True)
+        thread.start()
+        return thread, observed
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
@@ -803,6 +798,18 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             import os
             import pathlib
             import sys
+            import time
+            def wait_for_parent_release(phase):
+                if os.environ.get("GE_FIXTURE_CHILD_PHASE") != phase:
+                    return
+                marker = pathlib.Path(os.environ["GE_FIXTURE_CHILD_STARTED"])
+                release = pathlib.Path(os.environ["GE_FIXTURE_CHILD_RELEASE"])
+                marker.write_text(str(os.getpid()))
+                deadline = time.monotonic() + 10
+                while not release.exists() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                if not release.exists():
+                    raise SystemExit("fixture child release timed out")
             args = sys.argv[1:]
             if args == ["--version"]:
                 print("cmake version 3.30.0-fixture")
@@ -815,6 +822,7 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                 (build / "compile_commands.json").write_text(json.dumps([
                     {"directory": str(build), "file": "fixture.cpp",
                      "command": compiler + " -std=c++23 -c fixture.cpp"}]))
+                wait_for_parent_release("configure")
                 print("configured")
             elif "--build" in args:
                 build = pathlib.Path(args[args.index("--build") + 1])
@@ -826,6 +834,7 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                 source = pathlib.Path(os.environ["GE_FIXTURE_BINARY_SOURCE"]).read_text()
                 binary.write_text(source)
                 binary.chmod(0o755)
+                wait_for_parent_release("build")
                 print("built")
             else:
                 raise SystemExit("unexpected fake cmake arguments: " + repr(args))
@@ -851,8 +860,20 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             import os
             import re
             import sys
+            import time
             from pathlib import Path
             from run import matrix
+            def wait_for_parent_release(phase):
+                if os.environ.get("GE_FIXTURE_CHILD_PHASE") != phase:
+                    return
+                marker = Path(os.environ["GE_FIXTURE_CHILD_STARTED"])
+                release = Path(os.environ["GE_FIXTURE_CHILD_RELEASE"])
+                marker.write_text(str(os.getpid()))
+                deadline = time.monotonic() + 10
+                while not release.exists() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                if not release.exists():
+                    raise SystemExit("fixture child release timed out")
             if "--benchmark_list_tests=true" in sys.argv:
                 with open(os.environ["GE_FIXTURE_CATALOG"], "a") as catalog:
                     catalog.write(str(Path(__file__).parent.parent.name) + "\\n")
@@ -876,6 +897,7 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                           "allocations_available": int(alloc)}
                 if alloc:
                     record["cpp_new_calls_per_iteration"] = 0.0
+            wait_for_parent_release("measurement")
             output.write_text(json.dumps({"benchmarks": [record]}))
             """)
         self.env["GE_FIXTURE_BINARY_SOURCE"] = str(self.root / "binary-source.py")
@@ -1042,6 +1064,248 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                  host_provider=lambda: {},
                  git_provider=lambda root: {},
                  observations_provider=lambda: {})
+
+
+    def test_owner_lifecycle_prepare_pause_resume_verify_uses_pinned_builds(self):
+        import run
+        run._PAUSE_SIGNAL = False
+        host = json.loads(self.env["GE_FIXTURE_HOST"])
+        git = json.loads(self.env["GE_FIXTURE_GIT"])
+        observations = {"meminfo": "MemFree: 1"}
+        args = [str(self.output), "--smoke", "--repetitions", "1", "--min-time", "0.001s"]
+        providers = {
+            "root_override": self.root,
+            "host_provider": lambda: host,
+            "git_provider": lambda ignored: git,
+            "observations_provider": lambda: observations,
+        }
+        with mock.patch.dict(os.environ, self.env):
+            with mock.patch("run.run_isolated", wraps=run.run_isolated) as prepare_children:
+                prepared = run._main_legacy(
+                    args, **providers, lifecycle_mode="prepare",
+                    lifecycle=run.Lifecycle(self.output, None),
+                )
+            self.assertEqual(prepared["status"], "PREPARED")
+            prepare_args = [call.args[0] for call in prepare_children.call_args_list]
+            self.assertEqual(sum("--preset" in command for command in prepare_args), 4)
+            self.assertEqual(sum("--build" in command for command in prepare_args), 4)
+            self.assertEqual(set(json.loads((self.output / "preparation.json").read_text())["snapshots"]), {
+                "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"
+            })
+            self.assertFalse(self.invocations.exists())
+
+            thread, observed = self._pause_while_fake_child_is_running("measurement")
+            run._PAUSE_SIGNAL = False
+            with mock.patch.dict(os.environ, self.env):
+                with mock.patch("run.run_isolated", wraps=run.run_isolated) as run_children:
+                    paused = run._main_legacy(
+                        args + ["--resume"], **providers, lifecycle_mode="run",
+                        lifecycle=run.Lifecycle(self.output, None),
+                    )
+            thread.join(timeout=10)
+            self.assertTrue(observed.is_set(), "pause was not requested while measurement child was alive")
+            self.assertEqual(paused["status"], "PAUSED")
+            self.assertEqual(paused["actual_count"], 1)
+            self.assertEqual(len(self.invocations.read_text().splitlines()), 1)
+            run_args = [call.args[0] for call in run_children.call_args_list]
+            self.assertFalse(any("--preset" in command or "--build" in command for command in run_args))
+
+            run._PAUSE_SIGNAL = False
+            with mock.patch("run.run_isolated", wraps=run.run_isolated) as resumed_children:
+                completed = run._main_legacy(
+                    args + ["--resume"], **providers, lifecycle_mode="run",
+                    lifecycle=run.Lifecycle(self.output, None),
+                )
+            self.assertTrue(completed["complete"])
+            self.assertEqual(completed["actual_count"], 38)
+            invocation_ids = self.invocations.read_text().splitlines()
+            self.assertEqual(len(invocation_ids), 38)
+            self.assertEqual(len(set(invocation_ids)), 38)
+            resumed_args = [call.args[0] for call in resumed_children.call_args_list]
+            self.assertFalse(any("--preset" in command or "--build" in command for command in resumed_args))
+
+            verified = run._main_legacy(
+                args + ["--resume"], **providers, lifecycle_mode="verify",
+                lifecycle=run.Lifecycle(self.output, None),
+            )
+            self.assertEqual(verified["status"], "VERIFIED")
+            self.assertEqual(len(self.invocations.read_text().splitlines()), 38)
+
+
+
+    def test_each_of_four_partial_snapshot_commits_resumes_without_rebuild(self):
+        import run
+        run._PAUSE_SIGNAL = False
+        args_suffix = ["--smoke", "--repetitions", "1", "--min-time", "0.001s"]
+        host = json.loads(self.env["GE_FIXTURE_HOST"])
+        git = json.loads(self.env["GE_FIXTURE_GIT"])
+        providers = {
+            "root_override": self.root,
+            "host_provider": lambda: host,
+            "git_provider": lambda ignored: git,
+            "observations_provider": lambda: {"meminfo": "MemFree: 1"},
+        }
+        labels = ("Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc")
+        original_output = self.env["GE_FIXTURE_OUTPUT"]
+        try:
+            for committed_count in range(1, 5):
+                output = self.root / ("partial-" + str(committed_count))
+                self.env["GE_FIXTURE_OUTPUT"] = str(output)
+                args = [str(output)] + args_suffix
+
+                class PauseAfterSnapshot(run.Lifecycle):
+                    def __init__(self, path):
+                        super().__init__(path, None)
+                        self.boundaries = 0
+
+                    def boundary(self):
+                        self.boundaries += 1
+                        if self.boundaries == 4 + committed_count * 4:
+                            self.reason = "fixture-after-snapshot-" + str(committed_count)
+                            raise run.PauseRequested(self.reason)
+
+                with mock.patch.dict(os.environ, self.env):
+                    paused = run._main_legacy(
+                        args, **providers, lifecycle_mode="prepare",
+                        lifecycle=PauseAfterSnapshot(output),
+                    )
+                    self.assertEqual(paused["status"], "PAUSED")
+                    preparation = json.loads((output / "preparation.json").read_text())
+                    self.assertEqual(
+                        set(preparation["snapshots"]), set(labels[:committed_count])
+                    )
+
+                    with mock.patch("run.run_isolated", wraps=run.run_isolated) as resumed_children:
+                        prepared = run._main_legacy(
+                            args + ["--resume"], **providers, lifecycle_mode="prepare",
+                            lifecycle=run.Lifecycle(output, None),
+                        )
+                    self.assertEqual(prepared["status"], "PREPARED")
+                    commands = [call.args[0] for call in resumed_children.call_args_list]
+                    for label in labels[:committed_count]:
+                        self.assertFalse(any(
+                            ("--preset" in command or "--build" in command)
+                            and label in " ".join(command)
+                            for command in commands
+                        ), label + " was rebuilt after its snapshot commit")
+                    preparation = json.loads((output / "preparation.json").read_text())
+                    self.assertEqual(set(preparation["snapshots"]), set(labels))
+        finally:
+            self.env["GE_FIXTURE_OUTPUT"] = original_output
+
+
+    def test_pause_during_fake_configure_waits_for_child_then_resumes_without_reconfigure(self):
+        import run
+        run._PAUSE_SIGNAL = False
+        host = json.loads(self.env["GE_FIXTURE_HOST"])
+        git = json.loads(self.env["GE_FIXTURE_GIT"])
+        providers = {
+            "root_override": self.root,
+            "host_provider": lambda: host,
+            "git_provider": lambda ignored: git,
+            "observations_provider": lambda: {"meminfo": "MemFree: 1"},
+        }
+        args = [str(self.output), "--smoke", "--repetitions", "1", "--min-time", "0.001s"]
+        thread, observed = self._pause_while_fake_child_is_running("configure")
+        with mock.patch.dict(os.environ, self.env):
+            paused = run._main_legacy(
+                args, **providers, lifecycle_mode="prepare",
+                lifecycle=run.Lifecycle(self.output, None),
+            )
+        thread.join(timeout=10)
+        self.assertTrue(observed.is_set(), "pause was not requested while configure child was alive")
+        self.assertEqual(paused["status"], "PAUSED")
+        build_dir = self.output / "Debug-timing" / "build"
+        self.assertTrue((build_dir / "CMakeCache.txt").is_file())
+        self.assertFalse((self.output / "preparation.json").exists())
+        run._PAUSE_SIGNAL = False
+        with mock.patch.dict(os.environ, self.env):
+            with mock.patch("run.run_isolated", wraps=run.run_isolated) as resumed_children:
+                prepared = run._main_legacy(
+                    args + ["--resume"], **providers, lifecycle_mode="prepare",
+                    lifecycle=run.Lifecycle(self.output, None),
+                )
+        self.assertEqual(prepared["status"], "PREPARED")
+        resumed = [call.args[0] for call in resumed_children.call_args_list]
+        self.assertFalse(any("--preset" in command and "Debug-timing" in " ".join(command)
+                             for command in resumed))
+        self.assertTrue(any("--build" in command and "Debug-timing" in " ".join(command)
+                            for command in resumed))
+
+
+    def test_pause_during_fake_build_commits_snapshot_before_resume(self):
+        import run
+        run._PAUSE_SIGNAL = False
+        host = json.loads(self.env["GE_FIXTURE_HOST"])
+        git = json.loads(self.env["GE_FIXTURE_GIT"])
+        providers = {
+            "root_override": self.root,
+            "host_provider": lambda: host,
+            "git_provider": lambda ignored: git,
+            "observations_provider": lambda: {"meminfo": "MemFree: 1"},
+        }
+        args = [str(self.output), "--smoke", "--repetitions", "1", "--min-time", "0.001s"]
+        thread, observed = self._pause_while_fake_child_is_running("build")
+        with mock.patch.dict(os.environ, self.env):
+            paused = run._main_legacy(
+                args, **providers, lifecycle_mode="prepare",
+                lifecycle=run.Lifecycle(self.output, None),
+            )
+        thread.join(timeout=10)
+        self.assertTrue(observed.is_set(), "pause was not requested while build child was alive")
+        self.assertEqual(paused["status"], "PAUSED")
+        preparation = json.loads((self.output / "preparation.json").read_text())
+        self.assertEqual(set(preparation["snapshots"]), {"Debug-timing"})
+        run._PAUSE_SIGNAL = False
+        with mock.patch.dict(os.environ, self.env):
+            with mock.patch("run.run_isolated", wraps=run.run_isolated) as resumed_children:
+                prepared = run._main_legacy(
+                    args + ["--resume"], **providers, lifecycle_mode="prepare",
+                    lifecycle=run.Lifecycle(self.output, None),
+                )
+        self.assertEqual(prepared["status"], "PREPARED")
+        resumed = [call.args[0] for call in resumed_children.call_args_list]
+        self.assertFalse(any("--preset" in command or
+                             ("--build" in command and "Debug-timing" in " ".join(command))
+                             for command in resumed))
+
+
+    def test_stale_pause_request_is_acknowledged_only_after_durable_state(self):
+        import run
+        run._PAUSE_SIGNAL = False
+        host = json.loads(self.env["GE_FIXTURE_HOST"])
+        git = json.loads(self.env["GE_FIXTURE_GIT"])
+        providers = {
+            "root_override": self.root,
+            "host_provider": lambda: host,
+            "git_provider": lambda ignored: git,
+            "observations_provider": lambda: {"meminfo": "MemFree: 1"},
+        }
+        args = [str(self.output), "--smoke", "--repetitions", "1", "--min-time", "0.001s"]
+        with mock.patch.dict(os.environ, self.env):
+            prepared = run._main_legacy(
+                args, root_override=self.root, host_provider=lambda: host,
+                git_provider=lambda ignored: git,
+                observations_provider=lambda: {"meminfo": "MemFree: 1"},
+                lifecycle_mode="prepare", lifecycle=run.Lifecycle(self.output, None),
+            )
+            self.assertEqual(prepared["status"], "PREPARED")
+            run.pause_session(self.output)
+            paused = run._main_legacy(
+                args + ["--resume"], **providers, lifecycle_mode="run",
+                lifecycle=run.Lifecycle(self.output, None),
+            )
+            self.assertEqual(paused["status"], "PAUSED")
+            state = json.loads((self.output / run.LIFECYCLE_STATE).read_text())
+            self.assertEqual(state["status"], "PAUSED")
+            self.assertFalse((self.output / run.PAUSE_REQUEST).exists())
+            run._PAUSE_SIGNAL = False
+            completed = run._main_legacy(
+                args + ["--resume"], **providers, lifecycle_mode="run",
+                lifecycle=run.Lifecycle(self.output, None),
+            )
+            self.assertTrue(completed["complete"])
+            self.assertEqual(completed["actual_count"], 38)
 
 
 if __name__ == "__main__":

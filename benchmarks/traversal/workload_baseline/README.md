@@ -22,9 +22,15 @@ transaction recovery state without launching measurements.
 The optional time budget is a soft bound. Active child operations run in separate process
 sessions and finish naturally; the runner validates and commits their completed result
 before reporting PAUSED. SIGINT/SIGTERM handlers only request pause. The separate pause
-command writes a durable request. Shut down only after PAUSED_SAFE_TO_SHUT_DOWN.
+command writes a durable request. The request is acknowledged only after the
+PAUSED lifecycle state and checkpoint recovery are durable; if the runner exits
+before acknowledgement, the next invocation honors the request again. Shut down
+only after PAUSED_SAFE_TO_SHUT_DOWN.
 
-PAUSED is not baseline completion. COMPLETE remains exactly 5,762/5,762 measurements.
+A repeated prepare verifies already committed snapshots and never rebuilds or
+recreates their evidence. It continues only with configurations that have no
+committed snapshot. PAUSED is not baseline completion. COMPLETE remains exactly
+5,762/5,762 measurements.
 Darwin shared-cache provenance remains fail-closed until its supported adapter is
 implemented and natively qualified. No Mac qualification or baseline is performed by
 the implementation tests.
