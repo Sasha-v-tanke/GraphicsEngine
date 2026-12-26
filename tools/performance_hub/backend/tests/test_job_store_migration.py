@@ -118,6 +118,18 @@ def test_v2_jobs_migrate_to_stable_reservations(tmp_path: Path) -> None:
         assert UUID(row["run_link_id"])
         assert row["started_at"] is None
         assert row["ended_at"] is None
+        from performance_hub.application.job_state import JobState
+
+        store.update(UUID(job_id), JobState("running"), None)
+        running = store.get(UUID(job_id))
+        assert running is not None
+        assert running["started_at"] is not None
+        assert running["ended_at"] is None
+        store.update(UUID(job_id), JobState("completed"), str(uuid4()))
+        completed = store.get(UUID(job_id))
+        assert completed is not None
+        assert completed["started_at"] == running["started_at"]
+        assert completed["ended_at"] is not None
     finally:
         store.close()
     with closing(sqlite3.connect(database)) as db:
