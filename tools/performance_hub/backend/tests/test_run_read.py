@@ -411,7 +411,10 @@ def test_v2_history_cursor_is_signed_query_bound_and_high_water_stable(tmp_path:
     run_ids = _create_v2_database(data_root)
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
-    with TestClient(create_app(Settings(repository_root=repository_root, data_root=data_root))) as client:
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
         first_response = client.get("/api/v2/runs?limit=2&sort=-started_at")
         assert first_response.status_code == 200, first_response.text
         first = first_response.json()
@@ -448,7 +451,10 @@ def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -
     run_ids = _create_v2_database(data_root)
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
-    with TestClient(create_app(Settings(repository_root=repository_root, data_root=data_root))) as client:
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
         filters = {
             "started_at": {"from": "2026-12-27T10:01:00+00:00", "to": "2026-12-27T10:05:00Z"},
             "status": "completed",
