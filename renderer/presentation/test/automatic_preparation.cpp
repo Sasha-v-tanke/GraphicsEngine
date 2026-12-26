@@ -1679,6 +1679,8 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
 
         const NScene::SceneHandle sceneB = scenes.CreateScene("native-lifetime-B");
         const std::shared_ptr<NScene::Scene> sourceB = scenes.Acquire(sceneB);
+        const std::uint64_t worldBId = sourceB->GetWorld().GetEntityReference({}).WorldId;
+        EXPECT_NE(worldBId, worldAId);
         const NEcs::Entity objectB = sourceB->GetWorld().CreateEntity();
         sourceB->GetWorld().AddComponent<NRenderer::TransformComponent>(objectB);
         sourceB->GetWorld().AddComponent<NRenderer::RenderableComponent>(
@@ -1799,6 +1801,19 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         EXPECT_EQ(oldSnapshot->GetDelta().WorldId, worldAId);
         ASSERT_EQ(oldSnapshot->GetObjects().size(), 1U);
         EXPECT_TRUE(oldSnapshot->GetObjects()[0].Mesh.IsValid());
+
+        const NRenderer::RenderWorld* newSnapshot = outputProbe->GetSubmittedWorlds()[2];
+        ASSERT_NE(newSnapshot, nullptr);
+        EXPECT_EQ(newSnapshot->GetFrame().ApplicationFrameIndex, 2U);
+        EXPECT_EQ(newSnapshot->GetDelta().WorldId, worldBId);
+        ASSERT_EQ(newSnapshot->GetObjects().size(), 1U);
+        const NRenderer::RenderObject& newObject = newSnapshot->GetObjects()[0];
+        EXPECT_TRUE(newObject.Mesh.IsValid());
+        EXPECT_TRUE(newObject.Material.IsValid());
+        EXPECT_EQ(newObject.Mesh.GetResource(), meshB);
+        EXPECT_EQ(newObject.Material.GetResource(), materialB);
+        EXPECT_EQ(newObject.MeshIdentity, scene.Shared.Resources.GetIdentity(meshB));
+        EXPECT_EQ(newObject.MaterialIdentity, scene.Shared.Resources.GetIdentity(materialB));
         EXPECT_TRUE(probe.IsGatedCompletionPending());
         EXPECT_FALSE(probe.FreedBeforeDrain);
         EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);
