@@ -343,3 +343,126 @@ def test_run_config_remains_immutable_after_preset_edit_and_delete(tmp_path: Pat
     assert response.status_code == 200
     assert response.json()["config"]["revision"] == 1
     assert response.json()["config"]["cases"] == ["BM_Original"]
+
+
+def _create_v2_database(root: Path, count: int = 5) -> list[str]:
+    root.mkdir(parents=True, exist_ok=True)
+    database = root / "performance-hub.sqlite3"
+    run_ids = [str(UUID(f"10000000-0000-4000-8000-{index:012d}")) for index in range(1, count + 1)]
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            "CREATE TABLE runs ("
+            "run_id TEXT PRIMARY KEY,status TEXT NOT NULL,source TEXT NOT NULL,"
+            "started_at_utc TEXT,ended_at_utc TEXT,job_id TEXT NOT NULL,git_revision TEXT NOT NULL,"
+            "environment_fingerprint TEXT NOT NULL,build_fingerprint TEXT NOT NULL,run_config_json TEXT NOT NULL,"
+            "failure_reason TEXT,canonical_job_id TEXT,import_key TEXT,legacy_import_key TEXT,git_branch TEXT,"
+            "git_dirty INTEGER,tags_json TEXT,build_profile TEXT,preset_id TEXT,preset_revision INTEGER,"
+            "machine_name TEXT,os TEXT,architecture TEXT,compiler TEXT,cpu TEXT,gpu TEXT,"
+            "history_seq INTEGER NOT NULL UNIQUE,created_at_utc TEXT)"
+        )
+        db.execute("CREATE TABLE run_cases (run_id TEXT,case_key TEXT,outcome TEXT,PRIMARY KEY(run_id,case_key))")
+        db.execute(
+            "CREATE TABLE run_tags (key TEXT NOT NULL,value TEXT NOT NULL,run_id TEXT NOT NULL,"
+            "PRIMARY KEY(key,value,run_id))"
+        )
+        for index, run_id in enumerate(run_ids, 1):
+            db.execute(
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "completed" if index % 2 else "failed",
+                    "runner" if index % 2 else "import",
+                    f"2026-12-27T10:{index:02d}:00.000000Z",
+                    None if index % 2 else f"2026-12-27T10:{index:02d}:30.000000Z",
+                    f"job-{index}",
+                    f"revision-{index}",
+                    "env",
+                    "build",
+                    "{}",
+                    None,
+                    str(UUID(f"20000000-0000-4000-8000-{index:012d}")) if index % 2 else None,
+                    None,
+                    None,
+                    "main" if index % 2 else None,
+                    0 if index % 2 else None,
+                    json.dumps({"team": ["engine", "graphics"], "host": ["linux"]}) if index % 2 else None,
+                    "benchmark" if index % 2 else None,
+                    None,
+                    None,
+                    "machine-a" if index % 2 else None,
+                    "linux" if index % 2 else None,
+                    "x86_64" if index % 2 else None,
+                    "clang" if index % 2 else None,
+                    "cpu-a" if index % 2 else None,
+                    None,
+                    index,
+                    f"2026-12-27T09:{index:02d}:00.000000Z",
+                ),
+            )
+            if index % 2:
+                db.execute("INSERT INTO run_tags VALUES ('team','graphics',?)", (run_id,))
+                db.execute("INSERT INTO run_tags VALUES ('team','engine',?)", (run_id,))
+                db.execute("INSERT INTO run_tags VALUES ('host','linux',?)", (run_id,))
+    return run_ids
+
+
+def test_v2_history_cursor_is_signed_query_bound_and_high_water_stable(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    with TestClient(create_app(Settings(repository_root=repository_root, data_root=data_root))) as client:
+        first_response = client.get("/api/v2/runs?limit=2&sort=-started_at")
+        assert first_response.status_code == 200, first_response.text
+        first = first_response.json()
+        assert [item["run_id"] for item in first["items"]] == [run_ids[4], run_ids[3]]
+        cursor = first["next_cursor"]
+        assert cursor and len(cursor) <= 2048
+
+        with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db, db:
+            new_id = str(uuid4())
+            db.execute(
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    new_id, "completed", "runner", "2026-12-27T23:59:00Z", None, "job-new",
+                    "revision-new", "env", "build", "{}", None, str(uuid4()), None, None,
+                    "main", 0, "[]", "benchmark", None, None, "machine-a", "linux",
+                    "x86_64", "clang", "cpu-a", None, 6, "2026-12-27T23:00:00Z",
+                ),
+            )
+
+        second_response = client.get(f"/api/v2/runs?limit=2&sort=-started_at&cursor={cursor}")
+        assert second_response.status_code == 200, second_response.text
+        second = second_response.json()
+        assert [item["run_id"] for item in second["items"]] == [run_ids[2], run_ids[1]]
+        assert new_id not in {item["run_id"] for item in first["items"] + second["items"]}
+
+        tampered = cursor[:-1] + ("A" if cursor[-1] != "A" else "B")
+        assert client.get(f"/api/v2/runs?limit=2&sort=-started_at&cursor={tampered}").status_code == 422
+        assert client.get(f"/api/v2/runs?limit=3&sort=-started_at&cursor={cursor}").status_code == 422
+        assert client.get(f"/api/v2/runs?limit=2&sort=source&cursor={cursor}").status_code == 422
+
+
+def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    with TestClient(create_app(Settings(repository_root=repository_root, data_root=data_root))) as client:
+        filters = {
+            "started_at": {"from": "2026-12-27T10:01:00+00:00", "to": "2026-12-27T10:05:00Z"},
+            "status": "completed",
+            "git_dirty": False,
+            "tags": [
+                {"key": " TEAM ", "values": ["engine", "graphics", "graphics"]},
+                {"key": "host", "values": ["linux"]},
+            ],
+        }
+        response = client.get("/api/v2/runs", params={"filters": json.dumps(filters), "limit": 10})
+        assert response.status_code == 200, response.text
+        assert [item["run_id"] for item in response.json()["items"]] == [run_ids[4], run_ids[2], run_ids[0]]
+        assert all(item["tags"] == {"team": ["engine", "graphics"], "host": ["linux"]} for item in response.json()["items"])
+
+        invalid = filters | {"started_at": {"from": "2026-12-28T00:00:00Z", "to": "2026-12-27T00:00:00Z"}}
+        assert client.get("/api/v2/runs", params={"filters": json.dumps(invalid)}).status_code == 422
+        assert client.get("/api/v2/runs?filters=%7B%22unknown%22%3A1%7D").status_code == 422

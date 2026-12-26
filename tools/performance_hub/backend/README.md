@@ -234,3 +234,14 @@ executable to enable the import integration tests. For the real runner test,
 build the repository's `benchmark` preset and set HUB_TEST_RUNNER_IMPORT to the
 native import executable and HUB_TEST_RUNNER_CASES to a JSON array of full case
 names listed by `GraphicsEngineBenchmarks --benchmark_list_tests`.
+
+
+## Run History API version 2
+
+The additive history API is mounted at `/api/v2/runs`; the existing `/api/v1/runs` and `/api/v1/runs/{run_id}` contract remains separate and unchanged. V2 lists only terminal measurement Runs (`completed`, `failed`, `interrupted`, `cancelled`); queued/active jobs remain in the Jobs API, and build/unsupported jobs do not create Runs.
+
+`GET /api/v2/runs?limit=50&sort=-started_at&filters={...}&cursor=...` accepts a JSON filter object. Supported fields are `started_at` (`from`/`to`, inclusive RFC3339 timestamps), `source`, `status`, `preset_id` with optional `preset_revision`, exact canonical `case`, `git_branch`, `git_revision`, nullable `git_dirty`, `build_profile`, and `tags`. Tag predicates are ANDed between keys and ORed across values of the same key. Unknown filter fields, duplicate JSON keys, invalid ranges, and unsupported sorts are rejected.
+
+Sorts are allowlisted (`started_at`, `ended_at`, `status`, `source`, optionally prefixed with `-` for descending); `history_seq` and `run_id` provide stable tie-breakers and unknown timestamps sort last. Pages are bounded to 1–100 items. Continuation cursors are HMAC-SHA256 signed, bind the canonical filter digest, sort and page size, and carry a high-water `history_seq` captured with the first page. Later Runs cannot enter an existing traversal. The cursor key is created once in the configured data root as `.run-history-cursor.key` with private file permissions; do not copy it between data roots or delete it while clients hold cursors.
+
+This v2 listing is a read-only projection of the native-owned Run database. It does not modify native schema, infer missing provenance, or synthesize timestamps/tags. Detail, raw-sample and artifact endpoints are added only when their bounded data and integrity contracts are implemented.

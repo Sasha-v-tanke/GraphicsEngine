@@ -4,7 +4,7 @@ from fastapi.staticfiles import StaticFiles
 
 from performance_hub.api.contracts import ERROR_RESPONSES
 from performance_hub.api.errors import install_error_handlers
-from performance_hub.api.router import api_router
+from performance_hub.api.router import api_router, api_v2_router
 from performance_hub.api.routes.health import router as health_router
 from performance_hub.api.security import LocalSecurityMiddleware
 from performance_hub.config import Settings
@@ -26,6 +26,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(LocalSecurityMiddleware, settings=settings)
     app.include_router(health_router)
     app.include_router(api_router)
+    app.include_router(api_v2_router)
 
     frontend = settings.repository_root / "tools" / "performance_hub" / "frontend" / "dist"
     if (frontend / "index.html").is_file():
