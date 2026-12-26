@@ -171,6 +171,7 @@ class JobRunner(JobsService):
         except ApiError:
             raise
         except OSError as error:
+            logger.exception("Run history listing failed")
             raise ApiError(503, "storage_unavailable", "Run storage is unavailable") from error
 
     async def get_run(self, run_id: UUID, case_limit: int, case_cursor: str | None) -> dict:
