@@ -2714,7 +2714,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             )
         identity_path = output / IDENTITY
         transaction_paths = (
-            output / JOURNAL, output / RAW, output / STAGING,
+            output / MANIFEST, output / JOURNAL, output / RAW, output / STAGING,
             output / PREPARATION, output / "host-observations.json",
             output / "Debug-timing", output / "Debug-alloc",
             output / "Release-timing", output / "Release-alloc",
