@@ -599,7 +599,7 @@ def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -
         base_url="http://localhost",
     ) as client:
         filters = {
-            "started_at": {"from": "2026-12-27T10:01:00+00:00", "to": "2026-12-27T10:05:00Z"},
+            "started_at": {"from": "2026-12-27T00:01:00+00:00", "to": "2026-12-27T00:05:00Z"},
             "status": "completed",
             "git_dirty": False,
             "tags": [
