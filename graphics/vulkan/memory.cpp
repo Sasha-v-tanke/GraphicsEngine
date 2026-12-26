@@ -2,8 +2,6 @@
 
 #include <array>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <utility>
@@ -493,22 +491,17 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_ARGUMENT, "Vulkan buffer allocation size must be non-zero");
     }
 
-    VkBufferUsageFlags usage = ToVulkanBufferUsage(descriptor.Usage);
-    const bool mesh = (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) != 0;
-    const bool diagnostic = mesh && std::getenv("GE_RASTER_TRACE_MESH") != nullptr;
-    if (diagnostic) {
-        usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    }
+    const VkBufferUsageFlags usage = ToVulkanBufferUsage(descriptor.Usage);
     VmaAllocationCreateFlags allocationFlags = MakeAllocationFlags(descriptor.Access);
-    const bool dedicatedMesh = mesh && std::getenv("GE_RASTER_DEDICATED_MESH") != nullptr;
-    const bool dedicatedVertex =
-            (usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) != 0 && std::getenv("GE_RASTER_DEDICATED_VERTEX") != nullptr;
-    const bool dedicatedIndex =
-            (usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0 && std::getenv("GE_RASTER_DEDICATED_INDEX") != nullptr;
-    const bool dedicatedStaging =
-            usage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT && std::getenv("GE_RASTER_DEDICATED_STAGING") != nullptr;
-    if (dedicatedMesh || dedicatedVertex || dedicatedIndex || dedicatedStaging) {
-        allocationFlags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    if ((usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0 &&
+        (descriptor.Access & NGraphics::BufferAccess(NGraphics::EBufferAccess::CpuWrite)) != 0) {
+        const VkPhysicalDeviceProperties* properties = nullptr;
+        vmaGetPhysicalDeviceProperties(allocator.GetHandle(), &properties);
+        // On Apple Paravirtual, indexed draws can lose coverage when the index buffer is
+        // suballocated after image upload staging. Dedicated memory binds it at offset zero.
+        if (std::string_view{properties->deviceName} == "Apple Paravirtual device") {
+            allocationFlags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        }
     }
     const VkBufferCreateInfo bufferInfo{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -540,17 +533,6 @@ VulkanBufferAllocation CreateVulkanBuffer(VulkanMemoryAllocator& allocator,
         GRAPHICS_ENGINE_THROW(NCommon::EError::INVALID_STATE,
                               "Failed to allocate Vulkan buffer: {}",
                               GetVkResultName(result));
-    }
-
-    if (diagnostic) {
-        VmaAllocationInfo native{};
-        vmaGetAllocationInfo(allocator.GetHandle(), allocation, &native);
-        std::fprintf(stderr,
-                     "mesh buffer usage=%u size=%llu memoryType=%u offset=%llu\n",
-                     usage,
-                     static_cast<unsigned long long>(descriptor.SizeBytes),
-                     native.memoryType,
-                     static_cast<unsigned long long>(native.offset));
     }
 
     VulkanBufferAllocationGuard allocationGuard{allocator.GetHandle(), buffer, allocation};
