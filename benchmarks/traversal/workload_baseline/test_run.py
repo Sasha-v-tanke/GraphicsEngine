@@ -160,6 +160,7 @@ class TransactionTests(TransactionFixture):
         self.assertTrue((self.output / "transaction.json").is_file())
         committed = self.recover()
         self.assertEqual(set(committed), self.expected)
+        self.assertTrue(json.loads((self.output / "completion.json").read_text())["complete"])
         self.assertFalse((self.output / "transaction.json").exists())
         manifest_path = self.output / "completion.json"
         raw_path = self.output / committed["Debug-alloc/000-00.json"]["path"]
@@ -1232,6 +1233,7 @@ int main() {
             self.assertTrue((output / entry["path"]).is_file())
             self.assertTrue((output / entry["provenance_path"]).is_file())
             self.assertFalse((output / run.JOURNAL).exists())
+            self.assertTrue(run.read_json(output / run.MANIFEST, "completed manifest")["complete"])
             manifest_path = output / run.MANIFEST
             raw_path = output / entry["path"]
             provenance_path = output / entry["provenance_path"]

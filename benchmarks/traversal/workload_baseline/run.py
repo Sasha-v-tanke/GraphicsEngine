@@ -2091,6 +2091,7 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
     if reject_pending and journal_was_present:
         raise RunnerError("read-only verification refuses an ambiguous pending transaction journal")
     journal = None
+    recovered_transaction = False
     if journal_was_present:
         journal = read_json(journal_path, "journal")
         if isinstance(journal, dict) and journal.get("state") in ("RUNNING", "PREPARED"):
@@ -2105,6 +2106,7 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
                 if journal_path.exists():
                     raise RunnerError("recovered transaction journal was not durably removed")
                 journal_was_present = False
+                recovered_transaction = True
                 document = read_json(manifest_path, "recovered manifest")
         else:
             if require_provenance:
@@ -2177,6 +2179,7 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
                 if journal_path.exists():
                     raise RunnerError("recovered transaction journal was not durably removed")
                 journal_was_present = False
+                recovered_transaction = True
                 document = read_json(manifest_path, "recovered manifest")
 
     elif any(staging.iterdir()):
@@ -2206,7 +2209,7 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
     if document["complete"]:
         if journal_path.exists() or journal_was_present:
             raise RunnerError("completed experiment has an unexpected pending transaction")
-        if not allow_completed:
+        if not allow_completed and not recovered_transaction:
             raise RunnerError("completed experiment cannot be resumed or extended")
     return records
 
