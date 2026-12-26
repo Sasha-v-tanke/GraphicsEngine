@@ -9,9 +9,12 @@
 ```mermaid
 flowchart TD
     presentation --> command
+    presentation --> device
     presentation --> memory
     presentation --> resource
+    presentation --> submission
     presentation --> transfer
+    transfer --> device
     transfer --> memory
     transfer --> resource
     transfer --> submission
@@ -21,6 +24,7 @@ flowchart TD
     device --> resource
     pipeline --> descriptor
     submission --> command
+    submission --> device
 ```
 
 Граф ацикличен. Вершины без внутренних исходящих рёбер: `command`, `descriptor` и `resource`.
@@ -30,10 +34,10 @@ flowchart TD
   descriptor contracts, а `device.cpp` — resource conversion.
 - `memory` — allocation; использует `device` и `resource`.
 - `pipeline` — graphics pipeline и cache; использует `descriptor`.
-- `presentation` — clear/present, swapchain и GLFW surface; использует `command`, `memory`,
-  `resource` и `transfer`.
-- `submission` — frame context и queue submission; frame context использует `command`.
-- `transfer` — upload/readback; использует `memory`, `resource` и `submission`.
+- `presentation` — clear/present, swapchain и GLFW surface; использует `command`, `device`,
+  `memory`, `resource`, `submission` и `transfer`.
+- `submission` — frame context и queue submission; frame context использует `command` и `device`.
+- `transfer` — upload/readback; использует `device`, `memory`, `resource` и `submission`.
 - `command`, `descriptor`, `resource` — command recording scopes, descriptor management,
   resource conversion/state tracking соответственно.
 
