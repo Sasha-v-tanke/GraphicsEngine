@@ -90,11 +90,11 @@ backend-independent слой Graphics не зависит от этих внут
 
 `graphics/vulkan/test/test.cmake` сохраняет два test modules:
 
-- `VulkanBackendTests` (labels `heavy;cpp;vulkan`): `transfer/upload_layout.cpp`,
+- `TEST_MODULE(VulkanBackend)` → `GraphicsEngineVulkanBackendTests` (labels `heavy;cpp;vulkan`): `transfer/upload_layout.cpp`,
   `command/rendering_scope.cpp`, `device/device.cpp`, `submission/frame_context.cpp`,
   `device/instance.cpp`, `device/physical_device.cpp`, `submission/submission_manager.cpp`
   и `presentation/swapchain.cpp`; с GLFW дополнительно `presentation/glfw_surface.cpp`.
-- `VulkanComputeExecutionTests` (labels `medium;cpp;vulkan`):
+- `TEST_MODULE(VulkanComputeExecution)` → `GraphicsEngineVulkanComputeExecutionTests` (labels `medium;cpp;vulkan`):
   `command/compute_execution.cpp`, `command/compute_scope.cpp`,
   `transfer/readback.cpp` и `resource/resource_state.cpp`. В GLFW-конфигурации
   сохраняется compile definition `GRAPHICS_ENGINE_TEST_PRESENTATION_READBACK`.
