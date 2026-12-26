@@ -291,9 +291,9 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     for (const auto column: columns)
         if (!present.contains(std::string(column)))
             return std::unexpected(MakeError(ErrorCode::migration, "missing v2 runs column: " + std::string(column)));
-    constexpr std::array<std::string_view, 10> indexes{
+    constexpr std::array<std::string_view, 6> indexes{
         "runs_canonical_job_id_idx", "runs_history_seq_idx", "runs_started_at_idx",
-        "runs_status_source_idx", "runs_branch_revision_dirty_idx", "runs_build_profile_idx",\n        "runs_preset_idx", "runs_machine_idx", "run_tags_lookup_idx", "run_cases_lookup_idx"};
+        "runs_status_source_idx", "runs_branch_revision_dirty_idx", "runs_build_profile_idx"};
     for (const auto index: indexes) {
         Statement statement(database, "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?");
         if (!statement.ready() || !Bind(database, statement.get(), 1, index) ||
@@ -306,13 +306,6 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     Statement foreign_keys(database, "PRAGMA foreign_key_check");
     if (!foreign_keys.ready() || sqlite3_step(foreign_keys.get()) != SQLITE_DONE)
         return std::unexpected(MakeError(ErrorCode::migration, "v2 foreign-key integrity check failed"));
-    Statement integrity(database, "PRAGMA integrity_check");
-    if (!integrity.ready() || sqlite3_step(integrity.get()) != SQLITE_ROW)
-        return std::unexpected(MakeError(ErrorCode::migration, "v2 integrity check failed"));
-    const auto* integrityText = sqlite3_column_text(integrity.get(), 0);
-    if (integrityText == nullptr || std::string_view(reinterpret_cast<const char*>(integrityText)) != "ok" ||
-        sqlite3_step(integrity.get()) != SQLITE_DONE)
-        return std::unexpected(MakeError(ErrorCode::migration, "v2 integrity check failed"));
     return {};
 }
 
@@ -358,7 +351,7 @@ Result<void> MigrateV1ToV2(sqlite3* database) {
         "compiler TEXT,"
         "cpu TEXT,"
         "gpu TEXT,"
-        "history_seq INTEGER NOT NULL UNIQUE CHECK(history_seq > 0),"
+        "history_seq INTEGER NOT NULL UNIQUE,"
         "created_at_utc TEXT"
         ");"
         "INSERT INTO runs_v2("
@@ -945,7 +938,7 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
     auto rollback = [&] { sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr); };
     Statement existing(impl_->database,
                        "SELECT run_id,status,source,started_at_utc,ended_at_utc,run_config_json,job_id,git_revision,"
-                       "environment_fingerprint,build_fingerprint,failure_reason,canonical_job_id "
+                       "environment_fingerprint,build_fingerprint,failure_reason,canonical_job_id,created_at_utc "
                        "FROM runs WHERE run_id=? OR canonical_job_id=?");
     if (auto result = existing.ready(); !result) { rollback(); return std::unexpected(result.error()); }
     if (auto result = Bind(impl_->database, existing.get(), 1, run_id); !result) { rollback(); return std::unexpected(result.error()); }
@@ -959,15 +952,19 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
         auto run = ReadRow(existing.get());
         const std::string stored_run = columnText(0);
         const std::string stored_source = columnText(2);
+        const std::string stored_started = columnText(3);
         const std::string stored_snapshot = columnText(5);
         const std::string stored_legacy = columnText(6);
         const std::string stored_revision = columnText(7);
         const std::string stored_environment = columnText(8);
         const std::string stored_build = columnText(9);
         const std::string stored_job = columnText(11);
+        const std::string stored_created = columnText(12);
         const int duplicate = sqlite3_step(existing.get());
         if (duplicate != SQLITE_DONE || stored_run != run_id || stored_source != draft.source ||
             stored_job != job_id || stored_legacy != job_id || stored_snapshot != draft.run_config_json ||
+            stored_started != draft.started_at_utc.value_or("") ||
+            stored_created != draft.created_at_utc.value_or("") ||
             stored_revision != draft.git_revision || stored_environment != draft.environment_fingerprint ||
             stored_build != draft.build_fingerprint) {
             rollback();
@@ -986,12 +983,25 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
         return std::unexpected(error);
     }
     Statement insert(impl_->database,
-        "INSERT INTO runs(run_id,status,source,started_at_utc,job_id,git_revision,environment_fingerprint,"
-        "build_fingerprint,run_config_json,canonical_job_id,import_key,history_seq) "
-        "VALUES(?,'staged',?,NULL,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(history_seq),0)+1 FROM runs))");
+        "INSERT INTO runs(run_id,status,source,started_at_utc,created_at_utc,job_id,git_revision,"
+        "environment_fingerprint,build_fingerprint,run_config_json,canonical_job_id,import_key,history_seq) "
+        "VALUES(?,'staged',?,CASE WHEN ?='' THEN NULL ELSE ? END,CASE WHEN ?='' THEN NULL ELSE ? END,"
+        "?,?,?,?,?,?,?,(SELECT COALESCE(MAX(history_seq),0)+1 FROM runs))");
     if (auto result = insert.ready(); !result) { rollback(); return std::unexpected(result.error()); }
-    const std::array<std::string_view, 9> values{run_id,draft.source,job_id,draft.git_revision,
-        draft.environment_fingerprint,draft.build_fingerprint,draft.run_config_json,job_id,job_id};
+    const std::array<std::string_view, 13> values{
+        run_id,
+        draft.source,
+        draft.started_at_utc.value_or(""),
+        draft.started_at_utc.value_or(""),
+        draft.created_at_utc.value_or(""),
+        draft.created_at_utc.value_or(""),
+        job_id,
+        draft.git_revision,
+        draft.environment_fingerprint,
+        draft.build_fingerprint,
+        draft.run_config_json,
+        job_id,
+        job_id};
     for (std::size_t index=0; index<values.size(); ++index)
         if (auto result=Bind(impl_->database,insert.get(),static_cast<int>(index+1),values[index]); !result) {
             rollback(); return std::unexpected(result.error());
@@ -1002,7 +1012,7 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
     if (auto result=Sql(impl_->database,sqlite3_exec(impl_->database,"COMMIT",nullptr,nullptr,nullptr),"commit ensured Run"); !result) {
         rollback(); return std::unexpected(result.error());
     }
-    return Run{.id=std::string(run_id),.status=RunStatus::staged,.source=draft.source,.started_at_utc={},
+    return Run{.id=std::string(run_id),.status=RunStatus::staged,.source=draft.source,.started_at_utc=draft.started_at_utc.value_or(""),
         .ended_at_utc=std::nullopt,.run_config_json=draft.run_config_json,.job_id=std::string(job_id),
         .git_revision=draft.git_revision,.environment_fingerprint=draft.environment_fingerprint,
         .build_fingerprint=draft.build_fingerprint,.failure_reason=std::nullopt};

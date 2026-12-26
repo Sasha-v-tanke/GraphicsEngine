@@ -218,10 +218,27 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     CHECK(!storage->FinalizeJobRun(run_id, ph::RunStatus::cancelled).has_value());
     auto other_draft = draft;
     other_draft.job_id = "job-verified-002";
+    other_draft.created_at_utc = "2026-12-27T10:00:00Z";
+    other_draft.started_at_utc = "2026-12-27T10:01:00Z";
     auto other = storage->EnsureJobRun(other_draft, other_draft.job_id, "run-stable-002");
     CHECK(other.has_value());
-    if (other)
+    if (other) {
+        auto observed = storage->Read(other->id);
+        CHECK(observed.has_value());
+        if (observed) CHECK(observed->started_at_utc == "2026-12-27T10:01:00Z");
+        sqlite3* raw = nullptr;
+        CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &raw) == SQLITE_OK);
+        sqlite3_stmt* statement = nullptr;
+        CHECK(sqlite3_prepare_v2(raw, "SELECT created_at_utc FROM runs WHERE run_id=?", -1,
+                                 &statement, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_bind_text(statement, 1, "run-stable-002", -1, SQLITE_STATIC) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) ==
+              "2026-12-27T10:00:00Z");
+        sqlite3_finalize(statement);
+        sqlite3_close(raw);
         CHECK(storage->FinalizeJobRun(other->id, ph::RunStatus::cancelled).has_value());
+    }
 }
 
 void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path& root) {

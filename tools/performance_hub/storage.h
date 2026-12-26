@@ -42,6 +42,8 @@ struct RunDraft {
     std::string environment_fingerprint;
     std::string build_fingerprint;
     std::string run_config_json;
+    std::optional<std::string> started_at_utc;
+    std::optional<std::string> created_at_utc;
 };
 struct Run {
     std::string id;

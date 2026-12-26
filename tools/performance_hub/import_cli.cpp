@@ -102,7 +102,7 @@ bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3)
+    if (argc != 3 && argc != 6)
         return 2;
     ph::RunDraft draft;
     ph::MeasurementsInput measurements;
@@ -115,7 +115,17 @@ int main(int argc, char** argv) {
         std::cerr << storage.error().message << '\n';
         return 1;
     }
-    auto run = storage->CreateStage(draft);
+    ph::Result<ph::Run> run = std::unexpected(ph::Error{ph::ErrorCode::invalid_argument, "invalid import identity"});
+    if (argc == 6) {
+        draft.created_at_utc = std::string(argv[4]);
+        if (std::string_view(argv[5]).empty())
+            draft.started_at_utc = std::nullopt;
+        else
+            draft.started_at_utc = std::string(argv[5]);
+        run = storage->EnsureJobRun(draft, draft.job_id, argv[3]);
+    } else {
+        run = storage->CreateStage(draft);
+    }
     if (!run) {
         std::cerr << run.error().message << '\n';
         return 1;
