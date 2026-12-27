@@ -351,8 +351,7 @@ void CreatesOfflineStageWithNativeProvenanceAndTags(const std::filesystem::path&
                                  -1,
                                  &empty_statement,
                                  nullptr) == SQLITE_OK);
-        const auto empty_bind =
-                sqlite3_bind_text(empty_statement, 1, known_empty->id.c_str(), -1, SQLITE_TRANSIENT);
+        const auto empty_bind = sqlite3_bind_text(empty_statement, 1, known_empty->id.c_str(), -1, SQLITE_TRANSIENT);
         CHECK(empty_bind == SQLITE_OK);
         CHECK(sqlite3_step(empty_statement) == SQLITE_ROW);
         const std::string empty_tags(reinterpret_cast<const char*>(sqlite3_column_text(empty_statement, 0)));
@@ -366,8 +365,7 @@ void CreatesOfflineStageWithNativeProvenanceAndTags(const std::filesystem::path&
     CHECK(unknown.has_value());
     if (unknown) {
         sqlite3* unknown_database = nullptr;
-        const auto unknown_open = sqlite3_open(
-                (root / "performance-hub.sqlite3").c_str(), &unknown_database);
+        const auto unknown_open = sqlite3_open((root / "performance-hub.sqlite3").c_str(), &unknown_database);
         CHECK(unknown_open == SQLITE_OK);
         sqlite3_stmt* unknown_statement = nullptr;
         CHECK(sqlite3_prepare_v2(unknown_database,
@@ -375,8 +373,7 @@ void CreatesOfflineStageWithNativeProvenanceAndTags(const std::filesystem::path&
                                  -1,
                                  &unknown_statement,
                                  nullptr) == SQLITE_OK);
-        const auto unknown_bind =
-                sqlite3_bind_text(unknown_statement, 1, unknown->id.c_str(), -1, SQLITE_TRANSIENT);
+        const auto unknown_bind = sqlite3_bind_text(unknown_statement, 1, unknown->id.c_str(), -1, SQLITE_TRANSIENT);
         CHECK(unknown_bind == SQLITE_OK);
         CHECK(sqlite3_step(unknown_statement) == SQLITE_ROW);
         CHECK(sqlite3_column_int(unknown_statement, 0) == 1);
