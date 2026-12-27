@@ -1,3 +1,5 @@
+#include "dyld_observer.h"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -6,7 +8,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include "dyld_observer.h"
 #include <iterator>
 #include <sstream>
 #include <string_view>
