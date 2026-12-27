@@ -1050,13 +1050,14 @@ int main() {
             "aotSharedCacheBaseAddress", "aotSharedCacheUUID",
         ):
             self.assertIn(f"offsetof(dyld_all_image_infos, {field})", bounds_check)
+            self.assertIn(f"sizeof(decltype(dyld_all_image_infos::{field}))", bounds_check)
         self.assertIn("IsDyldInfoSizeSufficient", bounds_check)
         region_validation = cpp_source.index("taskInfo.all_image_info_size > regionSize")
         info_cast = cpp_source.index("reinterpret_cast<const dyld_all_image_infos*>")
         aot_uuid_read = cpp_source.index("information->aotSharedCacheUUID")
         self.assertLess(region_validation, info_cast)
         self.assertLess(info_cast, aot_uuid_read)
-        self.assertNotIn("taskInfo.all_image_info_size <", cpp_source[ aot_uuid_read: aot_uuid_read + 500])
+        self.assertNotIn("taskInfo.all_image_info_size <", cpp_source[aot_uuid_read: aot_uuid_read + 500])
         callback = cpp_source.split("void CObserver::OnImage", 1)[1].split(
             "bool CObserver::Start", 1
         )[0]
