@@ -35,6 +35,20 @@ static_assert(std::atomic<NBenchmarks::NDyldObserver::EPhase>::is_always_lock_fr
 
 namespace NBenchmarks::NDyldObserver {
 
+namespace {
+
+constexpr bool IsDyldInfoSizeSufficient(std::size_t declaredSize, std::size_t requiredSize) noexcept {
+    return declaredSize >= requiredSize;
+}
+
+} // namespace
+
+#ifdef GRAPHICS_ENGINE_DYLD_OBSERVER_TESTING
+bool IsDyldInfoSizeSufficientForTesting(std::size_t declaredSize, std::size_t requiredSize) noexcept {
+    return IsDyldInfoSizeSufficient(declaredSize, requiredSize);
+}
+#endif
+
 bool CopyBoundedPath(char* destination, std::size_t capacity, const char* source) noexcept {
     if (destination == nullptr || source == nullptr || capacity == 0) {
         return false;
@@ -582,8 +596,25 @@ bool CObserver::GetSharedCacheIdentity() {
             task_info(mach_task_self(), TASK_DYLD_INFO, reinterpret_cast<task_info_t>(&taskInfo), &count);
     if (result != KERN_SUCCESS || count != TASK_DYLD_INFO_COUNT ||
         taskInfo.all_image_info_format != TASK_DYLD_ALL_IMAGE_INFO_64 || taskInfo.all_image_info_addr == 0 ||
-        taskInfo.all_image_info_size < offsetof(dyld_all_image_infos, sharedCacheBaseAddress) + sizeof(uintptr_t) ||
         taskInfo.all_image_info_size > 64 * 1024) {
+        return false;
+    }
+
+    const auto* information =
+            reinterpret_cast<const dyld_all_image_infos*>(static_cast<uintptr_t>(taskInfo.all_image_info_addr));
+    const std::size_t requiredInfoSize = std::max({
+            offsetof(dyld_all_image_infos, version) + sizeof(information->version),
+            offsetof(dyld_all_image_infos, processDetachedFromSharedRegion) +
+                    sizeof(information->processDetachedFromSharedRegion),
+            offsetof(dyld_all_image_infos, sharedCacheBaseAddress) + sizeof(information->sharedCacheBaseAddress),
+            offsetof(dyld_all_image_infos, sharedCacheSlide) + sizeof(information->sharedCacheSlide),
+            offsetof(dyld_all_image_infos, sharedCacheUUID) + sizeof(information->sharedCacheUUID),
+            offsetof(dyld_all_image_infos, aotInfoCount) + sizeof(information->aotInfoCount),
+            offsetof(dyld_all_image_infos, aotInfoArray) + sizeof(information->aotInfoArray),
+            offsetof(dyld_all_image_infos, aotSharedCacheBaseAddress) + sizeof(information->aotSharedCacheBaseAddress),
+            offsetof(dyld_all_image_infos, aotSharedCacheUUID) + sizeof(information->aotSharedCacheUUID),
+    });
+    if (!IsDyldInfoSizeSufficient(static_cast<std::size_t>(taskInfo.all_image_info_size), requiredInfoSize)) {
         return false;
     }
 
@@ -609,8 +640,6 @@ bool CObserver::GetSharedCacheIdentity() {
         return false;
     }
 
-    const auto* information =
-            reinterpret_cast<const dyld_all_image_infos*>(static_cast<uintptr_t>(taskInfo.all_image_info_addr));
     const bool emptyUuid = std::all_of(std::begin(information->sharedCacheUUID),
                                        std::end(information->sharedCacheUUID),
                                        [](uint8_t value) { return value == 0; });
@@ -621,9 +650,7 @@ bool CObserver::GetSharedCacheIdentity() {
     const bool aotUuidPresent = std::any_of(std::begin(information->aotSharedCacheUUID),
                                             std::end(information->aotSharedCacheUUID),
                                             [](uint8_t value) { return value != 0; });
-    if (taskInfo.all_image_info_size <
-                offsetof(dyld_all_image_infos, aotSharedCacheUUID) + sizeof(information->aotSharedCacheUUID) ||
-        information->aotInfoCount != 0 || information->aotInfoArray != nullptr ||
+    if (information->aotInfoCount != 0 || information->aotInfoArray != nullptr ||
         information->aotSharedCacheBaseAddress != 0 || aotUuidPresent) {
         return false;
     }
