@@ -1427,18 +1427,18 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft, const std::string_view 
             bind_text(draft.run_config_json),
             bind_text(job_id),
             bind_text(job_id),
-            bind_optional_text(draft.git_branch),
-            BindOptionalBool(impl_->database, insert.get(), index++, draft.git_dirty),
-            bind_optional_text(draft.tags_json),
-            bind_optional_text(draft.build_profile),
-            bind_optional_text(draft.preset_id),
-            BindOptionalInt(impl_->database, insert.get(), index++, draft.preset_revision),
-            bind_optional_text(draft.machine_name),
-            bind_optional_text(draft.os),
-            bind_optional_text(draft.architecture),
-            bind_optional_text(draft.compiler),
-            bind_optional_text(draft.cpu),
-            bind_optional_text(draft.gpu),
+            bind_optional_text(normalized.git_branch),
+            BindOptionalBool(impl_->database, insert.get(), index++, normalized.git_dirty),
+            bind_optional_text(normalized.tags_json),
+            bind_optional_text(normalized.build_profile),
+            bind_optional_text(normalized.preset_id),
+            BindOptionalInt(impl_->database, insert.get(), index++, normalized.preset_revision),
+            bind_optional_text(normalized.machine_name),
+            bind_optional_text(normalized.os),
+            bind_optional_text(normalized.architecture),
+            bind_optional_text(normalized.compiler),
+            bind_optional_text(normalized.cpu),
+            bind_optional_text(normalized.gpu),
     };
     for (const auto& result: bindings)
         if (!result) {
@@ -1449,7 +1449,7 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft, const std::string_view 
         rollback();
         return std::unexpected(result.error());
     }
-    if (auto result = InsertRunTags(impl_->database, run_id, draft.tags); !result) {
+    if (auto result = InsertRunTags(impl_->database, run_id, normalized.tags); !result) {
         rollback();
         return std::unexpected(result.error());
     }
