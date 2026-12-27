@@ -15,6 +15,14 @@ Preparation independently commits Debug-timing, Debug-alloc, Release-timing and
 Release-alloc snapshots. Repeating prepare verifies committed snapshots and continues
 only at a configuration without a committed snapshot. Each snapshot pins build inputs,
 the executable, CMake cache, compile database, build log and runtime-inspection hashes.
+
+The runner currently supports **Unix Makefiles only**. It records the actual target linker
+command from CMake's CMakeFiles/GraphicsEngineBenchmarks.dir/link.txt; Ninja does not
+produce that file. The runner validates CMAKE_GENERATOR from the generated cache after
+configure and before build, then fails closed for any other generator. It never switches
+generators or fabricates a linker command. The generator is part of the pinned CMake cache
+identity; use a new session if the generator changes.
+
 Run requires all four snapshots and never invokes CMake; it resumes at the first
 uncommitted measurement ID. Verify checks the pinned snapshots, runtime provenance and
 transaction recovery state without launching measurements. Verify is read-only: it uses
@@ -90,7 +98,10 @@ combine outputs. Stage B remains separate and is not part of this support task.
 ## Commands
 
 The deterministic test suite uses temporary directories and fake CMake, compiler, linker,
-runtime inspection and benchmark executables. It exercises the real runner entry point,
+runtime inspection and benchmark executables. Its synthetic integration subprocesses
+explicitly emulate the Linux runner/platform contract on every host; Darwin-specific
+provenance is tested separately with synthetic Homebrew receipts and child-sidecar fixtures.
+It exercises the real runner entry point,
 four build configurations, all 288 catalog entries per configuration, crash/recovery and
 resume without executing workload measurements:
 
@@ -142,6 +153,9 @@ cpufreq policy (governor/min/max); current frequencies and free-memory counters 
 The runner does not depend on lscpu output. If required policy metadata is unavailable, the
 host is not qualified and the runner fails closed.
 
+On macOS, linked files resolved inside a Homebrew Cellar are attributed only when the keg's
+INSTALL_RECEIPT.json proves the formula, stable version and tap; the receipt itself is hashed
+into dependency provenance. A Cellar-looking path without a matching regular receipt fails closed.
 On macOS, otool -L is retained only as a static install-name inventory and diagnostic;
 it is not accepted as runtime proof. Each actual child sidecar must resolve every pinned
 install name to exactly one mapped image, with cache image-text identity or a file-backed

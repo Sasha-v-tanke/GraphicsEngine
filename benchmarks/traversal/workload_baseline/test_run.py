@@ -14,11 +14,22 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import run as runner
 from run import (
     OutputLock, RunnerError, canonical, matrix, planned, recover, smoke_matrix,
     local_link_origin, main, parse_linux_cpuinfo, store_result, validate_probe,
     validate_record, write_manifest, host_state,
 )
+
+
+class _SyntheticLinuxSystem:
+    platform = "linux"
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+runner.sys = _SyntheticLinuxSystem()
 
 CASE = "BM_EcsWorkloadScan/1000/2/8/0/real_time"
 IDENTITY_DIGEST = "a" * 64
@@ -493,8 +504,18 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
                 for field in required:
                     if field != missing:
                         (policy / field).write_text("fixture\n")
-                with mock.patch("run.sys.platform", "linux"), \
-                     mock.patch("run.Path.glob", return_value=[policy]):
+                original_read_text = Path.read_text
+
+                def read_fixture_text(path, *args, **kwargs):
+                    if path == Path("/proc/meminfo"):
+                        return "MemTotal: 1024 kB\n"
+                    return original_read_text(path, *args, **kwargs)
+
+                with (
+                    mock.patch("run.sys.platform", "linux"),
+                    mock.patch("run.Path.glob", return_value=[policy]),
+                    mock.patch("run.Path.read_text", autospec=True, side_effect=read_fixture_text),
+                ):
                     with self.subTest(missing=missing), self.assertRaisesRegex(
                         RunnerError, "CPU power policy field unavailable"
                     ):
@@ -818,7 +839,7 @@ class DarwinFormatParserTests(unittest.TestCase):
                 validate_child_sidecar(invalid, **arguments)
     def test_current_process_task_adapter_fails_closed_off_macos(self):
         from run import current_process_task_dyld_info
-        if sys.platform != "darwin":
+        with mock.patch("run.sys.platform", "linux"):
             with self.assertRaisesRegex(RunnerError, "requires 64-bit macOS"):
                 current_process_task_dyld_info()
 
@@ -1716,6 +1737,89 @@ class StrictManifestTests(TransactionFixture):
 
 
 class LinkedDependencyProvenanceTests(unittest.TestCase):
+    def test_unix_makefiles_is_the_only_supported_link_command_generator(self):
+        from run import require_supported_cmake_generator
+
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            cache = build / "CMakeCache.txt"
+            cache.write_text("CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n")
+            self.assertEqual(require_supported_cmake_generator(build), "Unix Makefiles")
+            cache.write_text("CMAKE_GENERATOR:INTERNAL=Ninja\n")
+            with self.assertRaisesRegex(RunnerError, "requires CMake generator 'Unix Makefiles'"):
+                require_supported_cmake_generator(build)
+            cache.write_text("CMAKE_CXX_COMPILER:FILEPATH=/fixture/cxx\n")
+            with self.assertRaisesRegex(RunnerError, "found unknown"):
+                require_supported_cmake_generator(build)
+
+    def test_homebrew_receipt_proves_formula_stable_version_and_tap(self):
+        from run import package_provenance
+
+        with tempfile.TemporaryDirectory() as directory:
+            keg = Path(directory) / "opt" / "homebrew" / "Cellar" / "glm" / "1.0.2"
+            library = keg / "lib" / "libglm.dylib"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b"fixture Homebrew dylib")
+            receipt = {
+                "homebrew_version": "4.6.18-fixture",
+                "source": {
+                    "spec": "stable",
+                    "versions": {"stable": "1.0.2"},
+                    "path": "/Users/fixture/Library/Caches/Homebrew/api/formula.jws.json",
+                    "tap": "homebrew/core",
+                },
+                "poured_from_bottle": True,
+            }
+            receipt_path = keg / "INSTALL_RECEIPT.json"
+            receipt_path.write_text(json.dumps(receipt))
+            with mock.patch("run.sys.platform", "darwin"):
+                evidence = package_provenance(library)
+            self.assertEqual(evidence["manager"], "homebrew")
+            self.assertEqual(evidence["package"], "glm")
+            self.assertEqual(evidence["version"], "1.0.2")
+            self.assertEqual(evidence["tap"], "homebrew/core")
+            self.assertEqual(evidence["spec"], "stable")
+            self.assertEqual(
+                evidence["receipt_sha256"],
+                hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+            )
+
+    def test_homebrew_receipt_mismatch_and_symlink_fail_closed(self):
+        from run import package_provenance
+
+        with tempfile.TemporaryDirectory() as directory:
+            keg = Path(directory) / "opt" / "homebrew" / "Cellar" / "glm" / "1.0.2"
+            library = keg / "lib" / "libglm.dylib"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b"fixture Homebrew dylib")
+            receipt_path = keg / "INSTALL_RECEIPT.json"
+            receipt = {
+                "homebrew_version": "4.6.18-fixture",
+                "source": {
+                    "spec": "stable",
+                    "versions": {"stable": "1.0.1"},
+                    "path": "/Users/fixture/Library/Caches/Homebrew/api/formula.jws.json",
+                    "tap": "homebrew/core",
+                },
+            }
+            receipt_path.write_text(json.dumps(receipt))
+            with mock.patch("run.sys.platform", "darwin"):
+                with self.assertRaisesRegex(RunnerError, "does not prove formula"):
+                    package_provenance(library)
+
+            receipt["source"]["versions"]["stable"] = "1.0.2"
+            receipt["source"]["tap"] = ""
+            receipt_path.write_text(json.dumps(receipt))
+            with mock.patch("run.sys.platform", "darwin"):
+                with self.assertRaisesRegex(RunnerError, "does not prove formula"):
+                    package_provenance(library)
+
+            receipt_path.unlink()
+            receipt_path.symlink_to(library)
+            with mock.patch("run.sys.platform", "darwin"):
+                with self.assertRaisesRegex(RunnerError, "missing or symlinked"):
+                    package_provenance(library)
+
     def test_fetchcontent_archive_requires_version_and_hashes_source_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             build = Path(directory) / "build"
@@ -1794,8 +1898,11 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
         self.driver.write_text(textwrap.dedent("""\
             import json
             import os
-            from pathlib import Path
             import run
+
+            # This subprocess models the Linux runner contract with fake Linux tools.
+            run.sys.platform = "linux"
+            from pathlib import Path
 
             root = Path(os.environ["GE_FIXTURE_ROOT"])
             output = Path(os.environ["GE_FIXTURE_OUTPUT"])
@@ -1877,7 +1984,9 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                 build.mkdir(parents=True, exist_ok=True)
                 compiler = os.environ["GE_FIXTURE_COMPILER"]
                 (build / "CMakeCache.txt").write_text(
-                    "CMAKE_CXX_COMPILER:FILEPATH=" + compiler + "\\n")
+                    "CMAKE_CXX_COMPILER:FILEPATH=" + compiler + "\n"
+                    + "CMAKE_GENERATOR:INTERNAL="
+                    + os.environ.get("GE_FIXTURE_GENERATOR", "Unix Makefiles") + "\n")
                 (build / "compile_commands.json").write_text(json.dumps([
                     {"directory": str(build), "file": "fixture.cpp",
                      "command": compiler + " -std=c++23 -c fixture.cpp"}]))
@@ -1935,8 +2044,8 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                     raise SystemExit("fixture child release timed out")
             if "--benchmark_list_tests=true" in sys.argv:
                 with open(os.environ["GE_FIXTURE_CATALOG"], "a") as catalog:
-                    catalog.write(str(Path(__file__).parent.parent.name) + "\\n")
-                print("\\n".join(sorted(matrix())))
+                    catalog.write(str(Path(__file__).parent.parent.name) + "\n")
+                print("\n".join(sorted(matrix())))
                 raise SystemExit(0)
             pattern = next(arg.split("=", 1)[1] for arg in sys.argv
                            if arg.startswith("--benchmark_filter="))
@@ -1944,7 +2053,7 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             output = Path(next(arg.split("=", 1)[1] for arg in sys.argv
                                if arg.startswith("--benchmark_out=")))
             with open(os.environ["GE_FIXTURE_INVOCATIONS"], "a") as stream:
-                stream.write(str(Path(__file__).parent.parent.name) + ":" + case + "\\n")
+                stream.write(str(Path(__file__).parent.parent.name) + ":" + case + "\n")
             if case == "BM_EcsAllocationProbe":
                 record = {"name": case, "run_name": case, "run_type": "iteration", "iterations": 1}
             else:
@@ -1967,6 +2076,15 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
         environment.update({key: str(value) for key, value in overrides.items()})
         return subprocess.run([sys.executable, str(self.driver)], env=environment,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_ninja_generator_is_rejected_after_configure_before_build(self):
+        result = self._run(GE_FIXTURE_GENERATOR="Ninja")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires CMake generator 'Unix Makefiles'", result.stderr)
+        build = self.output / "Debug-timing" / "build"
+        self.assertTrue((build / "CMakeCache.txt").is_file())
+        self.assertFalse((build / "CMakeFiles" / "GraphicsEngineBenchmarks.dir" / "link.txt").exists())
+        self.assertFalse((build / "GraphicsEngineBenchmarks").exists())
 
     def test_real_main_run_build_resume_with_fake_tools_and_process_termination(self):
         first = self._run(GE_FIXTURE_CRASH="1")

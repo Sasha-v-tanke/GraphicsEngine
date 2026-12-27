@@ -808,6 +808,95 @@ def resolved_link_inputs(line, cwd, compiler=None):
     return sorted(result)
 
 
+def homebrew_package_provenance(path):
+    path = Path(path).resolve(strict=True)
+    if not path.is_file():
+        raise RunnerError("Homebrew dependency is not a regular file: " + str(path))
+
+    keg = None
+    for candidate in path.parents:
+        formula_directory = candidate.parent
+        cellar = formula_directory.parent
+        if cellar.name == "Cellar" and path.is_relative_to(candidate):
+            keg = candidate
+            break
+    if keg is None:
+        return None
+
+    formula_directory = keg.parent
+    cellar = formula_directory.parent
+    if (keg.is_symlink() or formula_directory.is_symlink() or cellar.is_symlink()
+            or not cellar.is_dir()):
+        raise RunnerError("Homebrew Cellar path is not canonical: " + str(path))
+
+    formula = formula_directory.name
+    version = keg.name
+    if not re.fullmatch(r"[A-Za-z0-9@+_.-]+", formula) or not version:
+        raise RunnerError("Homebrew formula/version path is malformed: " + str(keg))
+
+    receipt_path = keg / "INSTALL_RECEIPT.json"
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        raise RunnerError("Homebrew INSTALL_RECEIPT.json is missing or symlinked: " + str(keg))
+    try:
+        descriptor = os.open(str(receipt_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            receipt_stat = os.fstat(descriptor)
+            if not stat.S_ISREG(receipt_stat.st_mode) or receipt_stat.st_size > 4 * 1024 * 1024:
+                raise RunnerError("Homebrew INSTALL_RECEIPT.json is not a bounded regular file: "
+                                  + str(receipt_path))
+            chunks = []
+            while True:
+                chunk = os.read(descriptor, 64 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            receipt_bytes = b"".join(chunks)
+            final_stat = os.fstat(descriptor)
+            before = (receipt_stat.st_dev, receipt_stat.st_ino, receipt_stat.st_size,
+                      receipt_stat.st_mtime_ns)
+            after = (final_stat.st_dev, final_stat.st_ino, final_stat.st_size, final_stat.st_mtime_ns)
+            if before != after or len(receipt_bytes) != receipt_stat.st_size:
+                raise RunnerError("Homebrew INSTALL_RECEIPT.json changed while being read: "
+                                  + str(receipt_path))
+        finally:
+            os.close(descriptor)
+        receipt = json.loads(receipt_bytes.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RunnerError("Homebrew INSTALL_RECEIPT.json is unreadable: " + str(receipt_path)) from error
+    receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
+    if not isinstance(receipt, dict):
+        raise RunnerError("Homebrew INSTALL_RECEIPT.json root is not an object: " + str(receipt_path))
+
+    source = receipt.get("source")
+    versions = source.get("versions") if isinstance(source, dict) else None
+    tap = source.get("tap") if isinstance(source, dict) else None
+    source_path = source.get("path") if isinstance(source, dict) else None
+    stable_version = versions.get("stable") if isinstance(versions, dict) else None
+    source_name = Path(source_path).name if isinstance(source_path, str) and source_path else ""
+    if (not isinstance(receipt.get("homebrew_version"), str) or not receipt["homebrew_version"]
+            or not isinstance(tap, str) or not tap
+            or source.get("spec") != "stable"
+            or stable_version != version
+            or source_name not in (formula + ".rb", "formula.jws.json")):
+        raise RunnerError("Homebrew receipt does not prove formula, stable version and tap: " + str(receipt_path))
+
+    resolved_receipt = receipt_path.resolve(strict=True)
+    if resolved_receipt.parent != keg or not path.is_relative_to(keg):
+        raise RunnerError("Homebrew dependency/receipt escaped its canonical keg: " + str(path))
+
+    return {
+        "manager": "homebrew",
+        "package": formula,
+        "version": stable_version,
+        "tap": tap,
+        "spec": "stable",
+        "source": source_path,
+        "homebrew_version": receipt["homebrew_version"],
+        "receipt": str(resolved_receipt),
+        "receipt_sha256": receipt_sha256,
+    }
+
+
 def package_provenance(path):
     if sys.platform.startswith("linux"):
         try:
@@ -824,6 +913,9 @@ def package_provenance(path):
             except RunnerError:
                 pass
     if sys.platform == "darwin":
+        homebrew = homebrew_package_provenance(path)
+        if homebrew is not None:
+            return homebrew
         try:
             receipt = command(["pkgutil", "--file-info", str(path)])
             package = re.search(r"^pkgid:\s*(\S+)$", receipt, re.MULTILINE)
@@ -1729,7 +1821,23 @@ def validate_child_sidecar(document, *, child_pid, binary, executable_sha256,
     }
 
 
+def require_supported_cmake_generator(build):
+    cache_path = Path(build) / "CMakeCache.txt"
+    if not cache_path.is_file():
+        raise RunnerError("CMakeCache missing before generator validation")
+    cache = cache_path.read_text(encoding="utf-8")
+    generators = re.findall(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", cache, re.MULTILINE)
+    if len(generators) != 1 or generators[0] != "Unix Makefiles":
+        actual = generators[0] if len(generators) == 1 else "unknown"
+        raise RunnerError(
+            "workload baseline requires CMake generator 'Unix Makefiles' to capture the actual "
+            "CMakeFiles/GraphicsEngineBenchmarks.dir/link.txt command; found " + actual
+        )
+    return generators[0]
+
+
 def dependency_state(build, binary):
+    require_supported_cmake_generator(build)
     link_files = list(build.rglob("CMakeFiles/GraphicsEngineBenchmarks.dir/link.txt"))
     if len(link_files) != 1:
         raise RunnerError("expected exactly one actual linker command")
@@ -2555,6 +2663,7 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
             if boundary:
                 boundary()
             run_isolated(configure, cwd=root, check=True)
+        require_supported_cmake_generator(build)
         if boundary:
             boundary()
         build_log = command(build_args, root)
