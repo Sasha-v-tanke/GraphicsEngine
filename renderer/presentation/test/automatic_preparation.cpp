@@ -1856,10 +1856,41 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
                     return engine->GetGpuRecycledFrameCount() >= 4U;
                 },
                 std::chrono::seconds{5}));
+        EXPECT_FALSE(oldMesh.expired());
+        EXPECT_FALSE(oldMaterial.expired());
+        EXPECT_EQ(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer), probe.FreedBuffers.end());
+        EXPECT_EQ(std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet), probe.FreedSets.end());
+
+        const auto oldBufferRetired = [&] {
+            return std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer) !=
+                   probe.FreedBuffers.end();
+        };
+        const auto oldSetRetired = [&] {
+            return std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet) != probe.FreedSets.end();
+        };
+        constexpr std::uint64_t cacheIdleFrames = 120U;
+        constexpr std::uint64_t retirementFrameBudget = cacheIdleFrames + 2U;
+        std::uint64_t submittedFrames = 4U;
+        std::uint64_t retirementFrames = 0;
+        // Prepared graph assets stay warm after logical unload and retire after the bounded idle-cache window.
+        while ((!oldMesh.expired() || !oldMaterial.expired() || !oldBufferRetired() || !oldSetRetired()) &&
+               retirementFrames < retirementFrameBudget) {
+            ++submittedFrames;
+            ASSERT_TRUE(submitFrame({}, submittedFrames));
+            ASSERT_TRUE(waitForCompletion(submittedFrames));
+            ASSERT_TRUE(WaitUntil(
+                    [&] {
+                        (void)engine->CanAcceptUpdate();
+                        return engine->GetGpuRecycledFrameCount() >= submittedFrames;
+                    },
+                    std::chrono::seconds{5}));
+            ++retirementFrames;
+        }
+        EXPECT_GT(retirementFrames, 0U);
         EXPECT_TRUE(oldMesh.expired());
         EXPECT_TRUE(oldMaterial.expired());
-        EXPECT_NE(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer), probe.FreedBuffers.end());
-        EXPECT_NE(std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet), probe.FreedSets.end());
+        EXPECT_TRUE(oldBufferRetired());
+        EXPECT_TRUE(oldSetRetired());
         EXPECT_FALSE(probe.FreedBeforeDrain);
         EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);
         EXPECT_EQ(validationErrors.load(), 0U);
