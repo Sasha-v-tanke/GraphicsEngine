@@ -111,15 +111,19 @@ def pause_session(session):
     return "pause request durably recorded"
 
 
-def run_isolated(args, cwd=None, check=True, capture_output=False):
+def run_isolated(args, cwd=None, check=True, capture_output=False,
+                  separate_stderr=False):
     result = subprocess.run(
         args, cwd=cwd, check=False, text=True,
         stdout=subprocess.PIPE if capture_output else None,
-        stderr=subprocess.STDOUT if capture_output else None,
+        stderr=(subprocess.PIPE if capture_output and separate_stderr
+                else subprocess.STDOUT if capture_output else None),
         start_new_session=True,
     )
     if check and result.returncode:
-        raise subprocess.CalledProcessError(result.returncode, args, output=result.stdout)
+        raise subprocess.CalledProcessError(
+            result.returncode, args, output=result.stdout, stderr=result.stderr
+        )
     return result
 
 
@@ -477,6 +481,30 @@ def command(args, cwd=None):
         return run_isolated(args, cwd=cwd, check=True, capture_output=True).stdout
     except (OSError, subprocess.CalledProcessError) as error:
         raise RunnerError(f"command failed {args}: {error}") from error
+
+def benchmark_catalog(args):
+    try:
+        result = run_isolated(
+            args, check=False, capture_output=True, separate_stderr=True
+        )
+    except OSError as error:
+        raise RunnerError(f"benchmark catalog command failed {args}: {error}") from error
+    if result.returncode:
+        raise RunnerError(
+            f"benchmark catalog command failed {args}: exit {result.returncode}; "
+            f"stderr: {result.stderr}"
+        )
+    catalog = result.stdout.splitlines()
+    if len(catalog) != len(set(catalog)):
+        raise RunnerError("benchmark catalog contains duplicate entries")
+    if set(catalog) != matrix():
+        missing = sorted(matrix() - set(catalog))
+        unexpected = sorted(set(catalog) - matrix())
+        raise RunnerError(
+            "benchmark catalog differs from registered 288-case matrix; "
+            f"missing={missing[:5]}, unexpected={unexpected[:5]}"
+        )
+    return catalog
 
 
 def host_id():
@@ -3102,9 +3130,7 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
     if phase == "catalog":
         if boundary:
             boundary()
-        catalog = set(command(listing).splitlines())
-        if catalog != matrix():
-            raise RunnerError("benchmark catalog differs from registered 288-case matrix")
+        benchmark_catalog(listing)
         return
 
     current_saved = read_json(identity_path, "identity")
