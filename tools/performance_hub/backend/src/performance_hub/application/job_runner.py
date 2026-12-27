@@ -560,4 +560,26 @@ class JobRunner(JobsService):
             else:
                 self._advance(job_id, failure)
         else:
-            self._advance(job_id, JobEvent.IMPORT_SUCCEEDED, outcome.run_id)
+            if outcome.status == "completed":
+                self._advance(job_id, JobEvent.IMPORT_SUCCEEDED, outcome.run_id)
+            elif outcome.status == "failed":
+                reason = outcome.failure_reason or "Native Run was already failed"
+                await self._finish_measurement(
+                    job_id,
+                    JobState("failed", JobFailure(FailureStep.IMPORT, reason)),
+                    reason,
+                )
+            elif outcome.status == "interrupted":
+                await self._finish_measurement(
+                    job_id,
+                    JobState("interrupted"),
+                    outcome.failure_reason or "Native Run was already interrupted",
+                )
+            elif outcome.status == "cancelled":
+                await self._finish_measurement(
+                    job_id,
+                    JobState("cancelled"),
+                    outcome.failure_reason or "Native Run was already cancelled",
+                )
+            else:
+                raise RuntimeError("Native importer returned a non-terminal Run outcome")

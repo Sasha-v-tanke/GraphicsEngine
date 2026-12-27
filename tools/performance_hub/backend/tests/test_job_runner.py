@@ -621,6 +621,14 @@ with attempts.open("a") as log:
     log.write(json.dumps([os.getpid(), job_id, run_id]) + "\n")
 
 def publish():
+    terminal_status = next(
+        (
+            status
+            for status in ("failed", "interrupted", "cancelled")
+            if (root / f"terminal-{status}").exists()
+        ),
+        "completed",
+    )
     report = root / "runs" / run_id / "reports" / "google-benchmark.json"
     report.parent.mkdir(parents=True)
     shutil.copyfile(snapshot, report)
@@ -631,8 +639,8 @@ def publish():
             "run_config_json TEXT, failure_reason TEXT)"
         )
         db.execute(
-            "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', 'completed', ?, NULL)",
-            (run_id, job_id, job_id, job_id, metadata),
+            "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', ?, ?, NULL)",
+            (run_id, job_id, job_id, job_id, terminal_status, metadata),
         )
 
 hang = first and (root / "hang-first").exists()
@@ -711,6 +719,43 @@ def test_backend_crash_during_import_keeps_one_published_run(
         _wait(lambda: not _running_process(pid))
     finally:
         release.touch()
+
+
+@pytest.mark.parametrize("terminal_status", ["failed", "interrupted", "cancelled"])
+def test_import_recovery_preserves_native_terminal_outcome(
+    runner_settings: Settings, terminal_status: str
+) -> None:
+    settings = runner_settings
+    preset_id, revision = _preset(settings)
+    root = settings.data_root
+    (root / "hang-first").touch()
+    (root / f"terminal-{terminal_status}").touch()
+    release = root / "release-importer"
+    child: int | None = None
+    _install_crash_importer(settings, commit_before_crash=True)
+    try:
+        with _backend_until_crash(settings, preset_id, revision):
+            _wait((root / "import-ready").is_file)
+            pid, job_id, expected_run = json.loads((root / "import-attempts").read_text())
+            child = json.loads((root / "import-processes").read_text())[2]
+            assert _stored(settings, job_id)["status"] == "importing"
+            assert (root / "runs" / expected_run).exists()
+        release.touch()
+        _wait(lambda: not _running_process(pid))
+        with TestClient(create_app(settings), base_url="http://localhost") as client:
+            _wait(lambda: _status(client, job_id) == terminal_status)
+            row = _stored(settings, job_id)
+            assert row["run_id"] == expected_run
+            with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+                assert db.execute(
+                    "SELECT job_id,run_id,status FROM runs WHERE run_id=?", (expected_run,)
+                ).fetchone() == (job_id, expected_run, terminal_status)
+                assert db.execute("SELECT COUNT(*) FROM runs").fetchone() == (1,)
+            assert [path.name for path in (root / "runs").iterdir()] == [expected_run]
+    finally:
+        release.touch()
+        if child is not None and _running_process(child):
+            os.kill(child, signal.SIGKILL)
 
 
 @pytest.mark.parametrize("commit_before_crash", [False, True])
