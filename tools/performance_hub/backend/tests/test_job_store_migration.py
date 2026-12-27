@@ -285,6 +285,7 @@ def test_ten_thousand_measurement_jobs_keep_reservations_and_terminal_matrix(
 
         terminal_rows = rows[:4]
         completed, failed, interrupted, cancelled = terminal_rows
+        unsupported = rows[4]
         with pytest.raises(ValueError, match="reserved RunId"):
             store.update(UUID(completed["id"]), JobState("completed"), str(uuid4()))
         store.update(UUID(completed["id"]), JobState("completed"), completed["run_link_id"])
@@ -300,6 +301,7 @@ def test_ten_thousand_measurement_jobs_keep_reservations_and_terminal_matrix(
         store.publish_run(UUID(interrupted["id"]), interrupted["run_link_id"])
         store.update(UUID(cancelled["id"]), JobState("cancelled"), None)
         store.publish_run(UUID(cancelled["id"]), cancelled["run_link_id"])
+        store.update(UUID(unsupported["id"]), JobState("unsupported"), None)
         with pytest.raises(ValueError, match="different RunId"):
             store.publish_run(UUID(failed["id"]), str(uuid4()))
 
@@ -307,7 +309,8 @@ def test_ten_thousand_measurement_jobs_keep_reservations_and_terminal_matrix(
             store._db.execute("SELECT status,COUNT(*) FROM jobs GROUP BY status").fetchall()
         )
         assert counts == {
-            "queued": 9_996,
+            "queued": 9_995,
+            "unsupported": 1,
             "completed": 1,
             "failed": 1,
             "interrupted": 1,
@@ -324,6 +327,10 @@ def test_ten_thousand_measurement_jobs_keep_reservations_and_terminal_matrix(
             assert current["started_at"] is None
             if index < 4:
                 assert current["run_id"] == current["run_link_id"]
+                assert current["ended_at"] is not None
+            elif index == 4:
+                assert current["status"] == "unsupported"
+                assert current["run_id"] is None
                 assert current["ended_at"] is not None
             else:
                 assert current["status"] == "queued"
