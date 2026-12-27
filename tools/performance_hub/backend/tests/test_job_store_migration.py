@@ -6,7 +6,9 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from performance_hub.application.job_state import FailureStep, JobFailure, JobState
 from performance_hub.application.job_store import JobStore
+from performance_hub.application.presets import RunConfig
 
 
 def _legacy_database(directory: Path) -> tuple[Path, str]:
