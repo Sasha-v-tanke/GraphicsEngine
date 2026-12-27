@@ -892,14 +892,30 @@ class CompiledObserverProtocolTests(unittest.TestCase):
 #include <thread>
 #include <vector>
 using namespace NBenchmarks::NDyldObserver;
+struct SDyldInfoBoundsFixture {
+    uint32_t version = 17;
+    bool processDetachedFromSharedRegion = false;
+    uintptr_t sharedCacheBaseAddress = 1;
+    uint64_t sharedCacheSlide = 0;
+    std::array<uint8_t, 16> sharedCacheUUID{};
+    uint32_t aotInfoCount = 0;
+    uintptr_t aotInfoArray = 0;
+    uintptr_t aotSharedCacheBaseAddress = 0;
+    std::array<uint8_t, 16> aotSharedCacheUUID{};
+};
 int main() {
-    constexpr std::size_t requiredDyldInfoSize = 256;
+    constexpr std::size_t supportedVersionOnlySize =
+            offsetof(SDyldInfoBoundsFixture, version) + sizeof(decltype(SDyldInfoBoundsFixture::version));
+    constexpr std::size_t requiredDyldInfoSize =
+            offsetof(SDyldInfoBoundsFixture, aotSharedCacheUUID) +
+            sizeof(decltype(SDyldInfoBoundsFixture::aotSharedCacheUUID));
+    const SDyldInfoBoundsFixture truncatedInfo{};
+    assert(truncatedInfo.version == 17);
+    assert(supportedVersionOnlySize < requiredDyldInfoSize);
+    assert(!IsDyldInfoSizeSufficientForTesting(supportedVersionOnlySize, requiredDyldInfoSize));
     assert(!IsDyldInfoSizeSufficientForTesting(requiredDyldInfoSize - 1, requiredDyldInfoSize));
     assert(IsDyldInfoSizeSufficientForTesting(requiredDyldInfoSize, requiredDyldInfoSize));
     assert(IsDyldInfoSizeSufficientForTesting(requiredDyldInfoSize + 1, requiredDyldInfoSize));
-    constexpr std::size_t supportedVersionOnlySize = 4;
-    assert(supportedVersionOnlySize < requiredDyldInfoSize);
-    assert(!IsDyldInfoSizeSufficientForTesting(supportedVersionOnlySize, requiredDyldInfoSize));
 
     std::array<uint8_t, 16> uuid{};
     uuid[0] = 0x41;
