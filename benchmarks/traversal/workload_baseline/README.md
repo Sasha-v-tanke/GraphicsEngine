@@ -33,7 +33,12 @@ The source tap, stable spec and stable version must agree with the keg identity.
 contents are hashed; the path alone is never treated as package/version proof.
 
 Run requires all four snapshots and never invokes CMake; it resumes at the first
-uncommitted measurement ID. Verify checks the pinned snapshots, runtime provenance and
+uncommitted measurement ID in execution order: Debug-timing records, the Debug-alloc
+allocation probe followed by its numbered records, Release-timing records, then the
+Release-alloc allocation probe followed by its numbered records. The lifecycle
+`next_record_id` reports this same order (including both allocation probes), not a
+lexicographic sort of record filenames.
+Verify checks the pinned snapshots, runtime provenance and
 transaction recovery state without launching measurements. Verify is read-only: it uses
 an existing lock guard without creating lock metadata, does not update lifecycle state,
 and can validate a completed session. Run still rejects a completed session; verification
