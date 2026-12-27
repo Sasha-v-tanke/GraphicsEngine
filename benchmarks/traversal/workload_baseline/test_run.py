@@ -837,6 +837,7 @@ class DarwinFormatParserTests(unittest.TestCase):
             invalid["shared_cache"]["slide"] = 0x20000
             with self.assertRaisesRegex(RunnerError, "base/slide differs"):
                 validate_child_sidecar(invalid, **arguments)
+
     def test_current_process_task_adapter_fails_closed_off_macos(self):
         from run import current_process_task_dyld_info
         with mock.patch("run.sys.platform", "linux"):
