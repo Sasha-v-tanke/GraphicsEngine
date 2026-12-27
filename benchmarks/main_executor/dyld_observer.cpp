@@ -272,8 +272,6 @@ void CEventJournal::ReserveUnpublishedForTesting() noexcept {
 
 #if defined(__APPLE__)
 
-    #include <cstddef>
-
 namespace {
 
 constexpr uint32_t MH_DYLIB_IN_CACHE_FLAG = 0x80000000U;
