@@ -783,8 +783,8 @@ class DarwinFormatParserTests(unittest.TestCase):
                 validate_child_sidecar(invalid, **arguments)
 
             invalid = json.loads(json.dumps(document))
-            invalid["initial_images"][0]["path"] = str(binary)
-            invalid["final_images"][0]["path"] = str(binary)
+            for image in invalid["initial_images"] + invalid["final_images"]:
+                image["file_identity"]["inode"] += 1
             with self.assertRaisesRegex(RunnerError, "backing-file identity changed"):
                 validate_child_sidecar(invalid, **arguments)
 
@@ -992,8 +992,12 @@ int main() {
         self.assertNotIn("_dyld_get_image_header", cpp_source)
         self.assertNotIn("_dyld_get_image_vmaddr_slide", cpp_source)
         self.assertNotIn("_dyld_get_image_name", cpp_source)
-        self.assertIn("image.IsCacheImage ? image.BackingPath.c_str()", cpp_source)
         self.assertIn("SelectRuntimePath(image.IsCacheImage", cpp_source)
+        self.assertIn("image.RuntimePath.assign(runtimePath.data())", cpp_source)
+        self.assertIn("return isCacheImage || CopyBoundedPath(runtimePath, capacity, backingPath);",
+                      cpp_source)
+        self.assertIn("resolvedImage->IsCacheImage ? resolvedImage->BackingPath.c_str()",
+                      cpp_source)
         callback_parser = cpp_source.split("bool ParseCallbackImage", 1)[1].split(
             "std::string JsonEscape", 1
         )[0]
