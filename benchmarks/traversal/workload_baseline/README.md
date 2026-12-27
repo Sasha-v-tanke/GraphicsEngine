@@ -114,6 +114,11 @@ It exercises the real runner entry point,
 four build configurations, all 288 catalog entries per configuration, crash/recovery and
 resume without executing workload measurements:
 
+Benchmark catalog discovery validates stdout as an exact set of registered names, including
+duplicate rejection. Google Benchmark warnings on stderr are captured separately and do not
+contaminate the catalog; unexpected stdout text remains a hard failure. Build command logs
+retain their existing combined stdout/stderr behavior.
+
 ```sh
 python3 -m py_compile benchmarks/traversal/workload_baseline/run.py benchmarks/traversal/workload_baseline/test_run.py
 python3 -m unittest discover -s benchmarks/traversal/workload_baseline -p 'test_*.py' -v
