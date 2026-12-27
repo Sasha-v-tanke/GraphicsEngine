@@ -601,16 +601,21 @@ bool CObserver::GetSharedCacheIdentity() {
     }
 
     const std::size_t requiredInfoSize = std::max({
-            offsetof(dyld_all_image_infos, version) + sizeof(((dyld_all_image_infos*)nullptr)->version),
+            offsetof(dyld_all_image_infos, version) + sizeof(decltype(dyld_all_image_infos::version)),
             offsetof(dyld_all_image_infos, processDetachedFromSharedRegion) +
-                    sizeof(((dyld_all_image_infos*)nullptr)->processDetachedFromSharedRegion),
-            offsetof(dyld_all_image_infos, sharedCacheBaseAddress) + sizeof(((dyld_all_image_infos*)nullptr)->sharedCacheBaseAddress),
-            offsetof(dyld_all_image_infos, sharedCacheSlide) + sizeof(((dyld_all_image_infos*)nullptr)->sharedCacheSlide),
-            offsetof(dyld_all_image_infos, sharedCacheUUID) + sizeof(((dyld_all_image_infos*)nullptr)->sharedCacheUUID),
-            offsetof(dyld_all_image_infos, aotInfoCount) + sizeof(((dyld_all_image_infos*)nullptr)->aotInfoCount),
-            offsetof(dyld_all_image_infos, aotInfoArray) + sizeof(((dyld_all_image_infos*)nullptr)->aotInfoArray),
-            offsetof(dyld_all_image_infos, aotSharedCacheBaseAddress) + sizeof(((dyld_all_image_infos*)nullptr)->aotSharedCacheBaseAddress),
-            offsetof(dyld_all_image_infos, aotSharedCacheUUID) + sizeof(((dyld_all_image_infos*)nullptr)->aotSharedCacheUUID),
+                    sizeof(decltype(dyld_all_image_infos::processDetachedFromSharedRegion)),
+            offsetof(dyld_all_image_infos, sharedCacheBaseAddress) +
+                    sizeof(decltype(dyld_all_image_infos::sharedCacheBaseAddress)),
+            offsetof(dyld_all_image_infos, sharedCacheSlide) +
+                    sizeof(decltype(dyld_all_image_infos::sharedCacheSlide)),
+            offsetof(dyld_all_image_infos, sharedCacheUUID) +
+                    sizeof(decltype(dyld_all_image_infos::sharedCacheUUID)),
+            offsetof(dyld_all_image_infos, aotInfoCount) + sizeof(decltype(dyld_all_image_infos::aotInfoCount)),
+            offsetof(dyld_all_image_infos, aotInfoArray) + sizeof(decltype(dyld_all_image_infos::aotInfoArray)),
+            offsetof(dyld_all_image_infos, aotSharedCacheBaseAddress) +
+                    sizeof(decltype(dyld_all_image_infos::aotSharedCacheBaseAddress)),
+            offsetof(dyld_all_image_infos, aotSharedCacheUUID) +
+                    sizeof(decltype(dyld_all_image_infos::aotSharedCacheUUID)),
     });
     if (!IsDyldInfoSizeSufficient(static_cast<std::size_t>(taskInfo.all_image_info_size), requiredInfoSize)) {
         return false;
