@@ -72,6 +72,9 @@ void PersistenceAndTerminalStates(const std::filesystem::path& root) {
         CHECK(completed.has_value());
         CHECK(completed->status == ph::RunStatus::completed);
         CheckMetadata(*completed);
+        const auto downgrade = storage->FinalizeJobRun(
+                first->id, ph::RunStatus::failed, "must not downgrade completed");
+        CHECK(!downgrade.has_value());
         CHECK(std::filesystem::exists(root / "runs" / first->id / "reports/report.json"));
         CHECK(!storage->Complete(first->id, artifacts).has_value());
         CHECK(storage->Fail(second->id, "process crashed").has_value());
@@ -195,7 +198,7 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     draft.job_id = "job-verified-001";
     draft.git_branch = "feature/provenance";
     draft.git_dirty = true;
-    draft.tags_json = R"({"team":"graphics"})";
+    draft.tags_json = R"({"team":["graphics"]})";
     draft.build_profile = "benchmark";
     draft.preset_id = "11111111-1111-4111-8111-111111111111";
     draft.preset_revision = 7;
@@ -205,7 +208,7 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     draft.compiler = "clang";
     draft.cpu = "test-cpu";
     draft.gpu = "test-gpu";
-    draft.tags = {{"team", "graphics"}};
+    draft.tags = {{" Team ", " graphics "}, {"team", "graphics"}};
     const std::string run_id = "run-stable-001";
     auto first = storage->EnsureJobRun(draft, draft.job_id, run_id);
     CHECK(first.has_value());
@@ -227,19 +230,15 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     CHECK(sqlite3_step(provenance) == SQLITE_ROW);
     CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 0))) == "feature/provenance");
     CHECK(sqlite3_column_int(provenance, 1) == 1);
-    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 2))) == *draft.tags_json);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 2))) == R"({"team":["graphics"]})");
     CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 3))) == "benchmark");
     CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 4))) == *draft.preset_id);
     CHECK(sqlite3_column_int(provenance, 5) == 7);
     CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(provenance, 6))) == "ci-host");
     sqlite3_finalize(provenance);
     sqlite3_stmt* tag = nullptr;
-    CHECK(sqlite3_prepare_v2(
-                  provenance_db,
-                  "SELECT key,value FROM run_tags WHERE run_id=?",
-                  -1,
-                  &tag,
-                  nullptr) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(provenance_db, "SELECT key,value FROM run_tags WHERE run_id=?", -1, &tag, nullptr) ==
+          SQLITE_OK);
     CHECK(sqlite3_bind_text(tag, 1, run_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
     CHECK(sqlite3_step(tag) == SQLITE_ROW);
     CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(tag, 0))) == "team");
@@ -267,12 +266,11 @@ void EnsuredJobRunIsIdempotentAndTerminal(const std::filesystem::path& root) {
     CHECK(storage->EnsureJobRun(draft, draft.job_id, run_id).has_value());
     sqlite3* changed_tags_db = nullptr;
     CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &changed_tags_db) == SQLITE_OK);
-    CHECK(sqlite3_exec(
-                  changed_tags_db,
-                  "DELETE FROM run_tags WHERE run_id='run-stable-001'",
-                  nullptr,
-                  nullptr,
-                  nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(changed_tags_db,
+                       "DELETE FROM run_tags WHERE run_id='run-stable-001'",
+                       nullptr,
+                       nullptr,
+                       nullptr) == SQLITE_OK);
     sqlite3_close(changed_tags_db);
     CHECK(!storage->EnsureJobRun(draft, draft.job_id, run_id).has_value());
     auto other_draft = draft;
@@ -323,13 +321,12 @@ void CreatesOfflineStageWithNativeProvenanceAndTags(const std::filesystem::path&
     sqlite3* database = nullptr;
     CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &database) == SQLITE_OK);
     sqlite3_stmt* statement = nullptr;
-    CHECK(sqlite3_prepare_v2(
-                  database,
-                  "SELECT git_branch,git_dirty,tags_json,machine_name,os,architecture,compiler,cpu "
-                  "FROM runs WHERE run_id=?",
-                  -1,
-                  &statement,
-                  nullptr) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(database,
+                             "SELECT git_branch,git_dirty,tags_json,machine_name,os,architecture,compiler,cpu "
+                             "FROM runs WHERE run_id=?",
+                             -1,
+                             &statement,
+                             nullptr) == SQLITE_OK);
     CHECK(sqlite3_bind_text(statement, 1, staged->id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
     CHECK(sqlite3_step(statement) == SQLITE_ROW);
     CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "release");

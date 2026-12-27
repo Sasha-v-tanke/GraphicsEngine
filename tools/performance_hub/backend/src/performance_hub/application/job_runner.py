@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 import stat
+from contextlib import closing
 from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
@@ -242,7 +243,10 @@ class JobRunner(JobsService):
             snapshot = config.get("runner_snapshot")
             if snapshot is None:
                 if canonical_job_id is not None or row is not None or native["source"] == "runner":
-                    raise RuntimeError("Legacy Job Run is missing its immutable runner snapshot")
+                    raise RuntimeError(
+                        "JobStore and native Run disagree on immutable lifecycle evidence: "
+                        "legacy Job Run is missing its immutable runner snapshot"
+                    )
                 continue
             if row is None:
                 raise RuntimeError("Runner-backed Run has no matching JobStore record")

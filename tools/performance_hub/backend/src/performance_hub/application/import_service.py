@@ -454,7 +454,7 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
         build_profile,
         preset_id,
         str(preset_revision) if preset_revision else "",
-        text_value("host_name"),
+        text_value("machine_name") or text_value("host_name"),
         text_value("os"),
         text_value("architecture"),
         text_value("compiler"),

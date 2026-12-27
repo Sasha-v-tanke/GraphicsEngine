@@ -60,9 +60,8 @@ bool Number(double& number) {
 
 bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
     std::string protocol_version;
-    if (!Read(protocol_version) || protocol_version != "2" || !Read(draft.run_config_json) ||
-        !Read(draft.job_id) || !Read(draft.git_revision) ||
-        !Read(draft.environment_fingerprint) || !Read(draft.build_fingerprint))
+    if (!Read(protocol_version) || protocol_version != "2" || !Read(draft.run_config_json) || !Read(draft.job_id) ||
+        !Read(draft.git_revision) || !Read(draft.environment_fingerprint) || !Read(draft.build_fingerprint))
         return false;
     draft.source = "import";
     std::string git_branch;
@@ -77,9 +76,9 @@ bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
     std::string cpu;
     std::string gpu;
     std::string tags_json;
-    if (!Read(git_branch) || !Read(git_dirty) || !Read(build_profile) || !Read(preset_id) ||
-        !Read(preset_revision) || !Read(machine_name) || !Read(os) || !Read(architecture) ||
-        !Read(compiler) || !Read(cpu) || !Read(gpu) || !Read(tags_json))
+    if (!Read(git_branch) || !Read(git_dirty) || !Read(build_profile) || !Read(preset_id) || !Read(preset_revision) ||
+        !Read(machine_name) || !Read(os) || !Read(architecture) || !Read(compiler) || !Read(cpu) || !Read(gpu) ||
+        !Read(tags_json))
         return false;
     if (!git_branch.empty())
         draft.git_branch = std::move(git_branch);
@@ -97,8 +96,7 @@ bool Parse(ph::RunDraft& draft, ph::MeasurementsInput& measurements) {
         try {
             std::size_t consumed = 0;
             const auto parsed = std::stoll(preset_revision, &consumed);
-            if (consumed != preset_revision.size() || parsed <= 0 ||
-                parsed > std::numeric_limits<int>::max())
+            if (consumed != preset_revision.size() || parsed <= 0 || parsed > std::numeric_limits<int>::max())
                 return false;
             draft.preset_revision = static_cast<int>(parsed);
         } catch (const std::exception&) {
@@ -215,15 +213,21 @@ int main(int argc, char** argv) {
         }
         const auto status_name = [](const ph::RunStatus value) -> std::string_view {
             switch (value) {
-            case ph::RunStatus::staged: return "staged";
-            case ph::RunStatus::completed: return "completed";
-            case ph::RunStatus::failed: return "failed";
-            case ph::RunStatus::interrupted: return "interrupted";
-            case ph::RunStatus::cancelled: return "cancelled";
+            case ph::RunStatus::staged:
+                return "staged";
+            case ph::RunStatus::completed:
+                return "completed";
+            case ph::RunStatus::failed:
+                return "failed";
+            case ph::RunStatus::interrupted:
+                return "interrupted";
+            case ph::RunStatus::cancelled:
+                return "cancelled";
             }
             return "unknown";
         };
-        std::cout << finalized->id << '\n' << status_name(finalized->status) << '\n'
+        std::cout << finalized->id << '\n'
+                  << status_name(finalized->status) << '\n'
                   << finalized->failure_reason.value_or("") << '\n';
         return 0;
     }
@@ -304,8 +308,7 @@ int main(int argc, char** argv) {
             }
             return "unknown";
         };
-        std::cout << run->id << '\n' << status_name(run->status) << '\n'
-                  << run->failure_reason.value_or("") << '\n';
+        std::cout << run->id << '\n' << status_name(run->status) << '\n' << run->failure_reason.value_or("") << '\n';
         return 0;
     }
 

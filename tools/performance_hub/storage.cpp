@@ -3,14 +3,13 @@
 
 #include <algorithm>
 #include <array>
-#include <map>
-#include <sstream>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sqlite3.h>
@@ -114,28 +113,22 @@ Result<void> Bind(sqlite3* database, sqlite3_stmt* statement, const int index, s
                "bind text");
 }
 
-Result<void> BindOptionalText(sqlite3* database,
-                              sqlite3_stmt* statement,
-                              const int index,
-                              const std::optional<std::string>& value) {
+Result<void>
+BindOptionalText(sqlite3* database, sqlite3_stmt* statement, const int index, const std::optional<std::string>& value) {
     if (!value)
         return Sql(database, sqlite3_bind_null(statement, index), "bind null text");
     return Bind(database, statement, index, *value);
 }
 
-Result<void> BindOptionalBool(sqlite3* database,
-                              sqlite3_stmt* statement,
-                              const int index,
-                              const std::optional<bool>& value) {
+Result<void>
+BindOptionalBool(sqlite3* database, sqlite3_stmt* statement, const int index, const std::optional<bool>& value) {
     if (!value)
         return Sql(database, sqlite3_bind_null(statement, index), "bind null boolean");
     return Sql(database, sqlite3_bind_int(statement, index, *value ? 1 : 0), "bind boolean");
 }
 
-Result<void> BindOptionalInt(sqlite3* database,
-                             sqlite3_stmt* statement,
-                             const int index,
-                             const std::optional<int>& value) {
+Result<void>
+BindOptionalInt(sqlite3* database, sqlite3_stmt* statement, const int index, const std::optional<int>& value) {
     if (!value)
         return Sql(database, sqlite3_bind_null(statement, index), "bind null integer");
     return Sql(database, sqlite3_bind_int(statement, index, *value), "bind integer");
@@ -202,35 +195,35 @@ std::string JsonString(std::string_view value) {
     std::string escaped{"\""};
     for (const unsigned char character: value) {
         switch (character) {
-            case '"':
-                escaped += "\\\"";
-                break;
-            case '\\':
-                escaped += "\\\\";
-                break;
-            case '\b':
-                escaped += "\\b";
-                break;
-            case '\f':
-                escaped += "\\f";
-                break;
-            case '\n':
-                escaped += "\\n";
-                break;
-            case '\r':
-                escaped += "\\r";
-                break;
-            case '\t':
-                escaped += "\\t";
-                break;
-            default:
-                if (character < 0x20) {
-                    escaped += "\\u00";
-                    escaped += hex[(character >> 4) & 0x0f];
-                    escaped += hex[character & 0x0f];
-                } else {
-                    escaped += static_cast<char>(character);
-                }
+        case '"':
+            escaped += "\\\"";
+            break;
+        case '\\':
+            escaped += "\\\\";
+            break;
+        case '\b':
+            escaped += "\\b";
+            break;
+        case '\f':
+            escaped += "\\f";
+            break;
+        case '\n':
+            escaped += "\\n";
+            break;
+        case '\r':
+            escaped += "\\r";
+            break;
+        case '\t':
+            escaped += "\\t";
+            break;
+        default:
+            if (character < 0x20) {
+                escaped += "\\u00";
+                escaped += hex[(character >> 4) & 0x0f];
+                escaped += hex[character & 0x0f];
+            } else {
+                escaped += static_cast<char>(character);
+            }
         }
     }
     escaped += '"';
@@ -267,11 +260,9 @@ Result<void> NormalizeRunDraftProvenance(RunDraft& draft) {
         return !value || (!value->empty() && value->size() <= maximum && value->find('\0') == std::string::npos);
     };
     if (!valid_text(draft.git_branch, 256) || !valid_text(draft.build_profile, 128) ||
-        !valid_text(draft.preset_id, 64) || !valid_text(draft.machine_name, 256) ||
-        !valid_text(draft.os, 128) || !valid_text(draft.architecture, 128) ||
-        !valid_text(draft.compiler, 256) || !valid_text(draft.cpu, 256) ||
-        !valid_text(draft.gpu, 256) ||
-        (draft.preset_id.has_value() != draft.preset_revision.has_value()) ||
+        !valid_text(draft.preset_id, 64) || !valid_text(draft.machine_name, 256) || !valid_text(draft.os, 128) ||
+        !valid_text(draft.architecture, 128) || !valid_text(draft.compiler, 256) || !valid_text(draft.cpu, 256) ||
+        !valid_text(draft.gpu, 256) || (draft.preset_id.has_value() != draft.preset_revision.has_value()) ||
         (draft.preset_revision && *draft.preset_revision <= 0) || draft.tags.size() > 256) {
         return std::unexpected(MakeError(ErrorCode::invalid_argument, "invalid Run provenance or tag metadata"));
     }
@@ -285,10 +276,12 @@ Result<void> NormalizeRunDraftProvenance(RunDraft& draft) {
         if (tag.key.empty() || tag.key.size() > 64 || tag.value.empty() || tag.value.size() > 256 ||
             !((tag.key.front() >= 'a' && tag.key.front() <= 'z') ||
               (tag.key.front() >= '0' && tag.key.front() <= '9')) ||
-            !std::all_of(tag.key.begin(), tag.key.end(), [](const char character) {
-                return (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') ||
-                       character == '.' || character == '_' || character == '-';
-            }) ||
+            !std::all_of(tag.key.begin(),
+                         tag.key.end(),
+                         [](const char character) {
+                             return (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') ||
+                                    character == '.' || character == '_' || character == '-';
+                         }) ||
             !IsValidUtf8(tag.value) || tag.value.find('\0') != std::string::npos) {
             return std::unexpected(MakeError(ErrorCode::invalid_argument, "invalid Run tag key or value"));
         }
@@ -297,11 +290,12 @@ Result<void> NormalizeRunDraftProvenance(RunDraft& draft) {
         return left.key < right.key || (left.key == right.key && left.value < right.value);
     };
     std::sort(draft.tags.begin(), draft.tags.end(), less);
-    draft.tags.erase(
-            std::unique(draft.tags.begin(), draft.tags.end(), [](const RunTag& left, const RunTag& right) {
-                return left.key == right.key && left.value == right.value;
-            }),
-            draft.tags.end());
+    draft.tags.erase(std::unique(draft.tags.begin(),
+                                 draft.tags.end(),
+                                 [](const RunTag& left, const RunTag& right) {
+                                     return left.key == right.key && left.value == right.value;
+                                 }),
+                     draft.tags.end());
     if (draft.tags.empty()) {
         if (draft.tags_json && *draft.tags_json != "{}")
             return std::unexpected(MakeError(ErrorCode::invalid_argument, "empty Run tags must have empty metadata"));
@@ -1293,9 +1287,7 @@ Result<void> Storage::CompleteImport(const std::string& runId,
     return {};
 }
 
-Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
-                                         const std::string_view job_id,
-                                         const std::string_view run_id) {
+Result<Run> Storage::EnsureJobRun(const RunDraft& draft, const std::string_view job_id, const std::string_view run_id) {
     if (job_id.empty() || run_id.empty() || draft.source.empty() || draft.run_config_json.empty() ||
         draft.job_id != job_id)
         return std::unexpected(
@@ -1351,14 +1343,14 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
         const std::string stored_created = column_text(12);
         const auto stored_git_branch = optional_text(13);
         const auto stored_git_dirty = sqlite3_column_type(existing.get(), 14) == SQLITE_NULL
-                                              ? std::optional<bool>{}
-                                              : std::optional<bool>{sqlite3_column_int(existing.get(), 14) != 0};
+                                            ? std::optional<bool>{}
+                                            : std::optional<bool>{sqlite3_column_int(existing.get(), 14) != 0};
         const auto stored_tags_json = optional_text(15);
         const auto stored_build_profile = optional_text(16);
         const auto stored_preset_id = optional_text(17);
         const auto stored_preset_revision = sqlite3_column_type(existing.get(), 18) == SQLITE_NULL
-                                                    ? std::optional<int>{}
-                                                    : std::optional<int>{sqlite3_column_int(existing.get(), 18)};
+                                                  ? std::optional<int>{}
+                                                  : std::optional<int>{sqlite3_column_int(existing.get(), 18)};
         const auto stored_machine_name = optional_text(19);
         const auto stored_os = optional_text(20);
         const auto stored_architecture = optional_text(21);
@@ -1366,21 +1358,19 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
         const auto stored_cpu = optional_text(23);
         const auto stored_gpu = optional_text(24);
         const int duplicate = sqlite3_step(existing.get());
-        const bool same = duplicate == SQLITE_DONE && stored_run == run_id && stored_source == draft.source &&
-                          stored_legacy_job == job_id && stored_canonical_job == job_id &&
-                          stored_snapshot == draft.run_config_json &&
-                          stored_started == draft.started_at_utc.value_or("") &&
-                          stored_created == draft.created_at_utc.value_or("") &&
-                          stored_revision == draft.git_revision &&
-                          stored_environment == draft.environment_fingerprint &&
-                          stored_build == draft.build_fingerprint && stored_git_branch == normalized.git_branch &&
-                          stored_git_dirty == normalized.git_dirty && stored_tags_json == normalized.tags_json &&
-                          stored_build_profile == normalized.build_profile && stored_preset_id == normalized.preset_id &&
-                          stored_preset_revision == normalized.preset_revision &&
-                          stored_machine_name == normalized.machine_name && stored_os == normalized.os &&
-                          stored_architecture == normalized.architecture && stored_compiler == normalized.compiler &&
-                          stored_cpu == normalized.cpu && stored_gpu == normalized.gpu &&
-                          RunTagsMatch(impl_->database, run_id, normalized.tags);
+        const bool same =
+                duplicate == SQLITE_DONE && stored_run == run_id && stored_source == draft.source &&
+                stored_legacy_job == job_id && stored_canonical_job == job_id &&
+                stored_snapshot == draft.run_config_json && stored_started == draft.started_at_utc.value_or("") &&
+                stored_created == draft.created_at_utc.value_or("") && stored_revision == draft.git_revision &&
+                stored_environment == draft.environment_fingerprint && stored_build == draft.build_fingerprint &&
+                stored_git_branch == normalized.git_branch && stored_git_dirty == normalized.git_dirty &&
+                stored_tags_json == normalized.tags_json && stored_build_profile == normalized.build_profile &&
+                stored_preset_id == normalized.preset_id && stored_preset_revision == normalized.preset_revision &&
+                stored_machine_name == normalized.machine_name && stored_os == normalized.os &&
+                stored_architecture == normalized.architecture && stored_compiler == normalized.compiler &&
+                stored_cpu == normalized.cpu && stored_gpu == normalized.gpu &&
+                RunTagsMatch(impl_->database, run_id, normalized.tags);
         if (!same) {
             rollback();
             return std::unexpected(
@@ -1401,13 +1391,14 @@ Result<Run> Storage::EnsureJobRun(const RunDraft& draft,
         rollback();
         return std::unexpected(error);
     }
-    Statement insert(
-            impl_->database,
-            "INSERT INTO runs(run_id,status,source,started_at_utc,created_at_utc,job_id,git_revision,"
-            "environment_fingerprint,build_fingerprint,run_config_json,canonical_job_id,import_key,git_branch,git_dirty,"
-            "tags_json,build_profile,preset_id,preset_revision,machine_name,os,architecture,compiler,cpu,gpu,history_seq) "
-            "VALUES(?,'staged',?,CASE WHEN ?='' THEN NULL ELSE ? END,CASE WHEN ?='' THEN NULL ELSE ? END,"
-            "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(history_seq),0)+1 FROM runs))");
+    Statement insert(impl_->database,
+                     "INSERT INTO runs(run_id,status,source,started_at_utc,created_at_utc,job_id,git_revision,"
+                     "environment_fingerprint,build_fingerprint,run_config_json,canonical_job_id,import_key,git_branch,"
+                     "git_dirty,"
+                     "tags_json,build_profile,preset_id,preset_revision,machine_name,os,architecture,compiler,cpu,gpu,"
+                     "history_seq) "
+                     "VALUES(?,'staged',?,CASE WHEN ?='' THEN NULL ELSE ? END,CASE WHEN ?='' THEN NULL ELSE ? END,"
+                     "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(history_seq),0)+1 FROM runs))");
     if (auto result = insert.ready(); !result) {
         rollback();
         return std::unexpected(result.error());
@@ -1510,8 +1501,7 @@ Result<void> Storage::ReconcileJobRunLink(const std::string_view job_id,
         return std::unexpected(MakeError(ErrorCode::conflict, "legacy Run does not match verified Job evidence"));
     }
     const auto* canonical = sqlite3_column_text(existing.get(), 0);
-    if (canonical != nullptr &&
-        std::string_view(reinterpret_cast<const char*>(canonical)) != job_id) {
+    if (canonical != nullptr && std::string_view(reinterpret_cast<const char*>(canonical)) != job_id) {
         rollback();
         return std::unexpected(MakeError(ErrorCode::conflict, "legacy Run is already linked to another Job"));
     }
@@ -1587,10 +1577,8 @@ Storage::FinalizeJobRun(const std::string_view run_id, const RunStatus status, c
     }
     const auto* current_status = sqlite3_column_text(current.get(), 0);
     const auto* current_reason = sqlite3_column_text(current.get(), 1);
-    const std::string stored_status =
-            current_status == nullptr ? "" : reinterpret_cast<const char*>(current_status);
-    const std::string stored_reason =
-            current_reason == nullptr ? "" : reinterpret_cast<const char*>(current_reason);
+    const std::string stored_status = current_status == nullptr ? "" : reinterpret_cast<const char*>(current_status);
+    const std::string stored_reason = current_reason == nullptr ? "" : reinterpret_cast<const char*>(current_reason);
     if (sqlite3_reset(current.get()) != SQLITE_OK) {
         rollback();
         return std::unexpected(MakeError(ErrorCode::database, "cannot release terminal Run lookup"));
