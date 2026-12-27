@@ -16,6 +16,7 @@ from uuid import UUID
 from performance_hub.api.errors import ApiError
 from performance_hub.application.import_service import (
     JobImport,
+    TerminalOutcome,
     finalize_job_run,
     import_report,
     open_native_storage,
@@ -560,7 +561,9 @@ class JobRunner(JobsService):
             else:
                 self._advance(job_id, failure)
         else:
-            if outcome.status == "completed":
+            if not isinstance(outcome, TerminalOutcome):
+                self._advance(job_id, JobEvent.IMPORT_SUCCEEDED, outcome.run_id)
+            elif outcome.status == "completed":
                 self._advance(job_id, JobEvent.IMPORT_SUCCEEDED, outcome.run_id)
             elif outcome.status == "failed":
                 reason = outcome.failure_reason or "Native Run was already failed"
@@ -581,5 +584,3 @@ class JobRunner(JobsService):
                     JobState("cancelled"),
                     outcome.failure_reason or "Native Run was already cancelled",
                 )
-            else:
-                raise RuntimeError("Native importer returned a non-terminal Run outcome")
