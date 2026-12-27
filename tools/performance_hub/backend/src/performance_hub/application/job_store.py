@@ -271,6 +271,8 @@ class JobStore:
             row = self.get(job_id)
             if row is None:
                 raise KeyError(job_id)
+            if run_id is not None and run_id != row["run_link_id"]:
+                raise ValueError("RunId does not match the reserved RunId")
             now = datetime.now(UTC).isoformat()
             started_at = now if state.status in ("running", "importing") else None
             ended_at = (
@@ -317,6 +319,8 @@ class JobStore:
                 raise ValueError("Only terminal measurement jobs can publish a Run")
             if row["run_id"] is not None and row["run_id"] != run_id:
                 raise ValueError("Job already publishes a different RunId")
+            if row["run_link_id"] != run_id:
+                raise ValueError("RunId does not match the reserved RunId")
             self._db.execute(
                 "UPDATE jobs SET run_id=? WHERE id=? AND (run_id IS NULL OR run_id=?)",
                 (run_id, str(job_id), run_id),

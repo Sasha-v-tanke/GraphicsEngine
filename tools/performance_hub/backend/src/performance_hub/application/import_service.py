@@ -421,6 +421,7 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
             separators=(",", ":"),
         )
         if tags
+        else "[]" if tags_value is not None
         else ""
     )
     for key in ("build_profile", "preset_id", "machine_name", "cpu", "gpu"):

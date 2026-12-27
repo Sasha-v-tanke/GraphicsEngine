@@ -137,6 +137,23 @@ def test_native_import_persists_report_provenance_and_normalized_tags(
         ).fetchall() == [("host", "ci"), ("label", "Café"), ("team", "graphics")]
 
 
+def test_native_import_preserves_explicit_empty_tags(tmp_path: Path, native_import: Path) -> None:
+    source = tmp_path / "source.json"
+    report(source)
+    document = json.loads(source.read_bytes())
+    document["context"]["tags"] = {}
+    source.write_text(json.dumps(document))
+    root = tmp_path / "storage"
+    result = import_report(source, root, native_import)
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+        assert db.execute(
+            "SELECT tags_json FROM runs WHERE run_id=?", (result.run_id,)
+        ).fetchone() == ("[]",)
+        assert db.execute(
+            "SELECT COUNT(*) FROM run_tags WHERE run_id=?", (result.run_id,)
+        ).fetchone() == (0,)
+
+
 def test_native_terminal_job_run_is_reserved_idempotent_and_has_no_synthetic_data(
     tmp_path: Path, native_import: Path
 ) -> None:

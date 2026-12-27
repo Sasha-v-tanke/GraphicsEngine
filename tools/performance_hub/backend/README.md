@@ -338,6 +338,8 @@ lowercases ASCII keys, validates the bounded UTF-8 keys/values, collapses
 duplicate normalized pairs, and derives canonical JSON mapping each key to a
 sorted value array. It inserts the normalized `run_tags` rows in the same
 transaction as the Run. The v2 history filters consume those native tag rows.
+A SQL NULL tag projection means unknown; an explicit empty tag set is stored as
+`[]`, while non-empty tags use the canonical key-to-sorted-values object.
 Unknown values are left null; no host, compiler, git state or tag is inferred.
 
 The v2 history/detail/sample/artifact reads remain read-only projections.

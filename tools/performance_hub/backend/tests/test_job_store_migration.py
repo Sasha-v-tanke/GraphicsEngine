@@ -128,7 +128,9 @@ def test_v2_jobs_migrate_to_stable_reservations(tmp_path: Path) -> None:
         assert running is not None
         assert running["started_at"] is not None
         assert running["ended_at"] is None
-        store.update(UUID(job_id), JobState("completed"), str(uuid4()))
+        with pytest.raises(ValueError, match="reserved RunId"):
+            store.update(UUID(job_id), JobState("completed"), str(uuid4()))
+        store.update(UUID(job_id), JobState("completed"), running["run_link_id"])
         completed = store.get(UUID(job_id))
         assert completed is not None
         assert completed["started_at"] == running["started_at"]
@@ -183,6 +185,8 @@ def test_v3_schema_allows_terminal_run_publication_without_rewriting_history(
         assert row is not None
         assert row["run_id"] is None
         assert row["ended_at"] is None
+        with pytest.raises(ValueError, match="reserved RunId"):
+            store.publish_run(UUID(job_id), str(uuid4()))
         store.publish_run(UUID(job_id), run_link_id)
         published = store.get(UUID(job_id))
         assert published is not None

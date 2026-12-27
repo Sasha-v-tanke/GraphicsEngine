@@ -297,9 +297,10 @@ Result<void> NormalizeRunDraftProvenance(RunDraft& draft) {
                                  }),
                      draft.tags.end());
     if (draft.tags.empty()) {
-        if (draft.tags_json && *draft.tags_json != "{}")
+        if (draft.tags_json && *draft.tags_json != "{}" && *draft.tags_json != "[]")
             return std::unexpected(MakeError(ErrorCode::invalid_argument, "empty Run tags must have empty metadata"));
-        draft.tags_json.reset();
+        if (draft.tags_json)
+            draft.tags_json = "[]";
     } else {
         const auto canonical = CanonicalTagsJson(draft.tags);
         if (canonical.size() > 65536)
