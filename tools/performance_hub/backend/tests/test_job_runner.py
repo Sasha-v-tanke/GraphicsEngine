@@ -156,15 +156,15 @@ def runner_settings(tmp_path: Path) -> Settings:
         "elif sys.argv[1] == '--terminal-v2':\n"
         "    root=pathlib.Path(sys.argv[2]); job_id=sys.argv[3]; run_id=sys.argv[4]\n"
         "    status=sys.argv[5]; reason=sys.argv[8]; source='runner'\n"
-        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?,?)',"
-        "(run_id,job_id,job_id,fields[1].decode(),status,source,reason))\n"
+        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs "
+        "VALUES(?,?,?,?,?,?,?)',(run_id,job_id,job_id,fields[1].decode(),status,source,reason))\n"
         "    print(run_id+'\\n'+status+'\\n'+(reason or ''))\n"
         "else:\n"
         "    root=pathlib.Path(sys.argv[1]); config=fields[1].decode(); "
         "job_id=fields[2].decode(); run_id=sys.argv[3] if len(sys.argv)>3 else str(uuid.uuid4())\n"
         "    if (root / 'fail-import').exists(): sys.exit(2)\n"
-        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?,?)',"
-        "(run_id,job_id,job_id,config,'completed','import',None))\n"
+        "    with connect(root) as db: db.execute('INSERT OR IGNORE INTO runs "
+        "VALUES(?,?,?,?,?,?,?)',(run_id,job_id,job_id,config,'completed','import',None))\n"
         "    print(run_id)\n",
     )
     return Settings(
@@ -583,7 +583,8 @@ if sys.argv[1] == "--open-v2":
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, job_id TEXT, "
-            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT, failure_reason TEXT)"
+            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, "
+            "run_config_json TEXT, failure_reason TEXT)"
         )
     raise SystemExit(0)
 
@@ -597,7 +598,8 @@ if sys.argv[1] == "--terminal-v2":
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, job_id TEXT, "
-            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT, "
+            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, "
+            "run_config_json TEXT, "
             "failure_reason TEXT)"
         )
         db.execute(
@@ -625,7 +627,8 @@ def publish():
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, job_id TEXT, "
-            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, run_config_json TEXT, failure_reason TEXT)"
+            "canonical_job_id TEXT, import_key TEXT, source TEXT, status TEXT, "
+            "run_config_json TEXT, failure_reason TEXT)"
         )
         db.execute(
             "INSERT INTO runs VALUES (?, ?, ?, ?, 'import', 'completed', ?, NULL)",

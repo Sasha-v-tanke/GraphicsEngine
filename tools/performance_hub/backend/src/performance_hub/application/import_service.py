@@ -378,7 +378,8 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
         **{
             key: raw_context[key]
             for key in (
-                "build_profile", "preset_id", "preset_revision", "machine_name", "cpu", "gpu", "tags"
+                "build_profile", "preset_id", "preset_revision", "machine_name",
+                "cpu", "gpu", "tags"
             )
             if key in raw_context
         },
