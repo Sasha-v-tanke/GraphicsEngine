@@ -606,10 +606,8 @@ bool CObserver::GetSharedCacheIdentity() {
                     sizeof(decltype(dyld_all_image_infos::processDetachedFromSharedRegion)),
             offsetof(dyld_all_image_infos, sharedCacheBaseAddress) +
                     sizeof(decltype(dyld_all_image_infos::sharedCacheBaseAddress)),
-            offsetof(dyld_all_image_infos, sharedCacheSlide) +
-                    sizeof(decltype(dyld_all_image_infos::sharedCacheSlide)),
-            offsetof(dyld_all_image_infos, sharedCacheUUID) +
-                    sizeof(decltype(dyld_all_image_infos::sharedCacheUUID)),
+            offsetof(dyld_all_image_infos, sharedCacheSlide) + sizeof(decltype(dyld_all_image_infos::sharedCacheSlide)),
+            offsetof(dyld_all_image_infos, sharedCacheUUID) + sizeof(decltype(dyld_all_image_infos::sharedCacheUUID)),
             offsetof(dyld_all_image_infos, aotInfoCount) + sizeof(decltype(dyld_all_image_infos::aotInfoCount)),
             offsetof(dyld_all_image_infos, aotInfoArray) + sizeof(decltype(dyld_all_image_infos::aotInfoArray)),
             offsetof(dyld_all_image_infos, aotSharedCacheBaseAddress) +
