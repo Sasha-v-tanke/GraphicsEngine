@@ -1014,21 +1014,63 @@ def _resolve_tool_path(value, label):
 
 
 def _shell_command_segments(line):
-    try:
-        tokens = shlex.split(line)
-    except ValueError as error:
-        raise RunnerError("CMake archive command cannot be parsed") from error
-    segments, current = [], []
-    for token in tokens:
-        if token == "&&":
-            if current:
-                segments.append(current)
-                current = []
-        else:
-            current.append(token)
-    if current:
-        segments.append(current)
-    return [segment for segment in segments if segment != [":"]]
+    if not isinstance(line, str) or not line.strip():
+        raise RunnerError("CMake archive command is empty or invalid")
+    raw_segments = []
+    start = 0
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(line):
+        character = line[index]
+        if escaped:
+            escaped = False
+            if character == "\n":
+                raise RunnerError("CMake archive command uses a continued shell line")
+            index += 1
+            continue
+        if character == "\\" and quote != "'":
+            escaped = True
+            index += 1
+            continue
+        if quote is not None:
+            if character == quote:
+                quote = None
+            index += 1
+            continue
+        if character in ("'", '"'):
+            quote = character
+            index += 1
+            continue
+        if character == "\n" or line.startswith("&&", index):
+            segment = line[start:index].strip()
+            if segment:
+                raw_segments.append(segment)
+            elif line.startswith("&&", index):
+                raise RunnerError("CMake archive command has an empty && segment")
+            if character == "\n":
+                index += 1
+            else:
+                index += 2
+            start = index
+            continue
+        if character == "&":
+            raise RunnerError("CMake archive command contains an unsupported shell operator")
+        index += 1
+    if quote is not None or escaped:
+        raise RunnerError("CMake archive command has an unterminated quote or escape")
+    tail = line[start:].strip()
+    if tail:
+        raw_segments.append(tail)
+    segments = []
+    for raw_segment in raw_segments:
+        try:
+            tokens = shlex.split(raw_segment)
+        except ValueError as error:
+            raise RunnerError("CMake archive command cannot be parsed") from error
+        if tokens and tokens != [":"]:
+            segments.append(tokens)
+    return segments
 
 
 def _archive_member_bytes(archiver, archive, member, build):
@@ -1236,7 +1278,16 @@ def project_static_archive_origin(path, build, compiler):
     except RunnerError as error:
         raise RunnerError("CMake project archive cannot be inspected") from error
     actual_members = [member.strip() for member in archive_listing.splitlines() if member.strip()]
-    if actual_members != member_names:
+    symbol_table_members = {
+        "__.SYMDEF", "__.SYMDEF SORTED",
+        "__.SYMDEF_64", "__.SYMDEF_64 SORTED",
+    }
+    metadata_members = [member for member in actual_members if member in symbol_table_members]
+    if (len(metadata_members) > 1
+            or (metadata_members and actual_members[0] not in symbol_table_members)):
+        raise RunnerError("project archive has duplicate or misplaced symbol-table metadata")
+    object_members = [member for member in actual_members if member not in symbol_table_members]
+    if len(object_members) != len(set(object_members)) or object_members != member_names:
         raise RunnerError("project archive members differ from its actual CMake object inputs")
     for object_path in object_paths:
         member = _archive_member_bytes(archiver, path, object_path.name, build)
@@ -1259,6 +1310,8 @@ def project_static_archive_origin(path, build, compiler):
         "ranlib_tool": str(ranlib),
         "archive_sha256": digest(path),
         "archive_members": actual_members,
+        "archive_object_members": object_members,
+        "archive_symbol_table_members": metadata_members,
         "objects": compile_provenance,
         "cmake_cache_sha256": digest(cache_path),
         "compile_commands_sha256": digest(compile_db_path),

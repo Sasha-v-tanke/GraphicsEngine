@@ -180,6 +180,16 @@ the source Git identity plus command/cache/compile-database hashes. A build-root
 or matching filename alone is never provenance. FetchContent archives retain their
 separate version and source-tree SHA256 checks.
 
+The CMake archive command parser accepts either the normal newline-separated
+archive/ranlib commands or the equivalent explicit `&&` form. It tokenizes quoted
+arguments without evaluating shell syntax. On Apple archive formats, only one leading
+known symbol-table member (`__.SYMDEF`, `__.SYMDEF SORTED`, or the corresponding
+64-bit form) is treated as archive metadata; every remaining member must match the
+CMake object list exactly, with no duplicates, and its extracted bytes must match
+the compiled object.
+
+
+
 ## Lock, journal and recovery
 
 The output directory is exclusively owned by an OS advisory lock on a persistent guard file.
