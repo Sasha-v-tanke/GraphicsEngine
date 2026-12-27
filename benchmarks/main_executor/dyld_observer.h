@@ -15,6 +15,10 @@ constexpr std::size_t EVENT_CAPACITY = 1024;
 constexpr std::size_t PATH_CAPACITY = 1024;
 constexpr int UNQUALIFIED_EXIT_CODE = 86;
 
+#ifdef GRAPHICS_ENGINE_DYLD_OBSERVER_TESTING
+bool IsDyldInfoSizeSufficientForTesting(std::size_t declaredSize, std::size_t requiredSize) noexcept;
+#endif
+
 enum class EEventKind : uint8_t {
     ADD,
     REMOVE,
