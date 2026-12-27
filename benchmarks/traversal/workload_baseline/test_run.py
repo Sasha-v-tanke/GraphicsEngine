@@ -16,9 +16,9 @@ from pathlib import Path
 from unittest import mock
 
 from run import (
-    OutputLock, RunnerError, canonical, matrix, planned, recover, smoke_matrix,
-    local_link_origin, main, parse_linux_cpuinfo, store_result, validate_probe,
-    validate_record, write_manifest, host_state,
+    Lifecycle, OutputLock, RunnerError, canonical, matrix, next_record_id, planned,
+    recover, smoke_matrix, local_link_origin, main, parse_linux_cpuinfo, store_result,
+    validate_probe, validate_record, write_manifest, host_state,
 )
 
 
@@ -43,6 +43,38 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(len(matrix()), 288)
         self.assertEqual(len(smoke_matrix()), 9)
         self.assertEqual(len(planned(matrix(), 5)), 5762)
+
+    def test_lifecycle_next_record_matches_execution_order(self):
+        cases = smoke_matrix()
+        expected = planned(cases, 1)
+        self.assertEqual(next_record_id(expected, {}), "Debug-timing/000-00.json")
+
+        output = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, output, ignore_errors=True)
+        lifecycle = Lifecycle(output, None)
+        lifecycle.write_state(IDENTITY_DIGEST, {}, expected, "PREPARED")
+        state = json.loads((output / "lifecycle.json").read_text())
+        self.assertEqual(state["next_record_id"], "Debug-timing/000-00.json")
+
+        records = {"Debug-timing/000-00.json"}
+        self.assertEqual(next_record_id(expected, records), "Debug-timing/001-00.json")
+        lifecycle.write_state(IDENTITY_DIGEST, records, expected, "PAUSED")
+        state = json.loads((output / "lifecycle.json").read_text())
+        self.assertEqual(state["next_record_id"], "Debug-timing/001-00.json")
+
+        records.update(f"Debug-timing/{index:03d}-00.json" for index in range(len(cases)))
+        self.assertEqual(next_record_id(expected, records), "Debug-alloc/allocation-probe.json")
+        records.add("Debug-alloc/allocation-probe.json")
+        self.assertEqual(next_record_id(expected, records), "Debug-alloc/000-00.json")
+
+        records.update(f"Debug-alloc/{index:03d}-00.json" for index in range(len(cases)))
+        self.assertEqual(next_record_id(expected, records), "Release-timing/000-00.json")
+        records.update(f"Release-timing/{index:03d}-00.json" for index in range(len(cases)))
+        self.assertEqual(next_record_id(expected, records), "Release-alloc/allocation-probe.json")
+        records.add("Release-alloc/allocation-probe.json")
+        self.assertEqual(next_record_id(expected, records), "Release-alloc/000-00.json")
+        records.update(f"Release-alloc/{index:03d}-00.json" for index in range(len(cases)))
+        self.assertIsNone(next_record_id(expected, records))
 
     def test_valid_timing_and_allocation_records(self):
         self.assertEqual(validate_record(result_document(), CASE, True)["iterations"], 3)
