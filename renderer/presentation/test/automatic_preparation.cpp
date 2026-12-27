@@ -1640,7 +1640,6 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         windowConfig.Size = {.Width = 160, .Height = 120};
         NWindow::Window window{windowConfig};
         AutomaticScene scene;
-        SubmissionProbe probe;
         NGraphics::PresentationConfig config{.MaxActiveFrames = 2,
                                              .RequireValidation = true,
                                              .ValidationErrorHandler = [&](std::string_view message) {
@@ -1650,6 +1649,7 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         auto output = std::make_unique<ProbeGameOutput>(window, config, scene);
         ProbeGameOutput* outputProbe = output.get();
         NApplication::NRuntime::PresentationRuntime presentation{std::move(output)};
+        SubmissionProbe probe;
         presentation.Start();
 
         NScene::SceneManager scenes;
