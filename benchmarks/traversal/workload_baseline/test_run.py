@@ -2,6 +2,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import shlex
 import subprocess
 import struct
 import shutil
@@ -77,6 +78,8 @@ class ValidationTests(unittest.TestCase):
 
 class TransactionFixture(unittest.TestCase):
     def setUp(self):
+        self.platform_patch = mock.patch("run.platform_name", return_value="linux")
+        self.platform_patch.start()
         self.temporary = tempfile.TemporaryDirectory()
         self.output = Path(self.temporary.name)
         (self.output / ".staging").mkdir()
@@ -87,6 +90,7 @@ class TransactionFixture(unittest.TestCase):
         write_manifest(self.output, IDENTITY_DIGEST, self.records, self.expected)
 
     def tearDown(self):
+        self.platform_patch.stop()
         self.temporary.cleanup()
 
     def recover(self):
@@ -1728,6 +1732,13 @@ class StrictManifestTests(TransactionFixture):
 
 
 class LinkedDependencyProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.platform_patch = mock.patch("run.platform_name", return_value="linux")
+        self.platform_patch.start()
+
+    def tearDown(self):
+        self.platform_patch.stop()
+
     def test_unix_makefiles_is_the_only_supported_link_command_generator(self):
         from run import require_supported_cmake_generator
 
@@ -1921,6 +1932,143 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RunnerError, "does not prove formula"):
                     package_provenance(library)
 
+    def _project_archive_fixture(self, directory):
+        root = Path(directory)
+        source = root / "source"
+        build = root / "build"
+        source.mkdir()
+        build.mkdir()
+        compiler = root / "fake-cxx"
+        compiler.write_text("#!/bin/sh\nexit 0\n")
+        compiler.chmod(0o755)
+        archiver_text = shutil.which("ar")
+        ranlib_text = shutil.which("ranlib")
+        if not archiver_text or not ranlib_text:
+            self.skipTest("system ar/ranlib tools are unavailable")
+        archiver = Path(archiver_text).resolve(strict=True)
+        ranlib = Path(ranlib_text).resolve(strict=True)
+
+        subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(source), "config", "user.name", "Fixture"],
+                       check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(source), "config", "user.email", "fixture@example.invalid"],
+                       check=True, capture_output=True)
+        sources = []
+        objects = []
+        for name, content in (("main.cpp", "int main_fixture = 1;\n"),
+                              ("render.cpp", "int render_fixture = 2;\n")):
+            source_file = source / "application" / name
+            source_file.parent.mkdir(parents=True, exist_ok=True)
+            source_file.write_text(content)
+            sources.append(source_file)
+            object_file = build / "CMakeFiles" / "GraphicsEngineApplication.dir" / "application" / (name + ".o")
+            object_file.parent.mkdir(parents=True, exist_ok=True)
+            object_file.write_bytes(("compiled:" + name).encode())
+            objects.append(object_file)
+        subprocess.run(["git", "-C", str(source), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(source), "commit", "-qm", "fixture sources"],
+                       check=True, capture_output=True)
+
+        cache = (
+            "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n"
+            "CMAKE_HOME_DIRECTORY:INTERNAL=" + str(source) + "\n"
+            "CMAKE_CXX_COMPILER:FILEPATH=" + str(compiler) + "\n"
+            "CMAKE_AR:FILEPATH=" + str(archiver) + "\n"
+            "CMAKE_RANLIB:FILEPATH=" + str(ranlib) + "\n"
+        )
+        (build / "CMakeCache.txt").write_text(cache)
+        relative_objects = [str(path.relative_to(build)) for path in objects]
+        compile_entries = [
+            {
+                "directory": str(build),
+                "file": str(source_file),
+                "command": shlex.join([
+                    str(compiler), "-o", relative_object, "-c", str(source_file)
+                ]),
+            }
+            for source_file, relative_object in zip(sources, relative_objects)
+        ]
+        (build / "compile_commands.json").write_text(json.dumps(compile_entries))
+        archive_name = "libGraphicsEngineApplication.a"
+        subprocess.run([str(archiver), "qc", archive_name, *relative_objects],
+                       cwd=build, check=True, capture_output=True)
+        subprocess.run([str(ranlib), archive_name], cwd=build, check=True, capture_output=True)
+        target_dir = build / "CMakeFiles" / "GraphicsEngineApplication.dir"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        archive_command = shlex.join([str(archiver), "qc", archive_name, *relative_objects])
+        ranlib_command = shlex.join([str(ranlib), archive_name])
+        (target_dir / "link.txt").write_text(
+            archive_command + " && " + ranlib_command + " && :\n"
+        )
+        return build / archive_name, build, {
+            "path": str(compiler.resolve()), "version": "fixture compiler"
+        }, objects, sources
+
+    def test_project_static_archive_requires_cmake_archive_and_compile_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, build, compiler, objects, sources = self._project_archive_fixture(directory)
+            evidence = local_link_origin(archive, build, compiler)
+            self.assertEqual(evidence["kind"], "project-static-archive")
+            self.assertEqual(evidence["target"], "GraphicsEngineApplication")
+            self.assertEqual(evidence["source_root"], str((Path(directory) / "source").resolve()))
+            self.assertEqual(evidence["archive_members"], [path.name for path in objects])
+            self.assertEqual([item["source"] for item in evidence["objects"]],
+                             [str(path.resolve()) for path in sources])
+            self.assertEqual(evidence["archive_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+            self.assertEqual(len(evidence["source_git"]["commit"]), 40)
+            self.assertEqual(len(evidence["source_git"]["tree"]), 40)
+
+    def test_arbitrary_build_root_archive_and_filename_only_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = root / "build"
+            build.mkdir()
+            archive = build / "libGraphicsEngineApplication.a"
+            archive.write_bytes(b"not an archive")
+            with self.assertRaisesRegex(RunnerError, "exactly one actual CMake archive"):
+                local_link_origin(
+                    archive, build, {"path": "/fixture/cxx", "version": "fixture"}
+                )
+
+    def test_project_archive_rejects_uncompiled_objects_and_unexpected_members(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, build, compiler, objects, _ = self._project_archive_fixture(directory)
+            compile_db = build / "compile_commands.json"
+            entries = json.loads(compile_db.read_text())
+            compile_db.write_text(json.dumps(entries[:1]))
+            with self.assertRaisesRegex(RunnerError, "no matching CMake compile entry"):
+                local_link_origin(archive, build, compiler)
+
+        with tempfile.TemporaryDirectory() as directory:
+            archive, build, compiler, objects, _ = self._project_archive_fixture(directory)
+            extra = build / "CMakeFiles" / "GraphicsEngineApplication.dir" / "extra.cpp.o"
+            extra.write_bytes(b"untracked object")
+            archiver = Path(shutil.which("ar")).resolve(strict=True)
+            subprocess.run([str(archiver), "q", archive.name, str(extra.relative_to(build))],
+                           cwd=build, check=True, capture_output=True)
+            subprocess.run([shutil.which("ranlib"), archive.name], cwd=build,
+                           check=True, capture_output=True)
+            with self.assertRaisesRegex(RunnerError, "members differ"):
+                local_link_origin(archive, build, compiler)
+
+    def test_project_archive_rejects_source_outside_git_root_and_object_byte_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, build, compiler, objects, sources = self._project_archive_fixture(directory)
+            compile_db = build / "compile_commands.json"
+            entries = json.loads(compile_db.read_text())
+            outside = Path(directory) / "outside.cpp"
+            outside.write_text("int outside_fixture = 3;\n")
+            entries[0]["file"] = str(outside)
+            compile_db.write_text(json.dumps(entries))
+            with self.assertRaisesRegex(RunnerError, "escaped the CMake source root"):
+                local_link_origin(archive, build, compiler)
+
+        with tempfile.TemporaryDirectory() as directory:
+            archive, build, compiler, objects, _ = self._project_archive_fixture(directory)
+            objects[0].write_bytes(b"modified after archive creation")
+            with self.assertRaisesRegex(RunnerError, "member bytes differ"):
+                local_link_origin(archive, build, compiler)
+
     def test_fetchcontent_archive_requires_version_and_hashes_source_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             build = Path(directory) / "build"
@@ -1982,6 +2130,8 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
         return thread, observed
 
     def setUp(self):
+        self.platform_patch = mock.patch("run.platform_name", return_value="linux")
+        self.platform_patch.start()
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         self.fake_bin = self.root / "fake-bin"
@@ -2051,6 +2201,7 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
         self._write_fake_tools()
 
     def tearDown(self):
+        self.platform_patch.stop()
         self.temporary.cleanup()
 
     def _write_tool(self, name, content):

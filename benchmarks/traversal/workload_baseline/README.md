@@ -171,6 +171,15 @@ install name to exactly one mapped image, with cache image-text identity or a fi
 Mach-O UUID and hash. Ambiguous @rpath/@loader_path resolution, unsupported framework
 mapping, unknown package identity or missing child mapping evidence fails closed.
 
+A project-built static archive outside CMakeFiles is accepted only when one exact
+CMakeFiles/<target>.dir/link.txt proves the archive creation and ranlib commands, the
+CMakeCache pins the source root/compiler/archive tools, and compile_commands maps every
+archive object to a source file inside that source root. The runner compares the actual
+archive member list and extracted member bytes with those compiled objects, and records
+the source Git identity plus command/cache/compile-database hashes. A build-root .a file
+or matching filename alone is never provenance. FetchContent archives retain their
+separate version and source-tree SHA256 checks.
+
 ## Lock, journal and recovery
 
 The output directory is exclusively owned by an OS advisory lock on a persistent guard file.

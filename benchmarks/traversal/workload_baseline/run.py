@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -989,12 +990,284 @@ def source_tree_digest(root):
     return digest_state.hexdigest()
 
 
+def _cmake_cache_value(cache, key):
+    matches = re.findall(r"^" + re.escape(key) + r":[^=]*=(.*)$", cache, re.MULTILINE)
+    if len(matches) != 1 or not matches[0]:
+        raise RunnerError("CMake cache value missing or ambiguous: " + key)
+    return matches[0]
+
+
+def _resolve_tool_path(value, label):
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        candidate_text = shutil.which(value)
+        if not candidate_text:
+            raise RunnerError(label + " executable cannot be resolved: " + value)
+        candidate = Path(candidate_text)
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as error:
+        raise RunnerError(label + " executable is unavailable: " + value) from error
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise RunnerError(label + " is not an executable file: " + str(resolved))
+    return resolved
+
+
+def _shell_command_segments(line):
+    try:
+        tokens = shlex.split(line)
+    except ValueError as error:
+        raise RunnerError("CMake archive command cannot be parsed") from error
+    segments, current = [], []
+    for token in tokens:
+        if token == "&&":
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+    return [segment for segment in segments if segment != [":"]]
+
+
+def _archive_member_bytes(archiver, archive, member, build):
+    try:
+        result = subprocess.run(
+            [str(archiver), "-p", str(archive), member],
+            cwd=build, capture_output=True, check=True, start_new_session=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RunnerError("cannot read member from project archive: " + member) from error
+    return result.stdout
+
+
+def project_static_archive_origin(path, build, compiler):
+    build = Path(build).resolve(strict=True)
+    path = Path(path).resolve(strict=True)
+    if (not path.is_file() or path.is_symlink() or not path.is_relative_to(build)
+            or path.suffix != ".a" or path.is_relative_to(build / "_deps")):
+        raise RunnerError("project static archive is not a regular build-root output: " + str(path))
+
+    cache_path = build / "CMakeCache.txt"
+    compile_db_path = build / "compile_commands.json"
+    if (cache_path.is_symlink() or compile_db_path.is_symlink()
+            or not cache_path.is_file() or not compile_db_path.is_file()):
+        raise RunnerError("project archive requires regular CMakeCache and compile database")
+    cache = cache_path.read_text(encoding="utf-8")
+    if _cmake_cache_value(cache, "CMAKE_GENERATOR") != "Unix Makefiles":
+        raise RunnerError("project archive provenance requires Unix Makefiles")
+    source_root = Path(_cmake_cache_value(cache, "CMAKE_HOME_DIRECTORY")).resolve(strict=True)
+    if not source_root.is_dir() or source_root.is_symlink():
+        raise RunnerError("CMake source root is not a canonical directory")
+    git_root_text = command(["git", "-C", str(source_root), "rev-parse", "--show-toplevel"]).strip()
+    git_root = Path(git_root_text).resolve(strict=True)
+    if git_root != source_root:
+        raise RunnerError("CMake source root is not the Git worktree root")
+    source_git = {
+        "commit": command(["git", "-C", str(source_root), "rev-parse", "HEAD"]).strip(),
+        "tree": command(["git", "-C", str(source_root), "rev-parse", "HEAD^{tree}"]).strip(),
+        "status": command([
+            "git", "-C", str(source_root), "status", "--porcelain", "--untracked-files=all"
+        ]),
+    }
+    if (not re.fullmatch(r"[0-9a-f]{40,64}", source_git["commit"])
+            or not re.fullmatch(r"[0-9a-f]{40,64}", source_git["tree"])):
+        raise RunnerError("CMake source Git identity is invalid")
+
+    compiler_path = Path(compiler.get("path", "")).resolve(strict=True)
+    cache_compiler = _resolve_tool_path(
+        _cmake_cache_value(cache, "CMAKE_CXX_COMPILER"), "CMake C++ compiler"
+    )
+    if compiler_path != cache_compiler:
+        raise RunnerError("project archive compiler differs from pinned CMake compiler")
+    archiver = _resolve_tool_path(_cmake_cache_value(cache, "CMAKE_AR"), "CMake archiver")
+    ranlib = _resolve_tool_path(_cmake_cache_value(cache, "CMAKE_RANLIB"), "CMake ranlib")
+
+    matches = []
+    cmake_files = build / "CMakeFiles"
+    if not cmake_files.is_dir() or cmake_files.is_symlink():
+        raise RunnerError("CMakeFiles directory is unavailable for project archive provenance")
+    for link_file in sorted(cmake_files.rglob("link.txt")):
+        if (link_file.is_symlink() or not link_file.is_file()
+                or not link_file.parent.name.endswith(".dir")
+                or link_file.parent.is_symlink()):
+            continue
+        line = link_file.read_text(encoding="utf-8").strip()
+        segments = _shell_command_segments(line)
+        if len(segments) != 2:
+            continue
+        archive_command, ranlib_command = segments
+        if len(archive_command) < 4 or len(ranlib_command) != 2:
+            continue
+        try:
+            archive_tool = _resolve_tool_path(archive_command[0], "archive command")
+            ranlib_tool = _resolve_tool_path(ranlib_command[0], "ranlib command")
+        except RunnerError:
+            continue
+        if archive_tool != archiver or ranlib_tool != ranlib:
+            continue
+        if archive_command[1] != "qc":
+            continue
+        archive_output = Path(archive_command[2])
+        if not archive_output.is_absolute():
+            archive_output = build / archive_output
+        try:
+            archive_output = archive_output.resolve(strict=True)
+            ranlib_output = Path(ranlib_command[1])
+            if not ranlib_output.is_absolute():
+                ranlib_output = build / ranlib_output
+            ranlib_output = ranlib_output.resolve(strict=True)
+        except OSError:
+            continue
+        if archive_output == path and ranlib_output == path:
+            matches.append((link_file, line, archive_command, ranlib_command))
+
+    if len(matches) != 1:
+        raise RunnerError("expected exactly one actual CMake archive creation command for " + str(path))
+    link_file, line, archive_command, ranlib_command = matches[0]
+    target_directory = link_file.parent.resolve(strict=True)
+    target = target_directory.name[:-4]
+    if (not target or not target_directory.is_relative_to(cmake_files.resolve())
+            or target_directory.is_symlink()):
+        raise RunnerError("project archive target directory is not canonical")
+    if not archive_command[3:]:
+        raise RunnerError("project archive command has no object inputs")
+
+    object_paths = []
+    for token in archive_command[3:]:
+        if token.startswith("-"):
+            raise RunnerError("project archive command contains an unverified option")
+        object_path = Path(token)
+        if not object_path.is_absolute():
+            object_path = build / object_path
+        try:
+            object_path = object_path.resolve(strict=True)
+        except OSError as error:
+            raise RunnerError("project archive object is missing: " + token) from error
+        if (object_path.is_symlink() or not object_path.is_file()
+                or not object_path.is_relative_to(target_directory)):
+            raise RunnerError("project archive object escaped its target directory: " + token)
+        object_paths.append(object_path)
+    if len(object_paths) != len(set(object_paths)):
+        raise RunnerError("project archive command repeats an object input")
+    member_names = [object_path.name for object_path in object_paths]
+    if len(member_names) != len(set(member_names)):
+        raise RunnerError("project archive has ambiguous duplicate object member names")
+
+    compile_entries = read_json(compile_db_path, "CMake compile database")
+    if not isinstance(compile_entries, list):
+        raise RunnerError("CMake compile database is not an array")
+    compiled_objects = {}
+    for entry in compile_entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("directory"), str):
+            raise RunnerError("CMake compile database entry is malformed")
+        directory = Path(entry["directory"]).resolve(strict=True)
+        if not directory.is_relative_to(build):
+            continue
+        arguments = entry.get("arguments")
+        if arguments is None:
+            command_text = entry.get("command")
+            if not isinstance(command_text, str):
+                raise RunnerError("CMake compile command is missing")
+            try:
+                arguments = shlex.split(command_text)
+            except ValueError as error:
+                raise RunnerError("CMake compile command cannot be parsed") from error
+        if (not isinstance(arguments, list) or not arguments
+                or any(not isinstance(argument, str) for argument in arguments)):
+            raise RunnerError("CMake compile command arguments are malformed")
+        output_arguments = []
+        for index, argument in enumerate(arguments):
+            if argument == "-o" and index + 1 < len(arguments):
+                output_arguments.append(arguments[index + 1])
+            elif argument.startswith("-o") and len(argument) > 2:
+                output_arguments.append(argument[2:])
+        if len(output_arguments) != 1:
+            continue
+        object_output = Path(output_arguments[0])
+        if not object_output.is_absolute():
+            object_output = directory / object_output
+        object_output = object_output.resolve()
+        if not object_output.is_relative_to(target_directory):
+            continue
+        if object_output in compiled_objects:
+            raise RunnerError("CMake compile database repeats a project archive object")
+        compiler_argument = Path(arguments[0])
+        if not compiler_argument.is_absolute():
+            compiler_text = shutil.which(arguments[0])
+            if not compiler_text:
+                raise RunnerError("compile command compiler cannot be resolved")
+            compiler_argument = Path(compiler_text)
+        if compiler_argument.resolve(strict=True) != compiler_path:
+            raise RunnerError("project archive object was not compiled by the pinned compiler")
+        source_value = entry.get("file")
+        if not isinstance(source_value, str) or not source_value:
+            raise RunnerError("CMake compile database source path is missing")
+        source_file = Path(source_value)
+        if not source_file.is_absolute():
+            source_file = directory / source_file
+        source_file = source_file.resolve(strict=True)
+        if (source_file.is_symlink() or not source_file.is_file()
+                or not source_file.is_relative_to(source_root)):
+            raise RunnerError("project archive source escaped the CMake source root")
+        compiled_objects[object_output] = {
+            "source": str(source_file),
+            "source_sha256": digest(source_file),
+            "compile_command_sha256": hashlib.sha256(
+                canonical(arguments)
+            ).hexdigest(),
+        }
+
+    compile_provenance = []
+    for object_path in object_paths:
+        compiled = compiled_objects.get(object_path)
+        if compiled is None:
+            raise RunnerError("project archive object has no matching CMake compile entry: "
+                              + str(object_path))
+        compile_provenance.append({
+            "object": str(object_path),
+            "object_sha256": digest(object_path),
+            **compiled,
+        })
+
+    try:
+        archive_listing = command([str(archiver), "-t", str(path)], cwd=build)
+    except RunnerError as error:
+        raise RunnerError("CMake project archive cannot be inspected") from error
+    actual_members = [member.strip() for member in archive_listing.splitlines() if member.strip()]
+    if actual_members != member_names:
+        raise RunnerError("project archive members differ from its actual CMake object inputs")
+    for object_path in object_paths:
+        member = _archive_member_bytes(archiver, path, object_path.name, build)
+        if hashlib.sha256(member).hexdigest() != digest(object_path):
+            raise RunnerError("project archive member bytes differ from compiled object: "
+                              + object_path.name)
+
+    return {
+        "kind": "project-static-archive",
+        "target": target,
+        "build_root": str(build),
+        "source_root": str(source_root),
+        "source_git": source_git,
+        "compiler": compiler,
+        "archive_command": line,
+        "archive_command_sha256": hashlib.sha256(line.encode()).hexdigest(),
+        "link_file": str(link_file.resolve()),
+        "link_file_sha256": digest(link_file),
+        "archive_tool": str(archiver),
+        "ranlib_tool": str(ranlib),
+        "archive_sha256": digest(path),
+        "archive_members": actual_members,
+        "objects": compile_provenance,
+        "cmake_cache_sha256": digest(cache_path),
+        "compile_commands_sha256": digest(compile_db_path),
+    }
+
+
 def local_link_origin(path, build, compiler):
     build = Path(build).resolve()
     path = Path(path).resolve(strict=True)
-    if path.is_relative_to(build / "CMakeFiles"):
-        return {"kind": "project-build-output", "build_root": str(build),
-                "compiler": compiler}
     dependencies = build / "_deps"
     if path.is_relative_to(dependencies):
         relative = path.relative_to(dependencies)
@@ -1018,6 +1291,11 @@ def local_link_origin(path, build, compiler):
             raise RunnerError("linked FetchContent dependency version unavailable: " + dependency_name)
         return {"kind": "fetchcontent", "name": dependency_name, "version": version,
                 "source_path": str(source.resolve()), "source_tree_sha256": source_tree_digest(source)}
+    if path.suffix == ".a" and path.is_relative_to(build):
+        return project_static_archive_origin(path, build, compiler)
+    if path.is_relative_to(build / "CMakeFiles"):
+        return {"kind": "project-build-output", "build_root": str(build),
+                "compiler": compiler}
     raise RunnerError("linked file inside build tree has no verifiable source provenance: " + str(path))
 
 # The offsets and record sizes below match Apple's current public
