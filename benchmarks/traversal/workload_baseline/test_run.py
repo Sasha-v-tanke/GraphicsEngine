@@ -2407,9 +2407,12 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                           "will be repeated at least 180 times.", file=sys.stderr)
                     print("The number of inputs is very large. BM_EcsWorkloadMixed108",
                           file=sys.stderr)
+                catalog_cases = sorted(matrix())
                 if os.environ.get("GE_FIXTURE_CATALOG_UNEXPECTED_STDOUT") == "1":
                     print("unexpected diagnostic on stdout")
-                print("\\n".join(sorted(matrix())))
+                print("\\n".join(catalog_cases))
+                if os.environ.get("GE_FIXTURE_CATALOG_DUPLICATE_STDOUT") == "1":
+                    print(catalog_cases[0])
                 raise SystemExit(0)
             pattern = next(arg.split("=", 1)[1] for arg in sys.argv
                            if arg.startswith("--benchmark_filter="))
@@ -2441,14 +2444,23 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.driver)], env=environment,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
-    def test_catalog_uses_stdout_only_and_rejects_unexpected_stdout(self):
-        warning_result = self._run(GE_FIXTURE_CATALOG_STDERR="1")
-        self.assertEqual(warning_result.returncode, 0, warning_result.stderr)
+    def test_catalog_ignores_realistic_stderr_warnings(self):
+        result = self._run(GE_FIXTURE_CATALOG_STDERR="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len((self.root / "catalog.log").read_text().splitlines()), 4)
 
-        unexpected_result = self._run(GE_FIXTURE_CATALOG_UNEXPECTED_STDOUT="1")
-        self.assertNotEqual(unexpected_result.returncode, 0)
-        self.assertIn("unexpected=", unexpected_result.stderr)
-        self.assertIn("unexpected diagnostic on stdout", unexpected_result.stderr)
+    def test_catalog_rejects_unexpected_stdout(self):
+        result = self._run(GE_FIXTURE_CATALOG_UNEXPECTED_STDOUT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected=", result.stderr)
+        self.assertIn("unexpected diagnostic on stdout", result.stderr)
+        self.assertFalse(self.invocations.exists())
+
+    def test_catalog_rejects_duplicate_stdout_entry(self):
+        result = self._run(GE_FIXTURE_CATALOG_DUPLICATE_STDOUT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("benchmark catalog contains duplicate entries", result.stderr)
+        self.assertFalse(self.invocations.exists())
 
     def test_ninja_generator_is_rejected_after_configure_before_build(self):
         result = self._run(GE_FIXTURE_GENERATOR="Ninja")
