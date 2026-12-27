@@ -307,7 +307,7 @@ void CreatesOfflineStageWithNativeProvenanceAndTags(const std::filesystem::path&
     draft.source = "import";
     draft.git_branch = "release";
     draft.git_dirty = false;
-    draft.tags_json = R"({"host":"lab"})";
+    draft.tags_json = R"({"host":["lab"]})";
     draft.tags = {{"host", "lab"}};
     draft.machine_name = "worker";
     draft.os = "Linux";
