@@ -194,8 +194,12 @@ class JobRunner(JobsService):
             stored_reason = outcome.failure_reason or requested_reason
             step_name, separator, message = stored_reason.partition(":")
             try:
-                failure_step = FailureStep(step_name) if separator else (
-                    state.failure.step if state.failure is not None else FailureStep.EXECUTION
+                failure_step = (
+                    FailureStep(step_name)
+                    if separator
+                    else (
+                        state.failure.step if state.failure is not None else FailureStep.EXECUTION
+                    )
                 )
             except ValueError:
                 failure_step = (
@@ -266,7 +270,8 @@ class JobRunner(JobsService):
                 or native["source"] not in ("runner", "import")
                 or snapshot != json.loads(row["snapshot"])
                 or (row["run_id"] is not None and row["run_id"] != run_id)
-                or native["status"] not in (
+                or native["status"]
+                not in (
                     "staged",
                     "completed",
                     "failed",
@@ -314,9 +319,7 @@ class JobRunner(JobsService):
             job_id = UUID(row["id"])
             status = row["status"]
             if status in ("preparing", "building", "running"):
-                event = (
-                    JobEvent.CANCELLED if row["cancel_requested"] else JobEvent.INTERRUPTED
-                )
+                event = JobEvent.CANCELLED if row["cancel_requested"] else JobEvent.INTERRUPTED
                 recovered = transition_job(self._store.state(row), event, row["kind"])
                 await self._finish_measurement(
                     job_id,

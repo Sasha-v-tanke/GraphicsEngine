@@ -286,6 +286,7 @@ def finalize_job_run(
         )
     return TerminalOutcome(lines[0], lines[1], lines[2] or None)
 
+
 def _storage_root(root: Path) -> Path:
     # Anchor relative paths without resolving away symlinks before validation.
     path = root.absolute()

@@ -84,8 +84,6 @@ def test_failed_v1_migration_rolls_back_rename_and_version(tmp_path: Path) -> No
         assert db.execute("SELECT sentinel FROM jobs_v1").fetchone() == ("keep",)
 
 
-
-
 def test_v2_jobs_migrate_to_stable_reservations(tmp_path: Path) -> None:
     database = tmp_path / "jobs.sqlite3"
     job_id = str(uuid4())

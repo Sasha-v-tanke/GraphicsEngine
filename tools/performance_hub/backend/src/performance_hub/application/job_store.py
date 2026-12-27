@@ -278,9 +278,8 @@ class JobStore:
             ended_at = (
                 now
                 if end_observed
-                and state.status in (
-                    "completed", "failed", "interrupted", "cancelled", "unsupported"
-                )
+                and state.status
+                in ("completed", "failed", "interrupted", "cancelled", "unsupported")
                 else None
             )
             self._db.execute(
