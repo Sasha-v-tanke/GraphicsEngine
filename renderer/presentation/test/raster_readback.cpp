@@ -4,8 +4,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <vulkan.h>
 
@@ -58,6 +64,11 @@ public:
         vkBeginCommandBuffer = BeginCommands;
         vkCmdDrawIndexed = DrawIndexed;
     }
+
+    RasterCapture(const RasterCapture&) = delete;
+    RasterCapture& operator=(const RasterCapture&) = delete;
+    RasterCapture(RasterCapture&&) = delete;
+    RasterCapture& operator=(RasterCapture&&) = delete;
 
     ~RasterCapture() {
         vkCreateImageView = m_createView;
