@@ -582,7 +582,9 @@ def test_v2_history_cursor_is_signed_query_bound_and_high_water_stable(tmp_path:
             client.get(f"/api/v2/runs?limit=2&sort=-started_at&cursor={tampered}").status_code
             == 422
         )
-        assert client.get(f"/api/v2/runs?limit=3&sort=-started_at&cursor={cursor}").status_code == 422
+        assert (
+            client.get(f"/api/v2/runs?limit=3&sort=-started_at&cursor={cursor}").status_code == 422
+        )
         assert client.get(f"/api/v2/runs?limit=2&sort=source&cursor={cursor}").status_code == 422
 
 
@@ -645,7 +647,9 @@ def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -
                 "to": "2026-12-27T00:00:00Z",
             }
         }
-        assert client.get("/api/v2/runs", params={"filters": json.dumps(invalid)}).status_code == 422
+        assert (
+            client.get("/api/v2/runs", params={"filters": json.dumps(invalid)}).status_code == 422
+        )
         assert client.get("/api/v2/runs?filters=%7B%22unknown%22%3A1%7D").status_code == 422
 
 

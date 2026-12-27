@@ -170,7 +170,8 @@ def test_v3_schema_allows_terminal_run_publication_without_rewriting_history(
             """
         )
         db.execute(
-            "INSERT INTO jobs(id,created_at,status,snapshot,failure_step,failure_message,run_link_id) "
+            "INSERT INTO jobs(id,created_at,status,snapshot,failure_step,failure_message,"
+            "run_link_id) "
             "VALUES(?,?,'failed',?,'execution','observed failure',?)",
             (job_id, "2026-03-04T05:06:07+00:00", '{"build_profile":"benchmark"}', run_link_id),
         )

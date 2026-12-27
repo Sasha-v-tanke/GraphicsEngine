@@ -116,7 +116,9 @@ class JobStore:
                                 run_id IS NULL
                                 OR (
                                     kind = 'measurement'
-                                    AND status IN ('completed', 'failed', 'interrupted', 'cancelled')
+                                    AND status IN (
+                                        'completed', 'failed', 'interrupted', 'cancelled'
+                                    )
                                 )
                             ),
                             CHECK (kind != 'build' OR status NOT IN ('running', 'importing')),
@@ -127,7 +129,8 @@ class JobStore:
                     self._db.execute(
                         "INSERT INTO jobs(rowid,id,created_at,status,snapshot,kind,failure_step,"
                         "failure_message,cancel_requested,run_id,run_link_id,started_at,ended_at) "
-                        "SELECT rowid,id,created_at,status,snapshot,kind,failure_step,failure_message,"
+                        "SELECT rowid,id,created_at,status,snapshot,kind,failure_step,"
+                        "failure_message,"
                         "cancel_requested,run_id,run_link_id,started_at,ended_at FROM jobs_v3"
                     )
                     self._db.execute("DROP TABLE jobs_v3")
@@ -273,7 +276,9 @@ class JobStore:
             ended_at = (
                 now
                 if end_observed
-                and state.status in ("completed", "failed", "interrupted", "cancelled", "unsupported")
+                and state.status in (
+                    "completed", "failed", "interrupted", "cancelled", "unsupported"
+                )
                 else None
             )
             self._db.execute(

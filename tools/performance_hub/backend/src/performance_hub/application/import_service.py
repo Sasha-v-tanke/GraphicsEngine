@@ -151,25 +151,34 @@ def finalize_job_run(
     existing: sqlite3.Row | None = None
     if database.exists():
         if database.is_symlink() or not database.is_file():
-            raise ImportServiceError("storage_unavailable", "Storage database is not a regular file")
+            raise ImportServiceError(
+                "storage_unavailable", "Storage database is not a regular file"
+            )
         try:
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            with closing(
+                sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)
+            ) as db:
                 db.row_factory = sqlite3.Row
                 rows = db.execute(
-                    "SELECT run_id,job_id,canonical_job_id,run_config_json,status,failure_reason,source "
+                    "SELECT run_id,job_id,canonical_job_id,run_config_json,status,"
+                    "failure_reason,source "
                     "FROM runs WHERE run_id=? OR canonical_job_id=?",
                     (str(job.run_link_id), str(job.job_id)),
                 ).fetchall()
         except sqlite3.Error as error:
             raise ImportServiceError("storage_unavailable", str(error)) from error
         if len(rows) > 1:
-            raise ImportServiceError("storage_unavailable", "Job identity resolves to multiple Runs")
+            raise ImportServiceError(
+                "storage_unavailable", "Job identity resolves to multiple Runs"
+            )
         if rows:
             existing = rows[0]
             try:
                 stored_config = json.loads(existing["run_config_json"])
             except (TypeError, ValueError) as error:
-                raise ImportServiceError("storage_unavailable", "Stored Run snapshot is invalid") from error
+                raise ImportServiceError(
+                    "storage_unavailable", "Stored Run snapshot is invalid"
+                ) from error
             if (
                 existing["run_id"] != str(job.run_link_id)
                 or existing["job_id"] != str(job.job_id)
@@ -177,7 +186,9 @@ def finalize_job_run(
                 or existing["source"] not in ("runner", "import")
                 or stored_config.get("runner_snapshot") != job.snapshot
             ):
-                raise ImportServiceError("storage_unavailable", "Reserved Run does not match immutable Job evidence")
+                raise ImportServiceError(
+                    "storage_unavailable", "Reserved Run does not match immutable Job evidence"
+                )
             if existing["status"] in ("completed", "failed", "interrupted", "cancelled"):
                 return TerminalOutcome(
                     str(existing["run_id"]),
@@ -185,7 +196,9 @@ def finalize_job_run(
                     existing["failure_reason"],
                 )
             if existing["status"] != "staged":
-                raise ImportServiceError("storage_unavailable", "Reserved Run has an unsupported lifecycle state")
+                raise ImportServiceError(
+                    "storage_unavailable", "Reserved Run has an unsupported lifecycle state"
+                )
     metadata = {
         "version": 1,
         "origin": "runner-terminal",
@@ -264,9 +277,13 @@ def finalize_job_run(
         )
     lines = process.stdout.decode("utf-8", errors="strict").splitlines()
     if len(lines) != 3 or lines[0] != str(job.run_link_id):
-        raise ImportServiceError("storage_unavailable", "Native terminal publication returned invalid identity")
+        raise ImportServiceError(
+            "storage_unavailable", "Native terminal publication returned invalid identity"
+        )
     if lines[1] not in ("completed", "failed", "interrupted", "cancelled"):
-        raise ImportServiceError("storage_unavailable", "Native terminal publication returned invalid status")
+        raise ImportServiceError(
+            "storage_unavailable", "Native terminal publication returned invalid status"
+        )
     return TerminalOutcome(lines[0], lines[1], lines[2] or None)
 
 def _storage_root(root: Path) -> Path:
@@ -360,7 +377,9 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
         **report.context,
         **{
             key: raw_context[key]
-            for key in ("build_profile", "preset_id", "preset_revision", "machine_name", "cpu", "gpu", "tags")
+            for key in (
+                "build_profile", "preset_id", "preset_revision", "machine_name", "cpu", "gpu", "tags"
+            )
             if key in raw_context
         },
     }

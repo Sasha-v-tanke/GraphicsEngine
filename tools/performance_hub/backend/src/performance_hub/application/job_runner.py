@@ -170,7 +170,9 @@ class JobRunner(JobsService):
     ) -> JobRecord:
         row = self._job(job_id)
         if state.status not in ("failed", "interrupted", "cancelled"):
-            raise ValueError("Only failed, interrupted or cancelled Jobs need terminal Run creation")
+            raise ValueError(
+                "Only failed, interrupted or cancelled Jobs need terminal Run creation"
+            )
         job = self._job_import(row)
         requested_reason = (
             f"{state.failure.step.value}: {state.failure.message}"
@@ -195,7 +197,9 @@ class JobRunner(JobsService):
                     state.failure.step if state.failure is not None else FailureStep.EXECUTION
                 )
             except ValueError:
-                failure_step = state.failure.step if state.failure is not None else FailureStep.EXECUTION
+                failure_step = (
+                    state.failure.step if state.failure is not None else FailureStep.EXECUTION
+                )
             effective = JobState(
                 "failed",
                 JobFailure(failure_step, message.strip() if separator else stored_reason),
@@ -206,7 +210,9 @@ class JobRunner(JobsService):
             effective = JobState(outcome.status)
         if row["status"] in ("completed", "failed", "interrupted", "cancelled"):
             if row["status"] != effective.status:
-                raise RuntimeError("Terminal Job status conflicts with its already-published native Run")
+                raise RuntimeError(
+                    "Terminal Job status conflicts with its already-published native Run"
+                )
             self._store.publish_run(job_id, outcome.run_id)
         else:
             self._store.update(job_id, effective, outcome.run_id, end_observed=end_observed)
@@ -267,7 +273,9 @@ class JobRunner(JobsService):
                     "cancelled",
                 )
             ):
-                raise RuntimeError("JobId-to-RunId reservation or immutable snapshot is inconsistent")
+                raise RuntimeError(
+                    "JobId-to-RunId reservation or immutable snapshot is inconsistent"
+                )
             if canonical_job_id is None:
                 if (
                     job_id in seen_jobs
@@ -276,7 +284,9 @@ class JobRunner(JobsService):
                     or row["status"] != native["status"]
                     or row["status"] not in ("completed", "failed")
                 ):
-                    raise RuntimeError("Legacy JobId-to-RunId evidence is ambiguous or inconsistent")
+                    raise RuntimeError(
+                        "Legacy JobId-to-RunId evidence is ambiguous or inconsistent"
+                    )
                 seen_jobs.add(job_id)
                 seen_runs.add(run_id)
                 await asyncio.to_thread(
@@ -294,7 +304,9 @@ class JobRunner(JobsService):
                     raise RuntimeError("Native Run is canonically linked to a different Job")
                 if row["status"] in ("completed", "failed", "interrupted", "cancelled"):
                     if row["status"] != native["status"]:
-                        raise RuntimeError("Terminal Job status conflicts with its canonical native Run")
+                        raise RuntimeError(
+                            "Terminal Job status conflicts with its canonical native Run"
+                        )
                 elif row["status"] not in ("preparing", "building", "running", "importing"):
                     raise RuntimeError("Canonical Run is attached to a non-runnable Job state")
         for row in rows:
