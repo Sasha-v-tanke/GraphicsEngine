@@ -8,10 +8,12 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from run import (
     OutputLock, RunnerError, canonical, matrix, planned, recover, smoke_matrix,
-    local_link_origin, main, store_result, validate_probe, validate_record, write_manifest,
+    local_link_origin, main, parse_linux_cpuinfo, store_result, validate_probe,
+    validate_record, write_manifest, host_state,
 )
 
 CASE = "BM_EcsWorkloadScan/1000/2/8/0/real_time"
@@ -296,6 +298,162 @@ class RepetitionAcceptanceTests(unittest.TestCase):
         self.assertEqual(len(planned(matrix(), 2)), 2306)
         with self.assertRaises(SystemExit):
             main(["/tmp/ge-0142-repetitions-2", "--repetitions", "2"])
+
+
+
+class LinuxCpuInfoParserTests(unittest.TestCase):
+    def cpu_record(self, processor, physical=0, core=0, vendor="GenuineIntel",
+                   model_name="Example CPU", family="6", model="158", stepping="10",
+                   separator=": ", key_suffix=""):
+        values = (
+            ("processor", str(processor)), ("vendor_id", vendor),
+            ("model name", model_name), ("cpu family", family),
+            ("model", model), ("stepping", stepping),
+            ("physical id", str(physical)), ("core id", str(core)),
+        )
+        return "\n".join(f"{key}{key_suffix}{separator}{value}" for key, value in values)
+
+    def test_realistic_tabs_and_whitespace_produce_canonical_identity(self):
+        fixture = "\n\n".join((
+            self.cpu_record(0, 0, 0, separator="\t:   ", key_suffix="\t"),
+            self.cpu_record(2, 0, 0, separator=" \t: ", key_suffix=" "),
+            self.cpu_record(7, 1, 3, separator="\t: ", key_suffix="\t"),
+        ))
+        parsed = parse_linux_cpuinfo(fixture)
+        self.assertEqual(parsed["vendor"], "GenuineIntel")
+        self.assertEqual(parsed["model"], "Example CPU")
+        self.assertEqual(parsed["family"], "6")
+        self.assertEqual(parsed["model_id"], "158")
+        self.assertEqual(parsed["stepping"], "10")
+        self.assertEqual(parsed["logical_cpu_ids"], ["0", "2", "7"])
+        self.assertEqual(parsed["logical_cpu_count"], 3)
+        self.assertEqual(parsed["physical_core_count"], 2)
+
+    def test_single_space_fixture_has_same_canonical_result(self):
+        ordinary = parse_linux_cpuinfo("\n\n".join((
+            self.cpu_record(0, 0, 0), self.cpu_record(2, 0, 0),
+            self.cpu_record(7, 1, 3),
+        )))
+        tabs = parse_linux_cpuinfo("\n\n".join((
+            self.cpu_record(0, 0, 0, separator="\t: ", key_suffix="\t"),
+            self.cpu_record(2, 0, 0, separator="\t: ", key_suffix="\t"),
+            self.cpu_record(7, 1, 3, separator="\t: ", key_suffix="\t"),
+        )))
+        self.assertEqual(ordinary, tabs)
+
+    def test_value_is_split_only_at_first_colon(self):
+        fixture = self.cpu_record(0).replace(
+            "model name: Example CPU", "model name: Example: CPU"
+        )
+        self.assertEqual(parse_linux_cpuinfo(fixture)["model"], "Example: CPU")
+
+    def test_duplicate_normalized_key_fails_closed(self):
+        fixture = self.cpu_record(0) + "\nprocessor\t: 1"
+        with self.assertRaisesRegex(RunnerError, "duplicate.*processor"):
+            parse_linux_cpuinfo(fixture)
+
+    def test_every_required_field_is_mandatory_and_nonempty_in_each_record(self):
+        fields = ("processor", "vendor_id", "model name", "cpu family",
+                  "model", "stepping", "physical id", "core id")
+        for field in fields:
+            for empty in (False, True):
+                second = self.cpu_record(1, 0, 1)
+                if empty:
+                    second = "\n".join(
+                        f"{field}: " if line.startswith(field + ":") else line
+                        for line in second.splitlines()
+                    )
+                else:
+                    second = "\n".join(
+                        line for line in second.splitlines()
+                        if not line.startswith(field + ":")
+                    )
+                with self.subTest(field=field, empty=empty), self.assertRaises(RunnerError):
+                    parse_linux_cpuinfo(self.cpu_record(0) + "\n\n" + second)
+
+    def test_invalid_negative_and_non_numeric_integer_fields_fail_closed(self):
+        values = {"processor": "0", "cpu family": "6", "model": "158",
+                  "stepping": "10", "physical id": "0", "core id": "0"}
+        for field, original in values.items():
+            for value in ("-1", "x"):
+                fixture = self.cpu_record(0).replace(
+                    f"{field}: {original}", f"{field}: {value}"
+                )
+                with self.subTest(field=field, value=value), self.assertRaises(RunnerError):
+                    parse_linux_cpuinfo(fixture)
+
+    def test_duplicate_logical_processor_id_fails_but_sparse_ids_are_allowed(self):
+        with self.assertRaisesRegex(RunnerError, "duplicate logical"):
+            parse_linux_cpuinfo(self.cpu_record(4) + "\n\n" + self.cpu_record(4, 0, 1))
+        parsed = parse_linux_cpuinfo(self.cpu_record(4) + "\n\n" + self.cpu_record(19, 0, 1))
+        self.assertEqual(parsed["logical_cpu_ids"], ["19", "4"])
+        self.assertEqual(parsed["logical_cpu_count"], 2)
+
+    def test_conflicting_shared_identity_fields_fail_closed(self):
+        originals = {"vendor_id": "GenuineIntel", "model name": "Example CPU",
+                     "cpu family": "6", "model": "158", "stepping": "10"}
+        alternatives = ("OtherVendor", "Other CPU", "7", "99", "2")
+        for (field, original), value in zip(originals.items(), alternatives):
+            second = self.cpu_record(1, 0, 1).replace(
+                f"{field}: {original}", f"{field}: {value}"
+            )
+            with self.subTest(field=field), self.assertRaisesRegex(RunnerError, "conflicting CPU"):
+                parse_linux_cpuinfo(self.cpu_record(0) + "\n\n" + second)
+
+    def test_smt_siblings_share_one_physical_core(self):
+        parsed = parse_linux_cpuinfo(
+            self.cpu_record(0, 0, 0) + "\n\n" + self.cpu_record(1, 0, 0)
+            + "\n\n" + self.cpu_record(2, 0, 1)
+        )
+        self.assertEqual(parsed["logical_cpu_count"], 3)
+        self.assertEqual(parsed["physical_core_count"], 2)
+
+    def test_empty_malformed_and_ambiguous_records_fail_closed(self):
+        invalid = (
+            "", " \t\n", self.cpu_record(0) + "\n\n\n" + self.cpu_record(1, 0, 1),
+            self.cpu_record(0) + "\nnot-a-field",
+            "\n".join(self.cpu_record(0).splitlines()[:3]),
+        )
+        for fixture in invalid:
+            with self.subTest(fixture=fixture), self.assertRaises(RunnerError):
+                parse_linux_cpuinfo(fixture)
+
+    def test_host_state_linux_path_uses_production_parser(self):
+        fixture = self.cpu_record(0)
+        with mock.patch("run.sys.platform", "linux"), \
+             mock.patch("run.parse_linux_cpuinfo", wraps=parse_linux_cpuinfo) as parser, \
+             mock.patch("run.Path.read_text", return_value="MemTotal: 1024 kB\n"), \
+             mock.patch("run.Path.glob", return_value=[]), \
+             mock.patch("run.host_id", return_value="fixture-host-id"):
+            with self.assertRaisesRegex(RunnerError, "power policy unavailable"):
+                host_state(cpuinfo_text=fixture)
+        parser.assert_called_once_with(fixture)
+
+    def test_host_state_still_fails_closed_without_cpufreq_policy(self):
+        fixture = self.cpu_record(0)
+        with mock.patch("run.sys.platform", "linux"), \
+             mock.patch("run.Path.read_text", return_value="MemTotal: 1024 kB\n"), \
+             mock.patch("run.Path.glob", return_value=[]), \
+             mock.patch("run.host_id", return_value="fixture-host-id"):
+            with self.assertRaisesRegex(RunnerError, "power policy unavailable"):
+                host_state(cpuinfo_text=fixture)
+
+    def test_host_state_rejects_each_missing_cpufreq_requirement(self):
+        fixture = self.cpu_record(0)
+        required = ("scaling_governor", "scaling_min_freq", "scaling_max_freq")
+        for missing in required:
+            with tempfile.TemporaryDirectory() as directory:
+                policy = Path(directory) / "policy0"
+                policy.mkdir()
+                for field in required:
+                    if field != missing:
+                        (policy / field).write_text("fixture\n")
+                with mock.patch("run.sys.platform", "linux"), \
+                     mock.patch("run.Path.glob", return_value=[policy]):
+                    with self.subTest(missing=missing), self.assertRaisesRegex(
+                        RunnerError, "CPU power policy field unavailable"
+                    ):
+                        host_state(cpuinfo_text=fixture)
 
 
 
