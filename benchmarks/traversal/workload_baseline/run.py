@@ -633,7 +633,7 @@ def ordered_measurement_ids(expected):
         for record_id in expected:
             if not record_id.startswith(prefix):
                 continue
-            match = re.fullmatch(r"(\\d{3})-(\\d{2})\\.json", record_id[len(prefix):])
+            match = re.fullmatch(r"(\d{3})-(\d{2})\.json", record_id[len(prefix):])
             if not match:
                 if record_id != probe_id:
                     raise RunnerError("measurement plan contains an unknown record ID: " + record_id)
@@ -3211,51 +3211,52 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
         if record_id.endswith("/allocation-probe.json") or record_id in records:
             continue
         case, repetition = observed_record_case(record_id, sorted(cases))
-            if boundary:
-                boundary()
-            transaction = None
-            transaction_id = None
-            if platform_name() == "darwin":
-                transaction_id = uuid.uuid4().hex
-                stage = output / STAGING / (transaction_id + ".benchmark")
-            else:
-                stage = output / STAGING / (uuid.uuid4().hex + ".benchmark")
-            args = [str(binary), "--benchmark_filter=^" + re.escape(case) + "$",
-                    "--benchmark_repetitions=1", "--benchmark_min_time=" + min_time,
-                    "--benchmark_out_format=json", "--benchmark_out=" + str(stage)]
-            stable_args = args[:-1] + ["--benchmark_out=<transaction-staging-path>"]
-            command_record = {"case": case, "repetition": repetition, "command": stable_args}
-            command_path = directory / f"{index:03d}-{repetition:02d}.command.json"
-            if command_path.exists() and read_json(command_path, "saved command") != command_record:
-                raise RunnerError("saved command differs from experiment")
-            write_immutable(command_path, canonical(command_record))
-            if platform_name() == "darwin":
-                transaction = begin_observed_transaction(
-                    output, identity_digest, expected, records, record_id,
-                    case, repetition, provenance, transaction_id=transaction_id,
-                )
-                provenance_info = run_observed_child(
-                    args, output, transaction, binary, provenance, boundary=boundary
-                )
-            else:
-                run_isolated(args, check=True)
-                provenance_info = None
-            result = read_json(stage, "benchmark output")
-            validate_record(result, case, alloc)
-            if platform_name() == "darwin":
-                commit_observed_result(
-                    output, identity_digest, expected, records, transaction,
-                    provenance_info["child_pid"], result, provenance_info,
-                    sorted(cases), provenance,
-                )
-            else:
-                stage.unlink()
-                store_result(output, identity_digest, expected, records, record_id, result,
-                             cases=sorted(cases))
-            if fault_hook:
-                fault_hook(record_id)
-            if boundary:
-                boundary()
+        if boundary:
+            boundary()
+        transaction = None
+        transaction_id = None
+        if platform_name() == "darwin":
+            transaction_id = uuid.uuid4().hex
+            stage = output / STAGING / (transaction_id + ".benchmark")
+        else:
+            stage = output / STAGING / (uuid.uuid4().hex + ".benchmark")
+        args = [str(binary), "--benchmark_filter=^" + re.escape(case) + "$",
+                "--benchmark_repetitions=1", "--benchmark_min_time=" + min_time,
+                "--benchmark_out_format=json", "--benchmark_out=" + str(stage)]
+        stable_args = args[:-1] + ["--benchmark_out=<transaction-staging-path>"]
+        command_record = {"case": case, "repetition": repetition, "command": stable_args}
+        record_index = int(record_id.rsplit("/", 1)[1].split("-", 1)[0])
+        command_path = directory / f"{record_index:03d}-{repetition:02d}.command.json"
+        if command_path.exists() and read_json(command_path, "saved command") != command_record:
+            raise RunnerError("saved command differs from experiment")
+        write_immutable(command_path, canonical(command_record))
+        if platform_name() == "darwin":
+            transaction = begin_observed_transaction(
+                output, identity_digest, expected, records, record_id,
+                case, repetition, provenance, transaction_id=transaction_id,
+            )
+            provenance_info = run_observed_child(
+                args, output, transaction, binary, provenance, boundary=boundary
+            )
+        else:
+            run_isolated(args, check=True)
+            provenance_info = None
+        result = read_json(stage, "benchmark output")
+        validate_record(result, case, alloc)
+        if platform_name() == "darwin":
+            commit_observed_result(
+                output, identity_digest, expected, records, transaction,
+                provenance_info["child_pid"], result, provenance_info,
+                sorted(cases), provenance,
+            )
+        else:
+            stage.unlink()
+            store_result(output, identity_digest, expected, records, record_id, result,
+                         cases=sorted(cases))
+        if fault_hook:
+            fault_hook(record_id)
+        if boundary:
+            boundary()
 
 
 
