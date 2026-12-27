@@ -103,6 +103,9 @@ public:
         }
         vkUnmapMemory(m_device, m_memory);
         result.SecondaryBegins = m_secondaries.load();
+        if (!m_drawObserved.load()) {
+            throw std::runtime_error("No offscreen draw was queried");
+        }
         Require(vkGetQueryPoolResults(m_device,
                                       m_query,
                                       0,
@@ -110,7 +113,7 @@ public:
                                       sizeof(result.Samples),
                                       &result.Samples,
                                       sizeof(result.Samples),
-                                      VK_QUERY_RESULT_64_BIT));
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         return result;
     }
 
