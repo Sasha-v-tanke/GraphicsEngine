@@ -72,8 +72,8 @@ void PersistenceAndTerminalStates(const std::filesystem::path& root) {
         CHECK(completed.has_value());
         CHECK(completed->status == ph::RunStatus::completed);
         CheckMetadata(*completed);
-        const auto downgrade = storage->FinalizeJobRun(
-                first->id, ph::RunStatus::failed, "must not downgrade completed");
+        const auto downgrade =
+                storage->FinalizeJobRun(first->id, ph::RunStatus::failed, "must not downgrade completed");
         CHECK(!downgrade.has_value());
         CHECK(std::filesystem::exists(root / "runs" / first->id / "reports/report.json"));
         CHECK(!storage->Complete(first->id, artifacts).has_value());

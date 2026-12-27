@@ -300,11 +300,16 @@ int main(int argc, char** argv) {
         }
         const auto status_name = [](const ph::RunStatus value) -> std::string_view {
             switch (value) {
-            case ph::RunStatus::staged: return "staged";
-            case ph::RunStatus::completed: return "completed";
-            case ph::RunStatus::failed: return "failed";
-            case ph::RunStatus::interrupted: return "interrupted";
-            case ph::RunStatus::cancelled: return "cancelled";
+            case ph::RunStatus::staged:
+                return "staged";
+            case ph::RunStatus::completed:
+                return "completed";
+            case ph::RunStatus::failed:
+                return "failed";
+            case ph::RunStatus::interrupted:
+                return "interrupted";
+            case ph::RunStatus::cancelled:
+                return "cancelled";
             }
             return "unknown";
         };
