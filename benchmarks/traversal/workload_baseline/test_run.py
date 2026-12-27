@@ -581,7 +581,8 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
             (output / "identity.json").write_text("{}")
             pause_session(output)
             lifecycle = Lifecycle(output, None)
-            lifecycle.write_state("0" * 64, {}, {"a", "b"}, "PAUSED")
+            expected = {"Debug-timing/000-00.json", "Debug-timing/001-00.json"}
+            lifecycle.write_state("0" * 64, {}, expected, "PAUSED")
             state = json.loads((output / LIFECYCLE_STATE).read_text())
             self.assertEqual(state["status"], "PAUSED")
             self.assertTrue((output / PAUSE_REQUEST).exists())
@@ -589,7 +590,9 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
             self.assertFalse((output / PAUSE_REQUEST).exists())
             persisted = json.loads((output / LIFECYCLE_STATE).read_text())
             self.assertEqual(persisted["status"], "PAUSED")
-            self.assertEqual(persisted["next_record_id"], "a")
+            self.assertEqual(persisted["next_record_id"], "Debug-timing/000-00.json")
+            with self.assertRaisesRegex(RunnerError, "outside the four execution configurations"):
+                next_record_id({"a", "b"}, {})
 
 class DarwinFormatParserTests(unittest.TestCase):
     @staticmethod
