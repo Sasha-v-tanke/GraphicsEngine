@@ -2402,6 +2402,13 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             if "--benchmark_list_tests=true" in sys.argv:
                 with open(os.environ["GE_FIXTURE_CATALOG"], "a") as catalog:
                     catalog.write(str(Path(__file__).parent.parent.name) + "\\n")
+                if os.environ.get("GE_FIXTURE_CATALOG_STDERR") == "1":
+                    print("The number of inputs is very large. BM_EcsAcceptanceTraversal "
+                          "will be repeated at least 180 times.", file=sys.stderr)
+                    print("The number of inputs is very large. BM_EcsWorkloadMixed108",
+                          file=sys.stderr)
+                if os.environ.get("GE_FIXTURE_CATALOG_UNEXPECTED_STDOUT") == "1":
+                    print("unexpected diagnostic on stdout")
                 print("\\n".join(sorted(matrix())))
                 raise SystemExit(0)
             pattern = next(arg.split("=", 1)[1] for arg in sys.argv
@@ -2433,6 +2440,15 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
         environment.update({key: str(value) for key, value in overrides.items()})
         return subprocess.run([sys.executable, str(self.driver)], env=environment,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_catalog_uses_stdout_only_and_rejects_unexpected_stdout(self):
+        warning_result = self._run(GE_FIXTURE_CATALOG_STDERR="1")
+        self.assertEqual(warning_result.returncode, 0, warning_result.stderr)
+
+        unexpected_result = self._run(GE_FIXTURE_CATALOG_UNEXPECTED_STDOUT="1")
+        self.assertNotEqual(unexpected_result.returncode, 0)
+        self.assertIn("unexpected=", unexpected_result.stderr)
+        self.assertIn("unexpected diagnostic on stdout", unexpected_result.stderr)
 
     def test_ninja_generator_is_rejected_after_configure_before_build(self):
         result = self._run(GE_FIXTURE_GENERATOR="Ninja")
@@ -2686,7 +2702,11 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             self.assertEqual(lifecycle.calls, target)
             self.assertEqual(calls["host"], int(target >= 2))
             self.assertEqual(calls["git"], int(target >= 3))
-            self.assertEqual(cmake_command.call_count, int(target >= 4))
+            cmake_version_calls = [
+                call for call in cmake_command.call_args_list
+                if call.args[0] == ["cmake", "--version"]
+            ]
+            self.assertEqual(len(cmake_version_calls), int(target >= 4))
             self.assertEqual(result["status"], "PAUSED")
             self.assertFalse((output / run.PAUSE_REQUEST).exists())
             self.assertFalse((output / run.LOCK).exists())
