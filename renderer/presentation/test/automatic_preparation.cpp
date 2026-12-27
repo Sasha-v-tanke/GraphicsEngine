@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <vulkan.h>
@@ -23,6 +24,7 @@
 #include <application/runtime/scene_runtime.h>
 #include <engine/controller/frame_scheduler.h>
 #include <engine/runtime/frame_runtime.h>
+#include <graphics/vulkan/memory.h>
 #include <graphics/vulkan/test/wsi_result_override.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
@@ -37,6 +39,116 @@ namespace {
 using EStatus = NRenderer::EGraphPreparationStatus;
 using ESubmissionStatus = NGraphics::EFrameSubmissionStatus;
 using NResources::EResourceState;
+
+template<typename T>
+T MakeVulkanHandle(std::uintptr_t value) {
+    if constexpr (std::is_pointer_v<T>) {
+        return reinterpret_cast<T>(value);
+    } else {
+        return static_cast<T>(value);
+    }
+}
+
+std::atomic_size_t g_observerTestDestroyCalls{0};
+std::atomic_size_t g_observerTestResolverCalls{0};
+
+VKAPI_ATTR void VKAPI_CALL ObserverTestDestroyBuffer(VkDevice,
+                                                     VkBuffer,
+                                                     const VkAllocationCallbacks*) {
+    ++g_observerTestDestroyCalls;
+}
+
+VKAPI_ATTR void VKAPI_CALL ObserverTestOtherFunction() {
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ObserverTestResolver(VkDevice device, const char* name) {
+    ++g_observerTestResolverCalls;
+    if (device == VK_NULL_HANDLE || name == nullptr) {
+        return nullptr;
+    }
+    if (std::string_view{name} == "vkDestroyBuffer") {
+        return reinterpret_cast<PFN_vkVoidFunction>(ObserverTestDestroyBuffer);
+    }
+    return reinterpret_cast<PFN_vkVoidFunction>(ObserverTestOtherFunction);
+}
+
+TEST(VulkanMemoryAllocator, ScopedBufferDestructionObserverIsolatedAndConcurrent) {
+    using NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver;
+    using NVulkan::NInternal::VulkanBufferDestructionObserver;
+
+    g_observerTestDestroyCalls = 0;
+    g_observerTestResolverCalls = 0;
+    const PFN_vkGetDeviceProcAddr globalResolver = vkGetDeviceProcAddr;
+    const PFN_vkDestroyBuffer globalDestroyBuffer = vkDestroyBuffer;
+    VulkanBufferDestructionObserver observer;
+    const VkDevice device = MakeVulkanHandle<VkDevice>(1U);
+    const VkDevice wrongDevice = MakeVulkanHandle<VkDevice>(2U);
+    const VkBuffer first = MakeVulkanHandle<VkBuffer>(0x101U);
+    const VkBuffer second = MakeVulkanHandle<VkBuffer>(0x102U);
+    PFN_vkDestroyBuffer destroyBuffer = nullptr;
+
+    {
+        ScopedVulkanDeviceFunctionResolver scope{observer, ObserverTestResolver};
+        const PFN_vkGetDeviceProcAddr resolver = ScopedVulkanDeviceFunctionResolver::GetResolver();
+        ASSERT_NE(resolver, nullptr);
+        destroyBuffer = ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device);
+        ASSERT_NE(destroyBuffer, nullptr);
+        EXPECT_EQ(resolver(device, "vkCreateBuffer"),
+                  reinterpret_cast<PFN_vkVoidFunction>(ObserverTestOtherFunction));
+        EXPECT_EQ(g_observerTestResolverCalls.load(), 2U);
+
+        std::atomic_bool workerUsesOriginalResolver{false};
+        std::thread worker{[&] {
+            workerUsesOriginalResolver =
+                    ScopedVulkanDeviceFunctionResolver::GetResolver() == vkGetDeviceProcAddr;
+        }};
+        worker.join();
+        EXPECT_TRUE(workerUsesOriginalResolver.load());
+    }
+
+    EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetResolver(), vkGetDeviceProcAddr);
+    EXPECT_EQ(vkGetDeviceProcAddr, globalResolver);
+    EXPECT_EQ(vkDestroyBuffer, globalDestroyBuffer);
+    ASSERT_TRUE(observer.IsRegistered());
+    ASSERT_TRUE(observer.Observe(first));
+    ASSERT_TRUE(observer.Observe(second));
+
+    constexpr std::size_t workerCount = 8U;
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t index = 0; index < workerCount; ++index) {
+        const VkBuffer buffer = index % 2U == 0U ? first : second;
+        workers.emplace_back([destroyBuffer, device, buffer] { destroyBuffer(device, buffer, nullptr); });
+    }
+    for (std::thread& worker: workers) {
+        worker.join();
+    }
+
+    EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U);
+    EXPECT_EQ(observer.GetDestroyCount(second), workerCount / 2U);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount);
+    EXPECT_FALSE(observer.HasFailure());
+
+    destroyBuffer(device, first, nullptr);
+    EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U + 1U);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 1U);
+
+    destroyBuffer(wrongDevice, first, nullptr);
+    EXPECT_TRUE(observer.HasFailure());
+    EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U + 1U);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 2U);
+
+    VulkanBufferDestructionObserver invalidObserver;
+    {
+        ScopedVulkanDeviceFunctionResolver invalidScope{invalidObserver, nullptr};
+        EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetResolver(), vkGetDeviceProcAddr);
+    }
+    EXPECT_TRUE(invalidObserver.HasFailure());
+    EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetResolver(), vkGetDeviceProcAddr);
+    EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device), nullptr);
+    EXPECT_EQ(vkGetDeviceProcAddr, globalResolver);
+    EXPECT_EQ(vkDestroyBuffer, globalDestroyBuffer);
+}
 
 class SubmissionProbe final {
 public:
@@ -1646,10 +1758,16 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
                                                  ++validationErrors;
                                                  std::cerr << message << '\n';
                                              }};
-        auto output = std::make_unique<ProbeGameOutput>(window, config, scene);
+        SubmissionProbe probe;
+        NVulkan::NInternal::VulkanBufferDestructionObserver bufferObserver;
+        std::unique_ptr<ProbeGameOutput> output;
+        {
+            NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver resolverScope{bufferObserver,
+                                                                                  vkGetDeviceProcAddr};
+            output = std::make_unique<ProbeGameOutput>(window, config, scene);
+        }
         ProbeGameOutput* outputProbe = output.get();
         NApplication::NRuntime::PresentationRuntime presentation{std::move(output)};
-        SubmissionProbe probe;
         presentation.Start();
 
         NScene::SceneManager scenes;
@@ -1782,6 +1900,10 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         const VkBuffer oldBuffer = probe.VertexBuffers.back();
         const VkDescriptorSet oldSet = probe.Sets.back();
         EXPECT_EQ(probe.GetGatedVertexBuffer(), oldBuffer);
+        ASSERT_TRUE(bufferObserver.IsRegistered());
+        ASSERT_TRUE(bufferObserver.Observe(oldBuffer));
+        EXPECT_FALSE(bufferObserver.HasFailure());
+        EXPECT_EQ(bufferObserver.GetDestroyCount(oldBuffer), 0U);
 
         sourceA.reset();
         const auto frameB = host->TryBeginFrame(*engine, scenes, [&](NScene::SceneManager& registry) {
@@ -1830,6 +1952,8 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         EXPECT_FALSE(probe.FreedBeforeDrain);
         EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);
         EXPECT_EQ(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer), probe.FreedBuffers.end());
+        EXPECT_EQ(bufferObserver.GetDestroyCount(oldBuffer), 0U);
+        EXPECT_FALSE(bufferObserver.HasFailure());
         EXPECT_EQ(std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet), probe.FreedSets.end());
         EXPECT_NE(probe.VertexBuffers.back(), oldBuffer);
         (void)engine->CanAcceptUpdate();
@@ -1859,12 +1983,11 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         EXPECT_FALSE(oldMesh.expired());
         EXPECT_FALSE(oldMaterial.expired());
         EXPECT_EQ(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer), probe.FreedBuffers.end());
+        EXPECT_EQ(bufferObserver.GetDestroyCount(oldBuffer), 0U);
+        EXPECT_FALSE(bufferObserver.HasFailure());
         EXPECT_EQ(std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet), probe.FreedSets.end());
 
-        const auto oldBufferRetired = [&] {
-            return std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer) !=
-                   probe.FreedBuffers.end();
-        };
+        const auto oldBufferRetired = [&] { return bufferObserver.GetDestroyCount(oldBuffer) != 0U; };
         const auto oldSetRetired = [&] {
             return std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet) != probe.FreedSets.end();
         };
@@ -1890,6 +2013,8 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         EXPECT_TRUE(oldMesh.expired());
         EXPECT_TRUE(oldMaterial.expired());
         EXPECT_TRUE(oldBufferRetired());
+        EXPECT_EQ(bufferObserver.GetDestroyCount(oldBuffer), 1U);
+        EXPECT_FALSE(bufferObserver.HasFailure());
         EXPECT_TRUE(oldSetRetired());
         EXPECT_FALSE(probe.FreedBeforeDrain);
         EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);

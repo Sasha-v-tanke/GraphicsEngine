@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <unordered_map>
 #include <vector>
 #include <vulkan.h>
 
@@ -25,6 +27,59 @@
 namespace NVulkan {
 
 class VulkanDevice;
+
+namespace NInternal {
+
+class VulkanBufferDestructionObserver final: public NCommon::NonCopyable {
+public:
+    VulkanBufferDestructionObserver() = default;
+    ~VulkanBufferDestructionObserver();
+
+    [[nodiscard]] bool Observe(VkBuffer buffer);
+    [[nodiscard]] std::uint64_t GetDestroyCount(VkBuffer buffer) const;
+    [[nodiscard]] bool HasFailure() const;
+    [[nodiscard]] bool IsRegistered() const;
+
+private:
+    friend class ScopedVulkanDeviceFunctionResolver;
+
+    void Register(VkDevice device,
+                  PFN_vkDestroyBuffer original,
+                  PFN_vkGetDeviceProcAddr resolver);
+    void Record(VkBuffer buffer);
+    [[nodiscard]] bool IsObserved(VkBuffer buffer) const;
+    void Fail();
+
+private:
+    mutable std::mutex m_mutex;
+    VkDevice m_device = VK_NULL_HANDLE;
+    PFN_vkGetDeviceProcAddr m_resolver = nullptr;
+    std::unordered_map<VkBuffer, std::uint64_t> m_destroyCounts;
+    bool m_failure = false;
+};
+
+class ScopedVulkanDeviceFunctionResolver final: public NCommon::NonTransferable {
+public:
+    ScopedVulkanDeviceFunctionResolver(VulkanBufferDestructionObserver& observer,
+                                       PFN_vkGetDeviceProcAddr originalResolver);
+    ~ScopedVulkanDeviceFunctionResolver();
+
+    [[nodiscard]] static PFN_vkGetDeviceProcAddr GetResolver() noexcept;
+    [[nodiscard]] static PFN_vkDestroyBuffer GetDestroyBuffer(VkDevice device);
+
+private:
+    static PFN_vkVoidFunction VKAPI_CALL ResolveDeviceFunction(VkDevice device, const char* name);
+    static void VKAPI_CALL DestroyBuffer(VkDevice device,
+                                         VkBuffer buffer,
+                                         const VkAllocationCallbacks* allocator);
+
+private:
+    VulkanBufferDestructionObserver* m_observer = nullptr;
+    PFN_vkGetDeviceProcAddr m_originalResolver = nullptr;
+    ScopedVulkanDeviceFunctionResolver* m_previous = nullptr;
+};
+
+} // namespace NInternal
 
 class VulkanMemoryAllocator final: public NCommon::NonTransferable {
 public:

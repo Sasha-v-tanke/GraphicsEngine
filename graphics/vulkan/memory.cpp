@@ -1,9 +1,12 @@
 #include "memory.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <vulkan.h>
@@ -110,6 +113,248 @@ private:
 
 } // namespace
 
+namespace NInternal {
+namespace {
+
+struct DeviceObserverRegistration {
+    PFN_vkDestroyBuffer Original = nullptr;
+    std::vector<VulkanBufferDestructionObserver*> Observers;
+};
+
+std::mutex g_observerRegistryMutex;
+std::unordered_map<VkDevice, DeviceObserverRegistration> g_observerRegistry;
+thread_local ScopedVulkanDeviceFunctionResolver* g_activeResolver = nullptr;
+
+} // namespace
+
+VulkanBufferDestructionObserver::~VulkanBufferDestructionObserver() {
+    std::unique_lock registryLock{g_observerRegistryMutex};
+    for (auto it = g_observerRegistry.begin(); it != g_observerRegistry.end();) {
+        auto& observers = it->second.Observers;
+        observers.erase(std::remove(observers.begin(), observers.end(), this), observers.end());
+        if (observers.empty()) {
+            it = g_observerRegistry.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    std::unique_lock stateLock{m_mutex};
+    m_device = VK_NULL_HANDLE;
+    m_resolver = nullptr;
+}
+
+bool VulkanBufferDestructionObserver::Observe(VkBuffer buffer) {
+    if (buffer == VK_NULL_HANDLE) {
+        Fail();
+        return false;
+    }
+
+    std::unique_lock registryLock{g_observerRegistryMutex};
+    std::unique_lock stateLock{m_mutex};
+    const auto registration = g_observerRegistry.find(m_device);
+    if (m_device == VK_NULL_HANDLE || registration == g_observerRegistry.end() ||
+        std::ranges::find(registration->second.Observers, this) == registration->second.Observers.end()) {
+        m_failure = true;
+        return false;
+    }
+
+    return m_destroyCounts.emplace(buffer, 0U).second;
+}
+
+std::uint64_t VulkanBufferDestructionObserver::GetDestroyCount(VkBuffer buffer) const {
+    std::scoped_lock lock{m_mutex};
+    const auto it = m_destroyCounts.find(buffer);
+    return it == m_destroyCounts.end() ? 0U : it->second;
+}
+
+bool VulkanBufferDestructionObserver::HasFailure() const {
+    std::scoped_lock lock{m_mutex};
+    return m_failure;
+}
+
+bool VulkanBufferDestructionObserver::IsRegistered() const {
+    std::unique_lock registryLock{g_observerRegistryMutex};
+    std::unique_lock stateLock{m_mutex};
+    const auto registration = g_observerRegistry.find(m_device);
+    return m_device != VK_NULL_HANDLE && registration != g_observerRegistry.end() &&
+           std::ranges::find(registration->second.Observers, this) != registration->second.Observers.end();
+}
+
+void VulkanBufferDestructionObserver::Register(VkDevice device,
+                                               PFN_vkDestroyBuffer original,
+                                               PFN_vkGetDeviceProcAddr resolver) {
+    std::unique_lock registryLock{g_observerRegistryMutex};
+    std::unique_lock stateLock{m_mutex};
+    if (device == VK_NULL_HANDLE || original == nullptr || resolver == nullptr ||
+        (m_device != VK_NULL_HANDLE && m_device != device)) {
+        m_failure = true;
+        return;
+    }
+
+    auto& registration = g_observerRegistry[device];
+    if (registration.Original != nullptr && registration.Original != original) {
+        m_failure = true;
+        return;
+    }
+
+    registration.Original = original;
+    if (std::ranges::find(registration.Observers, this) == registration.Observers.end()) {
+        registration.Observers.push_back(this);
+    }
+    m_device = device;
+    m_resolver = resolver;
+}
+
+void VulkanBufferDestructionObserver::Record(VkBuffer buffer) {
+    std::scoped_lock lock{m_mutex};
+    const auto it = m_destroyCounts.find(buffer);
+    if (it != m_destroyCounts.end()) {
+        ++it->second;
+    }
+}
+
+bool VulkanBufferDestructionObserver::IsObserved(VkBuffer buffer) const {
+    std::scoped_lock lock{m_mutex};
+    return m_destroyCounts.contains(buffer);
+}
+
+void VulkanBufferDestructionObserver::Fail() {
+    std::scoped_lock lock{m_mutex};
+    m_failure = true;
+}
+
+ScopedVulkanDeviceFunctionResolver::ScopedVulkanDeviceFunctionResolver(
+        VulkanBufferDestructionObserver& observer,
+        PFN_vkGetDeviceProcAddr originalResolver)
+    : m_observer(&observer)
+    , m_originalResolver(originalResolver)
+    , m_previous(g_activeResolver) {
+    if (m_originalResolver == nullptr) {
+        m_observer->Fail();
+        m_observer = nullptr;
+        return;
+    }
+    g_activeResolver = this;
+}
+
+ScopedVulkanDeviceFunctionResolver::~ScopedVulkanDeviceFunctionResolver() {
+    if (m_observer == nullptr) {
+        return;
+    }
+    if (g_activeResolver == this) {
+        g_activeResolver = m_previous;
+    } else {
+        m_observer->Fail();
+    }
+}
+
+PFN_vkGetDeviceProcAddr ScopedVulkanDeviceFunctionResolver::GetResolver() noexcept {
+    return g_activeResolver == nullptr ? vkGetDeviceProcAddr : ResolveDeviceFunction;
+}
+
+PFN_vkDestroyBuffer ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(VkDevice device) {
+    ScopedVulkanDeviceFunctionResolver* scope = g_activeResolver;
+    if (scope == nullptr) {
+        return nullptr;
+    }
+    if (scope->m_observer == nullptr || scope->m_originalResolver == nullptr || device == VK_NULL_HANDLE) {
+        if (scope->m_observer != nullptr) {
+            scope->m_observer->Fail();
+        }
+        return nullptr;
+    }
+
+    const PFN_vkVoidFunction original = scope->m_originalResolver(device, "vkDestroyBuffer");
+    if (original == nullptr) {
+        scope->m_observer->Fail();
+        return nullptr;
+    }
+    scope->m_observer->Register(device, reinterpret_cast<PFN_vkDestroyBuffer>(original),
+                                scope->m_originalResolver);
+    return scope->m_observer->HasFailure() ? nullptr : DestroyBuffer;
+}
+
+PFN_vkVoidFunction VKAPI_CALL ScopedVulkanDeviceFunctionResolver::ResolveDeviceFunction(VkDevice device,
+                                                                                        const char* name) {
+    ScopedVulkanDeviceFunctionResolver* scope = g_activeResolver;
+    if (scope == nullptr) {
+        return vkGetDeviceProcAddr(device, name);
+    }
+    if (scope->m_observer == nullptr || scope->m_originalResolver == nullptr || device == VK_NULL_HANDLE ||
+        name == nullptr) {
+        if (scope->m_observer != nullptr) {
+            scope->m_observer->Fail();
+        }
+        return nullptr;
+    }
+
+    const PFN_vkVoidFunction original = scope->m_originalResolver(device, name);
+    if (std::string_view{name} != "vkDestroyBuffer") {
+        return original;
+    }
+    if (original == nullptr) {
+        scope->m_observer->Fail();
+        return nullptr;
+    }
+
+    scope->m_observer->Register(device, reinterpret_cast<PFN_vkDestroyBuffer>(original),
+                                scope->m_originalResolver);
+    if (scope->m_observer->HasFailure()) {
+        return nullptr;
+    }
+    return reinterpret_cast<PFN_vkVoidFunction>(DestroyBuffer);
+}
+
+void VKAPI_CALL ScopedVulkanDeviceFunctionResolver::DestroyBuffer(VkDevice device,
+                                                                  VkBuffer buffer,
+                                                                  const VkAllocationCallbacks* allocator) {
+    PFN_vkDestroyBuffer original = nullptr;
+    PFN_vkGetDeviceProcAddr fallbackResolver = nullptr;
+    {
+        std::scoped_lock lock{g_observerRegistryMutex};
+        const auto registration = g_observerRegistry.find(device);
+        if (registration != g_observerRegistry.end()) {
+            original = registration->second.Original;
+        }
+
+        for (const auto& [registeredDevice, entry]: g_observerRegistry) {
+            for (VulkanBufferDestructionObserver* observer: entry.Observers) {
+                if (registeredDevice == device) {
+                    observer->Record(buffer);
+                } else if (observer->IsObserved(buffer)) {
+                    observer->Fail();
+                    if (fallbackResolver == nullptr) {
+                        fallbackResolver = observer->m_resolver;
+                    }
+                }
+            }
+        }
+    }
+
+    if (original == nullptr && fallbackResolver != nullptr) {
+        original = reinterpret_cast<PFN_vkDestroyBuffer>(fallbackResolver(device, "vkDestroyBuffer"));
+    }
+    if (original == nullptr) {
+        original = reinterpret_cast<PFN_vkDestroyBuffer>(vkGetDeviceProcAddr(device, "vkDestroyBuffer"));
+    }
+    if (original == nullptr) {
+        std::scoped_lock lock{g_observerRegistryMutex};
+        for (auto& [_, entry]: g_observerRegistry) {
+            for (VulkanBufferDestructionObserver* observer: entry.Observers) {
+                if (observer->IsObserved(buffer)) {
+                    observer->Fail();
+                }
+            }
+        }
+        return;
+    }
+
+    original(device, buffer, allocator);
+}
+
+} // namespace NInternal
+
 VulkanMemoryAllocator::VulkanMemoryAllocator(VkInstance instance,
                                              VkPhysicalDevice physicalDevice,
                                              const VulkanDevice& device,
@@ -130,7 +375,8 @@ VulkanMemoryAllocator::VulkanMemoryAllocator(VkInstance instance,
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
-    functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+    functions.vkGetDeviceProcAddr = NInternal::ScopedVulkanDeviceFunctionResolver::GetResolver();
+    functions.vkDestroyBuffer = NInternal::ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device.GetHandle());
     const VmaAllocatorCreateInfo createInfo{
             .flags = 0,
             .physicalDevice = physicalDevice,
