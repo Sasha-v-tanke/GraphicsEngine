@@ -87,7 +87,7 @@ class Lifecycle:
             "target_build_snapshots": 4,
             "committed_count": len(records),
             "target_count": len(expected),
-            "next_record_id": next((key for key in sorted(expected) if key not in records), None),
+            "next_record_id": next_record_id(expected, records),
             "elapsed_seconds": now - self.started,
             "deadline_overshoot_seconds": max(0.0, now - self.deadline) if self.deadline else 0.0,
         }))
@@ -620,6 +620,34 @@ def planned(cases, repetitions):
             for repetition in range(repetitions):
                 result.add(f"{label}/{index:03d}-{repetition:02d}.json")
     return result
+
+def ordered_measurement_ids(expected):
+    """Return the exact execution order shared by lifecycle reporting and run_build."""
+    ordered = []
+    for label in ("Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"):
+        prefix = label + "/"
+        probe_id = prefix + "allocation-probe.json"
+        if probe_id in expected:
+            ordered.append(probe_id)
+        numbered = []
+        for record_id in expected:
+            if not record_id.startswith(prefix):
+                continue
+            match = re.fullmatch(r"(\\d{3})-(\\d{2})\\.json", record_id[len(prefix):])
+            if not match:
+                if record_id != probe_id:
+                    raise RunnerError("measurement plan contains an unknown record ID: " + record_id)
+                continue
+            numbered.append((int(match.group(1)), int(match.group(2)), record_id))
+        ordered.extend(record_id for _, _, record_id in sorted(numbered))
+    if len(ordered) != len(expected):
+        raise RunnerError("measurement plan contains records outside the four execution configurations")
+    return ordered
+
+
+def next_record_id(expected, records):
+    return next((record_id for record_id in ordered_measurement_ids(expected)
+                 if record_id not in records), None)
 
 
 def git_state(root):
@@ -3029,6 +3057,10 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
     if phase not in ("prepare", "catalog", "execute"):
         raise RunnerError("unknown build phase: " + phase)
     label = config + ("-alloc" if alloc else "-timing")
+    build_record_ids = [
+        record_id for record_id in ordered_measurement_ids(expected)
+        if record_id.startswith(label + "/")
+    ]
     directory = output / label
     if resume and not directory.is_dir():
         if not allow_unprepared:
@@ -3138,6 +3170,8 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
         raise RunnerError("build provenance changed immediately before execution")
     if alloc:
         probe_id = label + "/allocation-probe.json"
+        if not build_record_ids or build_record_ids[0] != probe_id:
+            raise RunnerError("allocation probe is not first in the canonical build measurement plan")
         if probe_id not in records:
             if boundary:
                 boundary()
@@ -3173,11 +3207,10 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
                 fault_hook(probe_id)
             if boundary:
                 boundary()
-    for index, case in enumerate(sorted(cases)):
-        for repetition in range(repetitions):
-            record_id = f"{label}/{index:03d}-{repetition:02d}.json"
-            if record_id in records:
-                continue
+    for record_id in build_record_ids:
+        if record_id.endswith("/allocation-probe.json") or record_id in records:
+            continue
+        case, repetition = observed_record_case(record_id, sorted(cases))
             if boundary:
                 boundary()
             transaction = None
@@ -3323,7 +3356,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
         print(f"session={output}")
         print(f"identity={identity_digest or 'not-initialized'}")
         print(f"committed={len(records)}/{len(expected)}")
-        print(f"next={next((key for key in sorted(expected) if key not in records), 'none')}")
+        print(f"next={next_record_id(expected, records) or 'none'}")
         print(f"reason={lifecycle.reason}")
         return result
 
@@ -3523,7 +3556,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
         print(f"session={output}")
         print(f"identity={identity_digest}")
         print(f"committed={result['actual_count']}/{expected_measurements}")
-        print(f"next={next((key for key in sorted(expected) if key not in records), 'none')}")
+        print(f"next={next_record_id(expected, records) or 'none'}")
         print(f"reason={lifecycle.reason}")
     return result
 
