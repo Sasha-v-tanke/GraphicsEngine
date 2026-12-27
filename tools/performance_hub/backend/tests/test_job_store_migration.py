@@ -318,9 +318,11 @@ def test_ten_thousand_measurement_jobs_keep_reservations_and_terminal_matrix(
             "interrupted": 1,
             "cancelled": 1,
         }
-        assert store._db.execute(
-            "SELECT COUNT(DISTINCT run_link_id),COUNT(DISTINCT run_id) FROM jobs"
-        ).fetchone() == (10_000, 4)
+        assert tuple(
+            store._db.execute(
+                "SELECT COUNT(DISTINCT run_link_id),COUNT(DISTINCT run_id) FROM jobs"
+            ).fetchone()
+        ) == (10_000, 4)
         for index, row in enumerate(rows):
             current = store.get(UUID(row["id"]))
             assert current is not None
