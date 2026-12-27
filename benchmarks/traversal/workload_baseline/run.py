@@ -959,7 +959,7 @@ def _parse_dyld_cache_image(data, file_offset, expected_uuid):
         raise RunnerError("dyld cache Mach-O load-command bounds are invalid")
     commands = _dyld_range(data, file_offset + header_size, sizeofcmds,
                            "Mach-O load-command table")
-    cursor, found = 0, []
+    cursor, found, install_ids = 0, [], []
     for _ in range(ncmds):
         if cursor > len(commands) - 8:
             raise RunnerError("dyld cache Mach-O load-command header is truncated")
@@ -972,13 +972,33 @@ def _parse_dyld_cache_image(data, file_offset, expected_uuid):
             if command_size != 24:
                 raise RunnerError("dyld cache LC_UUID command has unexpected size")
             found.append(commands[cursor + 8:cursor + 24])
+        elif command == 0xD:
+            if command_size < 24:
+                raise RunnerError("dyld cache LC_ID_DYLIB command is truncated")
+            name_offset = _dyld_u32(commands, cursor + 8, "cache LC_ID_DYLIB name offset")
+            if name_offset < 24 or name_offset >= command_size:
+                raise RunnerError("dyld cache LC_ID_DYLIB name offset is invalid")
+            name_start = cursor + name_offset
+            name_end = commands.find(b"\0", name_start, cursor + command_size)
+            if name_end < 0:
+                raise RunnerError("dyld cache LC_ID_DYLIB name is unterminated")
+            try:
+                install_id = bytes(commands[name_start:name_end]).decode("utf-8", "strict")
+            except UnicodeError as error:
+                raise RunnerError("dyld cache LC_ID_DYLIB is not UTF-8") from error
+            if not install_id or len(install_id.encode("utf-8")) >= 1024:
+                raise RunnerError("dyld cache LC_ID_DYLIB is empty or excessive")
+            install_ids.append(install_id)
         cursor += command_size
-    if cursor != sizeofcmds or len(found) != 1:
-        raise RunnerError("dyld cache Mach-O must contain exactly one bounded LC_UUID")
+    if cursor != sizeofcmds or len(found) != 1 or len(install_ids) > 1:
+        raise RunnerError("dyld cache Mach-O must contain one LC_UUID and at most one LC_ID_DYLIB")
     actual_uuid = _dyld_uuid(found[0], "Mach-O image")
     if actual_uuid != expected_uuid:
         raise RunnerError("dyld cache image LC_UUID does not match image-text table")
-    return {"uuid": actual_uuid, "filetype": filetype, "flags": flags}
+    return {
+        "uuid": actual_uuid, "filetype": filetype, "flags": flags,
+        "install_id": install_ids[0] if install_ids else "",
+    }
 
 
 def parse_dyld_cache_blob(data, expected_uuid=None, require_images=True):
@@ -1391,11 +1411,17 @@ def _validate_sidecar_image_inventory(images, mappings, pid, cache_inventory, ma
             raise RunnerError("child loaded-image entry is not an object")
         header, slide, image_uuid = image.get("header_address"), image.get("slide"), image.get("uuid")
         path, runtime_path = image.get("path"), image.get("runtime_path")
+        is_cache_image = image.get("is_cache_image")
+        valid_runtime_path = (
+            runtime_path == "" if is_cache_image is True
+            else isinstance(runtime_path, str) and runtime_path.startswith("/")
+        )
         if (type(header) is not int or header <= 0 or type(slide) is not int
                 or not isinstance(image_uuid, str) or not re.fullmatch(r"[0-9a-f]{32}", image_uuid)
                 or not isinstance(path, str) or not path.startswith("/")
-                or not isinstance(runtime_path, str) or not runtime_path.startswith("/")
-                or len(runtime_path.encode("utf-8")) >= 1024):
+                or len(path.encode("utf-8")) >= 1024
+                or type(is_cache_image) is not bool or not valid_runtime_path
+                or not isinstance(runtime_path, str) or len(runtime_path.encode("utf-8")) >= 1024):
             raise RunnerError("child loaded-image identity/runtime path is malformed or excessive")
         key = (header, slide, image_uuid)
         if key in keys:
@@ -1410,15 +1436,31 @@ def _validate_sidecar_image_inventory(images, mappings, pid, cache_inventory, ma
             raise RunnerError("child Mach-O __TEXT identity/range mismatch")
         if not _sidecar_identity_matches(path, image.get("file_identity", {})):
             raise RunnerError("child image backing-file identity changed")
-        if image.get("is_cache_image") is True:
+        if is_cache_image:
             matches = [
                 cached for cached in cache_images
                 if cached["uuid"] == image_uuid and cached["load_address"] + slide == header
-                and cached["path"] == runtime_path and cached["cache_path"] == path
+                and cached["cache_path"] == path
             ]
             if len(matches) != 1:
-                raise RunnerError("child cached image does not uniquely match runtime path/cache UUID/address")
+                raise RunnerError("child cached image does not uniquely match backing cache/UUID/address")
             cached = matches[0]
+            resolved_runtime_path = cached["path"]
+            if (not isinstance(resolved_runtime_path, str)
+                    or not resolved_runtime_path.startswith("/")
+                    or len(resolved_runtime_path.encode("utf-8")) >= 1024):
+                raise RunnerError("cache image table has no valid absolute runtime path")
+            install_id = image.get("install_id")
+            if not isinstance(install_id, str) or len(install_id.encode("utf-8")) >= 1024:
+                raise RunnerError("cached Mach-O LC_ID_DYLIB is malformed")
+            if install_id.startswith("/"):
+                if install_id != resolved_runtime_path:
+                    raise RunnerError("absolute cache LC_ID_DYLIB does not match cache image path")
+            elif install_id and not install_id.startswith((
+                    "@rpath/", "@loader_path/", "@executable_path/")):
+                raise RunnerError("unsupported relative cache LC_ID_DYLIB")
+            if cached["macho"].get("install_id") != install_id:
+                raise RunnerError("cached Mach-O LC_ID_DYLIB differs from the mapped cache image")
             if (not (cached["macho"]["flags"] & _DYLD_MH_DYLIB_IN_CACHE)
                     or cached["macho"]["filetype"] != image.get("filetype")
                     or cached["text_size"] != text_vmsize):
@@ -1437,8 +1479,7 @@ def _validate_sidecar_image_inventory(images, mappings, pid, cache_inventory, ma
             if not _sidecar_mapping_covers(
                     mappings, pid, path, header, text_vmsize, expected_offset):
                 raise RunnerError("child cache image __TEXT mapping is incomplete or has wrong file offsets")
-            install_id = image.get("install_id") or runtime_path
-        elif image.get("is_cache_image") is False:
+        else:
             resolved_runtime = Path(runtime_path).resolve(strict=True)
             resolved_backing = Path(path).resolve(strict=True)
             if resolved_runtime != resolved_backing:
@@ -1449,21 +1490,20 @@ def _validate_sidecar_image_inventory(images, mappings, pid, cache_inventory, ma
                 macho = parse_macho_file(path)
                 if macho_cache is not None:
                     macho_cache[path] = macho
+            install_id = image.get("install_id")
             if (macho["uuid"] != image_uuid or macho["filetype"] != image.get("filetype")
                     or macho["flags"] != image.get("flags")
                     or macho["text"] != {"vmaddr": text_vmaddr, "vmsize": text_vmsize,
                                          "fileoff": text_fileoff}
-                    or macho["install_id"] != image.get("install_id")):
+                    or macho["install_id"] != install_id):
                 raise RunnerError("child file-backed Mach-O identity differs from mapped file")
             if not _sidecar_mapping_covers(
                     mappings, pid, path, header, text_vmsize, text_fileoff):
                 raise RunnerError("child file-backed image __TEXT mapping is incomplete or offset-mismatched")
-            install_id = macho["install_id"] or runtime_path
-        else:
-            raise RunnerError("child image cache classification is not boolean")
+            resolved_runtime_path = runtime_path
         resolved.append({
             "header_address": header, "slide": slide, "uuid": image_uuid,
-            "path": runtime_path, "backing_path": path, "install_id": install_id,
+            "path": resolved_runtime_path, "backing_path": path, "install_id": install_id,
         })
     return resolved
 
@@ -1592,13 +1632,13 @@ def validate_child_sidecar(document, *, child_pid, binary, executable_sha256,
         if not isinstance(images, list):
             raise RunnerError("child image inventory is not a list")
         return {
-            (item.get("header_address"), item.get("slide"), item.get("uuid")): item.get("runtime_path")
+            (item.get("header_address"), item.get("slide"), item.get("uuid")): item.get("path")
             for item in images if isinstance(item, dict)
         }
     if image_keys(initial_images) != initial_keys or image_keys(final_images) != active:
         raise RunnerError("child initial/final image inventories disagree with callback event replay")
     event_paths = {
-        (item.get("header_address"), item.get("slide"), item.get("uuid")): item.get("runtime_path")
+        (item.get("header_address"), item.get("slide"), item.get("uuid")): item.get("path")
         for item in initial_images + final_images if isinstance(item, dict)
     }
     for event in events:

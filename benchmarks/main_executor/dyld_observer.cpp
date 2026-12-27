@@ -49,6 +49,32 @@ bool CopyBoundedPath(char* destination, std::size_t capacity, const char* source
     return true;
 }
 
+bool SelectRuntimePath(bool isCacheImage, const char* backingPath, const char* installId,
+                       char* runtimePath, std::size_t capacity) noexcept {
+    if (runtimePath == nullptr || capacity == 0 || backingPath == nullptr
+            || backingPath[0] != '/') {
+        return false;
+    }
+    runtimePath[0] = '\0';
+    std::size_t backingPathLength = 0;
+    while (backingPathLength < PATH_CAPACITY && backingPath[backingPathLength] != '\0') {
+        ++backingPathLength;
+    }
+    if (backingPathLength == 0 || backingPathLength >= PATH_CAPACITY) {
+        return false;
+    }
+    if (installId != nullptr) {
+        std::size_t installIdLength = 0;
+        while (installIdLength < PATH_CAPACITY && installId[installIdLength] != '\0') {
+            ++installIdLength;
+        }
+        if (installIdLength >= PATH_CAPACITY) {
+            return false;
+        }
+    }
+    return isCacheImage || CopyBoundedPath(runtimePath, capacity, backingPath);
+}
+
 bool CEventJournal::Record(EEventKind kind, uintptr_t header, intptr_t slide,
                            const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
                            bool isValid) noexcept {
@@ -236,7 +262,6 @@ std::string Hex(const uint8_t* bytes, std::size_t size) {
     }
     return result;
 }
-
 
 bool ParseCallbackImage(const mach_header* header, intptr_t slide, SEvent& event) noexcept {
     if (header == nullptr || header->magic != MH_MAGIC_64) {
@@ -794,7 +819,12 @@ bool CObserver::CollectImage(const SEvent& event, SImage& image,
         return false;
     }
     image.BackingPath = mapping.Path;
-    image.RuntimePath = image.InstallId.empty() ? mapping.Path : image.InstallId;
+    std::array<char, PATH_CAPACITY> runtimePath{};
+    if (!SelectRuntimePath(image.IsCacheImage, image.BackingPath.c_str(),
+                           image.InstallId.c_str(), runtimePath.data(), runtimePath.size())) {
+        return false;
+    }
+    image.RuntimePath.assign(runtimePath.data());
     image.FileIdentity = mapping.FileIdentity;
     return CollectMappings(image, mappings);
 }
@@ -880,8 +910,9 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
                 }
             }
             const char* eventPath = resolvedImage != nullptr
-                ? resolvedImage->RuntimePath.c_str()
-                : (event.InstallIdLength != 0 ? event.InstallId.data() : nullptr);
+                ? (resolvedImage->IsCacheImage ? resolvedImage->BackingPath.c_str()
+                                               : resolvedImage->RuntimePath.c_str())
+                : nullptr;
             if (eventPath == nullptr
                     || !CopyBoundedPath(event.Path.data(), event.Path.size(), eventPath)) {
                 valid = false;
@@ -889,8 +920,6 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
             }
             event.PathLength = static_cast<uint16_t>(std::strlen(event.Path.data()));
         }
-
-
 
         uint64_t after = 0;
         if (g_callbackEntrants.load(std::memory_order_acquire) != 0

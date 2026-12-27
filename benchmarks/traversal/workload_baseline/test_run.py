@@ -547,7 +547,8 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
 class DarwinFormatParserTests(unittest.TestCase):
     @staticmethod
     def cache_blob(cache_uuid, *, cache_type=1, subcache=None, image=True, format_version=10,
-                   image_flags=0x80000000, image_uuid=None, text_size=256, mapping_base=None):
+                   image_flags=0x80000000, image_uuid=None, text_size=256, mapping_base=None,
+                   install_id=""):
         data = bytearray(4096)
         data[:16] = b"dyld_v1  arm64e\0"
         struct.pack_into("<II", data, 16, 552, 1)
@@ -564,10 +565,23 @@ class DarwinFormatParserTests(unittest.TestCase):
             data[600:616] = image_uuid
             struct.pack_into("<QII", data, 616, mapping_base + 1024, text_size, 700)
             data[700:700 + len(b"/usr/lib/libfixture.dylib\0")] = b"/usr/lib/libfixture.dylib\0"
-            struct.pack_into("<IiiIIII", data, 1024, 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, image_flags)
-            struct.pack_into("<I", data, 1024 + 28, 0)
+            install_bytes = install_id.encode("utf-8") + (b"\0" if install_id else b"")
+            install_command_size = ((24 + len(install_bytes) + 7) // 8) * 8 if install_id else 0
+            command_count = 2 if install_id else 1
+            command_bytes = 24 + install_command_size
+            struct.pack_into(
+                "<IiiIIII", data, 1024, 0xFEEDFACF, 0x0100000C, 0, 6,
+                command_count, command_bytes, image_flags,
+            )
             struct.pack_into("<II", data, 1056, 0x1B, 24)
             data[1064:1080] = image_uuid
+            if install_id:
+                command_offset = 1080
+                struct.pack_into(
+                    "<IIIIII", data, command_offset, 0xD, install_command_size,
+                    24, 0, 0, 0,
+                )
+                data[command_offset + 24:command_offset + 24 + len(install_bytes)] = install_bytes
         if subcache:
             struct.pack_into("<II", data, 392, 800, 1)
             data[800:816] = subcache[0]
@@ -676,6 +690,105 @@ class DarwinFormatParserTests(unittest.TestCase):
             with self.assertRaisesRegex(RunnerError, "invalid PID/path/range"):
                 validate_child_sidecar(invalid, **arguments)
 
+    def test_cache_runtime_path_uses_image_text_not_relative_lc_id(self):
+        from run import validate_child_sidecar
+
+        fixture = CompiledObserverProtocolTests()
+        parser_fixture = DarwinFormatParserTests()
+        install_names = (
+            "@rpath/libfixture.dylib",
+            "@loader_path/libfixture.dylib",
+            "@executable_path/libfixture.dylib",
+            "/usr/lib/libfixture.dylib",
+        )
+        for install_name in install_names:
+            with tempfile.TemporaryDirectory() as temporary:
+                document, binary, provenance, identity, measurement, _ = (
+                    fixture._sidecar_fixture(Path(temporary))
+                )
+                cache_path = Path(document["initial_images"][0]["path"])
+                cache_path.write_bytes(
+                    parser_fixture.cache_blob(b"C" * 16, install_id=install_name)
+                )
+                status = os.stat(cache_path, follow_symlinks=False)
+                file_identity = {
+                    "device": status.st_dev,
+                    "inode": status.st_ino,
+                    "size": status.st_size,
+                    "mtime_seconds": status.st_mtime_ns // 1_000_000_000,
+                    "mtime_nanoseconds": status.st_mtime_ns % 1_000_000_000,
+                }
+                for image in document["initial_images"] + document["final_images"]:
+                    image["runtime_path"] = ""
+                    image["install_id"] = install_name
+                    image["file_identity"] = file_identity
+                for mapping in (
+                    document["initial_mappings"] + document["final_mappings"]
+                    + document["mappings"]
+                ):
+                    mapping.update(file_identity)
+
+                candidate_provenance = json.loads(json.dumps(provenance))
+                candidate_provenance["dependencies"]["runtime_install_names"] = [install_name]
+                candidate_build_id = hashlib.sha256(canonical(candidate_provenance)).hexdigest()
+                document["build_snapshot_id"] = candidate_build_id
+                arguments = {
+                    "child_pid": 700,
+                    "binary": binary,
+                    "executable_sha256": document["executable_sha256"],
+                    "identity_digest": identity,
+                    "measurement_id": measurement,
+                    "build_snapshot_id": candidate_build_id,
+                    "benchmark_case": CASE,
+                    "repetition": 0,
+                    "build_provenance": candidate_provenance,
+                }
+                result = validate_child_sidecar(document, **arguments)
+                resolved = result["final_images"][0]
+                self.assertEqual(resolved["path"], "/usr/lib/libfixture.dylib")
+                self.assertEqual(resolved["backing_path"], str(cache_path.resolve()))
+                self.assertEqual(resolved["install_id"], install_name)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            document, binary, provenance, identity, measurement, build_id = (
+                fixture._sidecar_fixture(Path(temporary))
+            )
+            arguments = {
+                "child_pid": 700,
+                "binary": binary,
+                "executable_sha256": document["executable_sha256"],
+                "identity_digest": identity,
+                "measurement_id": measurement,
+                "build_snapshot_id": build_id,
+                "benchmark_case": CASE,
+                "repetition": 0,
+                "build_provenance": provenance,
+            }
+            invalid = json.loads(json.dumps(document))
+            invalid["initial_images"][0]["install_id"] = "/usr/lib/libother.dylib"
+            invalid["final_images"][0]["install_id"] = "/usr/lib/libother.dylib"
+            with self.assertRaisesRegex(RunnerError, "absolute cache LC_ID_DYLIB"):
+                validate_child_sidecar(invalid, **arguments)
+
+            invalid = json.loads(json.dumps(document))
+            invalid["initial_images"][0]["install_id"] = "relative/libfixture.dylib"
+            invalid["final_images"][0]["install_id"] = "relative/libfixture.dylib"
+            with self.assertRaisesRegex(RunnerError, "unsupported relative cache LC_ID_DYLIB"):
+                validate_child_sidecar(invalid, **arguments)
+
+            invalid = json.loads(json.dumps(document))
+            invalid["initial_images"][0]["runtime_path"] = "/usr/lib/libfixture.dylib"
+            invalid["final_images"][0]["runtime_path"] = "/usr/lib/libfixture.dylib"
+            with self.assertRaisesRegex(RunnerError, "runtime path is malformed"):
+                validate_child_sidecar(invalid, **arguments)
+
+            invalid = json.loads(json.dumps(document))
+            invalid["initial_images"][0]["path"] = str(binary)
+            invalid["final_images"][0]["path"] = str(binary)
+            with self.assertRaisesRegex(RunnerError, "backing-file identity changed"):
+                validate_child_sidecar(invalid, **arguments)
+
+
     def test_child_provenance_requires_full_same_pid_cache_mapping_and_runtime_identity(self):
         from run import validate_child_sidecar
         fixture = CompiledObserverProtocolTests()
@@ -737,6 +850,22 @@ int main() {
     std::string tooLongPath(PATH_CAPACITY, 'x');
     assert(!CopyBoundedPath(boundedPath, sizeof(boundedPath), tooLongPath.c_str()));
     assert(!CopyBoundedPath(boundedPath, sizeof(boundedPath), ""));
+    const std::array<const char*, 4> installIds = {
+        "@rpath/libfixture.dylib", "@loader_path/libfixture.dylib",
+        "@executable_path/libfixture.dylib", "/usr/lib/libfixture.dylib"
+    };
+    for (const char* installId: installIds) {
+        char runtimePath[PATH_CAPACITY]{};
+        assert(SelectRuntimePath(true, "/System/Library/dyld/dyld_shared_cache_arm64e",
+                                 installId, runtimePath, sizeof(runtimePath)));
+        assert(runtimePath[0] == 0);
+        assert(SelectRuntimePath(false, "/usr/lib/libfixture.dylib",
+                                 installId, runtimePath, sizeof(runtimePath)));
+        assert(std::string(runtimePath) == "/usr/lib/libfixture.dylib");
+    }
+    char invalidRuntimePath[PATH_CAPACITY]{};
+    assert(!SelectRuntimePath(true, "relative/cache", "@rpath/libfixture.dylib",
+                              invalidRuntimePath, sizeof(invalidRuntimePath)));
     auto journal = std::make_unique<CEventJournal>();
     journal->SetPhase(EPhase::RECONCILING);
     assert(journal->RecordForTesting(EEventKind::ADD, 0x1000, 0, uuid, 1, nullptr, nullptr));
@@ -863,6 +992,8 @@ int main() {
         self.assertNotIn("_dyld_get_image_header", cpp_source)
         self.assertNotIn("_dyld_get_image_vmaddr_slide", cpp_source)
         self.assertNotIn("_dyld_get_image_name", cpp_source)
+        self.assertIn("image.IsCacheImage ? image.BackingPath.c_str()", cpp_source)
+        self.assertIn("SelectRuntimePath(image.IsCacheImage", cpp_source)
         callback_parser = cpp_source.split("bool ParseCallbackImage", 1)[1].split(
             "std::string JsonEscape", 1
         )[0]
@@ -891,7 +1022,7 @@ int main() {
         header = 0x100000400 + 0x4000
         image = {
             "header_address": header, "slide": 0x4000, "uuid": (b"I" * 16).hex(),
-            "path": str(cache_path.resolve()), "runtime_path": "/usr/lib/libfixture.dylib",
+            "path": str(cache_path.resolve()), "runtime_path": "",
             "install_id": "", "filetype": 6,
             "flags": 0x80000000, "text_vmaddr": 0x100000400,
             "text_vmsize": 256, "text_fileoff": 0, "is_cache_image": True,
@@ -928,7 +1059,7 @@ int main() {
             "events": [{
                 "sequence": 0, "timestamp": 10, "clock_domain": "mach_absolute_time",
                 "kind": "ADD", "phase": 0, "header_address": header, "slide": 0x4000,
-                "uuid": (b"I" * 16).hex(), "path": "/usr/lib/libfixture.dylib",
+                "uuid": (b"I" * 16).hex(), "path": str(cache_path.resolve()),
             }],
             "initial_images": [image], "final_images": [image],
             "initial_mappings": [mapping], "final_mappings": [mapping], "mappings": [mapping],

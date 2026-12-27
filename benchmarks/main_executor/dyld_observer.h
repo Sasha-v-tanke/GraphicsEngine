@@ -49,6 +49,8 @@ struct SEvent {
 };
 
 bool CopyBoundedPath(char* destination, std::size_t capacity, const char* source) noexcept;
+bool SelectRuntimePath(bool isCacheImage, const char* backingPath, const char* installId,
+                       char* runtimePath, std::size_t capacity) noexcept;
 
 class CEventJournal {
 public:
