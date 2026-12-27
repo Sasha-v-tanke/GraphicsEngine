@@ -1,84 +1,120 @@
 # ECS workload baseline (IMPROVE-0086)
 
-Run on a dedicated Linux or macOS CPU machine with the repository's C++23 toolchain,
-CMake >= 3.31, Python 3 and sufficient RAM for one million entities. From a clean
-checkout:
+This is single-host checkpoint tooling for one immutable experiment. It does not shard or
+combine outputs. Stage B remains separate and is not part of this support task.
+
+## Commands
+
+The deterministic test suite uses temporary directories and fake CMake, compiler, linker,
+runtime inspection and benchmark executables. It exercises the real runner entry point,
+four build configurations, all 288 catalog entries per configuration, crash/recovery and
+resume without executing workload measurements:
+
+```sh
+python3 -m py_compile benchmarks/traversal/workload_baseline/run.py benchmarks/traversal/workload_baseline/test_run.py
+python3 -m unittest discover -s benchmarks/traversal/workload_baseline -p 'test_*.py' -v
+```
+
+Fixture smoke is part of the test suite. Do not use the real --smoke option to validate this
+tooling change: the real smoke mode invokes representative benchmark cases, including the
+1,000,000-entity case.
+
+The separately qualified Stage B run requires exactly five repetitions:
 
 ```sh
 python3 benchmarks/traversal/workload_baseline/run.py /absolute/path/to/new-results --repetitions 5
 ```
 
-Before the full run, execute:
+Resume only the same incomplete experiment on the same host with identical arguments:
 
 ```sh
-python3 -m unittest discover -s benchmarks/traversal/workload_baseline -p 'test_*.py'
-python3 benchmarks/traversal/workload_baseline/run.py /absolute/path/to/new-smoke --smoke --repetitions 1 --min-time 0.01s
+python3 benchmarks/traversal/workload_baseline/run.py /absolute/path/to/results --resume --repetitions 5
 ```
 
-Smoke checks all 288 registered cases in each build, runs nine representative
-cases per build (including 1M dense scan), and requires the allocation control
-probe in both instrumented builds. The probe expects four successful allocation
-calls on the owner and on a separate thread, with no change outside the active
-window. Inspect all raw metrics and RSS before starting the full run.
+A completed experiment cannot be resumed or extended. Full acceptance is exactly 5,760
+workload records plus two allocation probes (5,762 measurements). The tiny fixture smoke
+uses one repetition and exactly 38 records (nine cases in each of four configurations plus
+two allocation probes); it is not a performance result.
 
-The runner configures the existing benchmark preset into separate build directories,
-overrides CMAKE_BUILD_TYPE for Debug and Release, and builds GraphicsEngineBenchmarks.
-Allocation builds additionally define GE_WORKLOAD_COUNT_NEW. No runtime library
-allocator implementation or CI workflow is changed. The replacement allocation
-functions are linked only into the opt-in benchmark executable; do not use that
-binary for latency comparisons or unrelated benchmark families.
+## Stable identity and raw observations
 
-## Matrix and cost model
+The canonical identity includes exact Git commit/tree and clean tracked/untracked state,
+stable host ID, CPU model/vendor/family/stepping and logical/physical topology, total physical
+RAM, OS/kernel/architecture, CPU power policy, Python and CMake versions, compiler realpath
+and version, build/configuration commands and flags, exact benchmark binary path/hash,
+actual link command and resolved link inputs, package versions/paths/hashes, runtime-loaded
+library paths/package versions/hashes, workload/case IDs, seed policy, repetition count,
+runner protocol, timing options and relevant environment variables.
 
-All cases use seed 86, entity counts 1000/10000/100000/1000000, density 0/1/2
-(empty/sparse/dense), and component mix 2/4/8. Empty means live entities without
-components; sparse has independent 25% component presence; dense has all requested
-components. Approximately 25% of entities are disabled initially.
+Volatile telemetry is deliberately not part of identity. Linux MemFree/available memory,
+CPU current MHz and other changing /proc observations are stored separately in
+host-observations.json. Raw ldd/otool output is retained as diagnostic evidence separately;
+ASLR addresses are not compared. The identity compares normalized resolved paths, package
+versions and content hashes instead. Missing mandatory stable CPU, RAM, power, toolchain,
+link or runtime evidence is an error, never a wildcard.
 
-| Family | Final argument | Cases | Timed work |
-| --- | --- | ---: | --- |
-| Scan | 0 legacy, 1 range | 72 | Query plus checksum and match count |
-| Mixed | 1/2/8 workers | 108 | Typed system scheduling, reads, writes and completion |
-| Structural | 0 churn, 1 enabled | 72 | Deferred command submission and owner commit |
-| Hierarchy | none | 36 | Child traversal of a prebuilt four-way tree |
+On Linux, CPU identity is read from stable /proc/cpuinfo fields, MemTotal and the configured
+cpufreq policy (governor/min/max); current frequencies and free-memory counters are excluded.
+The runner does not depend on lscpu output. If required policy metadata is unavailable, the
+host is not qualified and the runner fails closed.
 
-Total 288 cases per configuration/instrumentation mode. Sequential cases do not
-have a worker dimension. Mixed has mix/2 independent systems; worker count is
-pool configuration, not measured concurrency. Setup and reference comparisons
-are outside benchmark timing. Items processed means entity visits offered to
-the workload (entity count times system count for Mixed), not matching rows or
-actual memory accesses. Churn alternates complement and original membership;
-enabled toggles entity and present component flags. Hierarchy setup and snapshot
-acquisition are excluded.
+On macOS, the current implementation rejects @rpath/@loader_path install names, framework
+link inputs and dyld shared-cache system libraries. It does not infer a resolved path or
+represent an install name/shared-cache stub as proven runtime provenance. Package receipts
+are required for absolute third-party dependencies whose version cannot otherwise be
+established. This is intentionally fail-closed rather than a claim of complete macOS
+dependency support.
 
-## Metrics
+## Lock, journal and recovery
 
-Use real_time and its time_unit from each raw JSON record as mean elapsed time
-per iteration, not per-entity latency or a tail percentile. Individual repetitions
-are separate processes; report their distribution without pooling allocation
-build timing with ordinary timing. RSS is process-lifetime high-water resident
-bytes, including fixture setup, validation, executable, scheduler and worker
-stacks. It is not incremental ECS memory. Linux ru_maxrss is converted from KiB;
-macOS reports bytes. Each repetition has a fresh process.
+The output directory is exclusively owned by an OS advisory lock on a persistent guard file.
+The advisory lock is held for the complete ownership interval, including stale-lock takeover.
+A contender fails non-blocking before inspecting or mutating lock metadata; it cannot unlink a
+new owner's lock. The metadata records host identity, PID, process-start identity and
+experiment digest. Stale recovery is explicit and requires the same host, a valid process
+start identity, a provably absent PID and serialized takeover. A live or reused PID, unknown
+identity or active advisory lock fails closed.
 
-Allocation builds count successful replaceable C++ scalar/array new calls,
-including aligned calls, across threads while the workload operation is active.
-Setup, reference validation and teardown are excluded. This is a process-wide
-window, not a component allocator attribution; unrelated background allocations
-may be included. Direct malloc/calloc/realloc, custom pools and allocation
-elision are not counted. The counter reports calls per iteration, not bytes or
-live allocations. The ordinary timing build reports allocation availability zero.
-Instrumentation overhead makes allocation-build latency unsuitable for comparison.
+The identity document is immutable except for the append-only per-build provenance map.
+Each record is validated against its exact case/configuration/repetition before staging is
+created. The canonical JSON is fsynced in .staging, read back and validated, hashed, and
+described by one durable journal. The raw record is atomically renamed into raw/<configuration>
+and its directory fsynced. The completion manifest is the commit index and is atomically
+replaced/fsynced. Only then is the journal removed/fsynced.
 
-## Evidence
+Resume validates identity, exact manifest schema and expected membership, unique record and
+transaction IDs, raw hashes and schemas, pending journal identity/path/hash/payload, and
+all raw/staging files before running a benchmark. A valid journal can finish staging-to-raw
+or raw-before-manifest publication. A manifest-committed journal is safely cleaned up.
+Recovery is idempotent. Corrupt/truncated JSON, altered records, duplicate IDs, missing/extra
+records, orphan files, symlinks, identity changes and ambiguous state fail closed.
 
-Each configuration stores CMakeCache.txt, compile_commands.json, binary SHA256,
-Git SHA, seed, machine identity, exact configure/build/list commands and individual
-case commands and raw JSON. Google Benchmark context supplies CPU details.
-Compiler version, RAM and CPU topology are captured automatically with exact commands and raw output. Do not combine results from
-different revisions or hardware. The runner rejects missing cases and reported
-benchmark errors. No performance threshold is imposed.
+Build artifacts and trusted evidence are not silently rebuilt or overwritten on resume.
+CMakeCache, compile_commands, build log, compiler, binary and linked dependency evidence are
+compared with the previously committed provenance.
 
-No actual baseline results are included until the runner has completed on a
-suitable machine. The opt-in allocation build and full matrix require execution
-verification; ordinary catalog CI does not establish either.
+Before any benchmark executable is invoked during resume, the runner validates all four
+Debug/Release timing/allocation build configurations, including the saved executable SHA256
+and static build evidence. It then validates each 288-case catalog. Pending transaction state
+is first inspected read-only; a durable journal is applied only after every build and catalog
+has passed validation. A changed executable or corrupted build provenance therefore cannot
+trigger catalog execution, measurement, or journal recovery. Runtime inspection output is retained as
+raw diagnostic evidence, but volatile addresses are excluded from canonical identity.
+
+## Dependency closure and measurements
+
+The runner records CMakeCache and compile_commands hashes, build logs and exact configure,
+build and catalog commands; compiler path/version; binary SHA256; actual linker command;
+resolved link input paths, package versions and hashes; FetchContent-built linked libraries
+also carry their declared source version and a source-tree SHA256; and runtime-loaded
+shared-library paths, package versions and hashes. On Linux, ldd paths are normalized so ASLR addresses do
+not affect identity. Unresolved link inputs, unknown package versions or runtime dependencies
+that cannot be hashed block the experiment. compile_commands alone is not proof of link
+closure.
+
+RSS is process-lifetime high-water resident memory, not incremental ECS memory. Allocation
+builds count replaceable C++ new calls while the measured operation is active; their latency
+is not comparable to ordinary timing builds. No performance threshold is imposed.
+
+This task does not run Stage B. No matrix reduction, sharding, seed change, workload
+modification, CI/CMake/production change or performance measurement is included.

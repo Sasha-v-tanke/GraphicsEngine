@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.31)
+
+project(GraphicsEnginePhotometryConsumer LANGUAGES CXX)
+
+find_package(GraphicsEngine REQUIRED CONFIG)
+
+add_executable(GraphicsEnginePhotometryConsumer main.cpp)
+target_compile_features(GraphicsEnginePhotometryConsumer PRIVATE cxx_std_23)
+target_link_libraries(GraphicsEnginePhotometryConsumer PRIVATE GraphicsEngine::GraphicsEngine)
+
+enable_testing()
+add_test(NAME GraphicsEnginePhotometryConsumer COMMAND GraphicsEnginePhotometryConsumer)

@@ -98,6 +98,6 @@ void RegisterScoreSystem(NScene::Scene& scene) {
 }
 ```
 
-В приложении с настроенным Game mode используйте `Application::GetScenes()` для доступа к общему реестру. Подготовкой сцены и выбором момента активации управляет приложение. См. [настройку Game mode](application.md), [создание сущности](../how_to/create_entity.md) и [пример переключения сцен](../../samples/sample_8_scene_switching/main.cpp).
+В приложении с настроенным Game mode используйте `Application::GetScenes()` для доступа к общему реестру. Подготовкой сцены и выбором момента активации управляет приложение. См. [настройку Game mode](application.md), [создание сущности](../how_to/create_entity.md), [руководство по переключению сцен и времени жизни](../how_to/scene_switching.md) и [репозиторный пример sample 8](../../samples/sample_8_scene_switching/main.cpp).
 
 [Внутренние контракты Scene](../../scene/README.md)
