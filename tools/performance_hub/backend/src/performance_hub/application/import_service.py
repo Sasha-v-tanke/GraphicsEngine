@@ -379,8 +379,13 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
         **{
             key: raw_context[key]
             for key in (
-                "build_profile", "preset_id", "preset_revision", "machine_name",
-                "cpu", "gpu", "tags"
+                "build_profile",
+                "preset_id",
+                "preset_revision",
+                "machine_name",
+                "cpu",
+                "gpu",
+                "tags",
             )
             if key in raw_context
         },
@@ -390,6 +395,7 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
     def text_value(key: str) -> str:
         value = context.get(key)
         return value if isinstance(value, str) else ""
+
     dirty_value = context.get("git_dirty")
     tags_value = context.get("tags")
     if tags_value is not None and not isinstance(tags_value, dict):
@@ -407,11 +413,7 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
         ):
             raise ReportError("invalid_schema", "context tag key or value is invalid")
         tags_by_key.setdefault(key, set()).add(value)
-    tags = [
-        (key, value)
-        for key, values in sorted(tags_by_key.items())
-        for value in sorted(values)
-    ]
+    tags = [(key, value) for key, values in sorted(tags_by_key.items()) for value in sorted(values)]
     if len(tags) > 256:
         raise ReportError("invalid_schema", "context contains too many tags")
     tags_json = (
@@ -422,7 +424,8 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
             separators=(",", ":"),
         )
         if tags
-        else "[]" if tags_value is not None
+        else "[]"
+        if tags_value is not None
         else ""
     )
     for key in ("build_profile", "preset_id", "machine_name", "cpu", "gpu"):
@@ -484,9 +487,9 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
             separators=(",", ":"),
         ),
         text_value("git_branch"),
-        "1" if isinstance(dirty_value, bool) and dirty_value else (
-            "0" if isinstance(dirty_value, bool) else ""
-        ),
+        "1"
+        if isinstance(dirty_value, bool) and dirty_value
+        else ("0" if isinstance(dirty_value, bool) else ""),
         build_profile,
         preset_id,
         str(preset_revision) if preset_revision else "",

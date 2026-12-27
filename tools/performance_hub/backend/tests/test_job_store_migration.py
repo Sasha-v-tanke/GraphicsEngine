@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -240,3 +241,109 @@ def test_job_record_exposes_preset_identity_and_safe_structured_failure(tmp_path
         assert build_record.failure is None
     finally:
         store.close()
+
+
+def test_ten_thousand_measurement_jobs_keep_reservations_and_terminal_matrix(
+    tmp_path: Path,
+) -> None:
+    snapshot = RunConfig(
+        preset_id=uuid4(),
+        revision=1,
+        build_profile="benchmark",
+        cases=["case"],
+        exact_filter="case",
+        catalog_version="test",
+        binary_fingerprint="test",
+        measurement={},
+        build_if_needed=False,
+        workload=None,
+    )
+    snapshot_json = snapshot.model_dump_json()
+    snapshot_fields = json.loads(snapshot_json)
+    store = JobStore(tmp_path)
+    try:
+        for _ in range(10_000):
+            store.create(snapshot)
+        rows = store.measurement_reservations()
+        assert len(rows) == 10_000
+        links = [row["run_link_id"] for row in rows]
+        job_ids = [row["id"] for row in rows]
+        assert len(set(links)) == 10_000
+        assert len(set(job_ids)) == 10_000
+        unknown_fields = {
+            "git_revision",
+            "git_branch",
+            "machine_name",
+            "os",
+            "architecture",
+            "compiler",
+            "cpu",
+            "gpu",
+            "tags",
+        }
+        assert unknown_fields.isdisjoint(snapshot_fields)
+
+        terminal_rows = rows[:4]
+        completed, failed, interrupted, cancelled = terminal_rows
+        with pytest.raises(ValueError, match="reserved RunId"):
+            store.update(UUID(completed["id"]), JobState("completed"), str(uuid4()))
+        store.update(UUID(completed["id"]), JobState("completed"), completed["run_link_id"])
+        store.update(
+            UUID(failed["id"]),
+            JobState("failed", JobFailure(FailureStep.EXECUTION, "observed failure")),
+            None,
+        )
+        with pytest.raises(ValueError, match="reserved RunId"):
+            store.publish_run(UUID(failed["id"]), str(uuid4()))
+        store.publish_run(UUID(failed["id"]), failed["run_link_id"])
+        store.update(UUID(interrupted["id"]), JobState("interrupted"), None)
+        store.publish_run(UUID(interrupted["id"]), interrupted["run_link_id"])
+        store.update(UUID(cancelled["id"]), JobState("cancelled"), None)
+        store.publish_run(UUID(cancelled["id"]), cancelled["run_link_id"])
+        with pytest.raises(ValueError, match="different RunId"):
+            store.publish_run(UUID(failed["id"]), str(uuid4()))
+
+        counts = dict(
+            store._db.execute("SELECT status,COUNT(*) FROM jobs GROUP BY status").fetchall()
+        )
+        assert counts == {
+            "queued": 9_996,
+            "completed": 1,
+            "failed": 1,
+            "interrupted": 1,
+            "cancelled": 1,
+        }
+        assert store._db.execute(
+            "SELECT COUNT(DISTINCT run_link_id),COUNT(DISTINCT run_id) FROM jobs"
+        ).fetchone() == (10_000, 4)
+        for index, row in enumerate(rows):
+            current = store.get(UUID(row["id"]))
+            assert current is not None
+            assert current["run_link_id"] == row["run_link_id"]
+            assert current["snapshot"] == snapshot_json
+            assert current["started_at"] is None
+            if index < 4:
+                assert current["run_id"] == current["run_link_id"]
+                assert current["ended_at"] is not None
+            else:
+                assert current["status"] == "queued"
+                assert current["run_id"] is None
+                assert current["ended_at"] is None
+            assert current["failure_step"] == (
+                "execution" if current["status"] == "failed" else None
+            )
+
+        build = store.create_build("benchmark")
+        store.update(build.id, JobState("unsupported"), None)
+        build_row = store.get(build.id)
+        assert build_row is not None
+        assert build_row["kind"] == "build"
+        assert build_row["run_link_id"] is None
+        assert build_row["run_id"] is None
+        assert build_row["started_at"] is None
+        assert build_row["ended_at"] is not None
+        assert not (tmp_path / "performance-hub.sqlite3").exists()
+    finally:
+        store.close()
+
+
