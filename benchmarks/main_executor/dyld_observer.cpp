@@ -281,6 +281,23 @@ std::string Hex(const uint8_t* bytes, std::size_t size) {
     return result;
 }
 
+bool AddSlide(uint64_t address, intptr_t slide, uint64_t& result) {
+    if (slide >= 0) {
+        const uint64_t positive = static_cast<uint64_t>(slide);
+        if (address > UINT64_MAX - positive) {
+            return false;
+        }
+        result = address + positive;
+        return true;
+    }
+    const uint64_t negative = static_cast<uint64_t>(-(slide + 1)) + 1;
+    if (address < negative) {
+        return false;
+    }
+    result = address - negative;
+    return true;
+}
+
 bool ParseCallbackImage(const mach_header* header, intptr_t slide, SEvent& event) noexcept {
     if (header == nullptr || header->magic != MH_MAGIC_64) {
         return false;
@@ -360,7 +377,8 @@ std::string JsonEscape(std::string_view value) {
     std::string result;
     result.reserve(value.size() + 2);
     result.push_back('"');
-    for (const unsigned char character: value) {
+    for (const char rawCharacter: value) {
+        const unsigned char character = static_cast<unsigned char>(rawCharacter);
         switch (character) {
         case '"':
             result += "\\\"";
@@ -398,22 +416,6 @@ std::string JsonEscape(std::string_view value) {
     return result;
 }
 
-bool AddSlide(uint64_t address, intptr_t slide, uint64_t& result) {
-    if (slide >= 0) {
-        const uint64_t positive = static_cast<uint64_t>(slide);
-        if (address > UINT64_MAX - positive) {
-            return false;
-        }
-        result = address + positive;
-        return true;
-    }
-    const uint64_t negative = static_cast<uint64_t>(-(slide + 1)) + 1;
-    if (address < negative) {
-        return false;
-    }
-    result = address - negative;
-    return true;
-}
 
 bool GetCanonicalPath(const char* path, std::string& canonicalPath) {
     if (path == nullptr || path[0] != '/') {
