@@ -1,9 +1,8 @@
-#include <benchmark/benchmark.h>
-
+#include "dyld_observer.h"
 #include <string>
 #include <vector>
 
-#include <dyld_observer.h>
+#include <benchmark/benchmark.h>
 
 namespace {
 
@@ -23,8 +22,7 @@ bool ReadOption(int& index, int& argc, char** argv, const char* prefix, std::str
     return true;
 }
 
-bool ValidateSingleCaseInvocation(int argc, char** argv,
-                                 const NBenchmarks::NDyldObserver::SRequest& request) {
+bool ValidateSingleCaseInvocation(int argc, char** argv, const NBenchmarks::NDyldObserver::SRequest& request) {
     const std::string expectedFilter = "--benchmark_filter=^" + request.BenchmarkCase + "$";
     uint32_t filterCount = 0;
     uint32_t repetitionCount = 0;
@@ -45,8 +43,7 @@ bool ValidateSingleCaseInvocation(int argc, char** argv,
     return filterCount == 1 && repetitionCount == 1;
 }
 
-bool ParseObserverOptions(int& argc, char** argv, NBenchmarks::NDyldObserver::SRequest& request,
-                          bool& requested) {
+bool ParseObserverOptions(int& argc, char** argv, NBenchmarks::NDyldObserver::SRequest& request, bool& requested) {
     using namespace NBenchmarks::NDyldObserver;
     requested = false;
     bool repetitionProvided = false;
@@ -81,13 +78,9 @@ bool ParseObserverOptions(int& argc, char** argv, NBenchmarks::NDyldObserver::SR
         return true;
     }
 
-    return !request.SidecarPath.empty()
-        && !request.IdentityDigest.empty()
-        && !request.MeasurementId.empty()
-        && !request.BuildSnapshotId.empty()
-        && !request.ExecutableSha256.empty()
-        && !request.BenchmarkCase.empty()
-        && request.Repetition <= 4;
+    return !request.SidecarPath.empty() && !request.IdentityDigest.empty() && !request.MeasurementId.empty() &&
+           !request.BuildSnapshotId.empty() && !request.ExecutableSha256.empty() && !request.BenchmarkCase.empty() &&
+           request.Repetition <= 4;
 }
 
 } // namespace

@@ -15,12 +15,12 @@ constexpr std::size_t EVENT_CAPACITY = 1024;
 constexpr std::size_t PATH_CAPACITY = 1024;
 constexpr int UNQUALIFIED_EXIT_CODE = 86;
 
-enum class EEventKind: uint8_t {
+enum class EEventKind : uint8_t {
     ADD,
     REMOVE,
 };
 
-enum class EPhase: uint8_t {
+enum class EPhase : uint8_t {
     STARTUP,
     RECONCILING,
     TRANSITION,
@@ -49,13 +49,19 @@ struct SEvent {
 };
 
 bool CopyBoundedPath(char* destination, std::size_t capacity, const char* source) noexcept;
-bool SelectRuntimePath(bool isCacheImage, const char* backingPath, const char* installId,
-                       char* runtimePath, std::size_t capacity) noexcept;
+bool SelectRuntimePath(bool isCacheImage,
+                       const char* backingPath,
+                       const char* installId,
+                       char* runtimePath,
+                       std::size_t capacity) noexcept;
 
 class CEventJournal {
 public:
-    bool Record(EEventKind kind, uintptr_t header, intptr_t slide,
-                const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
+    bool Record(EEventKind kind,
+                uintptr_t header,
+                intptr_t slide,
+                const std::array<uint8_t, 16>& uuid,
+                uint64_t timestamp,
                 bool isValid) noexcept;
     bool RecordImage(const SEvent& event) noexcept;
     void SetPhase(EPhase phase) noexcept;
@@ -67,8 +73,11 @@ public:
     uint64_t GetCount() const noexcept;
 
 #ifdef GRAPHICS_ENGINE_DYLD_OBSERVER_TESTING
-    bool RecordForTesting(EEventKind kind, uintptr_t header, intptr_t slide,
-                          const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
+    bool RecordForTesting(EEventKind kind,
+                          uintptr_t header,
+                          intptr_t slide,
+                          const std::array<uint8_t, 16>& uuid,
+                          uint64_t timestamp,
                           std::atomic<uint32_t>* entered,
                           const std::atomic<bool>* release) noexcept;
     void ReserveUnpublishedForTesting() noexcept;
@@ -80,10 +89,15 @@ private:
         std::atomic<uint32_t> Ready{0};
     };
 
-    bool RecordImpl(EEventKind kind, uintptr_t header, intptr_t slide,
-                    const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
-                    bool isValid, std::atomic<uint32_t>* entered,
-                    const std::atomic<bool>* release, const SEvent* image = nullptr) noexcept;
+    bool RecordImpl(EEventKind kind,
+                    uintptr_t header,
+                    intptr_t slide,
+                    const std::array<uint8_t, 16>& uuid,
+                    uint64_t timestamp,
+                    bool isValid,
+                    std::atomic<uint32_t>* entered,
+                    const std::atomic<bool>* release,
+                    const SEvent* image = nullptr) noexcept;
 
     std::array<SSlot, EVENT_CAPACITY> m_slots{};
     std::atomic<uint64_t> m_nextSequence{0};
@@ -152,8 +166,7 @@ private:
     static void RemoveImageCallback(const struct mach_header* header, intptr_t slide) noexcept;
     void OnImage(EEventKind kind, const struct mach_header* header, intptr_t slide) noexcept;
     bool Reconcile(std::vector<SImage>& images, uint64_t& sequence);
-    bool CollectImage(const SEvent& event, SImage& image,
-                      std::vector<SMapping>& mappings);
+    bool CollectImage(const SEvent& event, SImage& image, std::vector<SMapping>& mappings);
     bool CollectMappings(const SImage& image, std::vector<SMapping>& mappings);
     bool GetSharedCacheIdentity();
     bool GetExecutableIdentity();

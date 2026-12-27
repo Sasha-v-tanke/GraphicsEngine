@@ -1,5 +1,3 @@
-#include <dyld_observer.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -8,23 +6,25 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "dyld_observer.h"
 #include <iterator>
 #include <sstream>
 #include <string_view>
 #include <thread>
 #if defined(__APPLE__)
-#include <fcntl.h>
-#include <libproc.h>
-#include <mach/mach.h>
-#include <mach/mach_time.h>
-#include <mach/mach_vm.h>
-#include <mach/task_info.h>
-#include <mach-o/dyld.h>
-#include <mach-o/dyld_images.h>
-#include <mach-o/loader.h>
-#include <sys/proc_info.h>
-#include <sys/stat.h>
-#include <unistd.h>
+    #include <fcntl.h>
+    #include <libproc.h>
+    #include <unistd.h>
+
+    #include <mach-o/dyld.h>
+    #include <mach-o/dyld_images.h>
+    #include <mach-o/loader.h>
+    #include <mach/mach.h>
+    #include <mach/mach_time.h>
+    #include <mach/mach_vm.h>
+    #include <mach/task_info.h>
+    #include <sys/proc_info.h>
+    #include <sys/stat.h>
 #endif
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -49,10 +49,12 @@ bool CopyBoundedPath(char* destination, std::size_t capacity, const char* source
     return true;
 }
 
-bool SelectRuntimePath(bool isCacheImage, const char* backingPath, const char* installId,
-                       char* runtimePath, std::size_t capacity) noexcept {
-    if (runtimePath == nullptr || capacity == 0 || backingPath == nullptr
-            || backingPath[0] != '/') {
+bool SelectRuntimePath(bool isCacheImage,
+                       const char* backingPath,
+                       const char* installId,
+                       char* runtimePath,
+                       std::size_t capacity) noexcept {
+    if (runtimePath == nullptr || capacity == 0 || backingPath == nullptr || backingPath[0] != '/') {
         return false;
     }
     runtimePath[0] = '\0';
@@ -75,21 +77,36 @@ bool SelectRuntimePath(bool isCacheImage, const char* backingPath, const char* i
     return isCacheImage || CopyBoundedPath(runtimePath, capacity, backingPath);
 }
 
-bool CEventJournal::Record(EEventKind kind, uintptr_t header, intptr_t slide,
-                           const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
+bool CEventJournal::Record(EEventKind kind,
+                           uintptr_t header,
+                           intptr_t slide,
+                           const std::array<uint8_t, 16>& uuid,
+                           uint64_t timestamp,
                            bool isValid) noexcept {
     return RecordImpl(kind, header, slide, uuid, timestamp, isValid, nullptr, nullptr);
 }
 
 bool CEventJournal::RecordImage(const SEvent& event) noexcept {
-    return RecordImpl(event.Kind, event.Header, event.Slide, event.Uuid,
-                      event.Timestamp, event.IsValid, nullptr, nullptr, &event);
+    return RecordImpl(event.Kind,
+                      event.Header,
+                      event.Slide,
+                      event.Uuid,
+                      event.Timestamp,
+                      event.IsValid,
+                      nullptr,
+                      nullptr,
+                      &event);
 }
 
-bool CEventJournal::RecordImpl(EEventKind kind, uintptr_t header, intptr_t slide,
-                               const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
-                               bool isValid, std::atomic<uint32_t>* entered,
-                               const std::atomic<bool>* release, const SEvent* image) noexcept {
+bool CEventJournal::RecordImpl(EEventKind kind,
+                               uintptr_t header,
+                               intptr_t slide,
+                               const std::array<uint8_t, 16>& uuid,
+                               uint64_t timestamp,
+                               bool isValid,
+                               std::atomic<uint32_t>* entered,
+                               const std::atomic<bool>* release,
+                               const SEvent* image) noexcept {
     const uint32_t previous = m_callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
     if (previous != 0) {
         m_failed.store(true, std::memory_order_release);
@@ -148,8 +165,7 @@ bool CEventJournal::RecordImpl(EEventKind kind, uintptr_t header, intptr_t slide
     }
     slot.Ready.store(1, std::memory_order_release);
     m_callbacksInFlight.fetch_sub(1, std::memory_order_release);
-    const bool phaseAllowsEvent = phase != EPhase::TRANSITION
-        && phase != EPhase::MEASUREMENT_WINDOW;
+    const bool phaseAllowsEvent = phase != EPhase::TRANSITION && phase != EPhase::MEASUREMENT_WINDOW;
     return isValid && previous == 0 && phaseAllowsEvent;
 }
 
@@ -178,8 +194,7 @@ bool CEventJournal::CopyEvents(std::vector<SEvent>& events) const {
     events.reserve(static_cast<std::size_t>(count));
     for (uint64_t sequence = 0; sequence < count; ++sequence) {
         const SSlot& slot = m_slots[static_cast<std::size_t>(sequence)];
-        if (slot.Ready.load(std::memory_order_acquire) != 1
-                || slot.Event.Sequence != sequence || !slot.Event.IsValid) {
+        if (slot.Ready.load(std::memory_order_acquire) != 1 || slot.Event.Sequence != sequence || !slot.Event.IsValid) {
             events.clear();
             return false;
         }
@@ -195,8 +210,7 @@ bool CEventJournal::Replay(const std::vector<SEvent>& events, std::vector<SEvent
             return false;
         }
         auto it = std::find_if(active.begin(), active.end(), [&event](const SEvent& current) {
-            return current.Header == event.Header && current.Slide == event.Slide
-                && current.Uuid == event.Uuid;
+            return current.Header == event.Header && current.Slide == event.Slide && current.Uuid == event.Uuid;
         });
         if (event.Kind == EEventKind::ADD) {
             if (it != active.end()) {
@@ -226,8 +240,11 @@ uint64_t CEventJournal::GetCount() const noexcept {
 }
 
 #ifdef GRAPHICS_ENGINE_DYLD_OBSERVER_TESTING
-bool CEventJournal::RecordForTesting(EEventKind kind, uintptr_t header, intptr_t slide,
-                                     const std::array<uint8_t, 16>& uuid, uint64_t timestamp,
+bool CEventJournal::RecordForTesting(EEventKind kind,
+                                     uintptr_t header,
+                                     intptr_t slide,
+                                     const std::array<uint8_t, 16>& uuid,
+                                     uint64_t timestamp,
                                      std::atomic<uint32_t>* entered,
                                      const std::atomic<bool>* release) noexcept {
     return RecordImpl(kind, header, slide, uuid, timestamp, true, entered, release);
@@ -240,7 +257,7 @@ void CEventJournal::ReserveUnpublishedForTesting() noexcept {
 
 #if defined(__APPLE__)
 
-#include <cstddef>
+    #include <cstddef>
 
 namespace {
 
@@ -268,9 +285,9 @@ bool ParseCallbackImage(const mach_header* header, intptr_t slide, SEvent& event
         return false;
     }
     const auto* header64 = reinterpret_cast<const mach_header_64*>(header);
-    if (header64->ncmds == 0 || header64->ncmds > MAX_LOAD_COMMANDS
-            || header64->sizeofcmds < header64->ncmds * sizeof(load_command)
-            || header64->sizeofcmds > MAX_LOAD_COMMAND_BYTES) {
+    if (header64->ncmds == 0 || header64->ncmds > MAX_LOAD_COMMANDS ||
+        header64->sizeofcmds < header64->ncmds * sizeof(load_command) ||
+        header64->sizeofcmds > MAX_LOAD_COMMAND_BYTES) {
         return false;
     }
 
@@ -284,8 +301,8 @@ bool ParseCallbackImage(const mach_header* header, intptr_t slide, SEvent& event
             return false;
         }
         const auto* command = reinterpret_cast<const load_command*>(commands + cursor);
-        if (command->cmdsize < sizeof(load_command) || command->cmdsize % 8 != 0
-                || command->cmdsize > header64->sizeofcmds - cursor) {
+        if (command->cmdsize < sizeof(load_command) || command->cmdsize % 8 != 0 ||
+            command->cmdsize > header64->sizeofcmds - cursor) {
             return false;
         }
         if (command->cmd == LC_UUID) {
@@ -311,8 +328,7 @@ bool ParseCallbackImage(const mach_header* header, intptr_t slide, SEvent& event
                 return false;
             }
             const auto* dylib = reinterpret_cast<const dylib_command*>(command);
-            if (dylib->dylib.name.offset < sizeof(dylib_command)
-                    || dylib->dylib.name.offset >= command->cmdsize) {
+            if (dylib->dylib.name.offset < sizeof(dylib_command) || dylib->dylib.name.offset >= command->cmdsize) {
                 return false;
             }
             const char* name = reinterpret_cast<const char*>(command) + dylib->dylib.name.offset;
@@ -329,11 +345,9 @@ bool ParseCallbackImage(const mach_header* header, intptr_t slide, SEvent& event
     }
 
     uint64_t textAddress = 0;
-    if (cursor != header64->sizeofcmds || uuidCount != 1 || textCount != 1
-            || installIdCount > 1 || event.TextVmSize == 0
-            || event.TextVmAddress > UINT64_MAX - event.TextVmSize
-            || !AddSlide(event.TextVmAddress, slide, textAddress)
-            || textAddress != reinterpret_cast<uintptr_t>(header)) {
+    if (cursor != header64->sizeofcmds || uuidCount != 1 || textCount != 1 || installIdCount > 1 ||
+        event.TextVmSize == 0 || event.TextVmAddress > UINT64_MAX - event.TextVmSize ||
+        !AddSlide(event.TextVmAddress, slide, textAddress) || textAddress != reinterpret_cast<uintptr_t>(header)) {
         return false;
     }
     event.FileType = header64->filetype;
@@ -412,18 +426,15 @@ bool GetCanonicalPath(const char* path, std::string& canonicalPath) {
     return canonicalPath.size() < PATH_CAPACITY;
 }
 
-bool GetFileIdentity(const std::string& path, const struct vnode_info_path& vnode,
-                     CObserver::SFileIdentity& identity) {
+bool GetFileIdentity(const std::string& path, const struct vnode_info_path& vnode, CObserver::SFileIdentity& identity) {
     struct stat status{};
-    if (lstat(path.c_str(), &status) != 0 || !S_ISREG(status.st_mode)
-            || S_ISLNK(status.st_mode)) {
+    if (lstat(path.c_str(), &status) != 0 || !S_ISREG(status.st_mode) || S_ISLNK(status.st_mode)) {
         return false;
     }
-    if (static_cast<uint32_t>(status.st_dev) != vnode.vip_vi.vi_stat.vst_dev
-            || static_cast<uint64_t>(status.st_ino) != vnode.vip_vi.vi_stat.vst_ino
-            || status.st_size != vnode.vip_vi.vi_stat.vst_size
-            || status.st_mtime != vnode.vip_vi.vi_stat.vst_mtime
-            || status.st_mtimespec.tv_nsec != vnode.vip_vi.vi_stat.vst_mtimensec) {
+    if (static_cast<uint32_t>(status.st_dev) != vnode.vip_vi.vi_stat.vst_dev ||
+        static_cast<uint64_t>(status.st_ino) != vnode.vip_vi.vi_stat.vst_ino ||
+        status.st_size != vnode.vip_vi.vi_stat.vst_size || status.st_mtime != vnode.vip_vi.vi_stat.vst_mtime ||
+        status.st_mtimespec.tv_nsec != vnode.vip_vi.vi_stat.vst_mtimensec) {
         return false;
     }
     identity.Device = static_cast<uint64_t>(status.st_dev);
@@ -440,33 +451,34 @@ bool GetRegionMapping(uint64_t address, CObserver::SMapping& mapping) {
     vm_region_basic_info_data_64_t regionInfo{};
     mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t objectName = MACH_PORT_NULL;
-    const kern_return_t regionResult = mach_vm_region(
-        mach_task_self(), &regionAddress, &regionSize, VM_REGION_BASIC_INFO_64,
-        reinterpret_cast<vm_region_info_t>(&regionInfo), &regionCount, &objectName);
+    const kern_return_t regionResult = mach_vm_region(mach_task_self(),
+                                                      &regionAddress,
+                                                      &regionSize,
+                                                      VM_REGION_BASIC_INFO_64,
+                                                      reinterpret_cast<vm_region_info_t>(&regionInfo),
+                                                      &regionCount,
+                                                      &objectName);
     if (objectName != MACH_PORT_NULL) {
         mach_port_deallocate(mach_task_self(), objectName);
     }
-    if (regionResult != KERN_SUCCESS || regionSize == 0 || regionAddress > address
-            || regionAddress > UINT64_MAX - regionSize || address >= regionAddress + regionSize) {
+    if (regionResult != KERN_SUCCESS || regionSize == 0 || regionAddress > address ||
+        regionAddress > UINT64_MAX - regionSize || address >= regionAddress + regionSize) {
         return false;
     }
 
     struct proc_regionwithpathinfo information{};
-    const int result = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address,
-                                    &information, sizeof(information));
+    const int result = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address, &information, sizeof(information));
     if (result != sizeof(information)) {
         return false;
     }
     const uint64_t procStart = information.prp_prinfo.pri_address;
     const uint64_t procSize = information.prp_prinfo.pri_size;
-    if (procSize == 0 || procStart > UINT64_MAX - procSize
-            || procStart != regionAddress || procSize != regionSize
-            || address < procStart || address >= procStart + procSize) {
+    if (procSize == 0 || procStart > UINT64_MAX - procSize || procStart != regionAddress || procSize != regionSize ||
+        address < procStart || address >= procStart + procSize) {
         return false;
     }
 
-    const std::size_t pathLength = strnlen(information.prp_vip.vip_path,
-                                           sizeof(information.prp_vip.vip_path));
+    const std::size_t pathLength = strnlen(information.prp_vip.vip_path, sizeof(information.prp_vip.vip_path));
     if (pathLength == 0 || pathLength >= sizeof(information.prp_vip.vip_path)) {
         return false;
     }
@@ -493,9 +505,9 @@ bool ParseImage(const mach_header* header, intptr_t slide, CObserver::SImage& im
         return false;
     }
     const auto* header64 = reinterpret_cast<const mach_header_64*>(header);
-    if (header64->ncmds == 0 || header64->ncmds > MAX_LOAD_COMMANDS
-            || header64->sizeofcmds < header64->ncmds * sizeof(load_command)
-            || header64->sizeofcmds > MAX_LOAD_COMMAND_BYTES) {
+    if (header64->ncmds == 0 || header64->ncmds > MAX_LOAD_COMMANDS ||
+        header64->sizeofcmds < header64->ncmds * sizeof(load_command) ||
+        header64->sizeofcmds > MAX_LOAD_COMMAND_BYTES) {
         return false;
     }
 
@@ -512,8 +524,8 @@ bool ParseImage(const mach_header* header, intptr_t slide, CObserver::SImage& im
             return false;
         }
         const auto* command = reinterpret_cast<const load_command*>(commands + cursor);
-        if (command->cmdsize < sizeof(load_command) || command->cmdsize % 8 != 0
-                || command->cmdsize > header64->sizeofcmds - cursor) {
+        if (command->cmdsize < sizeof(load_command) || command->cmdsize % 8 != 0 ||
+            command->cmdsize > header64->sizeofcmds - cursor) {
             return false;
         }
         if (command->cmd == LC_UUID) {
@@ -539,8 +551,7 @@ bool ParseImage(const mach_header* header, intptr_t slide, CObserver::SImage& im
                 return false;
             }
             const auto* dylib = reinterpret_cast<const dylib_command*>(command);
-            if (dylib->dylib.name.offset < sizeof(dylib_command)
-                    || dylib->dylib.name.offset >= command->cmdsize) {
+            if (dylib->dylib.name.offset < sizeof(dylib_command) || dylib->dylib.name.offset >= command->cmdsize) {
                 return false;
             }
             const char* name = reinterpret_cast<const char*>(command) + dylib->dylib.name.offset;
@@ -555,15 +566,14 @@ bool ParseImage(const mach_header* header, intptr_t slide, CObserver::SImage& im
         cursor += command->cmdsize;
     }
 
-    if (cursor != header64->sizeofcmds || uuidCount != 1 || textCount != 1 || idCount > 1
-            || image.TextVmSize == 0 || image.TextVmAddress > UINT64_MAX - image.TextVmSize) {
+    if (cursor != header64->sizeofcmds || uuidCount != 1 || textCount != 1 || idCount > 1 || image.TextVmSize == 0 ||
+        image.TextVmAddress > UINT64_MAX - image.TextVmSize) {
         return false;
     }
 
     uint64_t textAddress = 0;
-    if (!AddSlide(image.TextVmAddress, slide, textAddress)
-            || textAddress != reinterpret_cast<uintptr_t>(header)
-            || textAddress > UINT64_MAX - image.TextVmSize) {
+    if (!AddSlide(image.TextVmAddress, slide, textAddress) || textAddress != reinterpret_cast<uintptr_t>(header) ||
+        textAddress > UINT64_MAX - image.TextVmSize) {
         return false;
     }
 
@@ -630,11 +640,11 @@ void CObserver::OnImage(EEventKind kind, const mach_header* header, intptr_t sli
 }
 
 bool CObserver::Start(const SRequest& request) {
-    if (m_started || request.SidecarPath.empty() || request.SidecarPath.size() >= PATH_MAX
-            || request.IdentityDigest.size() != 64 || request.BuildSnapshotId.size() != 64
-            || request.ExecutableSha256.size() != 64 || request.MeasurementId.empty()
-            || request.MeasurementId.size() >= PATH_CAPACITY || request.BenchmarkCase.empty()
-            || request.BenchmarkCase.size() >= PATH_CAPACITY || request.Repetition > 4) {
+    if (m_started || request.SidecarPath.empty() || request.SidecarPath.size() >= PATH_MAX ||
+        request.IdentityDigest.size() != 64 || request.BuildSnapshotId.size() != 64 ||
+        request.ExecutableSha256.size() != 64 || request.MeasurementId.empty() ||
+        request.MeasurementId.size() >= PATH_CAPACITY || request.BenchmarkCase.empty() ||
+        request.BenchmarkCase.size() >= PATH_CAPACITY || request.Repetition > 4) {
         return false;
     }
 
@@ -653,14 +663,12 @@ bool CObserver::Start(const SRequest& request) {
 bool CObserver::GetSharedCacheIdentity() {
     task_dyld_info_data_t taskInfo{};
     mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
-    const kern_return_t result = task_info(mach_task_self(), TASK_DYLD_INFO,
-                                           reinterpret_cast<task_info_t>(&taskInfo), &count);
-    if (result != KERN_SUCCESS || count != TASK_DYLD_INFO_COUNT
-            || taskInfo.all_image_info_format != TASK_DYLD_ALL_IMAGE_INFO_64
-            || taskInfo.all_image_info_addr == 0
-            || taskInfo.all_image_info_size < offsetof(dyld_all_image_infos, sharedCacheBaseAddress)
-                                               + sizeof(uintptr_t)
-            || taskInfo.all_image_info_size > 64 * 1024) {
+    const kern_return_t result =
+            task_info(mach_task_self(), TASK_DYLD_INFO, reinterpret_cast<task_info_t>(&taskInfo), &count);
+    if (result != KERN_SUCCESS || count != TASK_DYLD_INFO_COUNT ||
+        taskInfo.all_image_info_format != TASK_DYLD_ALL_IMAGE_INFO_64 || taskInfo.all_image_info_addr == 0 ||
+        taskInfo.all_image_info_size < offsetof(dyld_all_image_infos, sharedCacheBaseAddress) + sizeof(uintptr_t) ||
+        taskInfo.all_image_info_size > 64 * 1024) {
         return false;
     }
 
@@ -669,51 +677,52 @@ bool CObserver::GetSharedCacheIdentity() {
     vm_region_basic_info_data_64_t regionInfo{};
     mach_msg_type_number_t regionCount = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t objectName = MACH_PORT_NULL;
-    const kern_return_t regionResult = mach_vm_region(
-        mach_task_self(), &regionAddress, &regionSize, VM_REGION_BASIC_INFO_64,
-        reinterpret_cast<vm_region_info_t>(&regionInfo), &regionCount, &objectName
-    );
+    const kern_return_t regionResult = mach_vm_region(mach_task_self(),
+                                                      &regionAddress,
+                                                      &regionSize,
+                                                      VM_REGION_BASIC_INFO_64,
+                                                      reinterpret_cast<vm_region_info_t>(&regionInfo),
+                                                      &regionCount,
+                                                      &objectName);
     if (objectName != MACH_PORT_NULL) {
         mach_port_deallocate(mach_task_self(), objectName);
     }
-    const mach_vm_address_t infoAddress =
-        static_cast<mach_vm_address_t>(taskInfo.all_image_info_addr);
-    if (regionResult != KERN_SUCCESS || regionAddress > infoAddress
-            || (regionInfo.protection & VM_PROT_READ) == 0
-            || regionSize < infoAddress - regionAddress
-            || taskInfo.all_image_info_size > regionSize - (infoAddress - regionAddress)) {
+    const mach_vm_address_t infoAddress = static_cast<mach_vm_address_t>(taskInfo.all_image_info_addr);
+    if (regionResult != KERN_SUCCESS || regionAddress > infoAddress || (regionInfo.protection & VM_PROT_READ) == 0 ||
+        regionSize < infoAddress - regionAddress ||
+        taskInfo.all_image_info_size > regionSize - (infoAddress - regionAddress)) {
         return false;
     }
 
-    const auto* information = reinterpret_cast<const dyld_all_image_infos*>(
-        static_cast<uintptr_t>(taskInfo.all_image_info_addr));
+    const auto* information =
+            reinterpret_cast<const dyld_all_image_infos*>(static_cast<uintptr_t>(taskInfo.all_image_info_addr));
     const bool emptyUuid = std::all_of(std::begin(information->sharedCacheUUID),
                                        std::end(information->sharedCacheUUID),
                                        [](uint8_t value) { return value == 0; });
-    if (information->version < 17 || information->processDetachedFromSharedRegion
-            || information->sharedCacheBaseAddress == 0 || emptyUuid) {
+    if (information->version < 17 || information->processDetachedFromSharedRegion ||
+        information->sharedCacheBaseAddress == 0 || emptyUuid) {
         return false;
     }
     const bool aotUuidPresent = std::any_of(std::begin(information->aotSharedCacheUUID),
                                             std::end(information->aotSharedCacheUUID),
                                             [](uint8_t value) { return value != 0; });
-    if (taskInfo.all_image_info_size < offsetof(dyld_all_image_infos, aotSharedCacheUUID)
-                                               + sizeof(information->aotSharedCacheUUID)
-            || information->aotInfoCount != 0 || information->aotInfoArray != nullptr
-            || information->aotSharedCacheBaseAddress != 0 || aotUuidPresent) {
+    if (taskInfo.all_image_info_size <
+                offsetof(dyld_all_image_infos, aotSharedCacheUUID) + sizeof(information->aotSharedCacheUUID) ||
+        information->aotInfoCount != 0 || information->aotInfoArray != nullptr ||
+        information->aotSharedCacheBaseAddress != 0 || aotUuidPresent) {
         return false;
     }
 
     struct proc_archinfo processArchitecture{};
-    if (proc_pidinfo(getpid(), PROC_PIDARCHINFO, 0, &processArchitecture,
-                     sizeof(processArchitecture)) != sizeof(processArchitecture)) {
+    if (proc_pidinfo(getpid(), PROC_PIDARCHINFO, 0, &processArchitecture, sizeof(processArchitecture)) !=
+        sizeof(processArchitecture)) {
         return false;
     }
     host_basic_info_data_t hostInformation{};
     mach_msg_type_number_t hostCount = HOST_BASIC_INFO_COUNT;
-    if (host_info(mach_host_self(), HOST_BASIC_INFO,
-                  reinterpret_cast<host_info_t>(&hostInformation), &hostCount) != KERN_SUCCESS
-            || processArchitecture.p_cputype != hostInformation.cpu_type) {
+    if (host_info(mach_host_self(), HOST_BASIC_INFO, reinterpret_cast<host_info_t>(&hostInformation), &hostCount) !=
+                KERN_SUCCESS ||
+        processArchitecture.p_cputype != hostInformation.cpu_type) {
         return false;
     }
 
@@ -737,8 +746,7 @@ bool CObserver::GetExecutableIdentity() {
         return false;
     }
     struct stat status{};
-    if (lstat(canonicalPath.data(), &status) != 0 || !S_ISREG(status.st_mode)
-            || S_ISLNK(status.st_mode)) {
+    if (lstat(canonicalPath.data(), &status) != 0 || !S_ISREG(status.st_mode) || S_ISLNK(status.st_mode)) {
         return false;
     }
     m_executablePath.assign(canonicalPath.data());
@@ -752,8 +760,7 @@ bool CObserver::GetExecutableIdentity() {
 
 bool CObserver::CollectMappings(const SImage& image, std::vector<SMapping>& mappings) {
     uint64_t textStart = 0;
-    if (!AddSlide(image.TextVmAddress, image.Slide, textStart)
-            || textStart > UINT64_MAX - image.TextVmSize) {
+    if (!AddSlide(image.TextVmAddress, image.Slide, textStart) || textStart > UINT64_MAX - image.TextVmSize) {
         return false;
     }
     const uint64_t textEnd = textStart + image.TextVmSize;
@@ -777,11 +784,10 @@ bool CObserver::CollectMappings(const SImage& image, std::vector<SMapping>& mapp
                 return false;
             }
         }
-        const auto duplicate = std::find_if(mappings.begin(), mappings.end(),
-            [&mapping](const SMapping& current) {
-                return current.Path == mapping.Path && current.Start == mapping.Start
-                    && current.End == mapping.End && current.FileOffset == mapping.FileOffset;
-            });
+        const auto duplicate = std::find_if(mappings.begin(), mappings.end(), [&mapping](const SMapping& current) {
+            return current.Path == mapping.Path && current.Start == mapping.Start && current.End == mapping.End &&
+                   current.FileOffset == mapping.FileOffset;
+        });
         if (duplicate == mappings.end()) {
             mappings.push_back(std::move(mapping));
         }
@@ -790,10 +796,8 @@ bool CObserver::CollectMappings(const SImage& image, std::vector<SMapping>& mapp
     return true;
 }
 
-bool CObserver::CollectImage(const SEvent& event, SImage& image,
-                              std::vector<SMapping>& mappings) {
-    if (!event.IsValid || event.InstallIdLength >= PATH_CAPACITY
-            || event.TextVmSize == 0) {
+bool CObserver::CollectImage(const SEvent& event, SImage& image, std::vector<SMapping>& mappings) {
+    if (!event.IsValid || event.InstallIdLength >= PATH_CAPACITY || event.TextVmSize == 0) {
         return false;
     }
     image.HeaderAddress = event.Header;
@@ -810,8 +814,7 @@ bool CObserver::CollectImage(const SEvent& event, SImage& image,
     }
 
     uint64_t textAddress = 0;
-    if (!AddSlide(image.TextVmAddress, image.Slide, textAddress)
-            || textAddress != image.HeaderAddress) {
+    if (!AddSlide(image.TextVmAddress, image.Slide, textAddress) || textAddress != image.HeaderAddress) {
         return false;
     }
     SMapping mapping;
@@ -820,8 +823,11 @@ bool CObserver::CollectImage(const SEvent& event, SImage& image,
     }
     image.BackingPath = mapping.Path;
     std::array<char, PATH_CAPACITY> runtimePath{};
-    if (!SelectRuntimePath(image.IsCacheImage, image.BackingPath.c_str(),
-                           image.InstallId.c_str(), runtimePath.data(), runtimePath.size())) {
+    if (!SelectRuntimePath(image.IsCacheImage,
+                           image.BackingPath.c_str(),
+                           image.InstallId.c_str(),
+                           runtimePath.data(),
+                           runtimePath.size())) {
         return false;
     }
     image.RuntimePath.assign(runtimePath.data());
@@ -832,14 +838,11 @@ bool CObserver::CollectImage(const SEvent& event, SImage& image,
 bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
     m_journal.SetPhase(EPhase::RECONCILING);
     if (m_reconciled) {
-        if (!GetSharedCacheIdentity()
-                || m_sharedCacheUuid != m_initialSharedCacheUuid
-                || m_sharedCacheBaseAddress != m_initialSharedCacheBaseAddress
-                || m_sharedCacheSlide != m_initialSharedCacheSlide
-                || m_dyldInfoVersion != m_initialDyldInfoVersion
-                || m_processDetached != m_initialProcessDetached
-                || m_translated != m_initialTranslated
-                || m_aotPresent != m_initialAotPresent) {
+        if (!GetSharedCacheIdentity() || m_sharedCacheUuid != m_initialSharedCacheUuid ||
+            m_sharedCacheBaseAddress != m_initialSharedCacheBaseAddress ||
+            m_sharedCacheSlide != m_initialSharedCacheSlide || m_dyldInfoVersion != m_initialDyldInfoVersion ||
+            m_processDetached != m_initialProcessDetached || m_translated != m_initialTranslated ||
+            m_aotPresent != m_initialAotPresent) {
             m_journal.MarkFailed();
             return false;
         }
@@ -847,8 +850,7 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
 
     for (uint32_t attempt = 0; attempt < 3; ++attempt) {
         uint64_t before = 0;
-        if (g_callbackEntrants.load(std::memory_order_acquire) != 0
-                || !m_journal.TryStableSnapshot(before)) {
+        if (g_callbackEntrants.load(std::memory_order_acquire) != 0 || !m_journal.TryStableSnapshot(before)) {
             continue;
         }
         std::vector<SEvent> events;
@@ -879,14 +881,14 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
 
         bool valid = true;
         const auto matchesEvent = [](const SImage& image, const SEvent& event) {
-            return image.HeaderAddress == event.Header && image.Slide == event.Slide
-                && image.Uuid == Hex(event.Uuid.data(), event.Uuid.size());
+            return image.HeaderAddress == event.Header && image.Slide == event.Slide &&
+                   image.Uuid == Hex(event.Uuid.data(), event.Uuid.size());
         };
         for (const SEvent& event: active) {
-            if (std::count_if(candidateImages.begin(), candidateImages.end(),
-                              [&matchesEvent, &event](const SImage& image) {
-                                  return matchesEvent(image, event);
-                              }) != 1) {
+            if (std::count_if(candidateImages.begin(),
+                              candidateImages.end(),
+                              [&matchesEvent, &event](const SImage& image) { return matchesEvent(image, event); }) !=
+                1) {
                 valid = false;
                 break;
             }
@@ -894,27 +896,26 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
 
         for (SEvent& event: events) {
             const SImage* resolvedImage = nullptr;
-            const auto current = std::find_if(candidateImages.begin(), candidateImages.end(),
-                [&matchesEvent, &event](const SImage& image) {
-                    return matchesEvent(image, event);
-                });
+            const auto current =
+                    std::find_if(candidateImages.begin(),
+                                 candidateImages.end(),
+                                 [&matchesEvent, &event](const SImage& image) { return matchesEvent(image, event); });
             if (current != candidateImages.end()) {
                 resolvedImage = &*current;
             } else {
-                const auto known = std::find_if(m_knownImages.begin(), m_knownImages.end(),
-                    [&matchesEvent, &event](const SImage& image) {
-                        return matchesEvent(image, event);
-                    });
+                const auto known = std::find_if(
+                        m_knownImages.begin(),
+                        m_knownImages.end(),
+                        [&matchesEvent, &event](const SImage& image) { return matchesEvent(image, event); });
                 if (known != m_knownImages.end()) {
                     resolvedImage = &*known;
                 }
             }
             const char* eventPath = resolvedImage != nullptr
-                ? (resolvedImage->IsCacheImage ? resolvedImage->BackingPath.c_str()
-                                               : resolvedImage->RuntimePath.c_str())
-                : nullptr;
-            if (eventPath == nullptr
-                    || !CopyBoundedPath(event.Path.data(), event.Path.size(), eventPath)) {
+                                          ? (resolvedImage->IsCacheImage ? resolvedImage->BackingPath.c_str()
+                                                                         : resolvedImage->RuntimePath.c_str())
+                                          : nullptr;
+            if (eventPath == nullptr || !CopyBoundedPath(event.Path.data(), event.Path.size(), eventPath)) {
                 valid = false;
                 continue;
             }
@@ -922,29 +923,28 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
         }
 
         uint64_t after = 0;
-        if (g_callbackEntrants.load(std::memory_order_acquire) != 0
-                || !m_journal.TryStableSnapshot(after) || before != after) {
+        if (g_callbackEntrants.load(std::memory_order_acquire) != 0 || !m_journal.TryStableSnapshot(after) ||
+            before != after) {
             continue;
         }
         for (const SImage& image: candidateImages) {
-            const auto known = std::find_if(m_knownImages.begin(), m_knownImages.end(),
-                [&image](const SImage& current) {
-                    return current.HeaderAddress == image.HeaderAddress
-                        && current.Slide == image.Slide && current.Uuid == image.Uuid;
-                });
+            const auto known =
+                    std::find_if(m_knownImages.begin(), m_knownImages.end(), [&image](const SImage& current) {
+                        return current.HeaderAddress == image.HeaderAddress && current.Slide == image.Slide &&
+                               current.Uuid == image.Uuid;
+                    });
             if (known == m_knownImages.end()) {
                 if (m_knownImages.size() >= EVENT_CAPACITY) {
                     valid = false;
                     break;
                 }
                 m_knownImages.push_back(image);
-            } else if (known->RuntimePath != image.RuntimePath
-                    || known->BackingPath != image.BackingPath
-                    || known->FileIdentity.Device != image.FileIdentity.Device
-                    || known->FileIdentity.Inode != image.FileIdentity.Inode
-                    || known->FileIdentity.Size != image.FileIdentity.Size
-                    || known->FileIdentity.MtimeSeconds != image.FileIdentity.MtimeSeconds
-                    || known->FileIdentity.MtimeNanoseconds != image.FileIdentity.MtimeNanoseconds) {
+            } else if (known->RuntimePath != image.RuntimePath || known->BackingPath != image.BackingPath ||
+                       known->FileIdentity.Device != image.FileIdentity.Device ||
+                       known->FileIdentity.Inode != image.FileIdentity.Inode ||
+                       known->FileIdentity.Size != image.FileIdentity.Size ||
+                       known->FileIdentity.MtimeSeconds != image.FileIdentity.MtimeSeconds ||
+                       known->FileIdentity.MtimeNanoseconds != image.FileIdentity.MtimeNanoseconds) {
                 valid = false;
                 break;
             }
@@ -963,8 +963,7 @@ bool CObserver::Reconcile(std::vector<SImage>& images, uint64_t& sequence) {
 }
 
 bool CObserver::ReconcileInitial() {
-    if (!m_started || m_journal.IsFailed()
-            || !GetSharedCacheIdentity() || !GetExecutableIdentity()) {
+    if (!m_started || m_journal.IsFailed() || !GetSharedCacheIdentity() || !GetExecutableIdentity()) {
         m_journal.MarkFailed();
         return false;
     }
@@ -990,16 +989,15 @@ bool CObserver::BeginInvocation() {
     }
     m_journal.SetPhase(EPhase::TRANSITION);
     uint64_t sequence = 0;
-    if (g_callbackEntrants.load(std::memory_order_acquire) != 0
-            || !m_journal.TryStableSnapshot(sequence) || sequence != m_invocationStartSequence) {
+    if (g_callbackEntrants.load(std::memory_order_acquire) != 0 || !m_journal.TryStableSnapshot(sequence) ||
+        sequence != m_invocationStartSequence) {
         m_journal.MarkFailed();
         return false;
     }
     m_journal.SetPhase(EPhase::MEASUREMENT_WINDOW);
     uint64_t confirmed = 0;
-    if (g_callbackEntrants.load(std::memory_order_acquire) != 0
-            || !m_journal.TryStableSnapshot(confirmed) || confirmed != sequence
-            || m_journal.IsFailed()) {
+    if (g_callbackEntrants.load(std::memory_order_acquire) != 0 || !m_journal.TryStableSnapshot(confirmed) ||
+        confirmed != sequence || m_journal.IsFailed()) {
         m_journal.MarkFailed();
         return false;
     }
@@ -1010,9 +1008,8 @@ bool CObserver::BeginInvocation() {
 bool CObserver::EndInvocation() {
     m_journal.SetPhase(EPhase::TRANSITION);
     uint64_t sequence = 0;
-    if (g_callbackEntrants.load(std::memory_order_acquire) != 0
-            || !m_journal.TryStableSnapshot(sequence) || sequence != m_invocationStartSequence
-            || m_journal.IsFailed()) {
+    if (g_callbackEntrants.load(std::memory_order_acquire) != 0 || !m_journal.TryStableSnapshot(sequence) ||
+        sequence != m_invocationStartSequence || m_journal.IsFailed()) {
         m_journal.MarkFailed();
         return false;
     }
@@ -1028,8 +1025,7 @@ bool CObserver::EndInvocation() {
 
 std::string CObserver::WriteAtomicSidecar(const std::string& content) const {
     const std::size_t separator = m_request.SidecarPath.find_last_of('/');
-    if (separator == std::string::npos || separator == 0
-            || separator + 1 >= m_request.SidecarPath.size()) {
+    if (separator == std::string::npos || separator == 0 || separator + 1 >= m_request.SidecarPath.size()) {
         return "sidecar path must be absolute and include a parent directory";
     }
     const std::string directory = m_request.SidecarPath.substr(0, separator);
@@ -1042,8 +1038,7 @@ std::string CObserver::WriteAtomicSidecar(const std::string& content) const {
         return "cannot open sidecar directory";
     }
     const std::string temporary = filename + ".tmp." + std::to_string(getpid());
-    const int descriptor = openat(directoryFd, temporary.c_str(),
-                                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    const int descriptor = openat(directoryFd, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (descriptor < 0) {
         close(directoryFd);
         return "cannot create exclusive sidecar staging file";
@@ -1073,21 +1068,19 @@ bool CObserver::WriteSidecar(bool qualified, int benchmarkExitStatus) {
         std::this_thread::yield();
     }
     uint64_t stableSequence = 0;
-    const bool callbacksQuiescent = m_journal.TryStableSnapshot(stableSequence)
-        && stableSequence == m_finalSequence;
+    const bool callbacksQuiescent = m_journal.TryStableSnapshot(stableSequence) && stableSequence == m_finalSequence;
     const std::vector<SEvent>& events = m_finalEvents;
     const bool copied = events.size() == m_finalSequence;
     bool eventPathsValid = true;
     for (const SEvent& event: events) {
-        if (event.PathLength == 0 || event.PathLength >= PATH_CAPACITY
-                || event.Path[event.PathLength] != '\0') {
+        if (event.PathLength == 0 || event.PathLength >= PATH_CAPACITY || event.Path[event.PathLength] != '\0') {
             eventPathsValid = false;
             break;
         }
     }
-    const bool valid = qualified && copied && eventPathsValid && callbacksQuiescent
-        && !m_journal.IsFailed() && m_invocationEndSequence == m_invocationStartSequence
-        && !m_initialImages.empty() && !m_finalImages.empty();
+    const bool valid = qualified && copied && eventPathsValid && callbacksQuiescent && !m_journal.IsFailed() &&
+                       m_invocationEndSequence == m_invocationStartSequence && !m_initialImages.empty() &&
+                       !m_finalImages.empty();
 
     std::ostringstream stream;
     stream << "{"
