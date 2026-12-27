@@ -1984,9 +1984,9 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                 build.mkdir(parents=True, exist_ok=True)
                 compiler = os.environ["GE_FIXTURE_COMPILER"]
                 (build / "CMakeCache.txt").write_text(
-                    "CMAKE_CXX_COMPILER:FILEPATH=" + compiler + "\n"
+                    "CMAKE_CXX_COMPILER:FILEPATH=" + compiler + "\\n"
                     + "CMAKE_GENERATOR:INTERNAL="
-                    + os.environ.get("GE_FIXTURE_GENERATOR", "Unix Makefiles") + "\n")
+                    + os.environ.get("GE_FIXTURE_GENERATOR", "Unix Makefiles") + "\\n")
                 (build / "compile_commands.json").write_text(json.dumps([
                     {"directory": str(build), "file": "fixture.cpp",
                      "command": compiler + " -std=c++23 -c fixture.cpp"}]))
@@ -2044,8 +2044,8 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                     raise SystemExit("fixture child release timed out")
             if "--benchmark_list_tests=true" in sys.argv:
                 with open(os.environ["GE_FIXTURE_CATALOG"], "a") as catalog:
-                    catalog.write(str(Path(__file__).parent.parent.name) + "\n")
-                print("\n".join(sorted(matrix())))
+                    catalog.write(str(Path(__file__).parent.parent.name) + "\\n")
+                print("\\n".join(sorted(matrix())))
                 raise SystemExit(0)
             pattern = next(arg.split("=", 1)[1] for arg in sys.argv
                            if arg.startswith("--benchmark_filter="))
@@ -2053,7 +2053,7 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             output = Path(next(arg.split("=", 1)[1] for arg in sys.argv
                                if arg.startswith("--benchmark_out=")))
             with open(os.environ["GE_FIXTURE_INVOCATIONS"], "a") as stream:
-                stream.write(str(Path(__file__).parent.parent.name) + ":" + case + "\n")
+                stream.write(str(Path(__file__).parent.parent.name) + ":" + case + "\\n")
             if case == "BM_EcsAllocationProbe":
                 record = {"name": case, "run_name": case, "run_type": "iteration", "iterations": 1}
             else:
