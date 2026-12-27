@@ -188,8 +188,6 @@ known symbol-table member (`__.SYMDEF`, `__.SYMDEF SORTED`, or the corresponding
 CMake object list exactly, with no duplicates, and its extracted bytes must match
 the compiled object.
 
-
-
 ## Lock, journal and recovery
 
 The output directory is exclusively owned by an OS advisory lock on a persistent guard file.

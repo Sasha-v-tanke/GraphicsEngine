@@ -1735,18 +1735,27 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
     def test_archive_command_parser_accepts_newline_and_and_without_shell_evaluation(self):
         from run import _shell_command_segments
 
-        archive = ["/usr/bin/ar", "qc", "libGraphicsEngineApplication.a", "object.o"]
-        ranlib = ["/opt/homebrew/opt/llvm/bin/llvm-ranlib", "libGraphicsEngineApplication.a"]
+        archive = [
+            "/usr/bin/ar", "qc", "libGraphicsEngineApplication.a", "object.o",
+        ]
+        ranlib = [
+            "/opt/homebrew/opt/llvm/bin/llvm-ranlib", "libGraphicsEngineApplication.a",
+        ]
         self.assertEqual(
-            _shell_command_segments(shlex.join(archive) + "\n" + shlex.join(ranlib) + "\n"),
+            _shell_command_segments(
+                shlex.join(archive) + "\n" + shlex.join(ranlib) + "\n"
+            ),
             [archive, ranlib],
         )
         self.assertEqual(
-            _shell_command_segments(shlex.join(archive) + " && " + shlex.join(ranlib) + " && :"),
+            _shell_command_segments(
+                shlex.join(archive) + " && " + shlex.join(ranlib) + " && :"
+            ),
             [archive, ranlib],
         )
         with self.assertRaisesRegex(RunnerError, "unsupported shell operator"):
             _shell_command_segments("ar qc archive.a object.o & ranlib archive.a")
+
     def setUp(self):
         self.platform_patch = mock.patch("run.platform_name", return_value="linux")
         self.platform_patch.start()
@@ -1953,7 +1962,9 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
         build = root / "build"
         source.mkdir()
         build.mkdir()
-        compiler_text = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+        compiler_text = (
+            shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+        )
         archiver_text = shutil.which("ar")
         ranlib_text = shutil.which("ranlib")
         if not compiler_text or not archiver_text or not ranlib_text:
@@ -1969,10 +1980,15 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
                        check=True, capture_output=True)
         sources = []
         objects = []
-        target_dir = build / "CMakeFiles" / "GraphicsEngineApplication.dir" / "application"
+        target_dir = (
+            build / "CMakeFiles" / "GraphicsEngineApplication.dir" / "application"
+        )
         target_dir.mkdir(parents=True, exist_ok=True)
-        for name, content in (("main.cpp", "int main_fixture = 1;\n"),
-                              ("render.cpp", "int render_fixture = 2;\n")):
+        sources_to_compile = (
+            ("main.cpp", "int main_fixture = 1;\n"),
+            ("render.cpp", "int render_fixture = 2;\n"),
+        )
+        for name, content in sources_to_compile:
             source_file = source / "application" / name
             source_file.parent.mkdir(parents=True, exist_ok=True)
             source_file.write_text(content)
@@ -2037,7 +2053,9 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
                 self.assertFalse(evidence["archive_symbol_table_members"])
             self.assertEqual([item["source"] for item in evidence["objects"]],
                              [str(path.resolve()) for path in sources])
-            self.assertEqual(evidence["archive_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+            self.assertEqual(
+                evidence["archive_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest()
+            )
             self.assertEqual(len(evidence["source_git"]["commit"]), 40)
             self.assertEqual(len(evidence["source_git"]["tree"]), 40)
 
@@ -2085,7 +2103,7 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
         import run
 
         with tempfile.TemporaryDirectory() as directory:
-            archive, build, compiler, objects, _ = self._project_archive_fixture(directory)
+            archive, build, compiler, _, _ = self._project_archive_fixture(directory)
             original_command = run.command
             actual_listing = original_command(
                 [str(Path(shutil.which("ar")).resolve()), "-t", str(archive)], cwd=build
@@ -2098,7 +2116,9 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
                     else original_command(args, cwd=cwd)
                 ),
             ):
-                with self.assertRaisesRegex(RunnerError, "duplicate or misplaced symbol-table"):
+                with self.assertRaisesRegex(
+                    RunnerError, "duplicate or misplaced symbol-table"
+                ):
                     local_link_origin(archive, build, compiler)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -2116,7 +2136,9 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
                 return original_command(args, cwd=cwd)
 
             with mock.patch("run.command", side_effect=misplaced_symbol_table):
-                with self.assertRaisesRegex(RunnerError, "duplicate or misplaced symbol-table"):
+                with self.assertRaisesRegex(
+                    RunnerError, "duplicate or misplaced symbol-table"
+                ):
                     local_link_origin(archive, build, compiler)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -2639,8 +2661,11 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             for child_command in child_commands:
                 if child_command == ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]:
                     identity_commands.append(child_command)
-                elif (len(child_command) == 5 and child_command[:4] == ["ps", "-o", "lstart=", "-p"]
-                      and child_command[4].isdigit()):
+                elif (
+                    len(child_command) == 5
+                    and child_command[:4] == ["ps", "-o", "lstart=", "-p"]
+                    and child_command[4].isdigit()
+                ):
                     identity_commands.append(child_command)
                 elif child_command == ["cmake", "--version"]:
                     startup_commands.append(child_command)
@@ -2648,10 +2673,16 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
                     self.fail("unexpected child process before startup boundary: "
                               + repr(child_command))
             if sys.platform == "darwin":
-                self.assertTrue(identity_commands, "real Darwin host/process identity was not observed")
+                self.assertTrue(
+                    identity_commands, "real Darwin host/process identity was not observed"
+                )
             else:
-                self.assertFalse(identity_commands, "synthetic Linux fixture invoked Darwin identity tools")
-            self.assertEqual(startup_commands, [["cmake", "--version"]] if target == 4 else [])
+                self.assertFalse(
+                    identity_commands, "synthetic Linux fixture invoked Darwin identity tools"
+                )
+            self.assertEqual(
+                startup_commands, [["cmake", "--version"]] if target == 4 else []
+            )
             self.assertEqual(lifecycle.calls, target)
             self.assertEqual(calls["host"], int(target >= 2))
             self.assertEqual(calls["git"], int(target >= 3))
