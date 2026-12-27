@@ -22,6 +22,12 @@ import sys
 import time
 import uuid
 
+
+def platform_name():
+    """Return the platform used for runner behavior; tests may inject a fixture platform."""
+    return sys.platform
+
+
 PAUSE_REQUEST = "pause.request"
 LIFECYCLE_STATE = "lifecycle.json"
 PREPARATION = "preparation.json"
@@ -129,7 +135,7 @@ def begin_observed_transaction(output, identity_digest, expected, records, recor
                                benchmark_case, repetition, build_provenance,
                                transaction_id=None):
     output = Path(output)
-    if (sys.platform != "darwin" or record_id not in expected or record_id in records
+    if (platform_name() != "darwin" or record_id not in expected or record_id in records
             or (output / JOURNAL).exists()):
         raise RunnerError("cannot begin an unexpected or overlapping observed measurement")
     executable_sha256 = build_provenance.get("binary", {}).get("sha256")
@@ -164,7 +170,7 @@ def begin_observed_transaction(output, identity_digest, expected, records, recor
 
 
 def run_observed_child(args, output, transaction, binary, build_provenance, boundary=None):
-    if sys.platform != "darwin":
+    if platform_name() != "darwin":
         raise RunnerError("compiled-in dyld observer may only be requested on macOS")
     output = Path(output)
     stage = output / transaction["staging_path"]
@@ -677,7 +683,7 @@ def parse_linux_cpuinfo(cpuinfo_text):
 
 def host_state(cpuinfo_text=None):
     """Return stable host identity fields; exclude dynamic RAM and CPU telemetry."""
-    if sys.platform.startswith("linux"):
+    if platform_name().startswith("linux"):
         if cpuinfo_text is None:
             cpuinfo_text = Path("/proc/cpuinfo").read_text(encoding="utf-8")
         cpu = parse_linux_cpuinfo(cpuinfo_text)
@@ -701,7 +707,7 @@ def host_state(cpuinfo_text=None):
                 values[name] = value
             power.append({"policy": policy.name, **values})
         ram = {"mem_total_kib": int(match.group(1))}
-    elif sys.platform == "darwin":
+    elif platform_name() == "darwin":
         values = command(["sysctl", "-n", "hw.model", "hw.physicalcpu", "hw.logicalcpu", "hw.memsize"]).splitlines()
         if len(values) != 4 or any(not value.strip() for value in values):
             raise RunnerError("stable macOS CPU/RAM metadata unavailable")
@@ -716,7 +722,7 @@ def host_state(cpuinfo_text=None):
         raise RunnerError("only Linux and macOS are supported")
     if hasattr(os, "sched_getaffinity"):
         affinity = sorted(os.sched_getaffinity(0))
-    elif sys.platform == "darwin" and os.cpu_count():
+    elif platform_name() == "darwin" and os.cpu_count():
         affinity = list(range(os.cpu_count()))
     else:
         raise RunnerError("process CPU affinity cannot be established")
@@ -726,10 +732,10 @@ def host_state(cpuinfo_text=None):
 
 
 def host_observations():
-    if sys.platform.startswith("linux"):
+    if platform_name().startswith("linux"):
         return {"meminfo": Path("/proc/meminfo").read_text(encoding="utf-8"),
                 "cpuinfo": Path("/proc/cpuinfo").read_text(encoding="utf-8")}
-    if sys.platform == "darwin":
+    if platform_name() == "darwin":
         return {"vm_stat": command(["vm_stat"]), "load": command(["sysctl", "vm.loadavg"])}
     raise RunnerError("host observations unavailable")
 
@@ -808,6 +814,17 @@ def resolved_link_inputs(line, cwd, compiler=None):
     return sorted(result)
 
 
+def is_homebrew_formula_source(source_file, formula, tap):
+    if (source_file.name != formula + ".rb" or not isinstance(tap, str)
+            or not re.fullmatch(r"[^/\s]+/[^/\s]+", tap)):
+        return False
+    tap_owner, tap_repository = tap.split("/", 1)
+    expected = ("Taps", tap_owner, "homebrew-" + tap_repository, "Formula")
+    parts = source_file.parts
+    return any(parts[index:index + len(expected)] == expected
+               for index in range(len(parts) - len(expected) + 1))
+
+
 def homebrew_package_provenance(path):
     path = Path(path).resolve(strict=True)
     if not path.is_file():
@@ -872,13 +889,33 @@ def homebrew_package_provenance(path):
     tap = source.get("tap") if isinstance(source, dict) else None
     source_path = source.get("path") if isinstance(source, dict) else None
     stable_version = versions.get("stable") if isinstance(versions, dict) else None
-    source_name = Path(source_path).name if isinstance(source_path, str) and source_path else ""
+
+    source_identity_valid = False
+    source_kind = None
+    if isinstance(source_path, str) and source_path:
+        source_file = Path(source_path)
+        if source_file.is_absolute() and ".." not in source_file.parts:
+            if is_homebrew_formula_source(source_file, formula, tap):
+                source_identity_valid = True
+                source_kind = "formula-ruby"
+            elif (source_file.parent.name == "api"
+                  and source_file.name == "formula.jws.json"
+                  and receipt.get("loaded_from_api") is True):
+                source_identity_valid = True
+                source_kind = "formula-api"
+            elif (source_file.parent.name == "internal"
+                  and source_file.parent.parent.name == "api"
+                  and re.fullmatch(r"packages\.[A-Za-z0-9_.]+\.jws\.json", source_file.name)
+                  and receipt.get("loaded_from_internal_api") is True):
+                source_identity_valid = True
+                source_kind = "internal-packages-api"
+
     if (not isinstance(receipt.get("homebrew_version"), str) or not receipt["homebrew_version"]
-            or not isinstance(tap, str) or not tap
-            or source.get("spec") != "stable"
-            or stable_version != version
-            or source_name not in (formula + ".rb", "formula.jws.json")):
-        raise RunnerError("Homebrew receipt does not prove formula, stable version and tap: " + str(receipt_path))
+            or not isinstance(tap, str) or not re.fullmatch(r"[^/\s]+/[^/\s]+", tap)
+            or not isinstance(source, dict) or source.get("spec") != "stable"
+            or stable_version != version or not source_identity_valid):
+        raise RunnerError("Homebrew receipt does not prove formula, stable version, tap and source: "
+                          + str(receipt_path))
 
     resolved_receipt = receipt_path.resolve(strict=True)
     if resolved_receipt.parent != keg or not path.is_relative_to(keg):
@@ -891,6 +928,9 @@ def homebrew_package_provenance(path):
         "tap": tap,
         "spec": "stable",
         "source": source_path,
+        "source_kind": source_kind,
+        "loaded_from_api": receipt.get("loaded_from_api") is True,
+        "loaded_from_internal_api": receipt.get("loaded_from_internal_api") is True,
         "homebrew_version": receipt["homebrew_version"],
         "receipt": str(resolved_receipt),
         "receipt_sha256": receipt_sha256,
@@ -898,7 +938,7 @@ def homebrew_package_provenance(path):
 
 
 def package_provenance(path):
-    if sys.platform.startswith("linux"):
+    if platform_name().startswith("linux"):
         try:
             owner = command(["dpkg-query", "-S", str(path)]).splitlines()[0].split(":", 1)[0]
             version = command(["dpkg-query", "-W", "-f=${Version}", owner]).strip()
@@ -912,7 +952,7 @@ def package_provenance(path):
                     return {"manager": "rpm", "package": owner, "version": version}
             except RunnerError:
                 pass
-    if sys.platform == "darwin":
+    if platform_name() == "darwin":
         homebrew = homebrew_package_provenance(path)
         if homebrew is not None:
             return homebrew
@@ -1315,7 +1355,7 @@ def parse_dyld_all_image_infos(data, pointer_size=8):
 
 def current_process_task_dyld_info():
     """Read TASK_DYLD_INFO for this Python process only; never use as child evidence."""
-    if sys.platform != "darwin" or ctypes.sizeof(ctypes.c_void_p) != 8:
+    if platform_name() != "darwin" or ctypes.sizeof(ctypes.c_void_p) != 8:
         raise RunnerError("TASK_DYLD_INFO current-process adapter requires 64-bit macOS")
     try:
         libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
@@ -1847,7 +1887,7 @@ def dependency_state(build, binary):
         raise RunnerError("empty linker command")
     compiler = compiler_state((build / "CMakeCache.txt").read_text())["path"]
     inputs = resolved_link_inputs(line, build, compiler)
-    if sys.platform.startswith("linux"):
+    if platform_name().startswith("linux"):
         loaded_text = command(["ldd", str(binary)])
         loaded = []
         for row in loaded_text.splitlines():
@@ -1861,7 +1901,7 @@ def dependency_state(build, binary):
                 raise RunnerError("runtime dependency not found: " + row.strip())
             elif row.strip() and "linux-vdso" not in row and "statically linked" not in row:
                 raise RunnerError("unrecognized ldd dependency evidence: " + row.strip())
-    elif sys.platform == "darwin":
+    elif platform_name() == "darwin":
         loaded_text = command(["otool", "-L", str(binary)])
         loaded = []
         runtime_install_names = []
@@ -1875,7 +1915,7 @@ def dependency_state(build, binary):
             raise RunnerError("otool returned no linked runtime install names")
     else:
         raise RunnerError("runtime dependency inspection unsupported")
-    if not loaded and sys.platform != "darwin":
+    if not loaded and platform_name() != "darwin":
         raise RunnerError("runtime-loaded shared-library closure unavailable")
     runtime = []
     for value in sorted(set(loaded)):
@@ -1895,7 +1935,7 @@ def dependency_state(build, binary):
     result = {"link_command": line, "link_file": str(link_file.resolve()),
               "link_inputs": linked, "runtime_loaded_libraries": runtime,
               "runtime_inspection": loaded_text}
-    if sys.platform == "darwin":
+    if platform_name() == "darwin":
         result["runtime_install_names"] = sorted(runtime_install_names)
         result["runtime_provenance"] = "deferred-to-each-actual-benchmark-child-sidecar"
     return result
@@ -2365,7 +2405,7 @@ def store_result(output, identity_digest, expected, records, record_id, document
                  fault=None, cases=None, provenance=None):
     if record_id not in expected or record_id in records or (Path(output) / JOURNAL).exists():
         raise RunnerError("unexpected/duplicate record or pending journal")
-    if sys.platform == "darwin" and provenance is None:
+    if platform_name() == "darwin" and provenance is None:
         raise RunnerError("Darwin measurement cannot commit without actual-child provenance")
     if cases is not None:
         validate_record_for_id(record_id, document, cases)
@@ -2744,7 +2784,7 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
         if probe_id not in records:
             if boundary:
                 boundary()
-            if sys.platform == "darwin":
+            if platform_name() == "darwin":
                 transaction = begin_observed_transaction(
                     output, identity_digest, expected, records, probe_id,
                     "BM_EcsAllocationProbe", 0, provenance,
@@ -2785,7 +2825,7 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
                 boundary()
             transaction = None
             transaction_id = None
-            if sys.platform == "darwin":
+            if platform_name() == "darwin":
                 transaction_id = uuid.uuid4().hex
                 stage = output / STAGING / (transaction_id + ".benchmark")
             else:
@@ -2799,7 +2839,7 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
             if command_path.exists() and read_json(command_path, "saved command") != command_record:
                 raise RunnerError("saved command differs from experiment")
             write_immutable(command_path, canonical(command_record))
-            if sys.platform == "darwin":
+            if platform_name() == "darwin":
                 transaction = begin_observed_transaction(
                     output, identity_digest, expected, records, record_id,
                     case, repetition, provenance, transaction_id=transaction_id,
@@ -2812,7 +2852,7 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
                 provenance_info = None
             result = read_json(stage, "benchmark output")
             validate_record(result, case, alloc)
-            if sys.platform == "darwin":
+            if platform_name() == "darwin":
                 commit_observed_result(
                     output, identity_digest, expected, records, transaction,
                     provenance_info["child_pid"], result, provenance_info,
@@ -2895,7 +2935,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             records = recover(
                 output, identity_digest, expected, cases=case_values, apply=False,
                 reject_pending=True,
-                require_provenance=(sys.platform == "darwin"),
+                require_provenance=(platform_name() == "darwin"),
             )
         else:
             if any(path.exists() or path.is_symlink() for path in transaction_paths):
@@ -2979,7 +3019,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             "build_configurations": ["Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"],
             "configure_options": {"preset": "benchmark", "instrumentation": "GE_WORKLOAD_COUNT_NEW"},
             "seed_policy": "No runner seed override; benchmark implementation is pinned by exact Git commit/tree.",
-            "observer_protocol": "darwin-actual-child-v1" if sys.platform == "darwin" else "disabled",
+            "observer_protocol": "darwin-actual-child-v1" if platform_name() == "darwin" else "disabled",
         }
         identity_digest = hashlib.sha256(canonical(base)).hexdigest()
         lock.set_identity_digest(identity_digest)
@@ -3001,7 +3041,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 output, identity_digest, expected, cases=sorted(cases), apply=False,
                 allow_completed=(lifecycle_mode == "verify"),
                 reject_pending=(lifecycle_mode == "verify"),
-                require_provenance=(sys.platform == "darwin"),
+                require_provenance=(platform_name() == "darwin"),
             )
         else:
             (output / RAW).mkdir()
@@ -3071,7 +3111,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 apply=(lifecycle_mode != "verify"),
                 allow_completed=(lifecycle_mode == "verify"),
                 reject_pending=(lifecycle_mode == "verify"),
-                require_provenance=(sys.platform == "darwin"),
+                require_provenance=(platform_name() == "darwin"),
             )
         if lifecycle_mode in (None, "run") and not paused:
             for config, alloc in configurations:
@@ -3095,7 +3135,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 apply=(catalog_complete and lifecycle_mode != "verify"),
                 allow_completed=(lifecycle_mode == "verify"),
                 reject_pending=(lifecycle_mode == "verify"),
-                require_provenance=(sys.platform == "darwin"),
+                require_provenance=(platform_name() == "darwin"),
             )
             result = {"complete": False, "actual_count": len(records),
                       "expected_count": len(expected), "status": "PAUSED"}

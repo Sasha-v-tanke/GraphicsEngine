@@ -23,6 +23,15 @@ configure and before build, then fails closed for any other generator. It never 
 generators or fabricates a linker command. The generator is part of the pinned CMake cache
 identity; use a new session if the generator changes.
 
+Homebrew dependency receipts are validated against Homebrew's documented keg tab fields.
+The source path accepts a tap formula Ruby source under its `Taps/<owner>/homebrew-<repo>/Formula`
+tree, the legacy formula API JWS, or the current internal packages API path
+`api/internal/packages.<bottle-tag>.jws.json`.
+For the internal API form, the receipt must also say `loaded_from_internal_api: true`;
+the bottle tag is constrained to Homebrew's `Utils::Bottles::Tag` token alphabet.
+The source tap, stable spec and stable version must agree with the keg identity. Receipt
+contents are hashed; the path alone is never treated as package/version proof.
+
 Run requires all four snapshots and never invokes CMake; it resumes at the first
 uncommitted measurement ID. Verify checks the pinned snapshots, runtime provenance and
 transaction recovery state without launching measurements. Verify is read-only: it uses

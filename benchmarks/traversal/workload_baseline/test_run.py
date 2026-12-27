@@ -14,22 +14,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import run as runner
 from run import (
     OutputLock, RunnerError, canonical, matrix, planned, recover, smoke_matrix,
     local_link_origin, main, parse_linux_cpuinfo, store_result, validate_probe,
     validate_record, write_manifest, host_state,
 )
 
-
-class _SyntheticLinuxSystem:
-    platform = "linux"
-
-    def __getattr__(self, name):
-        return getattr(sys, name)
-
-
-runner.sys = _SyntheticLinuxSystem()
 
 CASE = "BM_EcsWorkloadScan/1000/2/8/0/real_time"
 IDENTITY_DIGEST = "a" * 64
@@ -476,7 +466,7 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
 
     def test_host_state_linux_path_uses_production_parser(self):
         fixture = self.cpu_record(0)
-        with mock.patch("run.sys.platform", "linux"), \
+        with mock.patch("run.platform_name", return_value="linux"), \
              mock.patch("run.parse_linux_cpuinfo", wraps=parse_linux_cpuinfo) as parser, \
              mock.patch("run.Path.read_text", return_value="MemTotal: 1024 kB\n"), \
              mock.patch("run.Path.glob", return_value=[]), \
@@ -487,7 +477,7 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
 
     def test_host_state_still_fails_closed_without_cpufreq_policy(self):
         fixture = self.cpu_record(0)
-        with mock.patch("run.sys.platform", "linux"), \
+        with mock.patch("run.platform_name", return_value="linux"), \
              mock.patch("run.Path.read_text", return_value="MemTotal: 1024 kB\n"), \
              mock.patch("run.Path.glob", return_value=[]), \
              mock.patch("run.host_id", return_value="fixture-host-id"):
@@ -512,7 +502,7 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
                     return original_read_text(path, *args, **kwargs)
 
                 with (
-                    mock.patch("run.sys.platform", "linux"),
+                    mock.patch("run.platform_name", return_value="linux"),
                     mock.patch("run.Path.glob", return_value=[policy]),
                     mock.patch("run.Path.read_text", autospec=True, side_effect=read_fixture_text),
                 ):
@@ -840,7 +830,7 @@ class DarwinFormatParserTests(unittest.TestCase):
 
     def test_current_process_task_adapter_fails_closed_off_macos(self):
         from run import current_process_task_dyld_info
-        with mock.patch("run.sys.platform", "linux"):
+        with mock.patch("run.platform_name", return_value="linux"):
             with self.assertRaisesRegex(RunnerError, "requires 64-bit macOS"):
                 current_process_task_dyld_info()
 
@@ -1229,7 +1219,7 @@ int main() {
             document, binary, build_provenance, identity, measurement, build_id = (
                 self._sidecar_fixture(output)
             )
-            with mock.patch.object(run.sys, "platform", "darwin"):
+            with mock.patch.object(run, "platform_name", return_value="darwin"):
                 transaction = run.begin_observed_transaction(
                     output, identity, expected, records, measurement,
                     CASE, 0, build_provenance,
@@ -1263,7 +1253,7 @@ int main() {
             (output / "identity.json").write_bytes(canonical({
                 "builds": {"Debug-timing": build_provenance},
             }))
-            with mock.patch.object(run.sys, "platform", "darwin"):
+            with mock.patch.object(run, "platform_name", return_value="darwin"):
                 transaction = run.begin_observed_transaction(
                     output, identity, expected, records, measurement,
                     CASE, 0, build_provenance,
@@ -1309,7 +1299,7 @@ int main() {
             prior_pause = run._PAUSE_SIGNAL
             run._PAUSE_SIGNAL = False
             try:
-                with mock.patch.object(run.sys, "platform", "darwin"), \
+                with mock.patch.object(run, "platform_name", return_value="darwin"), \
                      mock.patch("run.subprocess.Popen", side_effect=fake_popen):
                     provenance_info = run.run_observed_child(
                         ["benchmark", "--benchmark_out=" + str(output / transaction["staging_path"])],
@@ -1345,7 +1335,7 @@ int main() {
             (output / "identity.json").write_bytes(canonical({
                 "builds": {"Debug-timing": build_provenance},
             }))
-            with mock.patch.object(run.sys, "platform", "darwin"):
+            with mock.patch.object(run, "platform_name", return_value="darwin"):
                 transaction = run.begin_observed_transaction(
                     output, identity, expected, records, measurement,
                     CASE, 0, build_provenance,
@@ -1436,7 +1426,7 @@ int main() {
             (output / "identity.json").write_bytes(canonical({
                 "builds": {"Debug-timing": build_provenance},
             }))
-            with mock.patch.object(run.sys, "platform", "darwin"):
+            with mock.patch.object(run, "platform_name", return_value="darwin"):
                 transaction = run.begin_observed_transaction(
                     output, identity, expected, records, measurement,
                     CASE, 0, build_provenance,
@@ -1762,24 +1752,28 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
             library.parent.mkdir(parents=True)
             library.write_bytes(b"fixture Homebrew dylib")
             receipt = {
-                "homebrew_version": "4.6.18-fixture",
+                "homebrew_version": "6.0.22-287-g0a365ff",
+                "loaded_from_api": True,
+                "loaded_from_internal_api": True,
                 "source": {
                     "spec": "stable",
                     "versions": {"stable": "1.0.2"},
-                    "path": "/Users/fixture/Library/Caches/Homebrew/api/formula.jws.json",
+                    "path": ("/Users/fixture/Library/Caches/Homebrew/api/internal/"
+                             "packages.arm64_golden_gate.jws.json"),
                     "tap": "homebrew/core",
                 },
                 "poured_from_bottle": True,
             }
             receipt_path = keg / "INSTALL_RECEIPT.json"
             receipt_path.write_text(json.dumps(receipt))
-            with mock.patch("run.sys.platform", "darwin"):
+            with mock.patch("run.platform_name", return_value="darwin"):
                 evidence = package_provenance(library)
             self.assertEqual(evidence["manager"], "homebrew")
             self.assertEqual(evidence["package"], "glm")
             self.assertEqual(evidence["version"], "1.0.2")
             self.assertEqual(evidence["tap"], "homebrew/core")
             self.assertEqual(evidence["spec"], "stable")
+            self.assertEqual(evidence["source_kind"], "internal-packages-api")
             self.assertEqual(
                 evidence["receipt_sha256"],
                 hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
@@ -1795,30 +1789,136 @@ class LinkedDependencyProvenanceTests(unittest.TestCase):
             library.write_bytes(b"fixture Homebrew dylib")
             receipt_path = keg / "INSTALL_RECEIPT.json"
             receipt = {
-                "homebrew_version": "4.6.18-fixture",
+                "homebrew_version": "6.0.22-287-g0a365ff",
+                "loaded_from_internal_api": True,
                 "source": {
                     "spec": "stable",
                     "versions": {"stable": "1.0.1"},
-                    "path": "/Users/fixture/Library/Caches/Homebrew/api/formula.jws.json",
+                    "path": ("/Users/fixture/Library/Caches/Homebrew/api/internal/"
+                             "packages.arm64_golden_gate.jws.json"),
                     "tap": "homebrew/core",
                 },
             }
             receipt_path.write_text(json.dumps(receipt))
-            with mock.patch("run.sys.platform", "darwin"):
+            with mock.patch("run.platform_name", return_value="darwin"):
                 with self.assertRaisesRegex(RunnerError, "does not prove formula"):
                     package_provenance(library)
 
             receipt["source"]["versions"]["stable"] = "1.0.2"
             receipt["source"]["tap"] = ""
             receipt_path.write_text(json.dumps(receipt))
-            with mock.patch("run.sys.platform", "darwin"):
+            with mock.patch("run.platform_name", return_value="darwin"):
                 with self.assertRaisesRegex(RunnerError, "does not prove formula"):
                     package_provenance(library)
 
             receipt_path.unlink()
             receipt_path.symlink_to(library)
-            with mock.patch("run.sys.platform", "darwin"):
+            with mock.patch("run.platform_name", return_value="darwin"):
                 with self.assertRaisesRegex(RunnerError, "missing or symlinked"):
+                    package_provenance(library)
+
+    def test_homebrew_internal_api_source_path_requires_exact_shape_and_flag(self):
+        from run import package_provenance
+
+        with tempfile.TemporaryDirectory() as directory:
+            keg = Path(directory) / "opt" / "homebrew" / "Cellar" / "glm" / "1.0.2"
+            library = keg / "lib" / "libglm.dylib"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b"fixture Homebrew dylib")
+            receipt_path = keg / "INSTALL_RECEIPT.json"
+            receipt = {
+                "homebrew_version": "6.0.22-287-g0a365ff",
+                "loaded_from_internal_api": True,
+                "source": {
+                    "spec": "stable",
+                    "versions": {"stable": "1.0.2"},
+                    "path": ("/Users/fixture/Library/Caches/Homebrew/api/internal/"
+                             "packages.arm64_golden_gate.jws.json"),
+                    "tap": "homebrew/core",
+                },
+            }
+            receipt_path.write_text(json.dumps(receipt))
+            with mock.patch("run.platform_name", return_value="darwin"):
+                self.assertEqual(package_provenance(library)["version"], "1.0.2")
+
+            invalid_paths = (
+                "/Users/fixture/Library/Caches/Homebrew/api/packages.arm64_golden_gate.jws.json",
+                "/Users/fixture/Library/Caches/Homebrew/api/internal/packages..jws.json",
+                "/Users/fixture/Library/Caches/Homebrew/api/internal/packages.arm64-golden_gate.jws.json",
+                "/Users/fixture/Library/Caches/Homebrew/api/internal/../packages.arm64_golden_gate.jws.json",
+                "api/internal/packages.arm64_golden_gate.jws.json",
+            )
+            for invalid_path in invalid_paths:
+                receipt["source"]["path"] = invalid_path
+                receipt_path.write_text(json.dumps(receipt))
+                with mock.patch("run.platform_name", return_value="darwin"):
+                    with self.subTest(path=invalid_path), self.assertRaisesRegex(
+                        RunnerError, "does not prove formula"
+                    ):
+                        package_provenance(library)
+
+            receipt["source"]["path"] = (
+                "/Users/fixture/Library/Caches/Homebrew/api/internal/"
+                "packages.arm64_golden_gate.jws.json"
+            )
+            receipt["loaded_from_internal_api"] = False
+            receipt_path.write_text(json.dumps(receipt))
+            with mock.patch("run.platform_name", return_value="darwin"):
+                with self.assertRaisesRegex(RunnerError, "does not prove formula"):
+                    package_provenance(library)
+
+    def test_homebrew_formula_api_source_path_remains_supported(self):
+        from run import package_provenance
+
+        with tempfile.TemporaryDirectory() as directory:
+            keg = Path(directory) / "Cellar" / "glm" / "1.0.2"
+            library = keg / "lib" / "libglm.dylib"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b"fixture Homebrew dylib")
+            receipt = {
+                "homebrew_version": "4.6.18-fixture",
+                "loaded_from_api": True,
+                "source": {
+                    "spec": "stable",
+                    "versions": {"stable": "1.0.2"},
+                    "path": "/Users/fixture/Library/Caches/Homebrew/api/formula.jws.json",
+                    "tap": "homebrew/core",
+                },
+            }
+            (keg / "INSTALL_RECEIPT.json").write_text(json.dumps(receipt))
+            with mock.patch("run.platform_name", return_value="darwin"):
+                self.assertEqual(package_provenance(library)["manager"], "homebrew")
+
+    def test_homebrew_formula_source_is_bound_to_the_receipt_tap(self):
+        from run import package_provenance
+
+        with tempfile.TemporaryDirectory() as directory:
+            keg = Path(directory) / "Cellar" / "glm" / "1.0.2"
+            library = keg / "lib" / "libglm.dylib"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b"fixture Homebrew dylib")
+            formula_source = (
+                "/opt/homebrew/Library/Taps/homebrew/homebrew-core/Formula/g/glm.rb"
+            )
+            receipt = {
+                "homebrew_version": "4.6.18-fixture",
+                "source": {
+                    "spec": "stable",
+                    "versions": {"stable": "1.0.2"},
+                    "path": formula_source,
+                    "tap": "homebrew/core",
+                },
+            }
+            (keg / "INSTALL_RECEIPT.json").write_text(json.dumps(receipt))
+            with mock.patch("run.platform_name", return_value="darwin"):
+                self.assertEqual(package_provenance(library)["source_kind"], "formula-ruby")
+
+            receipt["source"]["path"] = (
+                "/opt/homebrew/Library/Taps/other/homebrew-core/Formula/g/glm.rb"
+            )
+            (keg / "INSTALL_RECEIPT.json").write_text(json.dumps(receipt))
+            with mock.patch("run.platform_name", return_value="darwin"):
+                with self.assertRaisesRegex(RunnerError, "does not prove formula"):
                     package_provenance(library)
 
     def test_fetchcontent_archive_requires_version_and_hashes_source_tree(self):
@@ -1901,8 +2001,8 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             import os
             import run
 
-            # This subprocess models the Linux runner contract with fake Linux tools.
-            run.sys.platform = "linux"
+            # Inject the fixture platform without changing the host identity used by OutputLock.
+            run.platform_name = lambda: "linux"
             from pathlib import Path
 
             root = Path(os.environ["GE_FIXTURE_ROOT"])
