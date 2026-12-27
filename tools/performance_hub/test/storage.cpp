@@ -342,8 +342,7 @@ void CreatesOfflineStageWithNativeProvenanceAndTags(const std::filesystem::path&
     CHECK(known_empty.has_value());
     if (known_empty) {
         sqlite3* empty_database = nullptr;
-        const auto empty_open = sqlite3_open(
-                (root / "performance-hub.sqlite3").c_str(), &empty_database);
+        const auto empty_open = sqlite3_open((root / "performance-hub.sqlite3").c_str(), &empty_database);
         CHECK(empty_open == SQLITE_OK);
         sqlite3_stmt* empty_statement = nullptr;
         CHECK(sqlite3_prepare_v2(empty_database,
