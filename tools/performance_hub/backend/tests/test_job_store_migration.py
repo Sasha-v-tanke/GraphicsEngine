@@ -356,5 +356,3 @@ def test_ten_thousand_measurement_jobs_keep_reservations_and_terminal_matrix(
         assert not (tmp_path / "performance-hub.sqlite3").exists()
     finally:
         store.close()
-
-
