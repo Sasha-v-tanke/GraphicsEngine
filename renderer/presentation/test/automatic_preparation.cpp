@@ -43,6 +43,8 @@ public:
     SubmissionProbe() {
         m_active = this;
         vkGetSemaphoreCounterValue = ReadCounter;
+        m_createSemaphore = vkCreateSemaphore;
+        vkCreateSemaphore = CreateSemaphore;
         vkQueueSubmit2 = Submit;
         vkCmdBindVertexBuffers = BindVertex;
         vkDestroyBuffer = DestroyBuffer;
@@ -71,6 +73,7 @@ public:
             vkDestroyQueryPool(Device, m_queries, nullptr);
         }
         vkGetSemaphoreCounterValue = m_readCounter;
+        vkCreateSemaphore = m_createSemaphore;
         vkQueueSubmit2 = m_submit;
         vkCmdBindVertexBuffers = m_bindVertex;
         vkDestroyBuffer = m_destroyBuffer;
@@ -431,6 +434,14 @@ private:
         return m_active->m_present(queue, info);
     }
 
+    static VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice device,
+                                                          const VkSemaphoreCreateInfo* info,
+                                                          const VkAllocationCallbacks* callbacks,
+                                                          VkSemaphore* semaphore) {
+        m_active->Device = device;
+        return m_active->m_createSemaphore(device, info, callbacks, semaphore);
+    }
+
     static VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice device,
                                                           const VkImageViewCreateInfo* info,
                                                           const VkAllocationCallbacks* callbacks,
@@ -492,6 +503,7 @@ private:
 
     inline static SubmissionProbe* m_active = nullptr;
     PFN_vkGetSemaphoreCounterValue m_readCounter = vkGetSemaphoreCounterValue;
+    PFN_vkCreateSemaphore m_createSemaphore = nullptr;
     PFN_vkQueueSubmit2 m_submit = vkQueueSubmit2;
     PFN_vkCmdBindVertexBuffers m_bindVertex = vkCmdBindVertexBuffers;
     PFN_vkDestroyBuffer m_destroyBuffer = vkDestroyBuffer;
