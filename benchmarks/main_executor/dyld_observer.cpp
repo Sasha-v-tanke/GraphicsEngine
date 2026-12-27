@@ -416,7 +416,6 @@ std::string JsonEscape(std::string_view value) {
     return result;
 }
 
-
 bool GetCanonicalPath(const char* path, std::string& canonicalPath) {
     if (path == nullptr || path[0] != '/') {
         return false;
