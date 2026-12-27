@@ -7,8 +7,8 @@ import logging
 import os
 import sqlite3
 import stat
-from contextlib import closing
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import TypeVar
 from uuid import UUID

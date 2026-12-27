@@ -31,11 +31,6 @@ CONTEXT_FIELDS = (
     "os",
     "os_release",
     "architecture",
-    "build_profile",
-    "cpu",
-    "gpu",
-    "machine_name",
-    "tags",
 )
 COUNTER_UNITS = {
     "bytes_per_second": ("bytes/s", "data_rate"),

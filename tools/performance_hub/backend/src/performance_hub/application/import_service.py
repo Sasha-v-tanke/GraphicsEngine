@@ -354,7 +354,16 @@ def read_import_snapshot(
 
 
 def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes:
-    context = report.context
+    raw_document = json.loads(report.raw)
+    raw_context = raw_document.get("context", {})
+    context = {
+        **report.context,
+        **{
+            key: raw_context[key]
+            for key in ("build_profile", "preset_id", "preset_revision", "machine_name", "cpu", "gpu", "tags")
+            if key in raw_context
+        },
+    }
     snapshot = job.snapshot if job is not None else {}
 
     def text_value(key: str) -> str:
@@ -394,20 +403,25 @@ def _wire(report: ParsedReport, import_key: str, job: JobImport | None) -> bytes
         if tags
         else ""
     )
+    for key in ("build_profile", "preset_id", "machine_name", "cpu", "gpu"):
+        if key in context and not isinstance(context[key], str):
+            raise ReportError("invalid_schema", f"context {key} must be a string")
     build_profile = snapshot.get("build_profile")
     if not isinstance(build_profile, str):
         build_profile = text_value("build_profile")
     preset_id = snapshot.get("preset_id")
     if not isinstance(preset_id, str):
-        preset_id = ""
-    elif preset_id:
+        preset_id = text_value("preset_id")
+    if preset_id:
         try:
             UUID(preset_id)
         except ValueError as error:
             raise ReportError("invalid_schema", "runner preset_id is not a UUID") from error
     preset_revision = snapshot.get("revision")
     if type(preset_revision) is not int or preset_revision <= 0:
-        preset_revision = ""
+        preset_revision = context.get("preset_revision", "")
+    if preset_revision != "" and (type(preset_revision) is not int or preset_revision <= 0):
+        raise ReportError("invalid_schema", "context preset_revision must be a positive integer")
     values = [
         "2",
         json.dumps(
