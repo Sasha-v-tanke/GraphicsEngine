@@ -51,10 +51,21 @@ T MakeVulkanHandle(std::uintptr_t value) {
 
 std::atomic_size_t g_observerTestDestroyCalls{0};
 std::atomic_size_t g_observerTestResolverCalls{0};
+std::atomic_bool g_observerTestFirstOriginalCall{false};
+std::atomic_bool g_observerTestOriginalSawUnrecordedBuffer{false};
+NVulkan::NInternal::VulkanBufferDestructionObserver* g_observerTestObserver = nullptr;
 
-VKAPI_ATTR void VKAPI_CALL ObserverTestDestroyBuffer(VkDevice,
-                                                     VkBuffer,
-                                                     const VkAllocationCallbacks*) {
+struct ObserverTestPointerReset {
+    ~ObserverTestPointerReset() {
+        g_observerTestObserver = nullptr;
+    }
+};
+
+VKAPI_ATTR void VKAPI_CALL ObserverTestDestroyBuffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
+    if (!g_observerTestFirstOriginalCall.exchange(true)) {
+        g_observerTestOriginalSawUnrecordedBuffer =
+                g_observerTestObserver != nullptr && g_observerTestObserver->GetDestroyCount(buffer) == 0U;
+    }
     ++g_observerTestDestroyCalls;
 }
 
@@ -78,6 +89,8 @@ TEST(VulkanMemoryAllocator, ScopedBufferDestructionObserverIsolatedAndConcurrent
 
     g_observerTestDestroyCalls = 0;
     g_observerTestResolverCalls = 0;
+    g_observerTestFirstOriginalCall = false;
+    g_observerTestOriginalSawUnrecordedBuffer = false;
     const PFN_vkGetDeviceProcAddr globalResolver = vkGetDeviceProcAddr;
     const PFN_vkDestroyBuffer globalDestroyBuffer = vkDestroyBuffer;
     VulkanBufferDestructionObserver observer;
@@ -93,14 +106,12 @@ TEST(VulkanMemoryAllocator, ScopedBufferDestructionObserverIsolatedAndConcurrent
         ASSERT_NE(resolver, nullptr);
         destroyBuffer = ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device);
         ASSERT_NE(destroyBuffer, nullptr);
-        EXPECT_EQ(resolver(device, "vkCreateBuffer"),
-                  reinterpret_cast<PFN_vkVoidFunction>(ObserverTestOtherFunction));
+        EXPECT_EQ(resolver(device, "vkCreateBuffer"), reinterpret_cast<PFN_vkVoidFunction>(ObserverTestOtherFunction));
         EXPECT_EQ(g_observerTestResolverCalls.load(), 2U);
 
         std::atomic_bool workerUsesOriginalResolver{false};
         std::thread worker{[&] {
-            workerUsesOriginalResolver =
-                    ScopedVulkanDeviceFunctionResolver::GetResolver() == vkGetDeviceProcAddr;
+            workerUsesOriginalResolver = ScopedVulkanDeviceFunctionResolver::GetResolver() == vkGetDeviceProcAddr;
         }};
         worker.join();
         EXPECT_TRUE(workerUsesOriginalResolver.load());
@@ -112,6 +123,13 @@ TEST(VulkanMemoryAllocator, ScopedBufferDestructionObserverIsolatedAndConcurrent
     ASSERT_TRUE(observer.IsRegistered());
     ASSERT_TRUE(observer.Observe(first));
     ASSERT_TRUE(observer.Observe(second));
+    const VkBuffer ordering = MakeVulkanHandle<VkBuffer>(0x103U);
+    ASSERT_TRUE(observer.Observe(ordering));
+    g_observerTestObserver = &observer;
+    ObserverTestPointerReset observerPointerReset;
+    destroyBuffer(device, ordering, nullptr);
+    EXPECT_EQ(observer.GetDestroyCount(ordering), 1U);
+    EXPECT_TRUE(g_observerTestOriginalSawUnrecordedBuffer.load());
 
     constexpr std::size_t workerCount = 8U;
     std::vector<std::thread> workers;
@@ -126,17 +144,17 @@ TEST(VulkanMemoryAllocator, ScopedBufferDestructionObserverIsolatedAndConcurrent
 
     EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U);
     EXPECT_EQ(observer.GetDestroyCount(second), workerCount / 2U);
-    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 1U);
     EXPECT_FALSE(observer.HasFailure());
 
     destroyBuffer(device, first, nullptr);
     EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U + 1U);
-    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 1U);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 2U);
 
     destroyBuffer(wrongDevice, first, nullptr);
     EXPECT_TRUE(observer.HasFailure());
     EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U + 1U);
-    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 2U);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 3U);
 
     VulkanBufferDestructionObserver invalidObserver;
     {
@@ -148,6 +166,92 @@ TEST(VulkanMemoryAllocator, ScopedBufferDestructionObserverIsolatedAndConcurrent
     EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device), nullptr);
     EXPECT_EQ(vkGetDeviceProcAddr, globalResolver);
     EXPECT_EQ(vkDestroyBuffer, globalDestroyBuffer);
+}
+
+struct ObserverTeardownGate {
+    std::mutex Mutex;
+    std::condition_variable Condition;
+    bool Entered = false;
+    bool Released = false;
+};
+
+ObserverTeardownGate* g_observerTeardownGate = nullptr;
+std::atomic_size_t g_observerTeardownDestroyCalls{0};
+
+struct ObserverTeardownGateRegistration {
+    explicit ObserverTeardownGateRegistration(ObserverTeardownGate& gate) {
+        g_observerTeardownGate = &gate;
+    }
+
+    ~ObserverTeardownGateRegistration() {
+        g_observerTeardownGate = nullptr;
+    }
+};
+
+VKAPI_ATTR void VKAPI_CALL ObserverTestBlockingDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {
+    ++g_observerTeardownDestroyCalls;
+    ObserverTeardownGate* gate = g_observerTeardownGate;
+    if (gate == nullptr) {
+        return;
+    }
+
+    std::unique_lock lock{gate->Mutex};
+    gate->Entered = true;
+    gate->Condition.notify_all();
+    gate->Condition.wait_for(lock, std::chrono::seconds{5}, [&] { return gate->Released; });
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ObserverTestBlockingResolver(VkDevice device, const char* name) {
+    if (device == VK_NULL_HANDLE || name == nullptr) {
+        return nullptr;
+    }
+    if (std::string_view{name} == "vkDestroyBuffer") {
+        return reinterpret_cast<PFN_vkVoidFunction>(ObserverTestBlockingDestroyBuffer);
+    }
+    return reinterpret_cast<PFN_vkVoidFunction>(ObserverTestOtherFunction);
+}
+
+TEST(VulkanMemoryAllocator, ObserverCallbackStateSurvivesConcurrentTeardown) {
+    using NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver;
+    using NVulkan::NInternal::VulkanBufferDestructionObserver;
+
+    g_observerTeardownDestroyCalls = 0;
+    ObserverTeardownGate gate;
+    auto observer = std::make_unique<VulkanBufferDestructionObserver>();
+    const VkDevice device = MakeVulkanHandle<VkDevice>(3U);
+    const VkBuffer buffer = MakeVulkanHandle<VkBuffer>(0x104U);
+    PFN_vkDestroyBuffer destroyBuffer = nullptr;
+    {
+        ScopedVulkanDeviceFunctionResolver scope{*observer, ObserverTestBlockingResolver};
+        destroyBuffer = ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device);
+    }
+
+    ASSERT_NE(destroyBuffer, nullptr);
+    ASSERT_TRUE(observer->IsRegistered());
+    ASSERT_TRUE(observer->Observe(buffer));
+    ObserverTeardownGateRegistration gateRegistration{gate};
+    std::jthread worker{[destroyBuffer, device, buffer] { destroyBuffer(device, buffer, nullptr); }};
+    bool callbackEntered = false;
+    {
+        std::unique_lock lock{gate.Mutex};
+        callbackEntered = gate.Condition.wait_for(lock, std::chrono::seconds{5}, [&] { return gate.Entered; });
+    }
+
+    if (callbackEntered) {
+        observer.reset();
+    }
+    {
+        std::scoped_lock lock{gate.Mutex};
+        gate.Released = true;
+    }
+    gate.Condition.notify_all();
+    worker.join();
+    if (!callbackEntered) {
+        observer.reset();
+    }
+
+    EXPECT_TRUE(callbackEntered);
+    EXPECT_EQ(g_observerTeardownDestroyCalls.load(), 1U);
 }
 
 class SubmissionProbe final {
@@ -1762,8 +1866,7 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         NVulkan::NInternal::VulkanBufferDestructionObserver bufferObserver;
         std::unique_ptr<ProbeGameOutput> output;
         {
-            NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver resolverScope{bufferObserver,
-                                                                                  vkGetDeviceProcAddr};
+            NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver resolverScope{bufferObserver, vkGetDeviceProcAddr};
             output = std::make_unique<ProbeGameOutput>(window, config, scene);
         }
         ProbeGameOutput* outputProbe = output.get();

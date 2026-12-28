@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 #include <vector>
+#include <vk_mem_alloc.h>
 #include <vulkan.h>
 
 #include <graphics/backend/completion_access.h>

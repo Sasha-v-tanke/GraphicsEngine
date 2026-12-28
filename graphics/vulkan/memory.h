@@ -2,11 +2,12 @@
 
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <span>
-#include <unordered_map>
 #include <vector>
 #include <vulkan.h>
+
+VK_DEFINE_HANDLE(VmaAllocator)
+VK_DEFINE_HANDLE(VmaAllocation)
 
 #include <GraphicsEngine/graphics/buffer.h>
 #include <GraphicsEngine/graphics/image.h>
@@ -15,24 +16,17 @@
 #include <GraphicsEngine/lib/common/wrapper/non_copyable.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
-#define VMA_KHR_EXTENDED_FLAGS 0
-#define VMA_EXTERNAL_MEMORY_WIN32 0
-#define VMA_NULLABLE
-#define VMA_NOT_NULL
-#define VMA_NOT_NULL_NON_DISPATCHABLE
-#define VMA_NULLABLE_NON_DISPATCHABLE
-
-#include <vk_mem_alloc.h>
-
 namespace NVulkan {
 
 class VulkanDevice;
 
 namespace NInternal {
 
+struct VulkanBufferDestructionObserverState;
+
 class VulkanBufferDestructionObserver final: public NCommon::NonCopyable {
 public:
-    VulkanBufferDestructionObserver() = default;
+    VulkanBufferDestructionObserver();
     ~VulkanBufferDestructionObserver();
 
     [[nodiscard]] bool Observe(VkBuffer buffer);
@@ -43,19 +37,11 @@ public:
 private:
     friend class ScopedVulkanDeviceFunctionResolver;
 
-    void Register(VkDevice device,
-                  PFN_vkDestroyBuffer original,
-                  PFN_vkGetDeviceProcAddr resolver);
-    void Record(VkBuffer buffer);
-    [[nodiscard]] bool IsObserved(VkBuffer buffer) const;
+    void Register(VkDevice device, PFN_vkDestroyBuffer original, PFN_vkGetDeviceProcAddr resolver);
     void Fail();
 
 private:
-    mutable std::mutex m_mutex;
-    VkDevice m_device = VK_NULL_HANDLE;
-    PFN_vkGetDeviceProcAddr m_resolver = nullptr;
-    std::unordered_map<VkBuffer, std::uint64_t> m_destroyCounts;
-    bool m_failure = false;
+    std::shared_ptr<VulkanBufferDestructionObserverState> m_state;
 };
 
 class ScopedVulkanDeviceFunctionResolver final: public NCommon::NonTransferable {
@@ -69,9 +55,7 @@ public:
 
 private:
     static PFN_vkVoidFunction VKAPI_CALL ResolveDeviceFunction(VkDevice device, const char* name);
-    static void VKAPI_CALL DestroyBuffer(VkDevice device,
-                                         VkBuffer buffer,
-                                         const VkAllocationCallbacks* allocator);
+    static void VKAPI_CALL DestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator);
 
 private:
     VulkanBufferDestructionObserver* m_observer = nullptr;

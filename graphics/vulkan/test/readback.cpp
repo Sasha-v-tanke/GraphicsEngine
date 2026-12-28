@@ -15,6 +15,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <vk_mem_alloc.h>
 #include <vulkan.h>
 
 #include <graphics/backend/factory.h>
