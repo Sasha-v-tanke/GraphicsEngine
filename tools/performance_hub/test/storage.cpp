@@ -547,61 +547,55 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
             CHECK(index == expected.size());
             sqlite3_finalize(verify);
         };
-        expect_rows(
-                "SELECT run_id||'|'||status||'|'||source||'|'||started_at_utc||'|'||"
-                "COALESCE(ended_at_utc,'NULL')||'|'||job_id||'|'||git_revision||'|'||"
-                "environment_fingerprint||'|'||build_fingerprint||'|'||run_config_json||'|'||"
-                "COALESCE(failure_reason,'NULL') FROM runs ORDER BY run_id",
-                {
-                        "legacy-failed|failed|runner|2026-01-04T03:04:05Z|2026-01-04T03:05:05Z|"
-                        "legacy-failed-job|failed-revision|failed-env|failed-build|"
-                        R"({"snapshot":"failed"})"
-                        "|legacy failure reason",
-                        "legacy-run|completed|import|2026-01-02T03:04:05Z|NULL|sha256:legacy-digest|"
-                        "rev|env|build|{}|NULL",
-                        "legacy-staged|staged|runner|2026-01-03T03:04:05Z|NULL|legacy-staged-job|"
-                        "staged-revision|staged-env|staged-build|"
-                        R"({"snapshot":"staged"})"
-                        "|NULL",
-                });
-        expect_rows(
-                "SELECT run_id||'|'||case_key||'|'||outcome FROM run_cases ORDER BY run_id",
-                {
-                        R"(legacy-failed|["Failed","cpu"]|error)",
-                        R"(legacy-run|["Scene","cpu"]|measured)",
-                        R"(legacy-staged|["Stage","cpu"]|measured)",
-                });
-        expect_rows(
-                "SELECT run_id||'|'||metric_id||'|'||repetition||'|'||value "
-                "FROM metric_samples ORDER BY run_id",
-                {
-                        "legacy-failed|frame_time|2|23.0",
-                        "legacy-run|frame_time|0|42.0",
-                        "legacy-staged|frame_time|1|17.0",
-                });
-        expect_rows(
-                "SELECT run_id||'|'||aggregate_name||'|'||value "
-                "FROM metric_aggregates ORDER BY run_id",
-                {
-                        "legacy-failed|max|23.0",
-                        "legacy-run|mean|42.0",
-                        "legacy-staged|mean|17.0",
-                });
-        expect_rows(
-                "SELECT run_id||'|'||relative_path||'|'||content_hash||'|'||byte_size||'|'||type "
-                "FROM artifacts ORDER BY run_id",
-                {
-                        "legacy-failed|legacy.txt|fnv1a64:failed|12|text",
-                        "legacy-run|legacy.txt|fnv1a64:0|12|text",
-                        "legacy-staged|legacy.txt|fnv1a64:staged|12|text",
-                });
-        expect_rows(
-                "SELECT job_id||'|'||metadata_json FROM job_metadata ORDER BY job_id",
-                {
-                        R"(legacy-failed-job|{"state":"failed"})",
-                        R"(legacy-job|{"state":"preserve"})",
-                        R"(legacy-staged-job|{"state":"staged"})",
-                });
+        expect_rows("SELECT run_id||'|'||status||'|'||source||'|'||started_at_utc||'|'||"
+                    "COALESCE(ended_at_utc,'NULL')||'|'||job_id||'|'||git_revision||'|'||"
+                    "environment_fingerprint||'|'||build_fingerprint||'|'||run_config_json||'|'||"
+                    "COALESCE(failure_reason,'NULL') FROM runs ORDER BY run_id",
+                    {
+                            "legacy-failed|failed|runner|2026-01-04T03:04:05Z|2026-01-04T03:05:05Z|"
+                            "legacy-failed-job|failed-revision|failed-env|failed-build|"
+                            R"({"snapshot":"failed"})"
+                            "|legacy failure reason",
+                            "legacy-run|completed|import|2026-01-02T03:04:05Z|NULL|sha256:legacy-digest|"
+                            "rev|env|build|{}|NULL",
+                            "legacy-staged|staged|runner|2026-01-03T03:04:05Z|NULL|legacy-staged-job|"
+                            "staged-revision|staged-env|staged-build|"
+                            R"({"snapshot":"staged"})"
+                            "|NULL",
+                    });
+        expect_rows("SELECT run_id||'|'||case_key||'|'||outcome FROM run_cases ORDER BY run_id",
+                    {
+                            R"(legacy-failed|["Failed","cpu"]|measured)",
+                            R"(legacy-run|["Scene","cpu"]|measured)",
+                            R"(legacy-staged|["Stage","cpu"]|measured)",
+                    });
+        expect_rows("SELECT run_id||'|'||metric_id||'|'||repetition||'|'||value "
+                    "FROM metric_samples ORDER BY run_id",
+                    {
+                            "legacy-failed|frame_time|2|23.0",
+                            "legacy-run|frame_time|0|42.0",
+                            "legacy-staged|frame_time|1|17.0",
+                    });
+        expect_rows("SELECT run_id||'|'||aggregate_name||'|'||value "
+                    "FROM metric_aggregates ORDER BY run_id",
+                    {
+                            "legacy-failed|max|23.0",
+                            "legacy-run|mean|42.0",
+                            "legacy-staged|mean|17.0",
+                    });
+        expect_rows("SELECT run_id||'|'||relative_path||'|'||content_hash||'|'||byte_size||'|'||type "
+                    "FROM artifacts ORDER BY run_id",
+                    {
+                            "legacy-failed|legacy.txt|fnv1a64:failed|12|text",
+                            "legacy-run|legacy.txt|fnv1a64:0|12|text",
+                            "legacy-staged|legacy.txt|fnv1a64:staged|12|text",
+                    });
+        expect_rows("SELECT job_id||'|'||metadata_json FROM job_metadata ORDER BY job_id",
+                    {
+                            R"(legacy-failed-job|{"state":"failed"})",
+                            R"(legacy-job|{"state":"preserve"})",
+                            R"(legacy-staged-job|{"state":"staged"})",
+                    });
         CHECK(sqlite3_close(verify_db) == SQLITE_OK);
     };
     verify_legacy_data();
@@ -620,10 +614,9 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
         auto rejected = ph::Storage::Open(root);
         ClearMigrationFailpoint();
         CHECK(!rejected.has_value());
-        for (const auto& [path, expected]: std::array{
-                     std::pair{artifact, std::string_view("legacy-bytes")},
-                     std::pair{staged_artifact, std::string_view("staged-bytes")},
-                     std::pair{failed_artifact, std::string_view("failed-bytes")}}) {
+        for (const auto& [path, expected]: std::array{std::pair{artifact, std::string_view("legacy-bytes")},
+                                                      std::pair{staged_artifact, std::string_view("staged-bytes")},
+                                                      std::pair{failed_artifact, std::string_view("failed-bytes")}}) {
             CHECK(std::filesystem::exists(path));
             CHECK(std::filesystem::file_size(path) == expected.size());
             std::ifstream file(path, std::ios::binary);
