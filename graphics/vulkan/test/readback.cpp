@@ -1,3 +1,5 @@
+#include "external/vma/detail/vma_config.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>

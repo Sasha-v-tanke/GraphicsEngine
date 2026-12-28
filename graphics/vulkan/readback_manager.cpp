@@ -1,4 +1,5 @@
 #include "readback_manager.h"
+#include "external/vma/detail/vma_config.h"
 
 #include <algorithm>
 #include <cstddef>
