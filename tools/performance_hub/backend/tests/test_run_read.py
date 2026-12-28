@@ -1466,7 +1466,8 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
         long_items = [item for item in artifact_items if item["path"] in (relative_a, relative_b)]
         assert [item["path"] for item in long_items] == [relative_a, relative_b]
         assert all(len(item["artifact_id"]) < 512 for item in long_items)
-        for item, expected in zip(long_items, (b"long-artifact-a", b"long-artifact-b"), strict=True):
+        expected_payloads = (b"long-artifact-a", b"long-artifact-b")
+        for item, expected in zip(long_items, expected_payloads, strict=True):
             download = client.get(
                 f"/api/v2/runs/{run_ids[0]}/artifacts/{item['artifact_id']}"
             )

@@ -880,6 +880,10 @@ void ConcurrentJobRunOperationsAreIdempotentAndBounded(const std::filesystem::pa
     CHECK(reconcile_errors.load() == 0);
     CHECK(std::chrono::steady_clock::now() - reconcile_started < std::chrono::seconds(5));
     CHECK(!initial->ReconcileJobRunLink("legacy-other", staged->id, legacy.run_config_json));
+    CHECK(!initial->ReconcileJobRunLink(
+            legacy.job_id,
+            staged->id,
+            R"({"runner_snapshot":{"immutable":"different"}})"));
 
     sqlite3* database = nullptr;
     CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &database) == SQLITE_OK);

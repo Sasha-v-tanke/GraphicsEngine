@@ -781,8 +781,8 @@ def read_run_v2(
             "FROM metric_aggregates a JOIN run_cases c "
             "ON c.run_id=a.run_id AND c.case_key=a.case_key "
             "WHERE a.run_id=? AND c.outcome='measured' AND "
-            "(?=0 OR (a.case_key,a.metric_id,a.aggregate_name)>(SELECT last.case_key,last.metric_id,"
-            "last.aggregate_name FROM metric_aggregates last "
+            "(?=0 OR (a.case_key,a.metric_id,a.aggregate_name)>("
+            "SELECT last.case_key,last.metric_id,last.aggregate_name FROM metric_aggregates last "
             "WHERE last.rowid=? AND last.run_id=?)) "
             "ORDER BY a.case_key,a.metric_id,a.aggregate_name LIMIT ?",
             (
@@ -810,7 +810,9 @@ def read_run_v2(
 
     case_items = case_rows[:case_limit]
     case_next = (
-        _sign_collection_cursor(root, "cases", run_id, case_limit, [int(case_items[-1]["cursor_rowid"])])
+        _sign_collection_cursor(
+            root, "cases", run_id, case_limit, [int(case_items[-1]["cursor_rowid"])]
+        )
         if len(case_rows) > case_limit and case_items
         else None
     )
@@ -1063,7 +1065,8 @@ def read_case_samples_v2(
             "JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
             "WHERE a.run_id=? AND a.case_key=? AND c.outcome='measured' AND "
             "(?=0 OR (a.metric_id,a.aggregate_name)>(SELECT last.metric_id,last.aggregate_name "
-            "FROM metric_aggregates last WHERE last.rowid=? AND last.run_id=? AND last.case_key=?)) "
+            "FROM metric_aggregates last "
+            "WHERE last.rowid=? AND last.run_id=? AND last.case_key=?)) "
             "ORDER BY a.metric_id,a.aggregate_name LIMIT ?",
             (
                 str(run_id),
@@ -1166,7 +1169,9 @@ def read_artifacts_v2(
             "Artifact inventory page exceeds the 64 MiB verification budget; reduce limit",
         )
     next_cursor = (
-        _sign_collection_cursor(root, "artifacts", run_id, limit, [int(selected[-1]["cursor_rowid"])])
+        _sign_collection_cursor(
+            root, "artifacts", run_id, limit, [int(selected[-1]["cursor_rowid"])]
+        )
         if len(rows) > limit and selected
         else None
     )

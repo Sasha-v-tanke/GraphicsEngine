@@ -477,7 +477,8 @@ def test_real_native_import_artifact_crash_and_job_link_recovery(
     recovered = import_report(source, root, native_import, job=job)
     assert recovered.run_id == str(job.run_link_id)
     assert recovered.already_imported is (crash_point == "after-completion-commit")
-    assert (root / "runs" / recovered.run_id / "reports" / "google-benchmark.json").read_bytes() == raw
+    imported_report = root / "runs" / recovered.run_id / "reports" / "google-benchmark.json"
+    assert imported_report.read_bytes() == raw
     immutable = finalize_job_run(
         root, native_import, job, "failed", "must not downgrade completed Run"
     )
