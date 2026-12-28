@@ -1314,7 +1314,7 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
     run_ids = _create_v2_database(data_root)
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
-    long_case = json.dumps(["a" * 2010, "cpu"], separators=(",", ":"))
+    long_case = json.dumps(["A" * 2010, "cpu"], separators=(",", ":"))
     second_case = json.dumps(["z", "cpu"], separators=(",", ":"))
     metric_a = "metric-" + "a" * 2000
     metric_b = "metric-" + "b" * 2000

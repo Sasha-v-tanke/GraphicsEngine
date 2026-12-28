@@ -1039,32 +1039,39 @@ def read_case_samples_v2(
         if case is None:
             raise ApiError(404, "case_not_found", "Run case does not exist")
         rows = db.execute(
-            "SELECT s.metric_id,d.group_path,d.unit,d.optimization,s.repetition,s.value "
+            "SELECT s.rowid AS cursor_rowid,s.metric_id,d.group_path,d.unit,d.optimization,"
+            "s.repetition,s.value "
             "FROM metric_samples s JOIN metric_descriptors d ON d.metric_id=s.metric_id "
             "JOIN run_cases c ON c.run_id=s.run_id AND c.case_key=s.case_key "
-            "WHERE s.run_id=? AND s.case_key=? AND c.outcome='measured' "
-            "AND (s.repetition,s.metric_id)>(?,?) "
+            "WHERE s.run_id=? AND s.case_key=? AND c.outcome='measured' AND "
+            "(?=0 OR (s.repetition,s.metric_id)>(SELECT last.repetition,last.metric_id "
+            "FROM metric_samples last WHERE last.rowid=? AND last.run_id=? AND last.case_key=?)) "
             "ORDER BY s.repetition,s.metric_id LIMIT ?",
             (
                 str(run_id),
                 case_id,
-                -1 if sample_after is None else sample_after[0],
-                "" if sample_after is None else sample_after[1],
+                0 if sample_after is None else sample_after[0],
+                0 if sample_after is None else sample_after[0],
+                str(run_id),
+                case_id,
                 limit + 1,
             ),
         ).fetchall()
         aggregates = db.execute(
-            "SELECT a.metric_id,d.unit,a.aggregate_name,a.value "
+            "SELECT a.rowid AS cursor_rowid,a.metric_id,d.unit,a.aggregate_name,a.value "
             "FROM metric_aggregates a JOIN metric_descriptors d ON d.metric_id=a.metric_id "
             "JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
-            "WHERE a.run_id=? AND a.case_key=? AND c.outcome='measured' "
-            "AND (a.metric_id,a.aggregate_name)>(?,?) "
+            "WHERE a.run_id=? AND a.case_key=? AND c.outcome='measured' AND "
+            "(?=0 OR (a.metric_id,a.aggregate_name)>(SELECT last.metric_id,last.aggregate_name "
+            "FROM metric_aggregates last WHERE last.rowid=? AND last.run_id=? AND last.case_key=?)) "
             "ORDER BY a.metric_id,a.aggregate_name LIMIT ?",
             (
                 str(run_id),
                 case_id,
-                "" if aggregate_after is None else aggregate_after[0],
-                "" if aggregate_after is None else aggregate_after[1],
+                0 if aggregate_after is None else aggregate_after[0],
+                0 if aggregate_after is None else aggregate_after[0],
+                str(run_id),
+                case_id,
                 aggregate_limit + 1,
             ),
         ).fetchall()
@@ -1076,7 +1083,7 @@ def read_case_samples_v2(
             "samples",
             run_id,
             limit,
-            [selected[-1]["repetition"], selected[-1]["metric_id"]],
+            [int(selected[-1]["cursor_rowid"])],
             case_id,
         )
         if len(rows) > limit and selected
@@ -1088,7 +1095,7 @@ def read_case_samples_v2(
             "sample_aggregates",
             run_id,
             aggregate_limit,
-            [aggregate_items[-1]["metric_id"], aggregate_items[-1]["aggregate_name"]],
+            [int(aggregate_items[-1]["cursor_rowid"])],
             case_id,
         )
         if len(aggregates) > aggregate_limit and aggregate_items
