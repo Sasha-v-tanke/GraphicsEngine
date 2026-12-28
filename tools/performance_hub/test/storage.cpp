@@ -432,11 +432,22 @@ void ClearMigrationFailpoint() {
 }
 
 void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path& root) {
-    std::filesystem::create_directories(root / "runs" / "legacy-run");
+    for (const auto* run_id: {"legacy-run", "legacy-staged", "legacy-failed"})
+        std::filesystem::create_directories(root / "runs" / run_id);
     const auto artifact = root / "runs" / "legacy-run" / "legacy.txt";
+    const auto staged_artifact = root / "runs" / "legacy-staged" / "legacy.txt";
+    const auto failed_artifact = root / "runs" / "legacy-failed" / "legacy.txt";
     {
         std::ofstream file(artifact, std::ios::binary);
         file << "legacy-bytes";
+    }
+    {
+        std::ofstream file(staged_artifact, std::ios::binary);
+        file << "staged-bytes";
+    }
+    {
+        std::ofstream file(failed_artifact, std::ios::binary);
+        file << "failed-bytes";
     }
     sqlite3* raw = nullptr;
     const auto database = root / "performance-hub.sqlite3";
@@ -476,13 +487,34 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                   "build_fingerprint,run_config_json,failure_reason) VALUES("
                   "'legacy-run','completed','import','2026-01-02T03:04:05Z','sha256:legacy-digest','rev','env','build',"
                   "'{}',NULL);"
+                  "INSERT INTO runs(run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,"
+                  "environment_fingerprint,build_fingerprint,run_config_json,failure_reason) VALUES("
+                  "'legacy-staged','staged','runner','2026-01-03T03:04:05Z',NULL,'legacy-staged-job',"
+                  "'staged-revision','staged-env','staged-build','{\"snapshot\":\"staged\"}',NULL);"
+                  "INSERT INTO runs(run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,"
+                  "environment_fingerprint,build_fingerprint,run_config_json,failure_reason) VALUES("
+                  "'legacy-failed','failed','runner','2026-01-04T03:04:05Z','2026-01-04T03:05:05Z',"
+                  "'legacy-failed-job','failed-revision','failed-env','failed-build',"
+                  "'{\"snapshot\":\"failed\"}','legacy failure reason');"
                   "INSERT INTO run_cases VALUES('legacy-run','[\"Scene\",\"cpu\"]','measured');"
+                  "INSERT INTO run_cases VALUES('legacy-staged','[\"Stage\",\"cpu\"]','measured');"
+                  "INSERT INTO run_cases VALUES('legacy-failed','[\"Failed\",\"cpu\"]','measured');"
                   "INSERT INTO metric_descriptors VALUES('frame_time','render','ns','minimize','mean');"
                   "INSERT INTO metric_samples VALUES('legacy-run','[\"Scene\",\"cpu\"]','frame_time',0,42);"
+                  "INSERT INTO metric_samples VALUES('legacy-staged','[\"Stage\",\"cpu\"]','frame_time',1,17);"
+                  "INSERT INTO metric_samples VALUES('legacy-failed','[\"Failed\",\"cpu\"]','frame_time',2,23);"
                   "INSERT INTO metric_aggregates VALUES('legacy-run','[\"Scene\",\"cpu\"]','frame_time','mean',42);"
+                  "INSERT INTO metric_aggregates VALUES('legacy-staged','[\"Stage\",\"cpu\"]','frame_time','mean',17);"
+                  "INSERT INTO metric_aggregates VALUES('legacy-failed','[\"Failed\",\"cpu\"]','frame_time','max',23);"
                   "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
                   "VALUES('legacy-run','legacy.txt','fnv1a64:0',12,'text');"
-                  "INSERT INTO job_metadata VALUES('legacy-job','{\"state\":\"preserve\"}');",
+                  "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+                  "VALUES('legacy-staged','legacy.txt','fnv1a64:staged',12,'text');"
+                  "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+                  "VALUES('legacy-failed','legacy.txt','fnv1a64:failed',12,'text');"
+                  "INSERT INTO job_metadata VALUES('legacy-job','{\"state\":\"preserve\"}');"
+                  "INSERT INTO job_metadata VALUES('legacy-staged-job','{\"state\":\"staged\"}');"
+                  "INSERT INTO job_metadata VALUES('legacy-failed-job','{\"state\":\"failed\"}');",
                   nullptr,
                   nullptr,
                   nullptr) == SQLITE_OK);
@@ -496,6 +528,83 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
     const std::string original_runs_schema(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)));
     sqlite3_finalize(statement);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
+
+    const auto verify_legacy_data = [&] {
+        sqlite3* verify_db = nullptr;
+        CHECK(sqlite3_open(database.c_str(), &verify_db) == SQLITE_OK);
+        const auto expect_rows = [&](const char* sql, const std::vector<std::string>& expected) {
+            sqlite3_stmt* verify = nullptr;
+            CHECK(sqlite3_prepare_v2(verify_db, sql, -1, &verify, nullptr) == SQLITE_OK);
+            std::size_t index = 0;
+            while (sqlite3_step(verify) == SQLITE_ROW) {
+                CHECK(index < expected.size());
+                const auto* value = sqlite3_column_text(verify, 0);
+                CHECK(value != nullptr);
+                if (value != nullptr && index < expected.size())
+                    CHECK(std::string(reinterpret_cast<const char*>(value)) == expected[index]);
+                ++index;
+            }
+            CHECK(index == expected.size());
+            sqlite3_finalize(verify);
+        };
+        expect_rows(
+                "SELECT run_id||'|'||status||'|'||source||'|'||started_at_utc||'|'||"
+                "COALESCE(ended_at_utc,'NULL')||'|'||job_id||'|'||git_revision||'|'||"
+                "environment_fingerprint||'|'||build_fingerprint||'|'||run_config_json||'|'||"
+                "COALESCE(failure_reason,'NULL') FROM runs ORDER BY run_id",
+                {
+                        "legacy-failed|failed|runner|2026-01-04T03:04:05Z|2026-01-04T03:05:05Z|"
+                        "legacy-failed-job|failed-revision|failed-env|failed-build|"
+                        R"({"snapshot":"failed"})"
+                        "|legacy failure reason",
+                        "legacy-run|completed|import|2026-01-02T03:04:05Z|NULL|sha256:legacy-digest|"
+                        "rev|env|build|{}|NULL",
+                        "legacy-staged|staged|runner|2026-01-03T03:04:05Z|NULL|legacy-staged-job|"
+                        "staged-revision|staged-env|staged-build|"
+                        R"({"snapshot":"staged"})"
+                        "|NULL",
+                });
+        expect_rows(
+                "SELECT run_id||'|'||case_key||'|'||outcome FROM run_cases ORDER BY run_id",
+                {
+                        R"(legacy-failed|["Failed","cpu"]|error)",
+                        R"(legacy-run|["Scene","cpu"]|measured)",
+                        R"(legacy-staged|["Stage","cpu"]|measured)",
+                });
+        expect_rows(
+                "SELECT run_id||'|'||metric_id||'|'||repetition||'|'||value "
+                "FROM metric_samples ORDER BY run_id",
+                {
+                        "legacy-failed|frame_time|2|23.0",
+                        "legacy-run|frame_time|0|42.0",
+                        "legacy-staged|frame_time|1|17.0",
+                });
+        expect_rows(
+                "SELECT run_id||'|'||aggregate_name||'|'||value "
+                "FROM metric_aggregates ORDER BY run_id",
+                {
+                        "legacy-failed|max|23.0",
+                        "legacy-run|mean|42.0",
+                        "legacy-staged|mean|17.0",
+                });
+        expect_rows(
+                "SELECT run_id||'|'||relative_path||'|'||content_hash||'|'||byte_size||'|'||type "
+                "FROM artifacts ORDER BY run_id",
+                {
+                        "legacy-failed|legacy.txt|fnv1a64:failed|12|text",
+                        "legacy-run|legacy.txt|fnv1a64:0|12|text",
+                        "legacy-staged|legacy.txt|fnv1a64:staged|12|text",
+                });
+        expect_rows(
+                "SELECT job_id||'|'||metadata_json FROM job_metadata ORDER BY job_id",
+                {
+                        R"(legacy-failed-job|{"state":"failed"})",
+                        R"(legacy-job|{"state":"preserve"})",
+                        R"(legacy-staged-job|{"state":"staged"})",
+                });
+        CHECK(sqlite3_close(verify_db) == SQLITE_OK);
+    };
+    verify_legacy_data();
 
     constexpr std::array phases{
             "replacement-table",
@@ -511,12 +620,15 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
         auto rejected = ph::Storage::Open(root);
         ClearMigrationFailpoint();
         CHECK(!rejected.has_value());
-        CHECK(std::filesystem::exists(artifact));
-        CHECK(std::filesystem::file_size(artifact) == 12);
-        {
-            std::ifstream file(artifact, std::ios::binary);
+        for (const auto& [path, expected]: std::array{
+                     std::pair{artifact, std::string_view("legacy-bytes")},
+                     std::pair{staged_artifact, std::string_view("staged-bytes")},
+                     std::pair{failed_artifact, std::string_view("failed-bytes")}}) {
+            CHECK(std::filesystem::exists(path));
+            CHECK(std::filesystem::file_size(path) == expected.size());
+            std::ifstream file(path, std::ios::binary);
             const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-            CHECK(bytes == "legacy-bytes");
+            CHECK(bytes == expected);
         }
         CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
         CHECK(sqlite3_prepare_v2(raw,
@@ -563,12 +675,12 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                                  &statement,
                                  nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(statement) == SQLITE_ROW);
-        CHECK(sqlite3_column_int(statement, 0) == 1);
-        CHECK(sqlite3_column_int(statement, 1) == 1);
-        CHECK(sqlite3_column_int(statement, 2) == 1);
-        CHECK(sqlite3_column_int(statement, 3) == 1);
-        CHECK(sqlite3_column_int(statement, 4) == 1);
-        CHECK(sqlite3_column_int(statement, 5) == 1);
+        CHECK(sqlite3_column_int(statement, 0) == 3);
+        CHECK(sqlite3_column_int(statement, 1) == 3);
+        CHECK(sqlite3_column_int(statement, 2) == 3);
+        CHECK(sqlite3_column_int(statement, 3) == 3);
+        CHECK(sqlite3_column_int(statement, 4) == 3);
+        CHECK(sqlite3_column_int(statement, 5) == 3);
         CHECK(sqlite3_column_int(statement, 6) == 0);
         CHECK(sqlite3_column_int(statement, 7) == 0);
         CHECK(sqlite3_column_int(statement, 8) == 0);

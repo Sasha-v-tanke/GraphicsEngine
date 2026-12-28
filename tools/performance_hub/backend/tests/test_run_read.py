@@ -5,6 +5,7 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import pytest
@@ -1039,6 +1040,17 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(
                     ("2026-12-27T00:00:00Z", "2026-12-27T23:59:59Z"),
                 )
             ),
+            "started_at_range_asc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_started_at_range_asc_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "AND started_at_utc>=? AND started_at_utc<=? "
+                    "ORDER BY started_at_utc ASC,history_seq DESC,run_id DESC LIMIT 100",
+                    ("2026-12-27T00:00:00Z", "2026-12-27T23:59:59Z"),
+                )
+            ),
             "status_filter": " ".join(
                 str(row[3])
                 for row in db.execute(
@@ -1158,6 +1170,7 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(
         "source_asc": "runs_source_asc_sort_idx",
         "source_desc": "runs_source_desc_sort_idx",
         "started_at_range": "runs_started_at_range_desc_idx",
+        "started_at_range_asc": "runs_started_at_range_asc_idx",
         "status_filter": "runs_status_history_idx",
         "source_filter": "runs_source_history_idx",
         "branch_filter": "runs_git_branch_history_idx",
@@ -1294,3 +1307,160 @@ def test_v2_artifact_missing_and_unsupported_states_are_typed(tmp_path: Path) ->
         assert unsupported["availability"] == "unsupported"
         response = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/{unsupported['artifact_id']}")
         assert response.status_code == 422
+
+
+def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    long_case = json.dumps(["a" * 2010, "cpu"], separators=(",", ":"))
+    second_case = json.dumps(["z", "cpu"], separators=(",", ":"))
+    metric_a = "metric-" + "a" * 2000
+    metric_b = "metric-" + "b" * 2000
+    aggregate_a = "aggregate-" + "a" * 2000
+    aggregate_b = "aggregate-" + "b" * 2000
+    relative_a = "reports/" + "/".join(f"d{index}-" + "x" * 175 for index in range(12)) + "/a.json"
+    relative_b = relative_a[:-6] + "z.json"
+    database = data_root / "performance-hub.sqlite3"
+
+    def write_artifact(relative: str, payload: bytes) -> None:
+        value = 0xCBF29CE484222325
+        for byte in payload:
+            value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        path = data_root / "runs" / run_ids[0] / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute(
+                "INSERT INTO artifacts VALUES (?, ?, ?, ?, 'text')",
+                (run_ids[0], relative, f"fnv1a64:{value:x}", len(payload)),
+            )
+
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO run_cases VALUES (?, ?, 'measured')", (run_ids[0], long_case))
+        db.execute("INSERT INTO run_cases VALUES (?, ?, 'measured')", (run_ids[0], second_case))
+        db.executemany(
+            "INSERT INTO metric_descriptors VALUES (?, 'long', 'count', 'neutral', 'mean')",
+            [(metric_a,), (metric_b,)],
+        )
+        for metric in (metric_a, metric_b):
+            db.execute(
+                "INSERT INTO metric_samples VALUES (?, ?, ?, 0, 7)",
+                (run_ids[0], long_case, metric),
+            )
+        db.executemany(
+            "INSERT INTO metric_aggregates VALUES (?, ?, ?, ?, 7)",
+            [
+                (run_ids[0], long_case, metric_a, aggregate_a),
+                (run_ids[0], long_case, metric_a, aggregate_b),
+            ],
+        )
+    write_artifact(relative_a, b"long-artifact-a")
+    write_artifact(relative_b, b"long-artifact-b")
+
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        detail = client.get(
+            f"/api/v2/runs/{run_ids[0]}",
+            params={"case_limit": 1, "metric_limit": 1, "aggregate_limit": 1, "artifact_limit": 1},
+        )
+        assert detail.status_code == 200, detail.text
+        first = detail.json()
+        for key in ("cases", "metrics", "aggregates", "artifacts"):
+            assert first[key]["next_cursor"]
+            assert len(first[key]["next_cursor"]) < 512
+        assert first["cases"]["items"][0]["case_id"] == long_case
+        assert first["metrics"]["items"][0]["metric_id"] == metric_a
+        assert first["aggregates"]["items"][0]["aggregate_name"] == aggregate_a
+        assert "cursor_rowid" not in first["cases"]["items"][0]
+        assert "case_cursor_rowid" not in first["metrics"]["items"][0]
+        assert "metric_cursor_rowid" not in first["metrics"]["items"][0]
+        assert "cursor_rowid" not in first["aggregates"]["items"][0]
+
+        case_page = client.get(
+            f"/api/v2/runs/{run_ids[0]}",
+            params={"case_limit": 1, "case_cursor": first["cases"]["next_cursor"]},
+        )
+        assert case_page.status_code == 200, case_page.text
+        assert case_page.json()["cases"]["items"][0]["case_id"] == second_case
+        assert client.get(
+            f"/api/v2/runs/{run_ids[1]}",
+            params={"case_limit": 1, "case_cursor": first["cases"]["next_cursor"]},
+        ).status_code == 422
+
+        metric_page = client.get(
+            f"/api/v2/runs/{run_ids[0]}",
+            params={"metric_limit": 1, "metric_cursor": first["metrics"]["next_cursor"]},
+        )
+        assert metric_page.status_code == 200, metric_page.text
+        assert metric_page.json()["metrics"]["items"][0]["metric_id"] == metric_b
+
+        aggregate_page = client.get(
+            f"/api/v2/runs/{run_ids[0]}",
+            params={"aggregate_limit": 1, "aggregate_cursor": first["aggregates"]["next_cursor"]},
+        )
+        assert aggregate_page.status_code == 200, aggregate_page.text
+        assert aggregate_page.json()["aggregates"]["items"][0]["aggregate_name"] == aggregate_b
+
+        encoded_case = quote(long_case, safe="")
+        samples = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{encoded_case}/samples?limit=1&aggregate_limit=1"
+        )
+        assert samples.status_code == 200, samples.text
+        sample_first = samples.json()
+        assert sample_first["items"][0]["metric_id"] == metric_a
+        assert "cursor_rowid" not in sample_first["items"][0]
+        assert sample_first["next_cursor"] and len(sample_first["next_cursor"]) < 512
+        assert sample_first["aggregates"]["next_cursor"]
+        assert len(sample_first["aggregates"]["next_cursor"]) < 512
+        sample_second = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{encoded_case}/samples",
+            params={
+                "limit": 1,
+                "cursor": sample_first["next_cursor"],
+                "aggregate_limit": 1,
+                "aggregate_cursor": sample_first["aggregates"]["next_cursor"],
+            },
+        )
+        assert sample_second.status_code == 200, sample_second.text
+        assert sample_second.json()["items"][0]["metric_id"] == metric_b
+        assert sample_second.json()["aggregates"]["items"][0]["aggregate_name"] == aggregate_b
+        tampered = sample_first["next_cursor"][:-1] + (
+            "A" if sample_first["next_cursor"][-1] != "A" else "B"
+        )
+        assert client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{encoded_case}/samples",
+            params={"cursor": tampered},
+        ).status_code == 422
+
+        artifact_page = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts?limit=1"
+        )
+        assert artifact_page.status_code == 200, artifact_page.text
+        artifact_items = list(artifact_page.json()["items"])
+        cursor = artifact_page.json()["next_cursor"]
+        while cursor is not None:
+            assert len(cursor) < 512
+            next_page = client.get(
+                f"/api/v2/runs/{run_ids[0]}/artifacts",
+                params={"limit": 1, "cursor": cursor},
+            )
+            assert next_page.status_code == 200, next_page.text
+            page = next_page.json()
+            artifact_items.extend(page["items"])
+            cursor = page["next_cursor"]
+        long_items = [item for item in artifact_items if item["path"] in (relative_a, relative_b)]
+        assert [item["path"] for item in long_items] == [relative_a, relative_b]
+        assert all(len(item["artifact_id"]) < 512 for item in long_items)
+        for item, expected in zip(long_items, (b"long-artifact-a", b"long-artifact-b"), strict=True):
+            download = client.get(
+                f"/api/v2/runs/{run_ids[0]}/artifacts/{item['artifact_id']}"
+            )
+            assert download.status_code == 200, download.text
+            assert download.content == expected
+        assert client.get(
+            f"/api/v2/runs/{run_ids[1]}/artifacts/{long_items[0]['artifact_id']}"
+        ).status_code == 404

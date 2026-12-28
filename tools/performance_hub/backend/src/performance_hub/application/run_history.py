@@ -307,11 +307,11 @@ def _sign_collection_cursor(
     kind: str,
     run_id: UUID,
     limit: int,
-    last: list[Any],
+    last: list[int],
     case_id: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
-        "v": 1,
+        "v": 2,
         "api_version": 2,
         "kind": kind,
         "run_id": str(run_id),
@@ -319,7 +319,7 @@ def _sign_collection_cursor(
         "last": last,
     }
     if case_id is not None:
-        payload["case_id"] = case_id
+        payload["case_digest"] = hashlib.sha256(case_id.encode("utf-8")).hexdigest()
     return _sign_cursor(root, payload)
 
 
@@ -356,40 +356,38 @@ def _verify_collection_cursor(
         payload = _decode_signed_token(root, token)
         expected_keys = {"v", "api_version", "kind", "run_id", "limit", "last"}
         if case_id is not None:
-            expected_keys.add("case_id")
+            expected_keys.add("case_digest")
         if (
             set(payload) != expected_keys
             or type(payload["v"]) is not int
-            or payload["v"] != 1
+            or payload["v"] != 2
             or type(payload["api_version"]) is not int
             or payload["api_version"] != 2
             or payload["kind"] != kind
             or payload["run_id"] != str(run_id)
             or type(payload["limit"]) is not int
             or payload["limit"] != limit
-            or (case_id is not None and payload["case_id"] != case_id)
+            or (
+                case_id is not None
+                and payload["case_digest"] != hashlib.sha256(case_id.encode("utf-8")).hexdigest()
+            )
             or not isinstance(payload["last"], list)
         ):
             raise ValueError("cursor scope")
         lengths = {
             "cases": 1,
             "metrics": 2,
-            "aggregates": 3,
-            "samples": 2,
-            "sample_aggregates": 2,
+            "aggregates": 1,
+            "samples": 1,
+            "sample_aggregates": 1,
             "artifacts": 1,
         }
         last = payload["last"]
-        if len(last) != lengths[kind] or not all(isinstance(item, str) and item for item in last):
-            if (
-                kind != "samples"
-                or len(last) != 2
-                or type(last[0]) is not int
-                or last[0] < 0
-                or not isinstance(last[1], str)
-                or not last[1]
-            ):
-                raise ValueError("cursor position")
+        if (
+            len(last) != lengths[kind]
+            or not all(type(item) is int and item > 0 for item in last)
+        ):
+            raise ValueError("cursor position")
         return last
     except (
         ValueError,
@@ -406,35 +404,35 @@ def _verify_collection_cursor(
         ) from None
 
 
-def _artifact_id(root: Path, run_id: UUID, relative_path: str) -> str:
+def _artifact_id(root: Path, run_id: UUID, row_id: int) -> str:
     return _sign_cursor(
         root,
         {
-            "v": 1,
+            "v": 2,
             "api_version": 2,
             "kind": "artifact",
             "run_id": str(run_id),
-            "path": relative_path,
+            "row_id": row_id,
         },
     )
 
 
-def _artifact_path_from_id(root: Path, run_id: UUID, artifact_id: str) -> str:
+def _artifact_row_id_from_id(root: Path, run_id: UUID, artifact_id: str) -> int:
     try:
         payload = _decode_signed_token(root, artifact_id)
         if (
-            set(payload) != {"v", "api_version", "kind", "run_id", "path"}
+            set(payload) != {"v", "api_version", "kind", "run_id", "row_id"}
             or type(payload["v"]) is not int
-            or payload["v"] != 1
+            or payload["v"] != 2
             or type(payload["api_version"]) is not int
             or payload["api_version"] != 2
             or payload["kind"] != "artifact"
             or payload["run_id"] != str(run_id)
-            or not isinstance(payload["path"], str)
-            or not payload["path"]
+            or type(payload["row_id"]) is not int
+            or payload["row_id"] <= 0
         ):
             raise ValueError("artifact token scope")
-        return payload["path"]
+        return payload["row_id"]
     except (
         ValueError,
         TypeError,
@@ -741,52 +739,78 @@ def read_run_v2(
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
         case_rows = db.execute(
-            "SELECT c.case_key AS case_id,c.outcome,(SELECT COUNT(*) FROM metric_samples s "
+            "SELECT c.rowid AS cursor_rowid,c.case_key AS case_id,c.outcome,"
+            "(SELECT COUNT(*) FROM metric_samples s "
             "WHERE s.run_id=c.run_id AND s.case_key=c.case_key) AS sample_count "
-            "FROM run_cases c WHERE c.run_id=? AND c.case_key>? ORDER BY c.case_key LIMIT ?",
-            (str(run_id), "" if case_after is None else case_after[0], case_limit + 1),
+            "FROM run_cases c WHERE c.run_id=? AND "
+            "(?=0 OR c.case_key>(SELECT last.case_key FROM run_cases last "
+            "WHERE last.rowid=? AND last.run_id=?)) "
+            "ORDER BY c.case_key LIMIT ?",
+            (
+                str(run_id),
+                0 if case_after is None else case_after[0],
+                0 if case_after is None else case_after[0],
+                str(run_id),
+                case_limit + 1,
+            ),
         ).fetchall()
         metric_rows = db.execute(
-            "SELECT s.case_key,s.metric_id,d.group_path,d.unit,d.optimization,"
+            "SELECT c.rowid AS case_cursor_rowid,d.rowid AS metric_cursor_rowid,"
+            "s.case_key,s.metric_id,d.group_path,d.unit,d.optimization,"
             "COUNT(*) AS sample_count,MIN(s.value) AS minimum,MAX(s.value) AS maximum,"
             "AVG(s.value) AS mean "
             "FROM metric_samples s JOIN metric_descriptors d ON d.metric_id=s.metric_id "
             "JOIN run_cases c ON c.run_id=s.run_id AND c.case_key=s.case_key "
             "WHERE s.run_id=? AND c.outcome='measured' AND "
-            "(s.case_key,s.metric_id)>(?,?) "
+            "(?=0 OR (s.case_key,s.metric_id)>(SELECT last_case.case_key,last_metric.metric_id "
+            "FROM run_cases last_case JOIN metric_descriptors last_metric "
+            "ON last_metric.rowid=? WHERE last_case.rowid=? AND last_case.run_id=?)) "
             "GROUP BY s.case_key,s.metric_id,d.group_path,d.unit,d.optimization "
             "ORDER BY s.case_key,s.metric_id LIMIT ?",
             (
                 str(run_id),
-                "" if metric_after is None else metric_after[0],
-                "" if metric_after is None else metric_after[1],
+                0 if metric_after is None else metric_after[0],
+                0 if metric_after is None else metric_after[1],
+                0 if metric_after is None else metric_after[0],
+                str(run_id),
                 metric_limit + 1,
             ),
         ).fetchall()
         aggregate_rows = db.execute(
-            "SELECT a.case_key,a.metric_id,a.aggregate_name,a.value "
+            "SELECT a.rowid AS cursor_rowid,a.case_key,a.metric_id,a.aggregate_name,a.value "
             "FROM metric_aggregates a JOIN run_cases c "
             "ON c.run_id=a.run_id AND c.case_key=a.case_key "
             "WHERE a.run_id=? AND c.outcome='measured' AND "
-            "(a.case_key,a.metric_id,a.aggregate_name)>(?,?,?) "
+            "(?=0 OR (a.case_key,a.metric_id,a.aggregate_name)>(SELECT last.case_key,last.metric_id,"
+            "last.aggregate_name FROM metric_aggregates last "
+            "WHERE last.rowid=? AND last.run_id=?)) "
             "ORDER BY a.case_key,a.metric_id,a.aggregate_name LIMIT ?",
             (
                 str(run_id),
-                "" if aggregate_after is None else aggregate_after[0],
-                "" if aggregate_after is None else aggregate_after[1],
-                "" if aggregate_after is None else aggregate_after[2],
+                0 if aggregate_after is None else aggregate_after[0],
+                0 if aggregate_after is None else aggregate_after[0],
+                str(run_id),
                 aggregate_limit + 1,
             ),
         ).fetchall()
         artifact_rows = db.execute(
-            "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
-            "WHERE run_id=? AND relative_path>? ORDER BY relative_path LIMIT ?",
-            (str(run_id), "" if artifact_after is None else artifact_after[0], artifact_limit + 1),
+            "SELECT a.rowid AS cursor_rowid,a.relative_path,a.content_hash,a.byte_size,a.type "
+            "FROM artifacts a WHERE a.run_id=? AND "
+            "(?=0 OR a.relative_path>(SELECT last.relative_path FROM artifacts last "
+            "WHERE last.rowid=? AND last.run_id=?)) "
+            "ORDER BY a.relative_path LIMIT ?",
+            (
+                str(run_id),
+                0 if artifact_after is None else artifact_after[0],
+                0 if artifact_after is None else artifact_after[0],
+                str(run_id),
+                artifact_limit + 1,
+            ),
         ).fetchall()
 
     case_items = case_rows[:case_limit]
     case_next = (
-        _sign_collection_cursor(root, "cases", run_id, case_limit, [case_items[-1]["case_id"]])
+        _sign_collection_cursor(root, "cases", run_id, case_limit, [int(case_items[-1]["cursor_rowid"])])
         if len(case_rows) > case_limit and case_items
         else None
     )
@@ -797,7 +821,10 @@ def read_run_v2(
             "metrics",
             run_id,
             metric_limit,
-            [metric_items[-1]["case_key"], metric_items[-1]["metric_id"]],
+            [
+                int(metric_items[-1]["case_cursor_rowid"]),
+                int(metric_items[-1]["metric_cursor_rowid"]),
+            ],
         )
         if len(metric_rows) > metric_limit and metric_items
         else None
@@ -809,11 +836,7 @@ def read_run_v2(
             "aggregates",
             run_id,
             aggregate_limit,
-            [
-                aggregate_items[-1]["case_key"],
-                aggregate_items[-1]["metric_id"],
-                aggregate_items[-1]["aggregate_name"],
-            ],
+            [int(aggregate_items[-1]["cursor_rowid"])],
         )
         if len(aggregate_rows) > aggregate_limit and aggregate_items
         else None
@@ -834,7 +857,7 @@ def read_run_v2(
         )
     artifact_next = (
         _sign_collection_cursor(
-            root, "artifacts", run_id, artifact_limit, [artifact_items[-1]["relative_path"]]
+            root, "artifacts", run_id, artifact_limit, [int(artifact_items[-1]["cursor_rowid"])]
         )
         if len(artifact_rows) > artifact_limit and artifact_items
         else None
@@ -874,17 +897,30 @@ def read_run_v2(
             "tags": tags,
         },
         "cases": {
-            "items": [dict(item) for item in case_items],
+            "items": [
+                {key: value for key, value in item.items() if key != "cursor_rowid"}
+                for item in case_items
+            ],
             "next_cursor": case_next,
             "availability": "available" if case_items or case_cursor else "absent",
         },
         "metrics": {
-            "items": [dict(item) for item in metric_items],
+            "items": [
+                    {
+                        key: value
+                        for key, value in item.items()
+                        if key not in {"case_cursor_rowid", "metric_cursor_rowid"}
+                    }
+                    for item in metric_items
+                ],
             "next_cursor": metric_next,
             "availability": "available" if metric_items or metric_cursor else "absent",
         },
         "aggregates": {
-            "items": [dict(item) for item in aggregate_items],
+            "items": [
+                    {key: value for key, value in item.items() if key != "cursor_rowid"}
+                    for item in aggregate_items
+                ],
             "next_cursor": aggregate_next,
             "availability": "available" if aggregate_items or aggregate_cursor else "absent",
         },
@@ -927,7 +963,7 @@ def _open_artifact_fd(root: Path, run_id: UUID, relative: Path) -> int:
 
 def _artifact_metadata(root: Path, run_id: UUID, row: sqlite3.Row) -> dict[str, Any]:
     relative = Path(row["relative_path"])
-    artifact_id = _artifact_id(root, run_id, relative.as_posix())
+    artifact_id = _artifact_id(root, run_id, int(row["cursor_rowid"]))
     status = "available"
     if row["type"] not in {"benchmark-json", "json", "log", "text"}:
         status = "unsupported"
@@ -1064,10 +1100,16 @@ def read_case_samples_v2(
             "case_id": case_id,
             "outcome": case["outcome"],
             "availability": "available" if selected or cursor else "absent",
-            "items": [dict(item) for item in selected],
+            "items": [
+                {key: value for key, value in item.items() if key != "cursor_rowid"}
+                for item in selected
+            ],
             "next_cursor": next_sample,
             "aggregates": {
-                "items": [dict(item) for item in aggregate_items],
+                "items": [
+                    {key: value for key, value in item.items() if key != "cursor_rowid"}
+                    for item in aggregate_items
+                ],
                 "next_cursor": next_aggregate,
                 "availability": "available" if aggregate_items or aggregate_cursor else "absent",
             },
@@ -1089,9 +1131,18 @@ def read_artifacts_v2(
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
         rows = db.execute(
-            "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
-            "WHERE run_id=? AND relative_path>? ORDER BY relative_path LIMIT ?",
-            (str(run_id), "" if after is None else after[0], limit + 1),
+            "SELECT a.rowid AS cursor_rowid,a.relative_path,a.content_hash,a.byte_size,a.type "
+            "FROM artifacts a WHERE a.run_id=? AND "
+            "(?=0 OR a.relative_path>(SELECT last.relative_path FROM artifacts last "
+            "WHERE last.rowid=? AND last.run_id=?)) "
+            "ORDER BY a.relative_path LIMIT ?",
+            (
+                str(run_id),
+                0 if after is None else after[0],
+                0 if after is None else after[0],
+                str(run_id),
+                limit + 1,
+            ),
         ).fetchall()
     selected = rows[:limit]
     if (
@@ -1108,7 +1159,7 @@ def read_artifacts_v2(
             "Artifact inventory page exceeds the 64 MiB verification budget; reduce limit",
         )
     next_cursor = (
-        _sign_collection_cursor(root, "artifacts", run_id, limit, [selected[-1]["relative_path"]])
+        _sign_collection_cursor(root, "artifacts", run_id, limit, [int(selected[-1]["cursor_rowid"])])
         if len(rows) > limit and selected
         else None
     )
@@ -1124,14 +1175,14 @@ def read_artifacts_v2(
 
 def download_artifact_v2(root: Path, run_id: UUID, artifact_id: str) -> tuple[bytes, str, str]:
     _run_row(root, run_id)
-    relative_path = _artifact_path_from_id(root, run_id, artifact_id)
+    artifact_row_id = _artifact_row_id_from_id(root, run_id, artifact_id)
     database = _database(root)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
         record = db.execute(
             "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
-            "WHERE run_id=? AND relative_path=?",
-            (str(run_id), relative_path),
+            "WHERE run_id=? AND rowid=?",
+            (str(run_id), artifact_row_id),
         ).fetchone()
     if record is None:
         raise ApiError(404, "artifact_not_found", "Registered Run artifact does not exist")

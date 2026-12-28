@@ -17,6 +17,9 @@ from performance_hub.application.import_service import (
     import_report,
     read_import_snapshot,
 )
+from performance_hub.application.job_state import FailureStep, JobFailure, JobState
+from performance_hub.application.job_store import JobStore
+from performance_hub.application.presets import MeasurementProfile, RunConfig
 
 
 @pytest.fixture
@@ -349,3 +352,160 @@ def test_metric_snapshot_reopens_with_exact_units_and_case_filter(
     assert import_report(source, root, native_import).run_id == result.run_id
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
         assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (2,)
+
+
+def _reserved_job(root: Path, status: str) -> tuple[JobStore, JobImport]:
+    root.mkdir(parents=True, exist_ok=True)
+    store = JobStore(root)
+    snapshot = RunConfig(
+        preset_id=uuid4(),
+        revision=1,
+        build_profile="benchmark",
+        cases=["BM_Ecs/100"],
+        exact_filter="^BM_Ecs/100$",
+        catalog_version="cpu-test-catalog",
+        binary_fingerprint="sha256:cpu-test-binary",
+        measurement=MeasurementProfile(),
+        build_if_needed=False,
+        workload=None,
+    )
+    record = store.create(snapshot)
+    store.update(record.id, JobState(status), None)
+    row = store.get(record.id)
+    assert row is not None
+    job = JobImport(
+        record.id,
+        json.loads(row["snapshot"]),
+        UUID(row["run_link_id"]),
+        row["created_at"],
+        row["started_at"],
+    )
+    return store, job
+
+
+@pytest.mark.parametrize(
+    "crash_point",
+    ["reservation-before-ensure", "after-ensure", "after-terminal-commit"],
+)
+def test_real_native_terminal_lifecycle_recovers_each_crash_window(
+    tmp_path: Path, native_import: Path, monkeypatch: pytest.MonkeyPatch, crash_point: str
+) -> None:
+    root = tmp_path / "storage"
+    store, job = _reserved_job(root, "running")
+    reason = "execution: process exited during native lifecycle test"
+
+    if crash_point == "reservation-before-ensure":
+        store.close()
+        store = JobStore(root)
+        row = store.get(job.job_id)
+        assert row is not None
+        job = JobImport(
+            job.job_id,
+            json.loads(row["snapshot"]),
+            UUID(row["run_link_id"]),
+            row["created_at"],
+            row["started_at"],
+        )
+    else:
+        monkeypatch.setenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER", crash_point)
+        with pytest.raises(ImportServiceError):
+            finalize_job_run(root, native_import, job, "failed", reason)
+        monkeypatch.delenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER")
+
+    outcome = finalize_job_run(root, native_import, job, "failed", reason)
+    assert (outcome.run_id, outcome.status, outcome.failure_reason) == (
+        str(job.run_link_id),
+        "failed",
+        reason,
+    )
+    store.update(
+        job.job_id,
+        JobState("failed", JobFailure(FailureStep.EXECUTION, reason)),
+        None,
+    )
+    store.publish_run(job.job_id, outcome.run_id)
+    row = store.get(job.job_id)
+    assert row is not None
+    assert (row["run_id"], row["run_link_id"], row["status"]) == (
+        str(job.run_link_id),
+        str(job.run_link_id),
+        "failed",
+    )
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+        assert db.execute(
+            "SELECT run_id,status,failure_reason,canonical_job_id FROM runs"
+        ).fetchall() == [(str(job.run_link_id), "failed", reason, str(job.job_id))]
+        assert db.execute(
+            "SELECT (SELECT COUNT(*) FROM run_cases),(SELECT COUNT(*) FROM metric_samples),"
+            "(SELECT COUNT(*) FROM metric_aggregates),(SELECT COUNT(*) FROM artifacts)"
+        ).fetchone() == (0, 0, 0, 0)
+    store.close()
+
+
+@pytest.mark.parametrize(
+    "crash_point",
+    ["after-artifact-rename", "before-completion-commit", "after-completion-commit"],
+)
+def test_real_native_import_artifact_crash_and_job_link_recovery(
+    tmp_path: Path,
+    native_import: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crash_point: str,
+) -> None:
+    root = tmp_path / "storage"
+    store, job = _reserved_job(root, "importing")
+    source = tmp_path / "report.json"
+    raw = report(source)
+    monkeypatch.setenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER", crash_point)
+
+    if crash_point == "after-completion-commit":
+        first = import_report(source, root, native_import, job=job)
+        assert first.run_id == str(job.run_link_id)
+        assert first.already_imported
+    else:
+        with pytest.raises(ImportServiceError):
+            import_report(source, root, native_import, job=job)
+        with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+            assert db.execute(
+                "SELECT run_id,status FROM runs"
+            ).fetchall() == [(str(job.run_link_id), "staged")]
+            assert db.execute(
+                "SELECT COUNT(*) FROM artifacts WHERE run_id=?", (str(job.run_link_id),)
+            ).fetchone() == (0,)
+
+    monkeypatch.delenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER")
+    recovered = import_report(source, root, native_import, job=job)
+    assert recovered.run_id == str(job.run_link_id)
+    assert recovered.already_imported is (crash_point == "after-completion-commit")
+    assert (root / "runs" / recovered.run_id / "reports" / "google-benchmark.json").read_bytes() == raw
+    immutable = finalize_job_run(
+        root, native_import, job, "failed", "must not downgrade completed Run"
+    )
+    assert (immutable.run_id, immutable.status) == (str(job.run_link_id), "completed")
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+        assert db.execute(
+            "SELECT run_id,status,canonical_job_id FROM runs"
+        ).fetchall() == [(str(job.run_link_id), "completed", str(job.job_id))]
+        assert db.execute(
+            "SELECT COUNT(*) FROM run_cases WHERE run_id=?", (str(job.run_link_id),)
+        ).fetchone() == (1,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM metric_samples WHERE run_id=?", (str(job.run_link_id),)
+        ).fetchone() == (9,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM metric_aggregates WHERE run_id=?", (str(job.run_link_id),)
+        ).fetchone() == (4,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM artifacts WHERE run_id=?", (str(job.run_link_id),)
+        ).fetchone() == (1,)
+
+    store.update(job.job_id, JobState("completed"), recovered.run_id)
+    store.publish_run(job.job_id, recovered.run_id)
+    row = store.get(job.job_id)
+    assert row is not None
+    assert (row["run_id"], row["run_link_id"], row["status"]) == (
+        str(job.run_link_id),
+        str(job.run_link_id),
+        "completed",
+    )
+    store.close()

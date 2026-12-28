@@ -11,6 +11,12 @@
 namespace ph = graphics_engine::performance_hub;
 
 namespace {
+void CrashAfterTestPoint(const std::string_view point) {
+    const char* configured = std::getenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER");
+    if (configured != nullptr && point == configured)
+        std::_Exit(86);
+}
+
 bool Read(std::string& value) {
     return static_cast<bool>(std::getline(std::cin, value, '\0'));
 }
@@ -206,6 +212,7 @@ int main(int argc, char** argv) {
             std::cerr << result.error().message << '\n';
             return 1;
         }
+        CrashAfterTestPoint("after-terminal-commit");
         auto finalized = storage->Read(run->id);
         if (!finalized) {
             std::cerr << finalized.error().message << '\n';
@@ -277,6 +284,7 @@ int main(int argc, char** argv) {
             std::cerr << run.error().message << '\n';
             return 1;
         }
+        CrashAfterTestPoint("after-ensure");
         ph::RunStatus status = ph::RunStatus::failed;
         const std::string_view requested = argv[5];
         if (requested == "interrupted")
@@ -292,6 +300,7 @@ int main(int argc, char** argv) {
                 std::cerr << result.error().message << '\n';
                 return 1;
             }
+            CrashAfterTestPoint("after-terminal-commit");
             run = storage->Read(run->id);
             if (!run) {
                 std::cerr << run.error().message << '\n';

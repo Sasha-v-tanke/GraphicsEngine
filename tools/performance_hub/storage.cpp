@@ -25,6 +25,12 @@ namespace {
 constexpr std::uintmax_t kMaxArtifactBytes = 64U * 1024U * 1024U;
 constexpr int kSchemaVersion = 2;
 
+void CrashAfterTestPoint(const std::string_view point) {
+    const char* configured = std::getenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER");
+    if (configured != nullptr && point == configured)
+        std::_Exit(86);
+}
+
 Error MakeError(const ErrorCode code, std::string message) {
     return {code, std::move(message)};
 }
@@ -1218,6 +1224,7 @@ Result<void> Storage::CompleteImport(const std::string& runId,
         sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr);
         return std::unexpected(MakeError(ErrorCode::io, "cannot atomically publish artifacts"));
     }
+    CrashAfterTestPoint("after-artifact-rename");
     Statement insert(impl_->database,
                      "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) VALUES(?,?,?,?,?)");
     if (auto result = insert.ready(); !result) {
@@ -1337,6 +1344,7 @@ Result<void> Storage::CompleteImport(const std::string& runId,
         rollback();
         return std::unexpected(MakeError(ErrorCode::conflict, "run completion was not applied"));
     }
+    CrashAfterTestPoint("before-completion-commit");
     if (auto result = Sql(impl_->database,
                           sqlite3_exec(impl_->database, "COMMIT", nullptr, nullptr, nullptr),
                           "commit completion");
@@ -1344,6 +1352,7 @@ Result<void> Storage::CompleteImport(const std::string& runId,
         rollback();
         return std::unexpected(result.error());
     }
+    CrashAfterTestPoint("after-completion-commit");
     return {};
 }
 
