@@ -494,8 +494,7 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                              &statement,
                              nullptr) == SQLITE_OK);
     CHECK(sqlite3_step(statement) == SQLITE_ROW);
-    const std::string original_runs_schema(
-            reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)));
+    const std::string original_runs_schema(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)));
     sqlite3_finalize(statement);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
 
@@ -581,8 +580,7 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                                  &statement,
                                  nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(statement) == SQLITE_ROW);
-        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) ==
-              R"(["Scene","cpu"])");
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == R"(["Scene","cpu"])");
         CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 1))) == "measured");
         sqlite3_finalize(statement);
         CHECK(sqlite3_prepare_v2(raw,
@@ -619,11 +617,9 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                                  &statement,
                                  nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(statement) == SQLITE_ROW);
-        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) ==
-              "sha256:legacy-digest");
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "sha256:legacy-digest");
         CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 1))) == "completed");
-        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 2))) ==
-              "2026-01-02T03:04:05Z");
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 2))) == "2026-01-02T03:04:05Z");
         sqlite3_finalize(statement);
         CHECK(sqlite3_prepare_v2(raw,
                                  "SELECT content_hash,byte_size,type FROM artifacts WHERE run_id='legacy-run'",
@@ -662,7 +658,6 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
     sqlite3_finalize(statement);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
 }
-
 
 void ConcurrentJobRunOperationsAreIdempotentAndBounded(const std::filesystem::path& root) {
     auto initial = ph::Storage::Open(root);
@@ -811,11 +806,8 @@ void ConcurrentJobRunOperationsAreIdempotentAndBounded(const std::filesystem::pa
     CHECK(sqlite3_step(statement) == SQLITE_ROW);
     CHECK(sqlite3_column_int(statement, 0) == static_cast<int>(worker_count));
     sqlite3_finalize(statement);
-    CHECK(sqlite3_prepare_v2(database,
-                             "SELECT canonical_job_id FROM runs WHERE run_id=?",
-                             -1,
-                             &statement,
-                             nullptr) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(database, "SELECT canonical_job_id FROM runs WHERE run_id=?", -1, &statement, nullptr) ==
+          SQLITE_OK);
     CHECK(sqlite3_bind_text(statement, 1, staged->id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
     CHECK(sqlite3_step(statement) == SQLITE_ROW);
     CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == legacy.job_id);

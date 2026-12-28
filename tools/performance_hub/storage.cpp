@@ -698,8 +698,7 @@ Result<void> MigrateV1ToV2(sqlite3* database) {
              ") SELECT run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,environment_fingerprint,"
              "build_fingerprint,run_config_json,failure_reason,job_id,job_id,"
              "ROW_NUMBER() OVER(ORDER BY started_at_utc,run_id) FROM runs;"},
-            {"replace-runs-table",
-             "DROP TABLE runs; ALTER TABLE runs_v2 RENAME TO runs;"},
+            {"replace-runs-table", "DROP TABLE runs; ALTER TABLE runs_v2 RENAME TO runs;"},
             {"create-run-indexes",
              "CREATE UNIQUE INDEX runs_canonical_job_id_idx ON runs(canonical_job_id) "
              "WHERE canonical_job_id IS NOT NULL;"
@@ -741,21 +740,17 @@ Result<void> MigrateV1ToV2(sqlite3* database) {
              "VALUES(2,strftime('%Y-%m-%dT%H:%M:%SZ','now'));"},
     }};
     for (const auto& [phase, sql]: phases) {
-        if (auto result = Sql(database, sqlite3_exec(database, sql.data(), nullptr, nullptr, nullptr), phase);
-            !result)
+        if (auto result = Sql(database, sqlite3_exec(database, sql.data(), nullptr, nullptr, nullptr), phase); !result)
             return fail(result.error());
         if (ShouldFailMigrationAfter(phase))
-            return fail(MakeError(
-                    ErrorCode::migration,
-                    "test fault injected after migration phase " + std::string(phase)));
+            return fail(
+                    MakeError(ErrorCode::migration, "test fault injected after migration phase " + std::string(phase)));
     }
     if (auto result = ValidateV2Schema(database); !result)
         return fail(result.error());
     if (ShouldFailMigrationAfter("validate-schema"))
         return fail(MakeError(ErrorCode::migration, "test fault injected after migration schema validation"));
-    if (auto result = Sql(database,
-                          sqlite3_exec(database, "COMMIT", nullptr, nullptr, nullptr),
-                          "commit v2 migration");
+    if (auto result = Sql(database, sqlite3_exec(database, "COMMIT", nullptr, nullptr, nullptr), "commit v2 migration");
         !result)
         return fail(result.error());
     if (auto result = Sql(database,

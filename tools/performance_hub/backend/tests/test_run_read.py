@@ -1193,6 +1193,7 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(
 
     monkeypatch.setattr(run_history.sqlite3, "connect", traced_connect)
     with TestClient(app, base_url="http://localhost") as client:
+        queries.clear()
         started = time.perf_counter()
         response = client.get("/api/v2/runs?limit=100&sort=-started_at")
         latency_ms = (time.perf_counter() - started) * 1000
