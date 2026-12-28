@@ -1402,19 +1402,39 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
             params={"case_limit": 1, "case_cursor": first["cases"]["next_cursor"]},
         ).status_code == 422
 
-        metric_page = client.get(
-            f"/api/v2/runs/{run_ids[0]}",
-            params={"metric_limit": 1, "metric_cursor": first["metrics"]["next_cursor"]},
-        )
-        assert metric_page.status_code == 200, metric_page.text
-        assert metric_page.json()["metrics"]["items"][0]["metric_id"] == metric_b
+        metric_items = list(first["metrics"]["items"])
+        cursor = first["metrics"]["next_cursor"]
+        while cursor is not None:
+            metric_page = client.get(
+                f"/api/v2/runs/{run_ids[0]}",
+                params={"metric_limit": 1, "metric_cursor": cursor},
+            )
+            assert metric_page.status_code == 200, metric_page.text
+            page = metric_page.json()["metrics"]
+            metric_items.extend(page["items"])
+            cursor = page["next_cursor"]
+        long_metric_ids = {
+            item["metric_id"] for item in metric_items if item["case_key"] == long_case
+        }
+        assert long_metric_ids == {metric_a, metric_b}
 
-        aggregate_page = client.get(
-            f"/api/v2/runs/{run_ids[0]}",
-            params={"aggregate_limit": 1, "aggregate_cursor": first["aggregates"]["next_cursor"]},
-        )
-        assert aggregate_page.status_code == 200, aggregate_page.text
-        assert aggregate_page.json()["aggregates"]["items"][0]["aggregate_name"] == aggregate_b
+        aggregate_items = list(first["aggregates"]["items"])
+        cursor = first["aggregates"]["next_cursor"]
+        while cursor is not None:
+            aggregate_page = client.get(
+                f"/api/v2/runs/{run_ids[0]}",
+                params={"aggregate_limit": 1, "aggregate_cursor": cursor},
+            )
+            assert aggregate_page.status_code == 200, aggregate_page.text
+            page = aggregate_page.json()["aggregates"]
+            aggregate_items.extend(page["items"])
+            cursor = page["next_cursor"]
+        long_aggregate_names = {
+            item["aggregate_name"]
+            for item in aggregate_items
+            if item["case_key"] == long_case
+        }
+        assert long_aggregate_names == {aggregate_a, aggregate_b}
 
         encoded_case = quote(long_case, safe="")
         samples = client.get(
@@ -1439,6 +1459,8 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
         assert sample_second.status_code == 200, sample_second.text
         assert sample_second.json()["items"][0]["metric_id"] == metric_b
         assert sample_second.json()["aggregates"]["items"][0]["aggregate_name"] == aggregate_b
+        assert sample_second.json()["next_cursor"] is None
+        assert sample_second.json()["aggregates"]["next_cursor"] is None
         tampered = sample_first["next_cursor"][:-1] + (
             "A" if sample_first["next_cursor"][-1] != "A" else "B"
         )
