@@ -898,7 +898,7 @@ def read_run_v2(
         },
         "cases": {
             "items": [
-                {key: value for key, value in item.items() if key != "cursor_rowid"}
+                {key: value for key, value in dict(item).items() if key != "cursor_rowid"}
                 for item in case_items
             ],
             "next_cursor": case_next,
@@ -908,7 +908,7 @@ def read_run_v2(
             "items": [
                     {
                         key: value
-                        for key, value in item.items()
+                        for key, value in dict(item).items()
                         if key not in {"case_cursor_rowid", "metric_cursor_rowid"}
                     }
                     for item in metric_items
@@ -918,7 +918,7 @@ def read_run_v2(
         },
         "aggregates": {
             "items": [
-                    {key: value for key, value in item.items() if key != "cursor_rowid"}
+                    {key: value for key, value in dict(item).items() if key != "cursor_rowid"}
                     for item in aggregate_items
                 ],
             "next_cursor": aggregate_next,
@@ -1101,13 +1101,13 @@ def read_case_samples_v2(
             "outcome": case["outcome"],
             "availability": "available" if selected or cursor else "absent",
             "items": [
-                {key: value for key, value in item.items() if key != "cursor_rowid"}
+                {key: value for key, value in dict(item).items() if key != "cursor_rowid"}
                 for item in selected
             ],
             "next_cursor": next_sample,
             "aggregates": {
                 "items": [
-                    {key: value for key, value in item.items() if key != "cursor_rowid"}
+                    {key: value for key, value in dict(item).items() if key != "cursor_rowid"}
                     for item in aggregate_items
                 ],
                 "next_cursor": next_aggregate,
