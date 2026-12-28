@@ -1,5 +1,7 @@
+// clang-format off
 #include "readback_manager.h"
 #include "external/vma/detail/vma_config.h"
+// clang-format on
 
 #include <algorithm>
 #include <cstddef>
