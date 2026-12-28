@@ -11,8 +11,11 @@
 #include <optional>
 #include <utility>
 #include <vector>
-#include <vk_mem_alloc.h>
+
+// clang-format off
 #include <vulkan.h>
+#include <vk_mem_alloc.h>
+// clang-format on
 
 #include <graphics/backend/completion_access.h>
 #include <graphics/backend/readback_access.h>

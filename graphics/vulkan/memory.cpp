@@ -12,9 +12,11 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <vulkan.h>
 
+// clang-format off
+#include <vulkan.h>
 #include <vk_mem_alloc.h>
+// clang-format on
 
 #include <graphics/memory_budget.h>
 #include <graphics/vulkan/device.h>
