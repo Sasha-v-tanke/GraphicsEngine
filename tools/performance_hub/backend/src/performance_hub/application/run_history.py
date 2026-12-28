@@ -283,7 +283,6 @@ def _verify_cursor(root: Path, token: str | None) -> dict[str, Any] | None:
         ) from None
 
 
-
 _MAX_DETAIL_PAGE = 100
 _MAX_ARTIFACT_PAGE = 25
 _MAX_RESPONSE_BYTES = 1024 * 1024
@@ -291,9 +290,9 @@ _MAX_ARTIFACT_SCAN_BYTES = 64 * 1024 * 1024
 
 
 def _bounded_response(value: dict[str, Any]) -> dict[str, Any]:
-    encoded = json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), default=str
-    ).encode("utf-8")
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str).encode(
+        "utf-8"
+    )
     if len(encoded) > _MAX_RESPONSE_BYTES:
         raise ApiError(
             413,
@@ -820,11 +819,14 @@ def read_run_v2(
         else None
     )
     artifact_items = artifact_rows[:artifact_limit]
-    if sum(
-        max(0, int(item["byte_size"]))
-        for item in artifact_items
-        if item["type"] in {"benchmark-json", "json", "log", "text"}
-    ) > _MAX_ARTIFACT_SCAN_BYTES:
+    if (
+        sum(
+            max(0, int(item["byte_size"]))
+            for item in artifact_items
+            if item["type"] in {"benchmark-json", "json", "log", "text"}
+        )
+        > _MAX_ARTIFACT_SCAN_BYTES
+    ):
         raise ApiError(
             413,
             "artifact_page_too_large",
@@ -893,7 +895,6 @@ def read_run_v2(
         },
     }
     return _bounded_response(response)
-
 
 
 def _open_artifact_fd(root: Path, run_id: UUID, relative: Path) -> int:
@@ -1093,11 +1094,14 @@ def read_artifacts_v2(
             (str(run_id), "" if after is None else after[0], limit + 1),
         ).fetchall()
     selected = rows[:limit]
-    if sum(
-        max(0, int(item["byte_size"]))
-        for item in selected
-        if item["type"] in {"benchmark-json", "json", "log", "text"}
-    ) > _MAX_ARTIFACT_SCAN_BYTES:
+    if (
+        sum(
+            max(0, int(item["byte_size"]))
+            for item in selected
+            if item["type"] in {"benchmark-json", "json", "log", "text"}
+        )
+        > _MAX_ARTIFACT_SCAN_BYTES
+    ):
         raise ApiError(
             413,
             "artifact_page_too_large",
@@ -1116,7 +1120,6 @@ def read_artifacts_v2(
             "availability": "available" if selected or cursor else "absent",
         }
     )
-
 
 
 def download_artifact_v2(root: Path, run_id: UUID, artifact_id: str) -> tuple[bytes, str, str]:

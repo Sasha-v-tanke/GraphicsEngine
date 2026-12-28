@@ -412,16 +412,14 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "ON runs((ended_at_utc IS NULL) ASC,ended_at_utc DESC,history_seq DESC,run_id DESC)"
         )
         db.execute(
-            "CREATE INDEX runs_status_asc_sort_idx "
-            "ON runs(status ASC,history_seq DESC,run_id DESC)"
+            "CREATE INDEX runs_status_asc_sort_idx ON runs(status ASC,history_seq DESC,run_id DESC)"
         )
         db.execute(
             "CREATE INDEX runs_status_desc_sort_idx "
             "ON runs(status DESC,history_seq DESC,run_id DESC)"
         )
         db.execute(
-            "CREATE INDEX runs_source_asc_sort_idx "
-            "ON runs(source ASC,history_seq DESC,run_id DESC)"
+            "CREATE INDEX runs_source_asc_sort_idx ON runs(source ASC,history_seq DESC,run_id DESC)"
         )
         db.execute(
             "CREATE INDEX runs_source_desc_sort_idx "
@@ -831,8 +829,9 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
             params={"limit": 1, "cursor": first["next_cursor"]},
         )
         assert wrong_case_cursor.status_code == 422
-        assert second_page.json()["aggregates"]["items"][0]["aggregate_name"] != (
-            first["aggregates"]["items"][0]["aggregate_name"]
+        assert (
+            second_page.json()["aggregates"]["items"][0]["aggregate_name"]
+            != (first["aggregates"]["items"][0]["aggregate_name"])
         )
         invalid_sample_cursor = client.get(
             f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples",
@@ -840,17 +839,13 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
         )
         assert invalid_sample_cursor.status_code == 422
 
-        inventory_response = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts?limit=1"
-        )
+        inventory_response = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts?limit=1")
         assert inventory_response.status_code == 200, inventory_response.text
         inventory = inventory_response.json()
         artifact = inventory["items"][0]
         assert artifact["availability"] == "available"
         assert artifact["hash_algorithm"] == "FNV-1a-64"
-        download = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
-        )
+        download = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}")
         assert download.status_code == 200
         assert download.content == extra_artifacts["reports/a.json"]
         assert download.headers["x-artifact-hash-algorithm"] == "FNV-1a-64"
@@ -878,12 +873,11 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
         )
         assert corrupt_download.status_code == 422
 
-        absent_response = client.get(
-            f"/api/v2/runs/{run_ids[0]}/cases/{absent_case_id}/samples"
-        )
+        absent_response = client.get(f"/api/v2/runs/{run_ids[0]}/cases/{absent_case_id}/samples")
         assert absent_response.status_code == 200
         assert absent_response.json()["availability"] == "absent"
         assert absent_response.json()["items"] == []
+
 
 def test_v2_run_artifact_download_rejects_symlink_and_unknown_id(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
@@ -908,7 +902,6 @@ def test_v2_run_artifact_download_rejects_symlink_and_unknown_id(tmp_path: Path)
         assert missing.status_code == 404
 
 
-
 def test_v2_detail_rejects_oversized_json_instead_of_truncating(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     run_ids = _create_v2_database(data_root)
@@ -926,6 +919,7 @@ def test_v2_detail_rejects_oversized_json_instead_of_truncating(tmp_path: Path) 
         response = client.get(f"/api/v2/runs/{run_ids[0]}")
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "response_too_large"
+
 
 def test_v1_completed_import_projection_is_unchanged_on_v2_schema(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
@@ -1270,6 +1264,7 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(
             sort_keys=True,
         )
     )
+
 
 def test_v2_artifact_missing_and_unsupported_states_are_typed(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
