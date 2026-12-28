@@ -1385,7 +1385,17 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
             params={"case_limit": 1, "case_cursor": first["cases"]["next_cursor"]},
         )
         assert case_page.status_code == 200, case_page.text
-        assert case_page.json()["cases"]["items"][0]["case_id"] == second_case
+        second_case_page = case_page.json()
+        assert second_case_page["cases"]["items"][0]["case_id"] == json.dumps(
+            ["Scene", "cpu"], separators=(",", ":")
+        )
+        final_case_page = client.get(
+            f"/api/v2/runs/{run_ids[0]}",
+            params={"case_limit": 1, "case_cursor": second_case_page["cases"]["next_cursor"]},
+        )
+        assert final_case_page.status_code == 200, final_case_page.text
+        assert final_case_page.json()["cases"]["items"][0]["case_id"] == second_case
+        assert final_case_page.json()["cases"]["next_cursor"] is None
         assert client.get(
             f"/api/v2/runs/{run_ids[1]}",
             params={"case_limit": 1, "case_cursor": first["cases"]["next_cursor"]},
