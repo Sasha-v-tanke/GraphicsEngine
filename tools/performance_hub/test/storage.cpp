@@ -415,7 +415,6 @@ void ReconcilesOnlyCompletedLegacyImportWithExactSnapshot(const std::filesystem:
     CHECK(!storage->ReconcileJobRunLink("other-job", staged->id, draft.run_config_json).has_value());
 }
 
-
 void SetMigrationFailpoint(const char* phase) {
 #ifdef _WIN32
     _putenv_s("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_MIGRATION_FAIL_AFTER", phase);
