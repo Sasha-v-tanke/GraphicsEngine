@@ -283,6 +283,172 @@ def _verify_cursor(root: Path, token: str | None) -> dict[str, Any] | None:
         ) from None
 
 
+
+_MAX_DETAIL_PAGE = 100
+_MAX_ARTIFACT_PAGE = 25
+_MAX_RESPONSE_BYTES = 1024 * 1024
+_MAX_ARTIFACT_SCAN_BYTES = 64 * 1024 * 1024
+
+
+def _bounded_response(value: dict[str, Any]) -> dict[str, Any]:
+    encoded = json.dumps(
+        value, ensure_ascii=False, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    if len(encoded) > _MAX_RESPONSE_BYTES:
+        raise ApiError(
+            413,
+            "response_too_large",
+            "Run history response exceeds the 1 MiB limit; reduce page limits",
+        )
+    return value
+
+
+def _sign_collection_cursor(
+    root: Path,
+    kind: str,
+    run_id: UUID,
+    limit: int,
+    last: list[Any],
+    case_id: str | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "v": 1,
+        "api_version": 2,
+        "kind": kind,
+        "run_id": str(run_id),
+        "limit": limit,
+        "last": last,
+    }
+    if case_id is not None:
+        payload["case_id"] = case_id
+    return _sign_cursor(root, payload)
+
+
+def _decode_signed_token(root: Path, token: str) -> dict[str, Any]:
+    if not token or len(token) > _MAX_CURSOR_BYTES or token.count(".") != 1:
+        raise ValueError("invalid signed token")
+    encoded, signed = token.split(".", 1)
+    raw, signature = _unb64(encoded), _unb64(signed)
+    expected = hmac.new(_cursor_key(root), raw, hashlib.sha256).digest()
+    if _b64(raw) != encoded or _b64(signature) != signed:
+        raise ValueError("non-canonical base64")
+    if not hmac.compare_digest(signature, expected):
+        raise ValueError("signature")
+    payload = json.loads(raw)
+    if (
+        not isinstance(payload, dict)
+        or json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8") != raw
+    ):
+        raise ValueError("non-canonical JSON")
+    return payload
+
+
+def _verify_collection_cursor(
+    root: Path,
+    token: str | None,
+    kind: str,
+    run_id: UUID,
+    limit: int,
+    case_id: str | None = None,
+) -> list[Any] | None:
+    if token is None:
+        return None
+    try:
+        payload = _decode_signed_token(root, token)
+        expected_keys = {"v", "api_version", "kind", "run_id", "limit", "last"}
+        if case_id is not None:
+            expected_keys.add("case_id")
+        if (
+            set(payload) != expected_keys
+            or type(payload["v"]) is not int
+            or payload["v"] != 1
+            or type(payload["api_version"]) is not int
+            or payload["api_version"] != 2
+            or payload["kind"] != kind
+            or payload["run_id"] != str(run_id)
+            or type(payload["limit"]) is not int
+            or payload["limit"] != limit
+            or (case_id is not None and payload["case_id"] != case_id)
+            or not isinstance(payload["last"], list)
+        ):
+            raise ValueError("cursor scope")
+        lengths = {
+            "cases": 1,
+            "metrics": 2,
+            "aggregates": 3,
+            "samples": 2,
+            "sample_aggregates": 2,
+            "artifacts": 1,
+        }
+        last = payload["last"]
+        if len(last) != lengths[kind] or not all(isinstance(item, str) and item for item in last):
+            if (
+                kind != "samples"
+                or len(last) != 2
+                or type(last[0]) is not int
+                or last[0] < 0
+                or not isinstance(last[1], str)
+                or not last[1]
+            ):
+                raise ValueError("cursor position")
+        return last
+    except (
+        ValueError,
+        TypeError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        binascii.Error,
+        KeyError,
+    ):
+        raise ApiError(
+            422,
+            "invalid_cursor",
+            "Collection cursor is invalid, modified, or belongs to another query",
+        ) from None
+
+
+def _artifact_id(root: Path, run_id: UUID, relative_path: str) -> str:
+    return _sign_cursor(
+        root,
+        {
+            "v": 1,
+            "api_version": 2,
+            "kind": "artifact",
+            "run_id": str(run_id),
+            "path": relative_path,
+        },
+    )
+
+
+def _artifact_path_from_id(root: Path, run_id: UUID, artifact_id: str) -> str:
+    try:
+        payload = _decode_signed_token(root, artifact_id)
+        if (
+            set(payload) != {"v", "api_version", "kind", "run_id", "path"}
+            or type(payload["v"]) is not int
+            or payload["v"] != 1
+            or type(payload["api_version"]) is not int
+            or payload["api_version"] != 2
+            or payload["kind"] != "artifact"
+            or payload["run_id"] != str(run_id)
+            or not isinstance(payload["path"], str)
+            or not payload["path"]
+        ):
+            raise ValueError("artifact token scope")
+        return payload["path"]
+    except (
+        ValueError,
+        TypeError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        binascii.Error,
+        KeyError,
+    ):
+        raise ApiError(
+            404, "artifact_not_found", "Registered Run artifact does not exist"
+        ) from None
+
+
 def _summary(row: sqlite3.Row) -> dict[str, Any]:
     stored = json.loads(row["run_config_json"])
     if not isinstance(stored, dict):
@@ -372,20 +538,66 @@ def list_runs_v2(
                 parameters.append(canonical[key])
     if "case" in canonical:
         clauses.append(
-            "EXISTS (SELECT 1 FROM run_cases c WHERE c.run_id=r.run_id AND c.case_key=?)"
+            "EXISTS (SELECT 1 FROM run_cases c INDEXED BY run_cases_history_idx "
+            "WHERE c.run_id=r.run_id AND c.case_key=?)"
         )
         parameters.append(canonical["case"])
     for tag in canonical.get("tags", []):
         values = tag["values"]
         placeholders = ",".join("?" for _ in values)
         clauses.append(
-            "EXISTS (SELECT 1 FROM run_tags t WHERE t.run_id=r.run_id AND t.key=? "
+            "EXISTS (SELECT 1 FROM run_tags t INDEXED BY run_tags_lookup_idx "
+            "WHERE t.run_id=r.run_id AND t.key=? "
             f"AND t.value IN ({placeholders}))"
         )
         parameters.extend((tag["key"], *values))
 
     query_filter = " AND ".join(clauses)
     sort_direction = "DESC" if descending else "ASC"
+    time_range_only = set(canonical) == {"started_at"} and field == "started_at_utc"
+    null_order = (
+        ""
+        if time_range_only
+        else f"(r.{field} IS NULL) ASC,"
+        if field in {"started_at_utc", "ended_at_utc"}
+        else ""
+    )
+    sort_indexes = {
+        ("started_at_utc", "ASC"): "runs_started_at_asc_sort_idx",
+        ("started_at_utc", "DESC"): "runs_started_at_desc_sort_idx",
+        ("ended_at_utc", "ASC"): "runs_ended_at_asc_sort_idx",
+        ("ended_at_utc", "DESC"): "runs_ended_at_desc_sort_idx",
+        ("status", "ASC"): "runs_status_asc_sort_idx",
+        ("status", "DESC"): "runs_status_desc_sort_idx",
+        ("source", "ASC"): "runs_source_asc_sort_idx",
+        ("source", "DESC"): "runs_source_desc_sort_idx",
+    }
+    range_indexes = {
+        "ASC": "runs_started_at_range_asc_idx",
+        "DESC": "runs_started_at_range_desc_idx",
+    }
+    filter_indexes = {
+        frozenset({"status"}): "runs_status_history_idx",
+        frozenset({"source"}): "runs_source_history_idx",
+        frozenset({"git_branch"}): "runs_git_branch_history_idx",
+        frozenset({"git_revision"}): "runs_git_revision_history_idx",
+        frozenset({"git_dirty"}): "runs_git_dirty_history_idx",
+        frozenset({"status", "source"}): "runs_status_source_idx",
+        frozenset({"git_branch", "git_revision", "git_dirty"}): "runs_branch_revision_dirty_idx",
+        frozenset({"build_profile"}): "runs_build_profile_idx",
+        frozenset({"preset_id"}): "runs_preset_idx",
+        frozenset({"preset_id", "preset_revision"}): "runs_preset_idx",
+    }
+    filter_index = filter_indexes.get(frozenset(canonical))
+    index_hint = (
+        f" INDEXED BY {range_indexes[sort_direction]}"
+        if time_range_only
+        else f" INDEXED BY {sort_indexes[(field, sort_direction)]}"
+        if not canonical
+        else f" INDEXED BY {filter_index}"
+        if filter_index is not None
+        else ""
+    )
     seek_clause = ""
     if position is None:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
@@ -401,8 +613,8 @@ def list_runs_v2(
                 "r.cpu,r.gpu,r.tags_json,"
                 "(SELECT COUNT(*) FROM run_cases c WHERE c.run_id=r.run_id) AS case_count,"
                 "r.run_config_json,r.history_seq "
-                f"FROM runs r WHERE {query_filter} AND r.history_seq<=? "
-                f"ORDER BY (r.{field} IS NULL) ASC,r.{field} {sort_direction},"
+                f"FROM runs r{index_hint} WHERE {query_filter} AND r.history_seq<=? "
+                f"ORDER BY {null_order}r.{field} {sort_direction},"
                 "r.history_seq DESC,r.run_id DESC LIMIT ?",
                 (*parameters, high_water, limit + 1),
             ).fetchall()
@@ -452,8 +664,8 @@ def list_runs_v2(
                 "r.cpu,r.gpu,r.tags_json,"
                 "(SELECT COUNT(*) FROM run_cases c WHERE c.run_id=r.run_id) AS case_count,"
                 "r.run_config_json,r.history_seq "
-                f"FROM runs r WHERE {query_filter} AND r.history_seq<=? {seek_clause} "
-                f"ORDER BY (r.{field} IS NULL) ASC,r.{field} {sort_direction},"
+                f"FROM runs r{index_hint} WHERE {query_filter} AND r.history_seq<=? {seek_clause} "
+                f"ORDER BY {null_order}r.{field} {sort_direction},"
                 "r.history_seq DESC,r.run_id DESC LIMIT ?",
                 (*parameters, high_water, *seek_values, limit + 1),
             ).fetchall()
@@ -481,7 +693,7 @@ def list_runs_v2(
                 ],
             },
         )
-    return {"items": items, "next_cursor": next_cursor}
+    return _bounded_response({"items": items, "next_cursor": next_cursor})
 
 
 def _run_row(root: Path, run_id: UUID) -> sqlite3.Row:
@@ -496,66 +708,138 @@ def _run_row(root: Path, run_id: UUID) -> sqlite3.Row:
         return row
 
 
-def read_run_v2(root: Path, run_id: UUID) -> dict[str, Any]:
+def read_run_v2(
+    root: Path,
+    run_id: UUID,
+    case_limit: int = 50,
+    case_cursor: str | None = None,
+    metric_limit: int = 100,
+    metric_cursor: str | None = None,
+    aggregate_limit: int = 100,
+    aggregate_cursor: str | None = None,
+    artifact_limit: int = 10,
+    artifact_cursor: str | None = None,
+) -> dict[str, Any]:
+    limits = (
+        ("case", case_limit, _MAX_DETAIL_PAGE),
+        ("metric", metric_limit, _MAX_DETAIL_PAGE),
+        ("aggregate", aggregate_limit, _MAX_DETAIL_PAGE),
+        ("artifact", artifact_limit, _MAX_ARTIFACT_PAGE),
+    )
+    for name, limit, maximum in limits:
+        if type(limit) is not int or not 1 <= limit <= maximum:
+            raise ApiError(422, "invalid_limit", f"{name} limit must be between 1 and {maximum}")
     row = _run_row(root, run_id)
     database = _database(root)
+    case_after = _verify_collection_cursor(root, case_cursor, "cases", run_id, case_limit)
+    metric_after = _verify_collection_cursor(root, metric_cursor, "metrics", run_id, metric_limit)
+    aggregate_after = _verify_collection_cursor(
+        root, aggregate_cursor, "aggregates", run_id, aggregate_limit
+    )
+    artifact_after = _verify_collection_cursor(
+        root, artifact_cursor, "artifacts", run_id, artifact_limit
+    )
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
-        cases = db.execute(
-            "SELECT case_key,outcome FROM run_cases WHERE run_id=? ORDER BY case_key",
-            (str(run_id),),
+        case_rows = db.execute(
+            "SELECT c.case_key AS case_id,c.outcome,(SELECT COUNT(*) FROM metric_samples s "
+            "WHERE s.run_id=c.run_id AND s.case_key=c.case_key) AS sample_count "
+            "FROM run_cases c WHERE c.run_id=? AND c.case_key>? ORDER BY c.case_key LIMIT ?",
+            (str(run_id), "" if case_after is None else case_after[0], case_limit + 1),
         ).fetchall()
-        metrics = db.execute(
+        metric_rows = db.execute(
             "SELECT s.case_key,s.metric_id,d.group_path,d.unit,d.optimization,"
             "COUNT(*) AS sample_count,MIN(s.value) AS minimum,MAX(s.value) AS maximum,"
             "AVG(s.value) AS mean "
             "FROM metric_samples s JOIN metric_descriptors d ON d.metric_id=s.metric_id "
             "JOIN run_cases c ON c.run_id=s.run_id AND c.case_key=s.case_key "
-            "WHERE s.run_id=? AND c.outcome='measured' "
+            "WHERE s.run_id=? AND c.outcome='measured' AND "
+            "(s.case_key,s.metric_id)>(?,?) "
             "GROUP BY s.case_key,s.metric_id,d.group_path,d.unit,d.optimization "
-            "ORDER BY s.case_key,s.metric_id",
-            (str(run_id),),
+            "ORDER BY s.case_key,s.metric_id LIMIT ?",
+            (
+                str(run_id),
+                "" if metric_after is None else metric_after[0],
+                "" if metric_after is None else metric_after[1],
+                metric_limit + 1,
+            ),
         ).fetchall()
         aggregate_rows = db.execute(
-            "SELECT a.case_key,a.metric_id,a.aggregate_name,a.value FROM metric_aggregates a "
-            "JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
-            "WHERE a.run_id=? AND c.outcome='measured' "
-            "ORDER BY a.case_key,a.metric_id,a.aggregate_name",
-            (str(run_id),),
+            "SELECT a.case_key,a.metric_id,a.aggregate_name,a.value "
+            "FROM metric_aggregates a JOIN run_cases c "
+            "ON c.run_id=a.run_id AND c.case_key=a.case_key "
+            "WHERE a.run_id=? AND c.outcome='measured' AND "
+            "(a.case_key,a.metric_id,a.aggregate_name)>(?,?,?) "
+            "ORDER BY a.case_key,a.metric_id,a.aggregate_name LIMIT ?",
+            (
+                str(run_id),
+                "" if aggregate_after is None else aggregate_after[0],
+                "" if aggregate_after is None else aggregate_after[1],
+                "" if aggregate_after is None else aggregate_after[2],
+                aggregate_limit + 1,
+            ),
         ).fetchall()
-        artifacts = db.execute(
+        artifact_rows = db.execute(
             "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
-            "WHERE run_id=? ORDER BY relative_path",
-            (str(run_id),),
+            "WHERE run_id=? AND relative_path>? ORDER BY relative_path LIMIT ?",
+            (str(run_id), "" if artifact_after is None else artifact_after[0], artifact_limit + 1),
         ).fetchall()
+
+    case_items = case_rows[:case_limit]
+    case_next = (
+        _sign_collection_cursor(root, "cases", run_id, case_limit, [case_items[-1]["case_id"]])
+        if len(case_rows) > case_limit and case_items
+        else None
+    )
+    metric_items = metric_rows[:metric_limit]
+    metric_next = (
+        _sign_collection_cursor(
+            root,
+            "metrics",
+            run_id,
+            metric_limit,
+            [metric_items[-1]["case_key"], metric_items[-1]["metric_id"]],
+        )
+        if len(metric_rows) > metric_limit and metric_items
+        else None
+    )
+    aggregate_items = aggregate_rows[:aggregate_limit]
+    aggregate_next = (
+        _sign_collection_cursor(
+            root,
+            "aggregates",
+            run_id,
+            aggregate_limit,
+            [
+                aggregate_items[-1]["case_key"],
+                aggregate_items[-1]["metric_id"],
+                aggregate_items[-1]["aggregate_name"],
+            ],
+        )
+        if len(aggregate_rows) > aggregate_limit and aggregate_items
+        else None
+    )
+    artifact_items = artifact_rows[:artifact_limit]
+    if sum(
+        max(0, int(item["byte_size"]))
+        for item in artifact_items
+        if item["type"] in {"benchmark-json", "json", "log", "text"}
+    ) > _MAX_ARTIFACT_SCAN_BYTES:
+        raise ApiError(
+            413,
+            "artifact_page_too_large",
+            "Artifact inventory page exceeds the 64 MiB verification budget; reduce artifact_limit",
+        )
+    artifact_next = (
+        _sign_collection_cursor(
+            root, "artifacts", run_id, artifact_limit, [artifact_items[-1]["relative_path"]]
+        )
+        if len(artifact_rows) > artifact_limit and artifact_items
+        else None
+    )
     config = json.loads(row["run_config_json"])
     if not isinstance(config, dict):
         raise ApiError(503, "run_metadata_corrupt", "Run config snapshot is invalid")
-    case_inventory = []
-    for case in cases:
-        case_metrics = [
-            dict(metric) for metric in metrics if metric["case_key"] == case["case_key"]
-        ]
-        case_aggregates = [
-            {
-                "metric_id": item["metric_id"],
-                "name": item["aggregate_name"],
-                "value": item["value"],
-            }
-            for item in aggregate_rows
-            if item["case_key"] == case["case_key"]
-        ]
-        case_inventory.append(
-            {
-                "case_id": case["case_key"],
-                "outcome": case["outcome"],
-                "sample_count": sum(metric["sample_count"] for metric in case_metrics),
-                "metrics": case_metrics,
-                "aggregates": case_aggregates,
-                "samples_available": bool(case_metrics),
-            }
-        )
-    artifact_inventory = [_artifact_metadata(root, run_id, artifact) for artifact in artifacts]
     tags = None if row["tags_json"] is None else json.loads(row["tags_json"])
     runner_snapshot = config.get("runner_snapshot")
     preset_id = row["preset_id"]
@@ -563,7 +847,7 @@ def read_run_v2(root: Path, run_id: UUID) -> dict[str, Any]:
     if isinstance(runner_snapshot, dict):
         preset_id = preset_id or runner_snapshot.get("preset_id")
         revision = revision or runner_snapshot.get("revision")
-    return {
+    response = {
         "run_id": UUID(row["run_id"]),
         "job_id": UUID(row["canonical_job_id"]) if row["canonical_job_id"] else None,
         "source": row["source"],
@@ -587,13 +871,29 @@ def read_run_v2(root: Path, run_id: UUID) -> dict[str, Any]:
             "gpu": row["gpu"],
             "tags": tags,
         },
-        "cases": case_inventory,
-        "artifacts": artifact_inventory,
-        "availability": {
-            "cases": "available" if cases else "absent",
-            "artifacts": "available" if artifacts else "absent",
+        "cases": {
+            "items": [dict(item) for item in case_items],
+            "next_cursor": case_next,
+            "availability": "available" if case_items or case_cursor else "absent",
+        },
+        "metrics": {
+            "items": [dict(item) for item in metric_items],
+            "next_cursor": metric_next,
+            "availability": "available" if metric_items or metric_cursor else "absent",
+        },
+        "aggregates": {
+            "items": [dict(item) for item in aggregate_items],
+            "next_cursor": aggregate_next,
+            "availability": "available" if aggregate_items or aggregate_cursor else "absent",
+        },
+        "artifacts": {
+            "items": [_artifact_metadata(root, run_id, item) for item in artifact_items],
+            "next_cursor": artifact_next,
+            "availability": "available" if artifact_items or artifact_cursor else "absent",
         },
     }
+    return _bounded_response(response)
+
 
 
 def _open_artifact_fd(root: Path, run_id: UUID, relative: Path) -> int:
@@ -626,7 +926,7 @@ def _open_artifact_fd(root: Path, run_id: UUID, relative: Path) -> int:
 
 def _artifact_metadata(root: Path, run_id: UUID, row: sqlite3.Row) -> dict[str, Any]:
     relative = Path(row["relative_path"])
-    artifact_id = hashlib.sha256(relative.as_posix().encode("utf-8")).hexdigest()
+    artifact_id = _artifact_id(root, run_id, relative.as_posix())
     status = "available"
     if row["type"] not in {"benchmark-json", "json", "log", "text"}:
         status = "unsupported"
@@ -679,15 +979,18 @@ def read_case_samples_v2(
     run_id: UUID,
     case_id: str,
     limit: int,
-    after_repetition: int | None,
-    after_metric_id: str | None,
+    cursor: str | None,
+    aggregate_limit: int,
+    aggregate_cursor: str | None,
 ) -> dict[str, Any]:
-    if not 1 <= limit <= 1000:
+    if type(limit) is not int or not 1 <= limit <= 1000:
         raise ApiError(422, "invalid_limit", "sample limit must be between 1 and 1000")
-    if (after_repetition is None) != (after_metric_id is None):
-        raise ApiError(422, "invalid_cursor", "sample cursor requires repetition and metric_id")
-    if after_repetition is not None and after_repetition < 0:
-        raise ApiError(422, "invalid_cursor", "after_repetition must be non-negative")
+    if type(aggregate_limit) is not int or not 1 <= aggregate_limit <= _MAX_DETAIL_PAGE:
+        raise ApiError(422, "invalid_limit", "aggregate limit must be between 1 and 100")
+    sample_after = _verify_collection_cursor(root, cursor, "samples", run_id, limit, case_id)
+    aggregate_after = _verify_collection_cursor(
+        root, aggregate_cursor, "sample_aggregates", run_id, aggregate_limit, case_id
+    )
     _run_row(root, run_id)
     database = _database(root)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
@@ -703,14 +1006,13 @@ def read_case_samples_v2(
             "FROM metric_samples s JOIN metric_descriptors d ON d.metric_id=s.metric_id "
             "JOIN run_cases c ON c.run_id=s.run_id AND c.case_key=s.case_key "
             "WHERE s.run_id=? AND s.case_key=? AND c.outcome='measured' "
-            "AND (s.repetition>? OR (s.repetition=? AND s.metric_id>?)) "
+            "AND (s.repetition,s.metric_id)>(?,?) "
             "ORDER BY s.repetition,s.metric_id LIMIT ?",
             (
                 str(run_id),
                 case_id,
-                -1 if after_repetition is None else after_repetition,
-                -1 if after_repetition is None else after_repetition,
-                "" if after_metric_id is None else after_metric_id,
+                -1 if sample_after is None else sample_after[0],
+                "" if sample_after is None else sample_after[1],
                 limit + 1,
             ),
         ).fetchall()
@@ -719,58 +1021,115 @@ def read_case_samples_v2(
             "FROM metric_aggregates a JOIN metric_descriptors d ON d.metric_id=a.metric_id "
             "JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
             "WHERE a.run_id=? AND a.case_key=? AND c.outcome='measured' "
-            "ORDER BY a.metric_id,a.aggregate_name",
-            (str(run_id), case_id),
+            "AND (a.metric_id,a.aggregate_name)>(?,?) "
+            "ORDER BY a.metric_id,a.aggregate_name LIMIT ?",
+            (
+                str(run_id),
+                case_id,
+                "" if aggregate_after is None else aggregate_after[0],
+                "" if aggregate_after is None else aggregate_after[1],
+                aggregate_limit + 1,
+            ),
         ).fetchall()
     selected = rows[:limit]
-    return {
-        "run_id": run_id,
-        "case_id": case_id,
-        "outcome": case["outcome"],
-        "availability": "available" if rows else "absent",
-        "items": [dict(row) for row in selected],
-        "aggregates": [dict(row) for row in aggregates],
-        "next_after_repetition": selected[-1]["repetition"] if len(rows) > limit else None,
-        "next_after_metric_id": selected[-1]["metric_id"] if len(rows) > limit else None,
-    }
+    aggregate_items = aggregates[:aggregate_limit]
+    next_sample = (
+        _sign_collection_cursor(
+            root,
+            "samples",
+            run_id,
+            limit,
+            [selected[-1]["repetition"], selected[-1]["metric_id"]],
+            case_id,
+        )
+        if len(rows) > limit and selected
+        else None
+    )
+    next_aggregate = (
+        _sign_collection_cursor(
+            root,
+            "sample_aggregates",
+            run_id,
+            aggregate_limit,
+            [aggregate_items[-1]["metric_id"], aggregate_items[-1]["aggregate_name"]],
+            case_id,
+        )
+        if len(aggregates) > aggregate_limit and aggregate_items
+        else None
+    )
+    return _bounded_response(
+        {
+            "run_id": run_id,
+            "case_id": case_id,
+            "outcome": case["outcome"],
+            "availability": "available" if selected or cursor else "absent",
+            "items": [dict(item) for item in selected],
+            "next_cursor": next_sample,
+            "aggregates": {
+                "items": [dict(item) for item in aggregate_items],
+                "next_cursor": next_aggregate,
+                "availability": "available" if aggregate_items or aggregate_cursor else "absent",
+            },
+        }
+    )
 
 
-def read_artifacts_v2(root: Path, run_id: UUID) -> dict[str, Any]:
+def read_artifacts_v2(
+    root: Path,
+    run_id: UUID,
+    limit: int,
+    cursor: str | None,
+) -> dict[str, Any]:
+    if type(limit) is not int or not 1 <= limit <= _MAX_ARTIFACT_PAGE:
+        raise ApiError(422, "invalid_limit", "artifact limit must be between 1 and 25")
+    after = _verify_collection_cursor(root, cursor, "artifacts", run_id, limit)
     _run_row(root, run_id)
     database = _database(root)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
         rows = db.execute(
             "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
-            "WHERE run_id=? ORDER BY relative_path",
-            (str(run_id),),
+            "WHERE run_id=? AND relative_path>? ORDER BY relative_path LIMIT ?",
+            (str(run_id), "" if after is None else after[0], limit + 1),
         ).fetchall()
-    return {
-        "run_id": run_id,
-        "items": [_artifact_metadata(root, run_id, row) for row in rows],
-        "availability": "available" if rows else "absent",
-    }
+    selected = rows[:limit]
+    if sum(
+        max(0, int(item["byte_size"]))
+        for item in selected
+        if item["type"] in {"benchmark-json", "json", "log", "text"}
+    ) > _MAX_ARTIFACT_SCAN_BYTES:
+        raise ApiError(
+            413,
+            "artifact_page_too_large",
+            "Artifact inventory page exceeds the 64 MiB verification budget; reduce limit",
+        )
+    next_cursor = (
+        _sign_collection_cursor(root, "artifacts", run_id, limit, [selected[-1]["relative_path"]])
+        if len(rows) > limit and selected
+        else None
+    )
+    return _bounded_response(
+        {
+            "run_id": run_id,
+            "items": [_artifact_metadata(root, run_id, item) for item in selected],
+            "next_cursor": next_cursor,
+            "availability": "available" if selected or cursor else "absent",
+        }
+    )
+
 
 
 def download_artifact_v2(root: Path, run_id: UUID, artifact_id: str) -> tuple[bytes, str, str]:
     _run_row(root, run_id)
+    relative_path = _artifact_path_from_id(root, run_id, artifact_id)
     database = _database(root)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
-        rows = db.execute(
-            "SELECT relative_path,content_hash,byte_size,type FROM artifacts WHERE run_id=?",
-            (str(run_id),),
-        ).fetchall()
-    record = next(
-        (
-            row
-            for row in rows
-            if hmac.compare_digest(
-                hashlib.sha256(row["relative_path"].encode("utf-8")).hexdigest(), artifact_id
-            )
-        ),
-        None,
-    )
+        record = db.execute(
+            "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
+            "WHERE run_id=? AND relative_path=?",
+            (str(run_id), relative_path),
+        ).fetchone()
     if record is None:
         raise ApiError(404, "artifact_not_found", "Registered Run artifact does not exist")
     if record["type"] not in {"benchmark-json", "json", "log", "text"}:

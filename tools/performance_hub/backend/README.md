@@ -238,46 +238,21 @@ names listed by `GraphicsEngineBenchmarks --benchmark_list_tests`.
 
 ## Run History API version 2
 
-The additive history API is mounted at `/api/v2/runs`; the existing `/api/v1/runs` and `/api/v1/runs/{run_id}` contract remains separate and unchanged. V2 lists only terminal measurement Runs (`completed`, `failed`, `interrupted`, `cancelled`); queued/active jobs remain in the Jobs API, and build/unsupported jobs do not create Runs.
+The additive history API is mounted at /api/v2/runs; the existing /api/v1/runs and /api/v1/runs/{run_id} contract remains separate and unchanged. V2 lists only terminal measurement Runs (completed, failed, interrupted, cancelled); queued/active jobs remain in the Jobs API, and build/unsupported jobs do not create Runs.
 
-`GET /api/v2/runs?limit=50&sort=-started_at&filters={...}&cursor=...` accepts a JSON filter object. Supported fields are `started_at` (`from`/`to`, inclusive RFC3339 timestamps), `source`, `status`, `preset_id` with optional `preset_revision`, exact canonical `case`, `git_branch`, `git_revision`, nullable `git_dirty`, `build_profile`, and `tags`. Tag predicates are ANDed between keys and ORed across values of the same key. Unknown filter fields, duplicate JSON keys, invalid ranges, and unsupported sorts are rejected.
+GET /api/v2/runs?limit=50&sort=-started_at&filters={...}&cursor=... accepts a JSON filter object. Supported fields are started_at (from/to, inclusive RFC3339 timestamps), source, status, preset_id with optional preset_revision, exact canonical case, git_branch, git_revision, nullable git_dirty, build_profile, and tags. Tag predicates are ANDed between keys and ORed across values of the same key. Unknown filter fields, duplicate JSON keys, invalid ranges, and unsupported sorts are rejected.
 
-Sorts are allowlisted (`started_at`, `ended_at`, `status`, `source`, optionally prefixed with `-` for descending); `history_seq` and `run_id` provide stable tie-breakers and unknown timestamps sort last. Pages are bounded to 1–100 items. Continuation cursors are HMAC-SHA256 signed, bind the canonical filter digest, sort and page size, and carry a high-water `history_seq` captured with the first page. Later Runs cannot enter an existing traversal. The cursor key is created once in the configured data root as `.run-history-cursor.key` with private file permissions; do not copy it between data roots or delete it while clients hold cursors.
+Sorts are allowlisted (started_at, ended_at, status, source, optionally prefixed with - for descending); history_seq and run_id provide stable tie-breakers and unknown timestamps sort last. History pages are bounded to 1–100 items. Continuation cursors are HMAC-SHA256 signed, bind the canonical filter digest, sort and page size, and carry a high-water history_seq captured with the first page. Later Runs cannot enter an existing traversal.
 
-The v2 API is a read-only projection of the native-owned Run database. It does
-not modify native schema, infer missing provenance, or synthesize timestamps,
-tags, samples, aggregates or artifacts.
+GET /api/v2/runs/{run_id} returns the immutable stored config snapshot, recorded provenance and terminal outcome. Case inventory, metric overview, aggregates and artifact inventory are four independent pages: case_limit (1–100, default 50), metric_limit (1–100, default 100), aggregate_limit (1–100, default 100), and artifact_limit (1–25, default 10). Each has its own *_cursor query parameter and returns {items, next_cursor, availability}. Case items carry case identity, outcome and observed sample count. Metric and aggregate items include case_key, so pages can be joined to the case inventory without embedding unbounded nested arrays. A non-null next_cursor is the only continuation signal; no collection is silently truncated. Every cursor is signed and bound to API version, collection kind, RunId, page size and (for sample collections) case identity.
 
-`GET /api/v2/runs/{run_id}` returns the immutable stored config snapshot,
-recorded provenance, terminal outcome, case inventory, measured-sample metric
-overview and artifact inventory. Failed, interrupted and cancelled Runs retain
-their terminal status; only validated cases with outcome `measured` contribute
-to metric overviews and aggregates. Unknown provenance remains null.
+GET /api/v2/runs/{run_id}/cases/{case_id}/samples returns raw repetitions ordered by (repetition, metric_id) and original metric units. Sample pages accept limit (1–1000, default 200) and a signed cursor. Stored aggregates have their own independent aggregate_limit (1–100, default 100) and aggregate_cursor. Both collections return an explicit availability state and continuation cursor; absent samples remain absent and are never zero-filled.
 
-`GET /api/v2/runs/{run_id}/cases/{case_id}/samples` returns raw repetitions
-ordered by `(repetition, metric_id)`, original metric units, and stored
-aggregates. `case_id` is the canonical JSON case identity. Pages are bounded
-to 1–1000 records and use the composite `after_repetition` plus
-`after_metric_id` continuation pair; both values must be supplied together.
-An absent sample set is reported as `availability: absent`, not zero-filled.
+GET /api/v2/runs/{run_id}/artifacts lists only native-registered artifacts in pages of 1–25 (default 10), with a signed cursor. Availability is available, missing, partial, corrupt, or unsupported. The opaque artifact ID is a signed, Run-bound token for the exact registered relative path; it is not the artifact content checksum or a client-supplied path. The download route resolves that token with one indexed (run_id, relative_path) lookup, then applies no-follow path traversal checks, regular-file and recorded-size validation, a 64 MiB ceiling and FNV-1a-64 checksum verification. The response identifies the checksum algorithm explicitly; FNV-1a-64 is not cryptographic. Unknown IDs, missing files, unsafe paths and corrupt content return typed errors.
 
-`GET /api/v2/runs/{run_id}/artifacts` lists only native-registered artifacts.
-Availability is `available`, `missing`, `partial`, `corrupt`, or `unsupported`.
-The opaque artifact ID is a SHA-256 identifier of the normalized registered
-relative path; it is not the artifact content checksum.
-`GET /api/v2/runs/{run_id}/artifacts/{artifact_id}` downloads only that
-registered file, with a 64 MiB ceiling, no-follow directory traversal,
-regular-file checks, recorded-size validation and FNV-1a-64 checksum
-verification. The response identifies the checksum algorithm explicitly;
-FNV-1a-64 is not cryptographic. Unknown IDs, missing files, unsafe paths and
-corrupt content return typed errors.
+All JSON collection responses are capped at 1 MiB and fail with a typed response_too_large error rather than truncating. Artifact inventory verifies at most 64 MiB of registered content per page; if the requested page exceeds that verification budget, it returns a typed error and the caller can request a smaller page. Each downloaded artifact remains capped at 64 MiB. The signing key is created once in the configured data root as .run-history-cursor.key with private file permissions; do not copy it between data roots or delete it while clients hold cursors.
 
-Continuation cursors are bound to API version 2, the canonical filter schema
-and digest, sort, page size and first-page high-water sequence. The local
-signing key is created with private permissions in the configured data root;
-deleting or moving it invalidates existing cursors. The backend opens this
-database read-only. Native C++ Storage::Open remains the sole owner of schema
-migration and Run writes.
+The v2 API is a read-only projection of the native-owned Run database. It does not modify native schema, infer missing provenance, or synthesize timestamps, tags, samples, aggregates or artifacts. Failed, interrupted and cancelled Runs retain their terminal status; only validated cases with outcome measured contribute to metric overviews and aggregates. Unknown provenance remains null. The backend opens this database read-only; native C++ Storage::Open remains the sole owner of schema migration and Run writes.
 
 ## Job and native Run lifecycle
 

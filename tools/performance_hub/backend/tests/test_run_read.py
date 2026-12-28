@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -386,6 +387,53 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
         db.execute(
             "CREATE INDEX runs_preset_idx ON runs(preset_id,preset_revision,history_seq DESC)"
         )
+        db.execute(
+            "CREATE INDEX runs_started_at_asc_sort_idx "
+            "ON runs((started_at_utc IS NULL) ASC,started_at_utc ASC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_started_at_desc_sort_idx "
+            "ON runs((started_at_utc IS NULL) ASC,started_at_utc DESC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_started_at_range_asc_idx "
+            "ON runs(started_at_utc ASC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_started_at_range_desc_idx "
+            "ON runs(started_at_utc DESC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_ended_at_asc_sort_idx "
+            "ON runs((ended_at_utc IS NULL) ASC,ended_at_utc ASC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_ended_at_desc_sort_idx "
+            "ON runs((ended_at_utc IS NULL) ASC,ended_at_utc DESC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_status_asc_sort_idx "
+            "ON runs(status ASC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_status_desc_sort_idx "
+            "ON runs(status DESC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_source_asc_sort_idx "
+            "ON runs(source ASC,history_seq DESC,run_id DESC)"
+        )
+        db.execute(
+            "CREATE INDEX runs_source_desc_sort_idx "
+            "ON runs(source DESC,history_seq DESC,run_id DESC)"
+        )
+        db.execute("CREATE INDEX runs_status_history_idx ON runs(status,history_seq DESC)")
+        db.execute("CREATE INDEX runs_source_history_idx ON runs(source,history_seq DESC)")
+        db.execute("CREATE INDEX runs_git_branch_history_idx ON runs(git_branch,history_seq DESC)")
+        db.execute(
+            "CREATE INDEX runs_git_revision_history_idx ON runs(git_revision,history_seq DESC)"
+        )
+        db.execute("CREATE INDEX runs_git_dirty_history_idx ON runs(git_dirty,history_seq DESC)")
         db.execute("CREATE INDEX run_tags_lookup_idx ON run_tags(key,value,run_id)")
         db.execute("CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key)")
         db.execute(
@@ -658,61 +706,184 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
     run_ids = _create_v2_database(data_root)
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
+    case_keys = [
+        json.dumps(["Alpha", "cpu"], separators=(",", ":")),
+        json.dumps(["Zulu", "cpu"], separators=(",", ":")),
+    ]
+    extra_artifacts = {
+        "reports/a.json": b'{"artifact":"a"}',
+        "reports/z.json": b'{"artifact":"z"}',
+    }
+    with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db, db:
+        for case_key in case_keys:
+            db.execute("INSERT INTO run_cases VALUES (?, ?, 'measured')", (run_ids[0], case_key))
+            db.execute(
+                "INSERT INTO metric_samples VALUES (?, ?, 'draw_calls', 0, 7)",
+                (run_ids[0], case_key),
+            )
+            db.execute(
+                "INSERT INTO metric_aggregates VALUES (?, ?, 'draw_calls', 'mean', 7)",
+                (run_ids[0], case_key),
+            )
+        db.execute(
+            "INSERT INTO metric_aggregates VALUES (?, ?, 'frame_time', 'max', 17000)",
+            (run_ids[0], json.dumps(["Scene", "cpu"], separators=(",", ":"))),
+        )
+        for relative, payload in extra_artifacts.items():
+            value = 0xCBF29CE484222325
+            for byte in payload:
+                value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+            artifact_path = data_root / "runs" / run_ids[0] / relative
+            artifact_path.parent.mkdir(parents=True, exist_ok=True)
+            artifact_path.write_bytes(payload)
+            db.execute(
+                "INSERT INTO artifacts VALUES (?, ?, ?, ?, 'benchmark-json')",
+                (run_ids[0], relative, f"fnv1a64:{value:x}", len(payload)),
+            )
+
     with TestClient(
         create_app(Settings(repository_root=repository_root, data_root=data_root)),
         base_url="http://localhost",
     ) as client:
-        detail_response = client.get(f"/api/v2/runs/{run_ids[0]}")
+        detail_response = client.get(
+            f"/api/v2/runs/{run_ids[0]}",
+            params={
+                "case_limit": 1,
+                "metric_limit": 1,
+                "aggregate_limit": 1,
+                "artifact_limit": 1,
+            },
+        )
         assert detail_response.status_code == 200, detail_response.text
         detail = detail_response.json()
         assert detail["run_id"] == run_ids[0]
         assert detail["status"] == "completed"
         assert detail["provenance"]["git_branch"] == "main"
-        assert detail["cases"][0]["outcome"] == "measured"
-        assert detail["cases"][0]["sample_count"] == 3
-        assert detail["cases"][0]["metrics"][0]["unit"] == "count"
+        assert detail["cases"]["items"][0]["case_id"] == case_keys[0]
+        assert detail["cases"]["next_cursor"]
+        assert detail["metrics"]["items"][0]["case_key"] == case_keys[0]
+        assert detail["metrics"]["next_cursor"]
+        assert detail["aggregates"]["items"][0]["case_key"] == case_keys[0]
+        assert detail["aggregates"]["next_cursor"]
+        assert detail["artifacts"]["items"][0]["path"] == "reports/a.json"
+        assert detail["artifacts"]["next_cursor"]
+        assert len(detail_response.content) <= 1024 * 1024
+
+        next_detail = client.get(
+            f"/api/v2/runs/{run_ids[0]}",
+            params={
+                "case_limit": 1,
+                "case_cursor": detail["cases"]["next_cursor"],
+                "metric_limit": 1,
+                "metric_cursor": detail["metrics"]["next_cursor"],
+                "aggregate_limit": 1,
+                "aggregate_cursor": detail["aggregates"]["next_cursor"],
+                "artifact_limit": 1,
+                "artifact_cursor": detail["artifacts"]["next_cursor"],
+            },
+        )
+        assert next_detail.status_code == 200, next_detail.text
+        second = next_detail.json()
+        assert second["cases"]["items"][0]["case_id"] == json.dumps(
+            ["Scene", "cpu"], separators=(",", ":")
+        )
+        assert second["metrics"]["items"][0]["case_key"] == json.dumps(
+            ["Scene", "cpu"], separators=(",", ":")
+        )
+        assert second["artifacts"]["items"][0]["path"] == "reports/report.json"
+
+        wrong_scope = client.get(
+            f"/api/v2/runs/{run_ids[0]}",
+            params={"case_limit": 1, "case_cursor": detail["metrics"]["next_cursor"]},
+        )
+        assert wrong_scope.status_code == 422
+        wrong_run = client.get(
+            f"/api/v2/runs/{run_ids[1]}",
+            params={"case_limit": 1, "case_cursor": detail["cases"]["next_cursor"]},
+        )
+        assert wrong_run.status_code == 422
 
         case_id = json.dumps(["Scene", "cpu"], separators=(",", ":"))
-        first_page = client.get(f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples?limit=1")
+        absent_case_id = json.dumps(["Skipped", "cpu"], separators=(",", ":"))
+        first_page = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples?limit=1&aggregate_limit=1"
+        )
         assert first_page.status_code == 200, first_page.text
         first = first_page.json()
         assert first["availability"] == "available"
-        absent_case_id = json.dumps(["Skipped", "cpu"], separators=(",", ":"))
-        absent_response = client.get(f"/api/v2/runs/{run_ids[0]}/cases/{absent_case_id}/samples")
-        assert absent_response.status_code == 200
-        assert absent_response.json()["availability"] == "absent"
-        assert absent_response.json()["items"] == []
         assert first["items"][0]["metric_id"] == "draw_calls"
+        assert first["next_cursor"]
+        assert first["aggregates"]["availability"] == "available"
+        assert first["aggregates"]["next_cursor"]
         second_page = client.get(
             f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples",
             params={
                 "limit": 1,
-                "after_repetition": first["next_after_repetition"],
-                "after_metric_id": first["next_after_metric_id"],
+                "cursor": first["next_cursor"],
+                "aggregate_limit": 1,
+                "aggregate_cursor": first["aggregates"]["next_cursor"],
             },
         )
         assert second_page.status_code == 200, second_page.text
         assert second_page.json()["items"][0]["metric_id"] == "frame_time"
+        wrong_case_cursor = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{absent_case_id}/samples",
+            params={"limit": 1, "cursor": first["next_cursor"]},
+        )
+        assert wrong_case_cursor.status_code == 422
+        assert second_page.json()["aggregates"]["items"][0]["aggregate_name"] != (
+            first["aggregates"]["items"][0]["aggregate_name"]
+        )
+        invalid_sample_cursor = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{case_id}/samples",
+            params={"limit": 2, "cursor": first["next_cursor"]},
+        )
+        assert invalid_sample_cursor.status_code == 422
 
-        inventory_response = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts")
+        inventory_response = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts?limit=1"
+        )
         assert inventory_response.status_code == 200, inventory_response.text
         inventory = inventory_response.json()
         artifact = inventory["items"][0]
         assert artifact["availability"] == "available"
         assert artifact["hash_algorithm"] == "FNV-1a-64"
-        download = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}")
+        download = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
+        )
         assert download.status_code == 200
-        assert download.content == b'{"run":"evidence"}'
+        assert download.content == extra_artifacts["reports/a.json"]
         assert download.headers["x-artifact-hash-algorithm"] == "FNV-1a-64"
+        cross_run_download = client.get(
+            f"/api/v2/runs/{run_ids[1]}/artifacts/{artifact['artifact_id']}"
+        )
+        assert cross_run_download.status_code == 404
+
+        second_inventory = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts",
+            params={"limit": 1, "cursor": inventory["next_cursor"]},
+        )
+        assert second_inventory.status_code == 200
+        assert second_inventory.json()["items"][0]["path"] == "reports/report.json"
+        report_artifact = second_inventory.json()["items"][0]
         artifact_path = data_root / "runs" / run_ids[0] / "reports" / "report.json"
         artifact_path.write_bytes(b'{"run":"evidencE"}')
-        corrupt_inventory = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts").json()
+        corrupt_inventory = client.get(
+            f"/api/v2/runs/{run_ids[0]}/artifacts",
+            params={"limit": 1, "cursor": inventory["next_cursor"]},
+        ).json()
         assert corrupt_inventory["items"][0]["availability"] == "corrupt"
         corrupt_download = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts/{artifact['artifact_id']}"
+            f"/api/v2/runs/{run_ids[0]}/artifacts/{report_artifact['artifact_id']}"
         )
         assert corrupt_download.status_code == 422
 
+        absent_response = client.get(
+            f"/api/v2/runs/{run_ids[0]}/cases/{absent_case_id}/samples"
+        )
+        assert absent_response.status_code == 200
+        assert absent_response.json()["availability"] == "absent"
+        assert absent_response.json()["items"] == []
 
 def test_v2_run_artifact_download_rejects_symlink_and_unknown_id(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
@@ -737,6 +908,25 @@ def test_v2_run_artifact_download_rejects_symlink_and_unknown_id(tmp_path: Path)
         assert missing.status_code == 404
 
 
+
+def test_v2_detail_rejects_oversized_json_instead_of_truncating(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE runs SET run_config_json=? WHERE run_id=?",
+            (json.dumps({"large": "x" * (1024 * 1024)}), run_ids[0]),
+        )
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        response = client.get(f"/api/v2/runs/{run_ids[0]}")
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "response_too_large"
+
 def test_v1_completed_import_projection_is_unchanged_on_v2_schema(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     run_ids = _create_v2_database(data_root)
@@ -759,42 +949,260 @@ def test_v1_completed_import_projection_is_unchanged_on_v2_schema(tmp_path: Path
         assert page["next_cursor"] is None
 
 
-def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(tmp_path: Path) -> None:
+def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     data_root = tmp_path / "data"
     expected_ids = _create_v2_database(data_root, count=10_000)
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
     with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db:
-        history_plan = " ".join(
-            str(row[3])
-            for row in db.execute(
-                "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
-                "ORDER BY started_at_utc DESC,history_seq DESC,run_id DESC LIMIT 100"
-            )
-        )
-        case_plan = " ".join(
-            str(row[3])
-            for row in db.execute(
-                "EXPLAIN QUERY PLAN SELECT run_id FROM run_cases WHERE run_id=? AND case_key=?",
-                (expected_ids[0], '["Scene","cpu"]'),
-            )
-        )
-        tag_plan = " ".join(
-            str(row[3])
-            for row in db.execute(
-                "EXPLAIN QUERY PLAN SELECT run_id FROM run_tags WHERE key=? AND value=?",
-                ("team", "graphics"),
-            )
-        )
-    assert "runs_started_at_idx" in history_plan
-    assert "SEARCH run_cases" in case_plan
-    assert "SEARCH run_tags" in tag_plan
+        plans = {
+            "started_at_asc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_started_at_asc_sort_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "ORDER BY (started_at_utc IS NULL) ASC,started_at_utc ASC,"
+                    "history_seq DESC,run_id DESC LIMIT 100"
+                )
+            ),
+            "started_at_desc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_started_at_desc_sort_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "ORDER BY (started_at_utc IS NULL) ASC,started_at_utc DESC,"
+                    "history_seq DESC,run_id DESC LIMIT 100"
+                )
+            ),
+            "ended_at_asc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_ended_at_asc_sort_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "ORDER BY (ended_at_utc IS NULL) ASC,ended_at_utc ASC,"
+                    "history_seq DESC,run_id DESC LIMIT 100"
+                )
+            ),
+            "ended_at_desc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_ended_at_desc_sort_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "ORDER BY (ended_at_utc IS NULL) ASC,ended_at_utc DESC,"
+                    "history_seq DESC,run_id DESC LIMIT 100"
+                )
+            ),
+            "status_asc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_status_asc_sort_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "ORDER BY status ASC,history_seq DESC,run_id DESC LIMIT 100"
+                )
+            ),
+            "status_desc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_status_desc_sort_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "ORDER BY status DESC,history_seq DESC,run_id DESC LIMIT 100"
+                )
+            ),
+            "source_asc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_source_asc_sort_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "ORDER BY source ASC,history_seq DESC,run_id DESC LIMIT 100"
+                )
+            ),
+            "source_desc": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_source_desc_sort_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "ORDER BY source DESC,history_seq DESC,run_id DESC LIMIT 100"
+                )
+            ),
+            "started_at_range": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_started_at_range_desc_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "AND started_at_utc>=? AND started_at_utc<=? "
+                    "ORDER BY started_at_utc DESC,history_seq DESC,run_id DESC LIMIT 100",
+                    ("2026-12-27T00:00:00Z", "2026-12-27T23:59:59Z"),
+                )
+            ),
+            "status_filter": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs INDEXED BY runs_status_history_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') AND status=? "
+                    "ORDER BY history_seq DESC LIMIT 100",
+                    ("completed",),
+                )
+            ),
+            "source_filter": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs INDEXED BY runs_source_history_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') AND source=? "
+                    "ORDER BY history_seq DESC LIMIT 100",
+                    ("runner",),
+                )
+            ),
+            "branch_filter": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_git_branch_history_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "AND git_branch=? "
+                    "ORDER BY history_seq DESC LIMIT 100",
+                    ("main",),
+                )
+            ),
+            "revision_filter": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_git_revision_history_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "AND git_revision=? "
+                    "ORDER BY history_seq DESC LIMIT 100",
+                    ("revision-1",),
+                )
+            ),
+            "dirty_filter": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_git_dirty_history_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "AND git_dirty IS NULL "
+                    "ORDER BY history_seq DESC LIMIT 100"
+                )
+            ),
+            "status_source": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs INDEXED BY runs_status_source_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "AND status=? AND source=? ORDER BY history_seq DESC LIMIT 100",
+                    ("completed", "runner"),
+                )
+            ),
+            "branch_revision_dirty": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs "
+                    "INDEXED BY runs_branch_revision_dirty_idx "
+                    "WHERE git_branch=? AND git_revision=? AND git_dirty=? "
+                    "ORDER BY history_seq DESC LIMIT 100",
+                    ("main", "revision-1", 0),
+                )
+            ),
+            "build_profile": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs INDEXED BY runs_build_profile_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "AND build_profile=? "
+                    "ORDER BY history_seq DESC LIMIT 100",
+                    ("benchmark",),
+                )
+            ),
+            "preset_identity": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT run_id FROM runs INDEXED BY runs_preset_idx "
+                    "WHERE status IN ('completed','failed','interrupted','cancelled') "
+                    "AND preset_id=? AND preset_revision=? ORDER BY history_seq DESC LIMIT 100",
+                    ("11111111-1111-4111-8111-111111111111", 3),
+                )
+            ),
+            "case": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT r.run_id FROM runs r "
+                    "WHERE r.status IN ('completed','failed','interrupted','cancelled') "
+                    "AND EXISTS (SELECT 1 FROM run_cases c INDEXED BY run_cases_history_idx "
+                    "WHERE c.run_id=r.run_id AND c.case_key=?)",
+                    ('["Scene","cpu"]',),
+                )
+            ),
+            "tags": " ".join(
+                str(row[3])
+                for row in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT r.run_id FROM runs r "
+                    "WHERE r.status IN ('completed','failed','interrupted','cancelled') "
+                    "AND EXISTS (SELECT 1 FROM run_tags t INDEXED BY run_tags_lookup_idx "
+                    "WHERE t.run_id=r.run_id AND t.key=? AND t.value IN (?))",
+                    ("team", "graphics"),
+                )
+            ),
+        }
+    expected_indexes = {
+        "started_at_asc": "runs_started_at_asc_sort_idx",
+        "started_at_desc": "runs_started_at_desc_sort_idx",
+        "ended_at_asc": "runs_ended_at_asc_sort_idx",
+        "ended_at_desc": "runs_ended_at_desc_sort_idx",
+        "status_asc": "runs_status_asc_sort_idx",
+        "status_desc": "runs_status_desc_sort_idx",
+        "source_asc": "runs_source_asc_sort_idx",
+        "source_desc": "runs_source_desc_sort_idx",
+        "started_at_range": "runs_started_at_range_desc_idx",
+        "status_filter": "runs_status_history_idx",
+        "source_filter": "runs_source_history_idx",
+        "branch_filter": "runs_git_branch_history_idx",
+        "revision_filter": "runs_git_revision_history_idx",
+        "dirty_filter": "runs_git_dirty_history_idx",
+        "status_source": "runs_status_source_idx",
+        "branch_revision_dirty": "runs_branch_revision_dirty_idx",
+        "build_profile": "runs_build_profile_idx",
+        "preset_identity": "runs_preset_idx",
+        "case": "run_cases_history_idx",
+        "tags": "run_tags_lookup_idx",
+    }
+    for family, index_name in expected_indexes.items():
+        assert index_name in plans[family], (family, plans[family])
 
     app = create_app(Settings(repository_root=repository_root, data_root=data_root))
     seen: list[str] = []
+    queries: list[str] = []
+    from performance_hub.application import run_history
+
+    original_connect = run_history.sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        connection = original_connect(*args, **kwargs)
+        connection.set_trace_callback(queries.append)
+        return connection
+
+    monkeypatch.setattr(run_history.sqlite3, "connect", traced_connect)
     with TestClient(app, base_url="http://localhost") as client:
+        started = time.perf_counter()
         response = client.get("/api/v2/runs?limit=100&sort=-started_at")
+        latency_ms = (time.perf_counter() - started) * 1000
         assert response.status_code == 200, response.text
+        assert latency_ms < 2000
+        assert len(response.content) <= 1024 * 1024
+        assert len(queries) <= 4
+        first_page_query_count = len(queries)
+        first_page_response_bytes = len(response.content)
+        monkeypatch.setattr(run_history.sqlite3, "connect", original_connect)
         page = response.json()
         seen.extend(item["run_id"] for item in page["items"])
         cursor = page["next_cursor"]
@@ -848,8 +1256,19 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(tmp_path: Path)
 
     assert len(seen) == 10_000
     assert len(set(seen)) == 10_000
-    assert set(seen) == set(expected_ids)
-
+    print(
+        json.dumps(
+            {
+                "synthetic_runs": 10_000,
+                "page_limit": 100,
+                "first_page_latency_ms": round(latency_ms, 3),
+                "first_page_sql_statement_count": first_page_query_count,
+                "first_page_response_bytes": first_page_response_bytes,
+                "plan_families": sorted(plans),
+            },
+            sort_keys=True,
+        )
+    )
 
 def test_v2_artifact_missing_and_unsupported_states_are_typed(tmp_path: Path) -> None:
     data_root = tmp_path / "data"

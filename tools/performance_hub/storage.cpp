@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
@@ -566,7 +567,7 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     for (const auto column: columns)
         if (!present.contains(std::string(column)))
             return std::unexpected(MakeError(ErrorCode::migration, "missing v2 runs column: " + std::string(column)));
-    constexpr std::array<std::string_view, 10> indexes{"runs_canonical_job_id_idx",
+    constexpr std::array<std::string_view, 26> indexes{"runs_canonical_job_id_idx",
                                                        "runs_history_seq_idx",
                                                        "runs_started_at_idx",
                                                        "runs_status_source_idx",
@@ -575,7 +576,23 @@ Result<void> ValidateV2Schema(sqlite3* database) {
                                                        "runs_preset_idx",
                                                        "runs_machine_idx",
                                                        "run_tags_lookup_idx",
-                                                       "run_tags_run_idx"};
+                                                       "run_tags_run_idx",
+                                                       "runs_started_at_asc_sort_idx",
+                                                       "runs_started_at_desc_sort_idx",
+                                                       "runs_started_at_range_asc_idx",
+                                                       "runs_started_at_range_desc_idx",
+                                                       "runs_ended_at_asc_sort_idx",
+                                                       "runs_ended_at_desc_sort_idx",
+                                                       "runs_status_asc_sort_idx",
+                                                       "runs_status_desc_sort_idx",
+                                                       "runs_source_asc_sort_idx",
+                                                       "runs_source_desc_sort_idx",
+                                                       "runs_status_history_idx",
+                                                       "runs_source_history_idx",
+                                                       "runs_git_branch_history_idx",
+                                                       "runs_git_revision_history_idx",
+                                                       "runs_git_dirty_history_idx",
+                                                       "run_cases_history_idx"};
     for (const auto index: indexes) {
         Statement statement(database, "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?");
         if (!statement.ready() || !Bind(database, statement.get(), 1, index) ||
@@ -618,6 +635,11 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     return {};
 }
 
+bool ShouldFailMigrationAfter(const std::string_view phase) {
+    const char* configured = std::getenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_MIGRATION_FAIL_AFTER");
+    return configured != nullptr && phase == configured;
+}
+
 Result<void> MigrateV1ToV2(sqlite3* database) {
     // The compatibility columns remain byte-for-byte intact. New semantic identity starts unknown.
     if (auto result = Sql(database,
@@ -635,68 +657,105 @@ Result<void> MigrateV1ToV2(sqlite3* database) {
                           "begin v2 migration");
         !result)
         return fail(result.error());
-    const char* migration =
-            "CREATE TABLE runs_v2("
-            "run_id TEXT PRIMARY KEY,"
-            "status TEXT NOT NULL CHECK(status IN ('staged','completed','failed','interrupted','cancelled')),"
-            "source TEXT NOT NULL,"
-            "started_at_utc TEXT,"
-            "ended_at_utc TEXT,"
-            "job_id TEXT NOT NULL,"
-            "git_revision TEXT NOT NULL,"
-            "environment_fingerprint TEXT NOT NULL,"
-            "build_fingerprint TEXT NOT NULL,"
-            "run_config_json TEXT NOT NULL,"
-            "failure_reason TEXT,"
-            "canonical_job_id TEXT,"
-            "import_key TEXT,"
-            "legacy_import_key TEXT,"
-            "git_branch TEXT,"
-            "git_dirty INTEGER CHECK(git_dirty IN (0,1)),"
-            "tags_json TEXT,"
-            "build_profile TEXT,"
-            "preset_id TEXT,"
-            "preset_revision INTEGER,"
-            "machine_name TEXT,"
-            "os TEXT,"
-            "architecture TEXT,"
-            "compiler TEXT,"
-            "cpu TEXT,"
-            "gpu TEXT,"
-            "history_seq INTEGER NOT NULL UNIQUE,"
-            "created_at_utc TEXT"
-            ");"
-            "INSERT INTO runs_v2("
-            "run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,environment_fingerprint,"
-            "build_fingerprint,run_config_json,failure_reason,import_key,legacy_import_key,history_seq"
-            ") SELECT run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,environment_fingerprint,"
-            "build_fingerprint,run_config_json,failure_reason,job_id,job_id,"
-            "ROW_NUMBER() OVER(ORDER BY started_at_utc,run_id) FROM runs;"
-            "DROP TABLE runs;"
-            "ALTER TABLE runs_v2 RENAME TO runs;"
-            "CREATE UNIQUE INDEX runs_canonical_job_id_idx ON runs(canonical_job_id) WHERE canonical_job_id IS NOT "
-            "NULL;"
-            "CREATE INDEX runs_history_seq_idx ON runs(history_seq DESC);"
-            "CREATE INDEX runs_started_at_idx ON runs(started_at_utc DESC,run_id DESC);"
-            "CREATE INDEX runs_status_source_idx ON runs(status,source,history_seq DESC);"
-            "CREATE INDEX runs_branch_revision_dirty_idx ON runs(git_branch,git_revision,git_dirty,history_seq DESC);"
-            "CREATE INDEX runs_build_profile_idx ON runs(build_profile,history_seq DESC);"
-            "CREATE INDEX runs_preset_idx ON runs(preset_id,preset_revision,history_seq DESC);"
-            "CREATE INDEX runs_machine_idx ON runs(machine_name,history_seq DESC);"
-            "CREATE TABLE run_tags("
-            "key TEXT NOT NULL,value TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),"
-            "PRIMARY KEY(key,value,run_id));"
-            "CREATE INDEX run_tags_lookup_idx ON run_tags(key,value,run_id);"
-            "CREATE INDEX run_tags_run_idx ON run_tags(run_id);"
-            "CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key);"
-            "INSERT INTO schema_migrations(version,applied_at_utc) "
-            "VALUES(2,strftime('%Y-%m-%dT%H:%M:%SZ','now'));";
-    if (auto result = Sql(database, sqlite3_exec(database, migration, nullptr, nullptr, nullptr), "apply v2 migration");
-        !result)
-        return fail(result.error());
+
+    // Named DDL/data phases let tests inject failures inside the transaction and verify full rollback.
+    const std::array<std::pair<std::string_view, std::string_view>, 6> phases{{
+            {"replacement-table",
+             "CREATE TABLE runs_v2("
+             "run_id TEXT PRIMARY KEY,"
+             "status TEXT NOT NULL CHECK(status IN ('staged','completed','failed','interrupted','cancelled')),"
+             "source TEXT NOT NULL,"
+             "started_at_utc TEXT,"
+             "ended_at_utc TEXT,"
+             "job_id TEXT NOT NULL,"
+             "git_revision TEXT NOT NULL,"
+             "environment_fingerprint TEXT NOT NULL,"
+             "build_fingerprint TEXT NOT NULL,"
+             "run_config_json TEXT NOT NULL,"
+             "failure_reason TEXT,"
+             "canonical_job_id TEXT,"
+             "import_key TEXT,"
+             "legacy_import_key TEXT,"
+             "git_branch TEXT,"
+             "git_dirty INTEGER CHECK(git_dirty IN (0,1)),"
+             "tags_json TEXT,"
+             "build_profile TEXT,"
+             "preset_id TEXT,"
+             "preset_revision INTEGER,"
+             "machine_name TEXT,"
+             "os TEXT,"
+             "architecture TEXT,"
+             "compiler TEXT,"
+             "cpu TEXT,"
+             "gpu TEXT,"
+             "history_seq INTEGER NOT NULL UNIQUE,"
+             "created_at_utc TEXT"
+             ");"},
+            {"copy-legacy-rows",
+             "INSERT INTO runs_v2("
+             "run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,environment_fingerprint,"
+             "build_fingerprint,run_config_json,failure_reason,import_key,legacy_import_key,history_seq"
+             ") SELECT run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,environment_fingerprint,"
+             "build_fingerprint,run_config_json,failure_reason,job_id,job_id,"
+             "ROW_NUMBER() OVER(ORDER BY started_at_utc,run_id) FROM runs;"},
+            {"replace-runs-table",
+             "DROP TABLE runs; ALTER TABLE runs_v2 RENAME TO runs;"},
+            {"create-run-indexes",
+             "CREATE UNIQUE INDEX runs_canonical_job_id_idx ON runs(canonical_job_id) "
+             "WHERE canonical_job_id IS NOT NULL;"
+             "CREATE INDEX runs_history_seq_idx ON runs(history_seq DESC);"
+             "CREATE INDEX runs_started_at_idx ON runs(started_at_utc DESC,run_id DESC);"
+             "CREATE INDEX runs_status_source_idx ON runs(status,source,history_seq DESC);"
+             "CREATE INDEX runs_branch_revision_dirty_idx ON runs(git_branch,git_revision,git_dirty,history_seq DESC);"
+             "CREATE INDEX runs_build_profile_idx ON runs(build_profile,history_seq DESC);"
+             "CREATE INDEX runs_preset_idx ON runs(preset_id,preset_revision,history_seq DESC);"
+             "CREATE INDEX runs_machine_idx ON runs(machine_name,history_seq DESC);"
+             "CREATE INDEX runs_started_at_asc_sort_idx ON runs((started_at_utc IS NULL) ASC,"
+             "started_at_utc ASC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_started_at_desc_sort_idx ON runs((started_at_utc IS NULL) ASC,"
+             "started_at_utc DESC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_started_at_range_asc_idx ON runs(started_at_utc ASC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_started_at_range_desc_idx ON runs(started_at_utc DESC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_ended_at_asc_sort_idx ON runs((ended_at_utc IS NULL) ASC,"
+             "ended_at_utc ASC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_ended_at_desc_sort_idx ON runs((ended_at_utc IS NULL) ASC,"
+             "ended_at_utc DESC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_status_asc_sort_idx ON runs(status ASC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_status_desc_sort_idx ON runs(status DESC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_source_asc_sort_idx ON runs(source ASC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_source_desc_sort_idx ON runs(source DESC,history_seq DESC,run_id DESC);"
+             "CREATE INDEX runs_status_history_idx ON runs(status,history_seq DESC);"
+             "CREATE INDEX runs_source_history_idx ON runs(source,history_seq DESC);"
+             "CREATE INDEX runs_git_branch_history_idx ON runs(git_branch,history_seq DESC);"
+             "CREATE INDEX runs_git_revision_history_idx ON runs(git_revision,history_seq DESC);"
+             "CREATE INDEX runs_git_dirty_history_idx ON runs(git_dirty,history_seq DESC);"},
+            {"create-tag-projection",
+             "CREATE TABLE run_tags("
+             "key TEXT NOT NULL,value TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),"
+             "PRIMARY KEY(key,value,run_id));"
+             "CREATE INDEX run_tags_lookup_idx ON run_tags(key,value,run_id);"
+             "CREATE INDEX run_tags_run_idx ON run_tags(run_id);"
+             "CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key);"},
+            {"record-schema-version",
+             "INSERT INTO schema_migrations(version,applied_at_utc) "
+             "VALUES(2,strftime('%Y-%m-%dT%H:%M:%SZ','now'));"},
+    }};
+    for (const auto& [phase, sql]: phases) {
+        if (auto result = Sql(database, sqlite3_exec(database, sql.data(), nullptr, nullptr, nullptr), phase);
+            !result)
+            return fail(result.error());
+        if (ShouldFailMigrationAfter(phase))
+            return fail(MakeError(
+                    ErrorCode::migration,
+                    "test fault injected after migration phase " + std::string(phase)));
+    }
     if (auto result = ValidateV2Schema(database); !result)
         return fail(result.error());
-    if (auto result = Sql(database, sqlite3_exec(database, "COMMIT", nullptr, nullptr, nullptr), "commit v2 migration");
+    if (ShouldFailMigrationAfter("validate-schema"))
+        return fail(MakeError(ErrorCode::migration, "test fault injected after migration schema validation"));
+    if (auto result = Sql(database,
+                          sqlite3_exec(database, "COMMIT", nullptr, nullptr, nullptr),
+                          "commit v2 migration");
         !result)
         return fail(result.error());
     if (auto result = Sql(database,
@@ -865,6 +924,11 @@ Result<Storage> Storage::Open(const std::filesystem::path& root) {
         sqlite3_close(impl->database);
         delete impl;
         return std::unexpected(MakeError(ErrorCode::database, message));
+    }
+    if (sqlite3_busy_timeout(impl->database, 5000) != SQLITE_OK) {
+        sqlite3_close(impl->database);
+        delete impl;
+        return std::unexpected(MakeError(ErrorCode::database, "cannot configure bounded SQLite busy timeout"));
     }
     if (auto result = Sql(impl->database,
                           sqlite3_exec(impl->database,

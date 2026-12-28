@@ -102,9 +102,32 @@ async def list_runs(
 
 
 @router.get("/{run_id}")
-async def get_run(settings: SettingsDep, run_id: UUID) -> dict[str, Any]:
+async def get_run(
+    settings: SettingsDep,
+    run_id: UUID,
+    case_limit: int = Query(default=50, ge=1, le=100),
+    case_cursor: str | None = Query(default=None, max_length=2048),
+    metric_limit: int = Query(default=100, ge=1, le=100),
+    metric_cursor: str | None = Query(default=None, max_length=2048),
+    aggregate_limit: int = Query(default=100, ge=1, le=100),
+    aggregate_cursor: str | None = Query(default=None, max_length=2048),
+    artifact_limit: int = Query(default=10, ge=1, le=25),
+    artifact_cursor: str | None = Query(default=None, max_length=2048),
+) -> dict[str, Any]:
     try:
-        return await asyncio.to_thread(read_run_v2, settings.data_root, run_id)
+        return await asyncio.to_thread(
+            read_run_v2,
+            settings.data_root,
+            run_id,
+            case_limit,
+            case_cursor,
+            metric_limit,
+            metric_cursor,
+            aggregate_limit,
+            aggregate_cursor,
+            artifact_limit,
+            artifact_cursor,
+        )
     except ApiError:
         raise
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
@@ -117,8 +140,9 @@ async def get_case_samples(
     run_id: UUID,
     case_id: str,
     limit: int = Query(default=200, ge=1, le=1000),
-    after_repetition: int | None = Query(default=None, ge=0),
-    after_metric_id: str | None = Query(default=None, max_length=128),
+    cursor: str | None = Query(default=None, max_length=2048),
+    aggregate_limit: int = Query(default=100, ge=1, le=100),
+    aggregate_cursor: str | None = Query(default=None, max_length=2048),
 ) -> dict[str, Any]:
     try:
         return await asyncio.to_thread(
@@ -127,8 +151,9 @@ async def get_case_samples(
             run_id,
             case_id,
             limit,
-            after_repetition,
-            after_metric_id,
+            cursor,
+            aggregate_limit,
+            aggregate_cursor,
         )
     except ApiError:
         raise
@@ -137,9 +162,14 @@ async def get_case_samples(
 
 
 @router.get("/{run_id}/artifacts")
-async def get_artifacts(settings: SettingsDep, run_id: UUID) -> dict[str, Any]:
+async def get_artifacts(
+    settings: SettingsDep,
+    run_id: UUID,
+    limit: int = Query(default=10, ge=1, le=25),
+    cursor: str | None = Query(default=None, max_length=2048),
+) -> dict[str, Any]:
     try:
-        return await asyncio.to_thread(read_artifacts_v2, settings.data_root, run_id)
+        return await asyncio.to_thread(read_artifacts_v2, settings.data_root, run_id, limit, cursor)
     except ApiError:
         raise
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:

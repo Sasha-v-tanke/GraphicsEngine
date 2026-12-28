@@ -1,13 +1,20 @@
 #include "tools/performance_hub/storage.h"
 #include "tools/performance_hub/storage_internal.h"
 
+#include <array>
+#include <atomic>
 #include <barrier>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sqlite3.h>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace ph = graphics_engine::performance_hub;
 
@@ -408,6 +415,23 @@ void ReconcilesOnlyCompletedLegacyImportWithExactSnapshot(const std::filesystem:
     CHECK(!storage->ReconcileJobRunLink("other-job", staged->id, draft.run_config_json).has_value());
 }
 
+
+void SetMigrationFailpoint(const char* phase) {
+#ifdef _WIN32
+    _putenv_s("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_MIGRATION_FAIL_AFTER", phase);
+#else
+    setenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_MIGRATION_FAIL_AFTER", phase, 1);
+#endif
+}
+
+void ClearMigrationFailpoint() {
+#ifdef _WIN32
+    _putenv_s("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_MIGRATION_FAIL_AFTER", "");
+#else
+    unsetenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_MIGRATION_FAIL_AFTER");
+#endif
+}
+
 void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path& root) {
     std::filesystem::create_directories(root / "runs" / "legacy-run");
     const auto artifact = root / "runs" / "legacy-run" / "legacy.txt";
@@ -453,31 +477,166 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                   "build_fingerprint,run_config_json,failure_reason) VALUES("
                   "'legacy-run','completed','import','2026-01-02T03:04:05Z','sha256:legacy-digest','rev','env','build',"
                   "'{}',NULL);"
+                  "INSERT INTO run_cases VALUES('legacy-run','[\"Scene\",\"cpu\"]','measured');"
+                  "INSERT INTO metric_descriptors VALUES('frame_time','render','ns','minimize','mean');"
+                  "INSERT INTO metric_samples VALUES('legacy-run','[\"Scene\",\"cpu\"]','frame_time',0,42);"
+                  "INSERT INTO metric_aggregates VALUES('legacy-run','[\"Scene\",\"cpu\"]','frame_time','mean',42);"
                   "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
                   "VALUES('legacy-run','legacy.txt','fnv1a64:0',12,'text');"
-                  "CREATE TABLE runs_v2(blocker TEXT);",
+                  "INSERT INTO job_metadata VALUES('legacy-job','{\"state\":\"preserve\"}');",
                   nullptr,
                   nullptr,
                   nullptr) == SQLITE_OK);
-    sqlite3_close(raw);
-
-    auto rejected = ph::Storage::Open(root);
-    CHECK(!rejected.has_value());
-    CHECK(std::filesystem::exists(artifact));
-    CHECK(std::filesystem::file_size(artifact) == 12);
-    CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
     sqlite3_stmt* statement = nullptr;
-    CHECK(sqlite3_prepare_v2(raw, "SELECT MAX(version) FROM schema_migrations", -1, &statement, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(raw,
+                             "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'",
+                             -1,
+                             &statement,
+                             nullptr) == SQLITE_OK);
     CHECK(sqlite3_step(statement) == SQLITE_ROW);
-    CHECK(sqlite3_column_int(statement, 0) == 1);
+    const std::string original_runs_schema(
+            reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)));
     sqlite3_finalize(statement);
-    CHECK(sqlite3_prepare_v2(raw, "SELECT job_id FROM runs WHERE run_id='legacy-run'", -1, &statement, nullptr) ==
-          SQLITE_OK);
-    CHECK(sqlite3_step(statement) == SQLITE_ROW);
-    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "sha256:legacy-digest");
-    sqlite3_finalize(statement);
-    CHECK(sqlite3_exec(raw, "DROP TABLE runs_v2", nullptr, nullptr, nullptr) == SQLITE_OK);
-    sqlite3_close(raw);
+    CHECK(sqlite3_close(raw) == SQLITE_OK);
+
+    constexpr std::array phases{
+            "replacement-table",
+            "copy-legacy-rows",
+            "replace-runs-table",
+            "create-run-indexes",
+            "create-tag-projection",
+            "record-schema-version",
+            "validate-schema",
+    };
+    for (const char* phase: phases) {
+        SetMigrationFailpoint(phase);
+        auto rejected = ph::Storage::Open(root);
+        ClearMigrationFailpoint();
+        CHECK(!rejected.has_value());
+        CHECK(std::filesystem::exists(artifact));
+        CHECK(std::filesystem::file_size(artifact) == 12);
+        {
+            std::ifstream file(artifact, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            CHECK(bytes == "legacy-bytes");
+        }
+        CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT version,applied_at_utc FROM schema_migrations ORDER BY version",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(statement, 0) == 1);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 1))) == "legacy");
+        CHECK(sqlite3_step(statement) == SQLITE_DONE);
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(original_runs_schema == reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)));
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT "
+                                 "(SELECT COUNT(*) FROM runs),"
+                                 "(SELECT COUNT(*) FROM run_cases),"
+                                 "(SELECT COUNT(*) FROM metric_samples),"
+                                 "(SELECT COUNT(*) FROM metric_aggregates),"
+                                 "(SELECT COUNT(*) FROM artifacts),"
+                                 "(SELECT COUNT(*) FROM job_metadata),"
+                                 "(SELECT COUNT(*) FROM sqlite_master WHERE name='runs_v2'),"
+                                 "(SELECT COUNT(*) FROM sqlite_master WHERE name='run_tags'),"
+                                 "(SELECT COUNT(*) FROM sqlite_master WHERE name IN ("
+                                 "'runs_canonical_job_id_idx','runs_history_seq_idx','runs_status_source_idx',"
+                                 "'runs_branch_revision_dirty_idx','runs_build_profile_idx','runs_preset_idx',"
+                                 "'runs_machine_idx','run_tags_lookup_idx','run_tags_run_idx','run_cases_history_idx',"
+                                 "'runs_started_at_asc_sort_idx','runs_started_at_desc_sort_idx',"
+                                 "'runs_started_at_range_asc_idx','runs_started_at_range_desc_idx',"
+                                 "'runs_ended_at_asc_sort_idx','runs_ended_at_desc_sort_idx',"
+                                 "'runs_status_asc_sort_idx','runs_status_desc_sort_idx',"
+                                 "'runs_source_asc_sort_idx','runs_source_desc_sort_idx',"
+                                 "'runs_status_history_idx','runs_source_history_idx',"
+                                 "'runs_git_branch_history_idx','runs_git_revision_history_idx',"
+                                 "'runs_git_dirty_history_idx'))",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(statement, 0) == 1);
+        CHECK(sqlite3_column_int(statement, 1) == 1);
+        CHECK(sqlite3_column_int(statement, 2) == 1);
+        CHECK(sqlite3_column_int(statement, 3) == 1);
+        CHECK(sqlite3_column_int(statement, 4) == 1);
+        CHECK(sqlite3_column_int(statement, 5) == 1);
+        CHECK(sqlite3_column_int(statement, 6) == 0);
+        CHECK(sqlite3_column_int(statement, 7) == 0);
+        CHECK(sqlite3_column_int(statement, 8) == 0);
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT case_key,outcome FROM run_cases WHERE run_id='legacy-run'",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) ==
+              R"(["Scene","cpu"])");
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 1))) == "measured");
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT metric_id,repetition,value FROM metric_samples WHERE run_id='legacy-run'",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "frame_time");
+        CHECK(sqlite3_column_int(statement, 1) == 0);
+        CHECK(sqlite3_column_double(statement, 2) == 42);
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT aggregate_name,value FROM metric_aggregates WHERE run_id='legacy-run'",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "mean");
+        CHECK(sqlite3_column_double(statement, 1) == 42);
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT metadata_json FROM job_metadata WHERE job_id='legacy-job'",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) ==
+              R"({"state":"preserve"})");
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT job_id,status,started_at_utc FROM runs WHERE run_id='legacy-run'",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) ==
+              "sha256:legacy-digest");
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 1))) == "completed");
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 2))) ==
+              "2026-01-02T03:04:05Z");
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw,
+                                 "SELECT content_hash,byte_size,type FROM artifacts WHERE run_id='legacy-run'",
+                                 -1,
+                                 &statement,
+                                 nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "fnv1a64:0");
+        CHECK(sqlite3_column_int(statement, 1) == 12);
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 2))) == "text");
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_close(raw) == SQLITE_OK);
+    }
 
     auto migrated = ph::Storage::Open(root);
     CHECK(migrated.has_value());
@@ -502,6 +661,166 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
     CHECK(sqlite3_column_type(statement, 6) == SQLITE_NULL);
     sqlite3_finalize(statement);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
+}
+
+
+void ConcurrentJobRunOperationsAreIdempotentAndBounded(const std::filesystem::path& root) {
+    auto initial = ph::Storage::Open(root);
+    CHECK(initial.has_value());
+    if (!initial)
+        return;
+
+    constexpr std::size_t worker_count = 8;
+    std::barrier start(static_cast<std::ptrdiff_t>(worker_count));
+    std::atomic<int> errors = 0;
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
+    const auto started = std::chrono::steady_clock::now();
+    for (std::size_t index = 0; index < worker_count; ++index) {
+        workers.emplace_back([&, index] {
+            auto storage = ph::Storage::Open(root);
+            if (!storage) {
+                ++errors;
+                start.arrive_and_wait();
+                return;
+            }
+            start.arrive_and_wait();
+            auto draft = Draft();
+            draft.job_id = "job-shared";
+            draft.run_config_json = R"({"immutable":"shared"})";
+            auto ensured = storage->EnsureJobRun(draft, "job-shared", "run-shared");
+            if (!ensured || ensured->id != "run-shared")
+                ++errors;
+            auto finalized = storage->FinalizeJobRun("run-shared", ph::RunStatus::failed, "same terminal outcome");
+            if (!finalized)
+                ++errors;
+
+            auto distinct = Draft();
+            distinct.job_id = "job-" + std::to_string(index);
+            distinct.run_config_json = "{\"immutable\":\"" + distinct.job_id + "\"}";
+            const std::string run_id = "run-" + std::to_string(index);
+            auto distinct_run = storage->EnsureJobRun(distinct, distinct.job_id, run_id);
+            if (!distinct_run || distinct_run->id != run_id) {
+                ++errors;
+                return;
+            }
+            const auto terminal = index % 3 == 0 ? ph::RunStatus::failed
+                                : index % 3 == 1 ? ph::RunStatus::interrupted
+                                                 : ph::RunStatus::cancelled;
+            const auto reason = terminal == ph::RunStatus::failed ? "concurrent failure" : "";
+            if (!storage->FinalizeJobRun(run_id, terminal, reason))
+                ++errors;
+        });
+    }
+    for (auto& worker: workers)
+        worker.join();
+    CHECK(errors.load() == 0);
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+
+    auto conflict = Draft();
+    conflict.job_id = "job-shared";
+    conflict.run_config_json = R"({"immutable":"different"})";
+    auto conflicting = initial->EnsureJobRun(conflict, "job-shared", "run-conflict");
+    CHECK(!conflicting);
+    CHECK(!initial->FinalizeJobRun("run-shared", ph::RunStatus::interrupted));
+
+    auto legacy = Draft();
+    legacy.source = "import";
+    legacy.job_id = "legacy-shared";
+    legacy.run_config_json = R"({"runner_snapshot":{"immutable":"legacy"}})";
+    auto staged = initial->CreateStage(legacy);
+    CHECK(staged.has_value());
+    if (!staged)
+        return;
+    const auto source = root / "legacy-concurrent.txt";
+    {
+        std::ofstream file(source, std::ios::binary);
+        file << "legacy";
+    }
+    const std::vector<ph::ArtifactInput> artifacts{
+            {.source_file = source, .relative_path = "reports/legacy.txt", .type = "text"}};
+    CHECK(initial->Complete(staged->id, artifacts).has_value());
+
+    std::vector<std::string> distinct_legacy_runs;
+    for (std::size_t index = 0; index < worker_count; ++index) {
+        auto draft = Draft();
+        draft.source = "import";
+        draft.job_id = "legacy-job-" + std::to_string(index);
+        draft.run_config_json = "{\"runner_snapshot\":{\"immutable\":\"" + draft.job_id + "\"}}";
+        auto legacy_stage = initial->CreateStage(draft);
+        CHECK(legacy_stage.has_value());
+        if (!legacy_stage)
+            return;
+        CHECK(initial->Complete(legacy_stage->id, artifacts).has_value());
+        distinct_legacy_runs.push_back(legacy_stage->id);
+    }
+
+    std::barrier reconcile_start(static_cast<std::ptrdiff_t>(worker_count));
+    std::atomic<int> reconcile_errors = 0;
+    workers.clear();
+    const auto reconcile_started = std::chrono::steady_clock::now();
+    for (std::size_t index = 0; index < worker_count; ++index) {
+        workers.emplace_back([&, index] {
+            auto storage = ph::Storage::Open(root);
+            if (!storage) {
+                ++reconcile_errors;
+                reconcile_start.arrive_and_wait();
+                return;
+            }
+            reconcile_start.arrive_and_wait();
+            if (!storage->ReconcileJobRunLink(legacy.job_id, staged->id, legacy.run_config_json))
+                ++reconcile_errors;
+            const auto job_id = "legacy-job-" + std::to_string(index);
+            const auto snapshot = "{\"runner_snapshot\":{\"immutable\":\"" + job_id + "\"}}";
+            if (!storage->ReconcileJobRunLink(job_id, distinct_legacy_runs[index], snapshot))
+                ++reconcile_errors;
+        });
+    }
+    for (auto& worker: workers)
+        worker.join();
+    CHECK(reconcile_errors.load() == 0);
+    CHECK(std::chrono::steady_clock::now() - reconcile_started < std::chrono::seconds(5));
+    CHECK(!initial->ReconcileJobRunLink("legacy-other", staged->id, legacy.run_config_json));
+
+    sqlite3* database = nullptr;
+    CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &database) == SQLITE_OK);
+    sqlite3_stmt* statement = nullptr;
+    CHECK(sqlite3_prepare_v2(database,
+                             "SELECT COUNT(*),MIN(status),MAX(status) FROM runs WHERE canonical_job_id='job-shared'",
+                             -1,
+                             &statement,
+                             nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(statement, 0) == 1);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 1))) == "failed");
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 2))) == "failed");
+    sqlite3_finalize(statement);
+    CHECK(sqlite3_prepare_v2(database,
+                             "SELECT COUNT(*) FROM runs WHERE canonical_job_id LIKE 'job-%'",
+                             -1,
+                             &statement,
+                             nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(statement, 0) == static_cast<int>(worker_count + 1));
+    sqlite3_finalize(statement);
+    CHECK(sqlite3_prepare_v2(database,
+                             "SELECT COUNT(*) FROM runs WHERE canonical_job_id LIKE 'legacy-job-%'",
+                             -1,
+                             &statement,
+                             nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(statement, 0) == static_cast<int>(worker_count));
+    sqlite3_finalize(statement);
+    CHECK(sqlite3_prepare_v2(database,
+                             "SELECT canonical_job_id FROM runs WHERE run_id=?",
+                             -1,
+                             &statement,
+                             nullptr) == SQLITE_OK);
+    CHECK(sqlite3_bind_text(statement, 1, staged->id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == legacy.job_id);
+    sqlite3_finalize(statement);
+    CHECK(sqlite3_close(database) == SQLITE_OK);
 }
 
 void OldSchemaMigrationAndForeignKeys(const std::filesystem::path& root) {
@@ -686,6 +1005,7 @@ int main() {
     RejectsCorruptedCurrentSchema(root / "corrupted-current");
     IntegrityAndErrors(root / "integrity");
     ConcurrentCompletion(root / "concurrent");
+    ConcurrentJobRunOperationsAreIdempotentAndBounded(root / "concurrent-job-runs");
     StreamingBoundsAndErrors();
     std::error_code error;
     std::filesystem::remove_all(root, error);
