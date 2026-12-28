@@ -953,7 +953,7 @@ def test_v2_history_scales_to_ten_thousand_runs_and_uses_indexes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data_root = tmp_path / "data"
-    expected_ids = _create_v2_database(data_root, count=10_000)
+    _create_v2_database(data_root, count=10_000)
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
     with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db:
