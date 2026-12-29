@@ -390,6 +390,10 @@ def _reserved_job(root: Path, status: str) -> tuple[JobStore, JobImport]:
 def test_real_native_terminal_lifecycle_recovers_each_crash_window(
     tmp_path: Path, native_import: Path, monkeypatch: pytest.MonkeyPatch, crash_point: str
 ) -> None:
+    native_import = native_import.with_name(
+        "GraphicsEngineBenchmarkImportTest" + native_import.suffix
+    )
+    assert native_import.is_file()
     root = tmp_path / "storage"
     store, job = _reserved_job(root, "running")
     reason = "execution: process exited during native lifecycle test"
@@ -452,6 +456,10 @@ def test_real_native_import_artifact_crash_and_job_link_recovery(
     monkeypatch: pytest.MonkeyPatch,
     crash_point: str,
 ) -> None:
+    native_import = native_import.with_name(
+        "GraphicsEngineBenchmarkImportTest" + native_import.suffix
+    )
+    assert native_import.is_file()
     root = tmp_path / "storage"
     store, job = _reserved_job(root, "importing")
     source = tmp_path / "report.json"
@@ -510,3 +518,16 @@ def test_real_native_import_artifact_crash_and_job_link_recovery(
         "completed",
     )
     store.close()
+
+
+def test_production_import_ignores_crash_environment(
+    tmp_path: Path, native_import: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "storage"
+    store, job = _reserved_job(root, "running")
+    try:
+        monkeypatch.setenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER", "after-ensure")
+        outcome = finalize_job_run(root, native_import, job, "failed", "production test")
+        assert (outcome.run_id, outcome.status) == (str(job.run_link_id), "failed")
+    finally:
+        store.close()

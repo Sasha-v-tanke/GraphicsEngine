@@ -12,9 +12,13 @@ namespace ph = graphics_engine::performance_hub;
 
 namespace {
 void CrashAfterTestPoint(const std::string_view point) {
+#if defined(GRAPHICS_ENGINE_PERFORMANCE_HUB_TESTING)
     const char* configured = std::getenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER");
     if (configured != nullptr && point == configured)
         std::_Exit(86);
+#else
+    static_cast<void>(point);
+#endif
 }
 
 bool Read(std::string& value) {

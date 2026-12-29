@@ -20,3 +20,12 @@ add_executable(GraphicsEngineBenchmarkImport
 target_include_directories(GraphicsEngineBenchmarkImport PRIVATE "${REPOSITORY_ROOT}")
 target_compile_features(GraphicsEngineBenchmarkImport PRIVATE cxx_std_23)
 target_link_libraries(GraphicsEngineBenchmarkImport PRIVATE SQLite::SQLite3 Threads::Threads)
+
+add_executable(GraphicsEngineBenchmarkImportTest
+    "${REPOSITORY_ROOT}/tools/performance_hub/import_cli.cpp"
+    "${REPOSITORY_ROOT}/tools/performance_hub/storage.cpp"
+)
+target_include_directories(GraphicsEngineBenchmarkImportTest PRIVATE "${REPOSITORY_ROOT}")
+target_compile_features(GraphicsEngineBenchmarkImportTest PRIVATE cxx_std_23)
+target_link_libraries(GraphicsEngineBenchmarkImportTest PRIVATE SQLite::SQLite3 Threads::Threads)
+target_compile_definitions(GraphicsEngineBenchmarkImportTest PRIVATE GRAPHICS_ENGINE_PERFORMANCE_HUB_TESTING=1)
