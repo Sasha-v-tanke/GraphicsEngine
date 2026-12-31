@@ -44,47 +44,37 @@ an existing lock guard without creating lock metadata, does not update lifecycle
 and can validate a completed session. Run still rejects a completed session; verification
 never applies a pending transaction journal.
 
-Darwin runtime provenance is collected inside each actual benchmark child by the
-compiled-in benchmark main and public dyld observer. The observer registers the public
-remove callback and then the public add callback before benchmark initialization. Apple's
-add-registration callback supplies each image already loaded as well as subsequent additions;
-these callback records form the initial inventory without reading the dyld image array.
-Callbacks append only bounded header/slide/UUID/Mach-O identity/kind/sequence/timestamp
-records to a fixed 1,024-slot lock-free journal; they do not allocate, lock, enumerate dyld
-images, perform file I/O or hash files. Overlapping callbacks,
-sequence gaps, overflow, unmatched lifecycle events and any image event during the complete
-RunSpecifiedBenchmarks invocation make that child UNQUALIFIED.
+Darwin uses a declared dependency-closure protocol rather than a
+runtime dyld observer. The pinned identity records the macOS product/build version,
+stable host identity, CPU and power configuration, relevant effective child environment,
+runner identity and exact build provenance. Each build snapshot includes the executable,
+CMake cache, compile database, build log, compiler identity and declared dependency closure.
 
-The observer never enumerates the dyld image array. Each public add/remove callback
-copies the bounded Mach-O identity needed for later validation (header address, slide,
-LC_UUID, file type/flags, __TEXT range and bounded LC_ID_DYLIB install name) into its
-preallocated journal slot while the callback's image pointer is valid. The callback does
-not allocate, lock, enumerate dyld images, perform file I/O or hash files. Reconciliation
-replays only immutable journal values and resolves the still-active images through public
-same-process mach_vm_region and PROC_PIDREGIONPATHINFO mappings. An image that unloads
-before its backing identity can be established, or whose runtime path cannot be resolved
-from the captured install name/known mapping, makes the child UNQUALIFIED. This avoids
-dereferencing a dyld-owned image-array entry while another thread may unload it. TASK_DYLD_INFO and version-checked
-dyld_all_image_infos are read inside the child itself. The parent verifies the Popen PID,
-executable hash and file identity, build snapshot, session digest, measurement ID, callback
-replay, cache UUID/base/slide, main/subcache formatVersion 10, LC_UUID, MH_DYLIB_IN_CACHE,
-file identities and mapping coverage.
+The dependency closure is derived from the actual linker command, resolved link inputs,
+content hashes, package receipts and static install-name inventory from `otool -L`.
+Homebrew dependencies require matching hashed receipts. System libraries are identified
+against the exact pinned macOS BuildVersion. This is static declared-link evidence; it
+does not establish the set of images mapped inside a running process and does not prove
+coverage of runtime `dlopen` activity or later image substitution.
 
-Each observed measurement writes a durable RUNNING transaction intent before spawning
-the child, then records the actual child PID. The original Google Benchmark JSON is kept
-unchanged. After the child exits, the parent validates the child sidecar and hashes every
-mapped backing file outside the measured invocation, then atomically wraps the child record
-with those file hashes, resolved install names and cache-file identities. The raw JSON and
-wrapped sidecar are committed as one journaled transaction. A crash after child completion
-can recover the exact pair; a possibly live child or incomplete pair blocks resume instead
-of launching the same measurement again. Catalog listing, allocation probe and each
-single-case/one-repetition measurement are separate process invocations. Linux continues
-without the Darwin observer. Rosetta/AOT, unknown dyld structures, unsupported file-backed
-mappings, callback overlap and incomplete evidence fail closed.
+Every Darwin benchmark child uses ordinary benchmark arguments and the exact pinned
+executable, staging path and effective environment. A durable RUNNING launch intent is
+written before spawn, and the actual PID is recorded before waiting. PREPARED is permitted
+only after natural child exit, successful result validation, stable result hashing and
+successful pre/post checks of the pinned host, runner, build and dependency evidence.
 
-The observer is implemented but has not been natively qualified on macOS. No real benchmark
-or Stage B measurement is run by implementation tests. The owner operates the script and
-controls pause/shutdown; there is no daemon, agent or automatic restart.
+A RUNNING intent with PID zero, an unknown process outcome, a possibly live child, missing
+result evidence or incomplete postflight validation is uncertain. It is never replayed
+automatically and remains a recovery HOLD with its journal and staging evidence intact.
+Only a validated PREPARED transaction can be committed. A changed host, environment,
+binary, build snapshot or dependency closure requires a new experiment; resume never
+repins an existing session.
+
+The owner operates the session and controls pause and shutdown. There is no daemon,
+automatic restart or hidden benchmark scheduling. Pause is acknowledged only after the
+current child has exited naturally and its valid transaction has reached a durable state.
+Native macOS qualification remains a separate requirement; synthetic tests do not establish
+native benchmark qualification.
 
 The optional time budget is a soft bound. Active child operations run in separate process
 sessions and finish naturally; the runner validates and commits their completed result
@@ -98,9 +88,7 @@ A repeated prepare verifies already committed snapshots and never rebuilds or
 recreates their evidence. It continues only with configurations that have no
 committed snapshot. PAUSED is not baseline completion. COMPLETE remains exactly
 5,762/5,762 measurements.
-Darwin shared-cache provenance remains fail-closed until its supported adapter is
-implemented and natively qualified. No Mac qualification or baseline is performed by
-the implementation tests.
+The declared dependency-closure protocol does not claim runtime dyld mapping or dlopen coverage. Native macOS qualification and actual benchmark measurements remain separate from deterministic implementation tests.
 
 Keep the session directory intact, preserve free space and back it up before cleaning it.
 Do not move it to another host or change its identity.
@@ -113,8 +101,8 @@ combine outputs. Stage B remains separate and is not part of this support task.
 
 The deterministic test suite uses temporary directories and fake CMake, compiler, linker,
 runtime inspection and benchmark executables. Its synthetic integration subprocesses
-explicitly emulate the Linux runner/platform contract on every host; Darwin-specific
-provenance is tested separately with synthetic Homebrew receipts and child-sidecar fixtures.
+explicitly emulate the Linux runner/platform contract on every host; Darwin dependency-closure, durable launch-intent, recovery and lifecycle behavior
+is tested with synthetic fixtures. These tests do not qualify native macOS execution.
 It exercises the real runner entry point,
 four build configurations, all 288 catalog entries per configuration, crash/recovery and
 resume without executing workload measurements:
@@ -156,8 +144,9 @@ The canonical identity includes exact Git commit/tree and clean tracked/untracke
 stable host ID, CPU model/vendor/family/stepping and logical/physical topology, total physical
 RAM, OS/kernel/architecture, CPU power policy, Python and CMake versions, compiler realpath
 and version, build/configuration commands and flags, exact benchmark binary path/hash,
-actual link command and resolved link inputs, package versions/paths/hashes, runtime-loaded
-library paths/package versions/hashes, workload/case IDs, seed policy, repetition count,
+actual link command and resolved link inputs, package versions/paths/hashes,
+Linux runtime-loaded library paths/package versions/hashes, Darwin declared dynamic
+dependency closure, workload/case IDs, seed policy, repetition count,
 runner protocol, timing options and relevant environment variables.
 
 Volatile telemetry is deliberately not part of identity. Linux MemFree/available memory,
@@ -167,6 +156,8 @@ ASLR addresses are not compared. The identity compares normalized resolved paths
 versions and content hashes instead. Missing mandatory stable CPU, RAM, power, toolchain,
 link or runtime evidence is an error, never a wildcard.
 
+On Darwin, the current power source and effective pmset mode are recorded separately in host-observations.json. Only its SHA-256 pin is bound to the session identity, so the observation cannot be silently replaced while the actual value remains separate from stable host identity. The runner requires the same supported observation at resume and at safe segment/child boundaries; these point-in-time checks do not claim uninterrupted observation.
+
 On Linux, CPU identity is read from stable /proc/cpuinfo fields, MemTotal and the configured
 cpufreq policy (governor/min/max); current frequencies and free-memory counters are excluded.
 The runner does not depend on lscpu output. If required policy metadata is unavailable, the
@@ -175,11 +166,23 @@ host is not qualified and the runner fails closed.
 On macOS, linked files resolved inside a Homebrew Cellar are attributed only when the keg's
 INSTALL_RECEIPT.json proves the formula, stable version and tap; the receipt itself is hashed
 into dependency provenance. A Cellar-looking path without a matching regular receipt fails closed.
-On macOS, otool -L is retained only as a static install-name inventory and diagnostic;
-it is not accepted as runtime proof. Each actual child sidecar must resolve every pinned
-install name to exactly one mapped image, with cache image-text identity or a file-backed
-Mach-O UUID and hash. Ambiguous @rpath/@loader_path resolution, unsupported framework
-mapping, unknown package identity or missing child mapping evidence fails closed.
+On macOS, `otool -L` supplies a static install-name inventory, not runtime mapping
+proof. External linked dependencies are resolved and hashed, with Homebrew receipt
+validation where applicable. System-library identity is tied to the exact macOS
+BuildVersion. No claim is made about images loaded later through `dlopen`, runtime
+mapping coverage or resistance to malicious substitution after validation.
+
+The Darwin effective child environment is explicitly projected and pinned in immutable
+session identity. Volatile login/session variables are excluded; DYLD overrides are
+rejected. A changed effective environment, host identity, runner, executable, CMake
+evidence or declared dependency closure blocks resume instead of silently repinning.
+
+A durable RUNNING intent is not evidence that a benchmark completed. PID zero, an
+unknown child outcome, a live child, missing result bytes or failed postflight checks
+leave the session on HOLD. Such an intent is not replayed or deleted automatically.
+Only a naturally exited child with a validated result and successful postflight can
+become PREPARED and enter the ordinary raw/manifest commit protocol. The owner remains
+responsible for pause and shutdown. Native macOS qualification is still outstanding.
 
 A project-built static archive outside CMakeFiles is accepted only when one exact
 CMakeFiles/<target>.dir/link.txt proves the archive creation and ranlib commands, the
@@ -239,9 +242,11 @@ raw diagnostic evidence, but volatile addresses are excluded from canonical iden
 The runner records CMakeCache and compile_commands hashes, build logs and exact configure,
 build and catalog commands; compiler path/version; binary SHA256; actual linker command;
 resolved link input paths, package versions and hashes; FetchContent-built linked libraries
-also carry their declared source version and a source-tree SHA256; and runtime-loaded
-shared-library paths, package versions and hashes. On Linux, ldd paths are normalized so ASLR addresses do
-not affect identity. Unresolved link inputs, unknown package versions or runtime dependencies
+also carry their declared source version and a source-tree SHA256.
+On Linux, runtime-loaded shared-library paths, package versions and hashes are
+recorded, and ldd paths are normalized so ASLR addresses do not affect identity.
+On Darwin, the pinned declared dynamic-link closure is recorded separately.
+It is not represented as runtime-loaded image evidence. Unresolved link inputs, unknown package versions or runtime dependencies
 that cannot be hashed block the experiment. compile_commands alone is not proof of link
 closure.
 
@@ -251,5 +256,5 @@ is not comparable to ordinary timing builds. No performance threshold is imposed
 
 This task does not run Stage B. No matrix reduction, sharding, seed change, workload modification, CI/settings change,
 production change or performance measurement is included. CMake changes are limited to
-replacing the external benchmark main with the approved custom main and linking the same
-Google Benchmark library without its default main.
+using the standard `benchmark::benchmark_main` target. No custom benchmark main or dyld
+observer is built.

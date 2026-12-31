@@ -5,5 +5,5 @@ add_library(GraphicsEngine::Benchmark ALIAS GraphicsEngineExternalBenchmark)
 
 target_link_libraries(GraphicsEngineExternalBenchmark
     INTERFACE
-        benchmark::benchmark
+        benchmark::benchmark_main
 )

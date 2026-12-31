@@ -6,8 +6,6 @@ import fcntl
 import hashlib
 import itertools
 import json
-import mmap
-import ctypes
 import math
 import os
 import platform
@@ -17,7 +15,6 @@ import shutil
 import signal
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import time
@@ -32,7 +29,54 @@ def platform_name():
 PAUSE_REQUEST = "pause.request"
 LIFECYCLE_STATE = "lifecycle.json"
 PREPARATION = "preparation.json"
+DARWIN_SESSION_PROTOCOL = "darwin-declared-closure-v1"
 _PAUSE_SIGNAL = False
+
+
+def session_provenance_protocol():
+    if platform_name() == "darwin":
+        return DARWIN_SESSION_PROTOCOL
+    return "disabled"
+
+
+def require_compatible_darwin_session(output):
+    """Reject incompatible sessions without modifying their contents."""
+    if platform_name() != "darwin":
+        return
+    output = Path(output)
+    if not output.exists():
+        return
+    if not output.is_dir():
+        raise RunnerError("Darwin session is not a directory")
+    identity_path = output / IDENTITY
+    if identity_path.is_symlink():
+        raise RunnerError("Darwin session identity must not be a symlink")
+    if identity_path.exists():
+        if not identity_path.is_file():
+            raise RunnerError("Darwin session identity is not a regular file")
+        identity = read_json(identity_path, "Darwin session identity")
+        if (not isinstance(identity, dict)
+                or type(identity.get("protocol_version")) is not int
+                or identity["protocol_version"] != VERSION
+                or identity.get("observer_protocol") != DARWIN_SESSION_PROTOCOL):
+            raise RunnerError(
+                "incompatible Darwin session provenance; create a new session"
+            )
+        return
+    startup_entries = {LOCK, LOCK + ".guard", LIFECYCLE_STATE, PAUSE_REQUEST}
+    for entry in output.iterdir():
+        if entry.name not in startup_entries or entry.is_symlink():
+            raise RunnerError(
+                "uninitialized Darwin session contains incompatible artifacts"
+            )
+        if not entry.is_file():
+            raise RunnerError("invalid Darwin startup artifact: " + entry.name)
+    state_path = output / LIFECYCLE_STATE
+    if state_path.exists():
+        state = read_json(state_path, "Darwin startup lifecycle")
+        if (not isinstance(state, dict)
+                or state.get("observer_protocol") != DARWIN_SESSION_PROTOCOL):
+            raise RunnerError("incompatible Darwin startup lifecycle")
 
 
 class PauseRequested(Exception):
@@ -79,6 +123,8 @@ class Lifecycle:
     def write_state(self, identity_digest, records, expected, status):
         now = time.monotonic()
         atomic_write(self.output / LIFECYCLE_STATE, canonical({
+            **({"observer_protocol": DARWIN_SESSION_PROTOCOL}
+               if platform_name() == "darwin" else {}),
             "protocol_version": VERSION,
             "identity_digest": identity_digest,
             "status": status,
@@ -95,6 +141,7 @@ class Lifecycle:
 
 def pause_session(session):
     output = Path(session).expanduser().resolve()
+    require_compatible_darwin_session(output)
     if not output.is_dir() or not (output / IDENTITY).is_file():
         raise RunnerError("pause requires an initialized existing session")
     request = output / PAUSE_REQUEST
@@ -112,9 +159,15 @@ def pause_session(session):
 
 
 def run_isolated(args, cwd=None, check=True, capture_output=False,
-                  separate_stderr=False):
+                  separate_stderr=False, env=None):
+    if platform_name() == "darwin":
+        pinned = darwin_child_environment()
+        if env is not None and dict(env) != pinned:
+            raise RunnerError("child environment differs from pinned Darwin environment")
+        env = pinned
+    environment = {"env": env} if env is not None else {}
     result = subprocess.run(
-        args, cwd=cwd, check=False, text=True,
+        args, cwd=cwd, check=False, text=True, **environment,
         stdout=subprocess.PIPE if capture_output else None,
         stderr=(subprocess.PIPE if capture_output and separate_stderr
                 else subprocess.STDOUT if capture_output else None),
@@ -136,197 +189,275 @@ def observed_record_case(record_id, cases):
     return cases[int(match.group(3))], int(match.group(4))
 
 
-def begin_observed_transaction(output, identity_digest, expected, records, record_id,
-                               benchmark_case, repetition, build_provenance,
-                               transaction_id=None):
+def darwin_measurement_argv(binary, stage, record_id, benchmark_case,
+                            repetition, min_time):
+    """Build the single canonical argv representation for a Darwin measurement."""
+    binary_path = Path(binary).resolve(strict=True)
+    stage_path = Path(stage).resolve()
+    if (not binary_path.is_file()
+            or stage_path.parent.name != STAGING
+            or not re.fullmatch(r"[0-9a-f]{32}\.benchmark", stage_path.name)):
+        raise RunnerError("Darwin measurement executable or staging path invalid")
+
+    label, separator, filename = record_id.partition("/")
+    if (not separator or label not in {
+            "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"}):
+        raise RunnerError("Darwin measurement record identity invalid")
+
+    if filename == "allocation-probe.json":
+        if (not label.endswith("-alloc")
+                or benchmark_case != "BM_EcsAllocationProbe"
+                or repetition != 0):
+            raise RunnerError("Darwin allocation probe identity invalid")
+        return [
+            str(binary_path),
+            "--benchmark_filter=^BM_EcsAllocationProbe$",
+            "--benchmark_min_time=0.01s",
+            "--benchmark_repetitions=1",
+            "--benchmark_out_format=json",
+            "--benchmark_out=" + str(stage_path),
+        ]
+
+    if (not re.fullmatch(r"[0-9]{3}-[0-9]{2}\.json", filename)
+            or not isinstance(benchmark_case, str)
+            or not benchmark_case
+            or type(repetition) is not int
+            or not 0 <= repetition < 5):
+        raise RunnerError("Darwin measurement case or repetition invalid")
+    try:
+        parse_duration(min_time)
+    except (argparse.ArgumentTypeError, TypeError) as error:
+        raise RunnerError("Darwin measurement min_time invalid") from error
+
+    return [
+        str(binary_path),
+        "--benchmark_filter=^" + re.escape(benchmark_case) + "$",
+        "--benchmark_repetitions=1",
+        "--benchmark_min_time=" + min_time,
+        "--benchmark_out_format=json",
+        "--benchmark_out=" + str(stage_path),
+    ]
+
+
+def begin_darwin_transaction(output, identity_digest, expected, records,
+                              record_id, benchmark_case, repetition,
+                              build_provenance, args, environment,
+                              transaction_id=None, boundary=None):
+    """Durably record an ordinary Darwin child launch before spawning it."""
     output = Path(output)
-    if (platform_name() != "darwin" or record_id not in expected or record_id in records
-            or (output / JOURNAL).exists()):
-        raise RunnerError("cannot begin an unexpected or overlapping observed measurement")
-    executable_sha256 = build_provenance.get("binary", {}).get("sha256")
-    if not isinstance(executable_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", executable_sha256):
-        raise RunnerError("observed transaction executable SHA256 invalid")
-    build_snapshot_id = hashlib.sha256(canonical(build_provenance)).hexdigest()
+    if (platform_name() != "darwin" or record_id not in expected
+            or record_id in records or (output / JOURNAL).exists()):
+        raise RunnerError("cannot begin an unexpected or overlapping Darwin measurement")
+    if (not isinstance(identity_digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", identity_digest)):
+        raise RunnerError("Darwin transaction identity digest invalid")
+    if not isinstance(build_provenance, dict):
+        raise RunnerError("Darwin build provenance is invalid")
+    binary = build_provenance.get("binary", {})
+    executable_sha256 = binary.get("sha256") if isinstance(binary, dict) else None
+    executable_path = binary.get("path") if isinstance(binary, dict) else None
+    if (not isinstance(executable_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", executable_sha256)
+            or not isinstance(executable_path, str)):
+        raise RunnerError("Darwin transaction executable identity invalid")
+    if (not isinstance(args, (list, tuple)) or not args
+            or any(not isinstance(value, str) for value in args)
+            or any(value.startswith("--ge-observer-") for value in args)):
+        raise RunnerError("Darwin child arguments are invalid or contain observer options")
+    env = checked_darwin_environment(environment)
+    if env != darwin_child_environment():
+        raise RunnerError("Darwin child environment differs from pinned environment")
+    if not isinstance(benchmark_case, str) or not benchmark_case:
+        raise RunnerError("Darwin benchmark case is invalid")
+    if type(repetition) is not int or repetition < 0:
+        raise RunnerError("Darwin benchmark repetition is invalid")
+    if digest(executable_path) != executable_sha256:
+        raise RunnerError("Darwin executable changed before launch intent")
     transaction_id = transaction_id or uuid.uuid4().hex
-    if not isinstance(transaction_id, str) or not re.fullmatch(r"[0-9a-f]{32}", transaction_id):
-        raise RunnerError("observed transaction ID is invalid")
+    if (not isinstance(transaction_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", transaction_id)):
+        raise RunnerError("Darwin transaction ID is invalid")
     label, filename = record_id.split("/", 1)
     staging_path = f"{STAGING}/{transaction_id}.benchmark"
-    provenance_staging_path = staging_path + ".provenance"
     raw_path = f"{RAW}/{label}/{filename}"
+    stage = output / staging_path
+    raw = output / raw_path
+    validate_darwin_launch_arguments(args, executable_path, stage)
+    if (stage.exists() or stage.is_symlink() or raw.exists() or raw.is_symlink()
+            or stage.parent.is_symlink() or raw.parent.is_symlink()):
+        raise RunnerError("Darwin transaction destination exists or is symlinked")
     transaction = {
-        "protocol_version": VERSION, "state": "RUNNING",
-        "transaction_id": transaction_id, "identity_digest": identity_digest,
-        "record_id": record_id, "staging_path": staging_path, "raw_path": raw_path,
+        "protocol_version": VERSION,
+        "provenance_protocol": DARWIN_SESSION_PROTOCOL,
+        "state": "RUNNING",
+        "transaction_id": transaction_id,
+        "identity_digest": identity_digest,
+        "record_id": record_id,
+        "staging_path": staging_path,
+        "raw_path": raw_path,
         "record_sha256": None,
-        "provenance_staging_path": provenance_staging_path,
-        "provenance_raw_path": raw_path + ".provenance.json",
-        "provenance_sha256": None, "child_pid": 0,
-        "benchmark_case": benchmark_case, "repetition": repetition,
-        "build_snapshot_id": build_snapshot_id, "executable_sha256": executable_sha256,
+        "child_pid": 0,
+        "return_code": None,
+        "benchmark_case": benchmark_case,
+        "repetition": repetition,
+        "build_snapshot_id": hashlib.sha256(canonical(build_provenance)).hexdigest(),
+        "executable_sha256": executable_sha256,
+        "argv_sha256": hashlib.sha256(canonical(list(args))).hexdigest(),
+        "environment_sha256": hashlib.sha256(canonical(env)).hexdigest(),
     }
-    for relative in (staging_path, provenance_staging_path, raw_path,
-                     transaction["provenance_raw_path"]):
-        path = output / relative
-        if path.exists() or path.is_symlink() or path.parent.is_symlink():
-            raise RunnerError("observed transaction path already exists or is symlinked")
+    if boundary:
+        boundary()
     atomic_write(output / JOURNAL, canonical(transaction))
     return transaction
 
 
-def run_observed_child(args, output, transaction, binary, build_provenance, boundary=None):
-    if platform_name() != "darwin":
-        raise RunnerError("compiled-in dyld observer may only be requested on macOS")
-    output = Path(output)
-    stage = output / transaction["staging_path"]
-    sidecar = output / transaction["provenance_staging_path"]
-    binary = Path(binary).resolve(strict=True)
-    if (stage.parent != sidecar.parent or stage.parent.name != STAGING
-            or sidecar.exists() or sidecar.is_symlink() or stage.exists() or stage.is_symlink()):
-        raise RunnerError("observed child staging paths are ambiguous or already exist")
-    executable_sha256 = transaction["executable_sha256"]
-    if digest(binary) != executable_sha256:
-        raise RunnerError("pinned benchmark executable changed before child launch")
-    observer_args = [
-        "--ge-observer-sidecar=" + str(sidecar.resolve()),
-        "--ge-observer-identity=" + transaction["identity_digest"],
-        "--ge-observer-measurement=" + transaction["record_id"],
-        "--ge-observer-build=" + transaction["build_snapshot_id"],
-        "--ge-observer-executable=" + executable_sha256,
-        "--ge-observer-case=" + transaction["benchmark_case"],
-        "--ge-observer-repetition=" + str(transaction["repetition"]),
+def validate_darwin_launch_arguments(args, executable_path, stage):
+    """Bind the ordinary child executable and output to the pinned intent."""
+    executable = Path(executable_path).resolve(strict=True)
+    if not Path(args[0]).is_absolute() or Path(args[0]) != executable:
+        raise RunnerError("Darwin child argv executable differs from pinned binary")
+    outputs = [
+        value for value in args[1:]
+        if value == "--benchmark_out" or value.startswith("--benchmark_out=")
     ]
-    try:
-        if boundary:
-            boundary()
-        child = subprocess.Popen(args + observer_args, start_new_session=True)
-    except OSError as error:
-        journal_path = output / JOURNAL
-        if journal_path.is_file() and not stage.exists() and not sidecar.exists():
-            try:
-                pending = read_json(journal_path, "failed child launch intent")
-                if pending.get("transaction_id") == transaction["transaction_id"]:
-                    journal_path.unlink()
-                    fsync_dir(journal_path.parent)
-            except RunnerError:
-                pass
-        raise RunnerError("cannot launch observed benchmark child: " + str(error)) from error
-    except BaseException:
-        journal_path = output / JOURNAL
-        if journal_path.is_file() and not stage.exists() and not sidecar.exists():
-            try:
-                pending = read_json(journal_path, "cancelled child launch intent")
-                if pending.get("transaction_id") == transaction["transaction_id"]:
-                    journal_path.unlink()
-                    fsync_dir(journal_path.parent)
-            except RunnerError:
-                pass
-        raise
-
-    transaction["child_pid"] = child.pid
-    try:
-        atomic_write(output / JOURNAL, canonical(transaction))
-    except (OSError, RunnerError):
-        # The child sidecar carries its own PID; recovery can still resolve this
-        # narrow parent-journal update gap without launching a second child.
-        pass
-    return_code = child.wait()
-    if return_code != 0:
-        detail = ""
-        if sidecar.is_file() and not sidecar.is_symlink():
-            try:
-                failure = read_json(sidecar, "unqualified child sidecar")
-                detail = "; observer status=" + str(failure.get("status"))
-                flags = failure.get("failure_flags")
-                if isinstance(flags, list) and flags:
-                    detail += "; " + "; ".join(str(item) for item in flags)
-            except RunnerError:
-                detail = "; child sidecar is malformed"
-        raise RunnerError(
-            "benchmark child exited without qualified runtime provenance: "
-            + str(return_code) + detail
-        )
-    if sidecar.is_symlink() or not sidecar.is_file() or sidecar.stat().st_size > 32 * 1024 * 1024:
-        raise RunnerError("benchmark child did not atomically publish a bounded sidecar")
-    document = read_json(sidecar, "child provenance sidecar")
-    summary = validate_child_sidecar(
-        document, child_pid=child.pid, binary=binary,
-        executable_sha256=executable_sha256,
-        identity_digest=transaction["identity_digest"],
-        measurement_id=transaction["record_id"],
-        build_snapshot_id=transaction["build_snapshot_id"],
-        benchmark_case=transaction["benchmark_case"],
-        repetition=transaction["repetition"],
-        build_provenance=build_provenance,
-    )
-    if digest(binary) != executable_sha256:
-        raise RunnerError("benchmark executable changed while observed child was running")
-    envelope = {
-        "wrapper_version": 1,
-        "child_sidecar": document,
-        "child_sidecar_sha256": hashlib.sha256(canonical(document)).hexdigest(),
-        "file_hashes": summary["file_hashes"],
-        "resolved_dependencies": summary["resolved_dependencies"],
-        "cache_files": summary["cache_files"],
-    }
-    atomic_write(sidecar, canonical(envelope))
-    if sidecar.stat().st_size > 32 * 1024 * 1024:
-        raise RunnerError("parent-validated provenance envelope exceeds the sidecar size bound")
-    return {
-        "staging_path": transaction["provenance_staging_path"],
-        "sha256": digest(sidecar), "child_pid": child.pid, "summary": summary,
-    }
+    if outputs != ["--benchmark_out=" + str(Path(stage).resolve())]:
+        raise RunnerError("Darwin child argv output differs from transaction staging path")
+    if "--" in args[1:]:
+        raise RunnerError("Darwin child argv contains an unsupported argument separator")
 
 
-def prepare_observed_transaction(output, transaction, child_pid, result, provenance_info,
-                                 cases, build_provenance):
+def record_darwin_child_pid(output, transaction, child_pid):
+    """Persist the spawned PID before waiting; never erase an uncertain intent."""
     output = Path(output)
     journal_path = output / JOURNAL
-    journal = read_json(journal_path, "observed transaction journal")
-    if (journal.get("state") != "RUNNING"
-            or journal.get("transaction_id") != transaction["transaction_id"]
-            or journal.get("record_id") != transaction["record_id"]
-            or journal.get("identity_digest") != transaction["identity_digest"]):
-        raise RunnerError("observed transaction journal changed before prepare")
-    stage = output / journal["staging_path"]
-    sidecar = output / journal["provenance_staging_path"]
-    if (stage.is_symlink() or sidecar.is_symlink() or not stage.is_file()
-            or not sidecar.is_file() or stage.parent.is_symlink()):
-        raise RunnerError("observed child did not leave both durable staging artifacts")
-    benchmark_case, repetition = observed_record_case(journal["record_id"], cases)
-    if (benchmark_case != journal["benchmark_case"] or repetition != journal["repetition"]
-            or provenance_info.get("child_pid") != child_pid
-            or provenance_info.get("staging_path") != journal["provenance_staging_path"]
-            or digest(sidecar) != provenance_info.get("sha256")):
-        raise RunnerError("observed transaction child/case/sidecar identity mismatch")
-    validate_record_for_id(journal["record_id"], result, cases)
-    sidecar_document = read_json(sidecar, "prepared child provenance")
-    validate_child_sidecar(
-        sidecar_document, child_pid=child_pid,
-        binary=build_provenance["binary"]["path"],
-        executable_sha256=journal["executable_sha256"],
-        identity_digest=journal["identity_digest"], measurement_id=journal["record_id"],
-        build_snapshot_id=journal["build_snapshot_id"],
-        benchmark_case=benchmark_case, repetition=repetition,
-        build_provenance=build_provenance,
-    )
-    journal["child_pid"] = child_pid
-    journal["state"] = "PREPARED"
-    journal["record_sha256"] = digest(stage)
-    journal["provenance_sha256"] = digest(sidecar)
-    atomic_write(journal_path, canonical(journal))
-    return journal
+    current = read_json(journal_path, "Darwin launch intent")
+    if (not isinstance(current, dict) or current != transaction
+            or current.get("state") != "RUNNING"
+            or current.get("child_pid") != 0
+            or type(child_pid) is not int or child_pid <= 0):
+        raise RunnerError("Darwin launch intent changed or child PID is invalid")
+    updated = dict(current)
+    updated["child_pid"] = child_pid
+    atomic_write(journal_path, canonical(updated))
+    transaction.clear()
+    transaction.update(updated)
+    return updated
 
 
-def commit_observed_result(output, identity_digest, expected, records, transaction,
-                           child_pid, result, provenance_info, cases, build_provenance,
-                           fault=None):
-    journal = prepare_observed_transaction(
-        output, transaction, child_pid, result, provenance_info, cases, build_provenance
+def prepare_darwin_transaction(output, transaction, child_pid, return_code,
+                               cases, postflight):
+    """Promote a naturally exited, validated child result to durable PREPARED."""
+    output = Path(output)
+    journal_path = output / JOURNAL
+    current = read_json(journal_path, "Darwin launch intent")
+    if (not isinstance(current, dict) or current != transaction
+            or current.get("state") != "RUNNING"
+            or current.get("provenance_protocol") != DARWIN_SESSION_PROTOCOL
+            or current.get("child_pid") != child_pid
+            or type(child_pid) is not int or child_pid <= 0
+            or type(return_code) is not int or return_code != 0):
+        raise RunnerError("Darwin child has no valid durable successful launch intent")
+    if _process_is_alive(child_pid):
+        raise RunnerError("Darwin benchmark child may still be running")
+    if not callable(postflight):
+        raise RunnerError("Darwin postflight identity verification is required")
+    stage = output / current["staging_path"]
+    raw = output / current["raw_path"]
+    if (stage.is_symlink() or not stage.is_file() or raw.exists()
+            or raw.is_symlink() or stage.parent.is_symlink()):
+        raise RunnerError("Darwin benchmark result staging is missing or ambiguous")
+    if not stage.resolve().is_relative_to(output.resolve()):
+        raise RunnerError("Darwin benchmark staging escapes the session")
+    if stage.stat().st_size > 64 * 1024 * 1024:
+        raise RunnerError("Darwin benchmark result exceeds the size limit")
+    initial_hash = digest(stage)
+    result = read_json(stage, "Darwin benchmark result")
+    validate_record_for_id(current["record_id"], result, cases)
+    if digest(stage) != initial_hash:
+        raise RunnerError("Darwin benchmark result changed during validation")
+    postflight()
+    if (stage.is_symlink() or not stage.is_file() or stage.parent.is_symlink()
+            or raw.exists() or raw.is_symlink()):
+        raise RunnerError("Darwin benchmark result staging changed during postflight")
+    if digest(stage) != initial_hash:
+        raise RunnerError("Darwin benchmark result changed during postflight")
+    with stage.open("rb") as stream:
+        os.fsync(stream.fileno())
+    fsync_dir(stage.parent)
+    if digest(stage) != initial_hash:
+        raise RunnerError("Darwin benchmark result changed before durable prepare")
+    if read_json(journal_path, "Darwin launch intent") != current:
+        raise RunnerError("Darwin launch intent changed before durable prepare")
+    prepared = dict(current)
+    prepared["state"] = "PREPARED"
+    prepared["return_code"] = 0
+    prepared["record_sha256"] = initial_hash
+    atomic_write(journal_path, canonical(prepared))
+    transaction.clear()
+    transaction.update(prepared)
+    return result
+
+
+def run_darwin_child(args, output, transaction, binary, build_provenance,
+                     environment, cases, preflight, postflight):
+    """Run one ordinary child under a durable, non-replayable launch intent."""
+    if platform_name() != "darwin":
+        raise RunnerError("Darwin child protocol requested on another platform")
+    output = Path(output)
+    binary = Path(binary).resolve(strict=True)
+    env = checked_darwin_environment(environment)
+    if env != darwin_child_environment():
+        raise RunnerError("Darwin child environment differs from pinned environment")
+    if not callable(preflight) or not callable(postflight):
+        raise RunnerError("Darwin preflight and postflight verification are mandatory")
+    if (not isinstance(args, (list, tuple)) or not args
+            or any(not isinstance(value, str) for value in args)
+            or any(value.startswith("--ge-observer-") for value in args)):
+        raise RunnerError("Darwin child arguments contain invalid observer options")
+    if (hashlib.sha256(canonical(list(args))).hexdigest()
+            != transaction.get("argv_sha256")
+            or hashlib.sha256(canonical(env)).hexdigest()
+            != transaction.get("environment_sha256")
+            or digest(binary) != transaction.get("executable_sha256")
+            or str(binary) != build_provenance.get("binary", {}).get("path")):
+        raise RunnerError("Darwin child launch inputs differ from durable intent")
+    if (hashlib.sha256(canonical(build_provenance)).hexdigest()
+            != transaction.get("build_snapshot_id")):
+        raise RunnerError("Darwin build snapshot changed before launch")
+    stage = output / transaction["staging_path"]
+    validate_darwin_launch_arguments(args, binary, stage)
+    if stage.exists() or stage.is_symlink() or stage.parent.is_symlink():
+        raise RunnerError("Darwin result staging already exists")
+    preflight()
+    if (read_json(output / JOURNAL, "Darwin launch intent") != transaction
+            or transaction.get("state") != "RUNNING"
+            or transaction.get("provenance_protocol") != DARWIN_SESSION_PROTOCOL
+            or transaction.get("child_pid") != 0
+            or transaction.get("return_code") is not None
+            or transaction.get("record_sha256") is not None):
+        raise RunnerError("Darwin child launch intent is not a fresh RUNNING transaction")
+    if digest(binary) != transaction["executable_sha256"]:
+        raise RunnerError("Darwin executable changed during preflight")
+    try:
+        child = subprocess.Popen(
+            list(args), env=env, start_new_session=True,
+        )
+    except OSError as error:
+        # Retain RUNNING/pid=0: no uncertain intent is silently replayed.
+        raise RunnerError("cannot launch Darwin benchmark child: " + str(error)) from error
+    try:
+        record_darwin_child_pid(output, transaction, child.pid)
+    except BaseException:
+        # The durable journal remains pid=0. Wait for this known child, but
+        # never promote its result or remove the uncertain intent.
+        child.wait()
+        raise
+    return_code = child.wait()
+    if return_code != 0:
+        raise RunnerError("Darwin benchmark child failed: " + str(return_code))
+    return prepare_darwin_transaction(
+        output, transaction, child.pid, return_code, cases, postflight,
     )
-    if journal["identity_digest"] != identity_digest:
-        raise RunnerError("observed transaction identity changed before commit")
-    commit_transaction(output, journal, records, expected, fault)
 
 
 def commit_preparation_snapshot(output, identity_digest, label):
@@ -738,6 +869,61 @@ def parse_linux_cpuinfo(cpuinfo_text):
     }
 
 
+def darwin_os_identity():
+    product = command(["sw_vers", "-productVersion"]).strip()
+    build = command(["sw_vers", "-buildVersion"]).strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", product):
+        raise RunnerError("invalid macOS ProductVersion")
+    if not re.fullmatch(r"[0-9]+[A-Z][0-9]+[a-z]?", build):
+        raise RunnerError("invalid macOS BuildVersion")
+    return {"product_version": product, "build_version": build}
+
+
+def checked_darwin_environment(environment=None):
+    result = dict(os.environ if environment is None else environment)
+    overrides = sorted(key for key in result if key.startswith("DYLD_"))
+    if overrides:
+        raise RunnerError("unsupported DYLD overrides: " + ", ".join(overrides))
+    # Preserve explicitly supported build inputs and OS/tool configuration.
+    # HOME and PATH retain tool discovery semantics; temporary directory
+    # and locale settings are experiment inputs, not login-session inputs.
+    # Do not inherit SSH, authentication, shell counters or agent variables.
+    allowed = set(ENV_KEYS) | {
+        "PATH", "HOME", "USER", "LOGNAME",
+        "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE",
+        "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME",
+        "TMPDIR", "TMP", "TEMP",
+        "DEVELOPER_DIR", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
+    }
+    return {key: result[key] for key in sorted(allowed) if key in result}
+
+
+_DARWIN_CHILD_ENV = None
+
+
+def darwin_child_environment():
+    global _DARWIN_CHILD_ENV
+    if platform_name() != "darwin":
+        return None
+    current = checked_darwin_environment()
+    if _DARWIN_CHILD_ENV is None:
+        _DARWIN_CHILD_ENV = current
+    elif current != _DARWIN_CHILD_ENV:
+        raise RunnerError("Darwin child environment changed after preflight")
+    return dict(_DARWIN_CHILD_ENV)
+
+
+def darwin_environment_identity():
+    """Return only the digest of the exact effective child environment."""
+    if platform_name() != "darwin":
+        return {}
+    return {
+        "darwin_child_environment_sha256": hashlib.sha256(
+            canonical(darwin_child_environment())
+        ).hexdigest(),
+    }
+
+
 def host_state(cpuinfo_text=None):
     """Return stable host identity fields; exclude dynamic RAM and CPU telemetry."""
     if platform_name().startswith("linux"):
@@ -771,6 +957,12 @@ def host_state(cpuinfo_text=None):
         cpu = {"model": values[0], "physical_cpu_count": int(values[1]),
                "logical_cpu_count": int(values[2])}
         ram = {"bytes": int(values[3])}
+        if (cpu["physical_cpu_count"] <= 0
+                or cpu["logical_cpu_count"] < cpu["physical_cpu_count"]
+                or ram["bytes"] <= 0):
+            raise RunnerError("invalid macOS CPU topology or RAM")
+        os_identity = darwin_os_identity()
+        darwin_child_environment()
         power_text = command(["pmset", "-g", "custom"])
         if not power_text.strip():
             raise RunnerError("macOS power policy unavailable")
@@ -779,13 +971,84 @@ def host_state(cpuinfo_text=None):
         raise RunnerError("only Linux and macOS are supported")
     if hasattr(os, "sched_getaffinity"):
         affinity = sorted(os.sched_getaffinity(0))
-    elif platform_name() == "darwin" and os.cpu_count():
-        affinity = list(range(os.cpu_count()))
+    elif platform_name() == "darwin":
+        affinity = None
     else:
         raise RunnerError("process CPU affinity cannot be established")
-    return {"host": socket.gethostname(), "host_id": host_id(), "cpu": cpu, "ram": ram,
+    result = {"host": socket.gethostname(), "host_id": host_id(), "cpu": cpu, "ram": ram,
             "cpu_affinity": affinity, "power_policy": power, "os": platform.platform(),
             "kernel": platform.release(), "architecture": platform.machine(), "python": sys.version}
+    if platform_name() == "darwin":
+        result["cpu_affinity"] = None
+        result["os_identity"] = os_identity
+    return result
+
+
+def darwin_power_state():
+    """Read the current macOS power source and effective pmset mode."""
+    if platform_name() != "darwin":
+        raise RunnerError("Darwin power observation requires macOS")
+
+    source_output = command(["pmset", "-g", "batt"])
+    settings_output = command(["pmset", "-g", "live"])
+    sources = re.findall(r"(?m)^Now drawing from '([^']+)'[ \t]*$", source_output)
+    if len(sources) != 1 or sources[0] not in {
+            "AC Power", "Battery Power", "UPS Power"}:
+        raise RunnerError("macOS current power source is unavailable or ambiguous")
+
+    sections = settings_output.split("Currently in use:")
+    if len(sections) != 2 or not sections[1].strip():
+        raise RunnerError("macOS effective power settings are unavailable or ambiguous")
+    active = sections[1]
+    allowed = {
+        "powermode": {"0", "1", "2"},
+        "lowpowermode": {"0", "1"},
+        "highpowermode": {"0", "1"},
+    }
+    mode = {}
+    for key, values_allowed in allowed.items():
+        values = re.findall(rf"(?m)^[ \t]*{key}[ \t]+([^\s]+)[ \t]*$", active)
+        if len(values) > 1:
+            raise RunnerError("macOS effective power mode field is ambiguous: " + key)
+        if values:
+            if values[0] not in values_allowed:
+                raise RunnerError("macOS effective power mode field is unsupported: " + key)
+            mode[key] = values[0]
+    # Hardware/macOS variants expose different mode keys. Accept only an
+    # explicitly reported supported key; never infer or default a missing one.
+    if not mode:
+        raise RunnerError("macOS effective power mode is unavailable or unsupported")
+    return {"source": sources[0], "effective_mode": mode}
+
+
+def verify_darwin_power_state(output):
+    """Verify the pinned observation's integrity and current power condition."""
+    if platform_name() != "darwin":
+        raise RunnerError("Darwin power verification requires macOS")
+    output = Path(output)
+    observations_path = output / "host-observations.json"
+    identity_path = output / IDENTITY
+    if (observations_path.is_symlink() or not observations_path.is_file()
+            or identity_path.is_symlink() or not identity_path.is_file()):
+        raise RunnerError("Darwin pinned power observation or identity is missing/unsafe")
+    observations = read_json(observations_path, "Darwin host observations")
+    identity = read_json(identity_path, "identity")
+    pinned = observations.get("darwin_power_state") if isinstance(observations, dict) else None
+    expected_digest = identity.get("power_observation_sha256") if isinstance(identity, dict) else None
+    if (not isinstance(pinned, dict)
+            or set(pinned) != {"source", "effective_mode"}
+            or pinned.get("source") not in {"AC Power", "Battery Power", "UPS Power"}
+            or not isinstance(pinned.get("effective_mode"), dict)
+            or not pinned["effective_mode"]
+            or not isinstance(expected_digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)):
+        raise RunnerError("Darwin pinned power observation schema is invalid")
+    actual_digest = hashlib.sha256(canonical(pinned)).hexdigest()
+    if actual_digest != expected_digest:
+        raise RunnerError("Darwin pinned power observation integrity mismatch")
+    if darwin_power_state() != pinned:
+        raise RunnerError("Darwin power condition changed since the session baseline")
+    return pinned
 
 
 def host_observations():
@@ -1131,9 +1394,12 @@ def _shell_command_segments(line):
 
 def _archive_member_bytes(archiver, archive, member, build):
     try:
+        env = darwin_child_environment()
+        environment = {"env": env} if env is not None else {}
         result = subprocess.run(
             [str(archiver), "-p", str(archive), member],
             cwd=build, capture_output=True, check=True, start_new_session=True,
+            **environment,
         )
     except (OSError, subprocess.CalledProcessError) as error:
         raise RunnerError("cannot read member from project archive: " + member) from error
@@ -1420,834 +1686,6 @@ _DYLD_MH_DYLIB_IN_CACHE = 0x80000000
 _DYLD_LC_UUID = 0x1B
 
 
-def _dyld_range(data, offset, size, label):
-    if (type(offset) is not int or type(size) is not int or offset < 0 or size < 0
-            or offset > len(data) or size > len(data) - offset):
-        raise RunnerError("dyld cache " + label + " is outside file bounds")
-    return data[offset:offset + size]
-
-
-def _dyld_u32(data, offset, label):
-    return struct.unpack("<I", _dyld_range(data, offset, 4, label))[0]
-
-
-def _dyld_u64(data, offset, label):
-    return struct.unpack("<Q", _dyld_range(data, offset, 8, label))[0]
-
-
-def _dyld_uuid(value, label):
-    if not isinstance(value, bytes) or len(value) != 16 or value == bytes(16):
-        raise RunnerError("dyld cache " + label + " UUID is invalid")
-    return value.hex()
-
-
-def _dyld_range_covered(mappings, address, size):
-    if size <= 0 or address < 0 or address > (1 << 64) - size:
-        return False
-    cursor, end = address, address + size
-    for mapping in mappings:
-        start = mapping["address"]
-        limit = start + mapping["size"]
-        if limit <= cursor:
-            continue
-        if start > cursor:
-            return False
-        cursor = min(end, limit)
-        if cursor == end:
-            return True
-    return False
-
-
-def _parse_dyld_cache_image(data, file_offset, expected_uuid):
-    header = _dyld_range(data, file_offset, 32, "Mach-O image header")
-    magic = struct.unpack_from("<I", header, 0)[0]
-    if magic == 0xFEEDFACF:
-        header_size, flags_offset = 32, 24
-    elif magic == 0xFEEDFACE:
-        header_size, flags_offset = 28, 24
-    else:
-        raise RunnerError("dyld cache image has unsupported Mach-O magic")
-    mach = _dyld_range(data, file_offset, header_size, "Mach-O header")
-    filetype = _dyld_u32(mach, 12, "Mach-O filetype")
-    ncmds = _dyld_u32(mach, 16, "Mach-O load-command count")
-    sizeofcmds = _dyld_u32(mach, 20, "Mach-O load-command size")
-    flags = _dyld_u32(mach, flags_offset, "Mach-O flags")
-    if filetype != _DYLD_MH_DYLIB or not (flags & _DYLD_MH_DYLIB_IN_CACHE):
-        raise RunnerError("dyld cache image lacks MH_DYLIB_IN_CACHE")
-    if ncmds <= 0 or ncmds > 65536 or sizeofcmds < ncmds * 8 or sizeofcmds > 16 * 1024 * 1024:
-        raise RunnerError("dyld cache Mach-O load-command bounds are invalid")
-    commands = _dyld_range(data, file_offset + header_size, sizeofcmds,
-                           "Mach-O load-command table")
-    cursor, found, install_ids = 0, [], []
-    for _ in range(ncmds):
-        if cursor > len(commands) - 8:
-            raise RunnerError("dyld cache Mach-O load-command header is truncated")
-        command, command_size = struct.unpack_from("<II", commands, cursor)
-        if command_size < 8 or command_size % (8 if header_size == 32 else 4):
-            raise RunnerError("dyld cache Mach-O load-command size/alignment invalid")
-        if command_size > len(commands) - cursor:
-            raise RunnerError("dyld cache Mach-O load command exceeds table")
-        if command == _DYLD_LC_UUID:
-            if command_size != 24:
-                raise RunnerError("dyld cache LC_UUID command has unexpected size")
-            found.append(commands[cursor + 8:cursor + 24])
-        elif command == 0xD:
-            if command_size < 24:
-                raise RunnerError("dyld cache LC_ID_DYLIB command is truncated")
-            name_offset = _dyld_u32(commands, cursor + 8, "cache LC_ID_DYLIB name offset")
-            if name_offset < 24 or name_offset >= command_size:
-                raise RunnerError("dyld cache LC_ID_DYLIB name offset is invalid")
-            name_start = cursor + name_offset
-            name_end = commands.find(b"\0", name_start, cursor + command_size)
-            if name_end < 0:
-                raise RunnerError("dyld cache LC_ID_DYLIB name is unterminated")
-            try:
-                install_id = bytes(commands[name_start:name_end]).decode("utf-8", "strict")
-            except UnicodeError as error:
-                raise RunnerError("dyld cache LC_ID_DYLIB is not UTF-8") from error
-            if not install_id or len(install_id.encode("utf-8")) >= 1024:
-                raise RunnerError("dyld cache LC_ID_DYLIB is empty or excessive")
-            install_ids.append(install_id)
-        cursor += command_size
-    if cursor != sizeofcmds or len(found) != 1 or len(install_ids) > 1:
-        raise RunnerError("dyld cache Mach-O must contain one LC_UUID and at most one LC_ID_DYLIB")
-    actual_uuid = _dyld_uuid(found[0], "Mach-O image")
-    if actual_uuid != expected_uuid:
-        raise RunnerError("dyld cache image LC_UUID does not match image-text table")
-    return {
-        "uuid": actual_uuid, "filetype": filetype, "flags": flags,
-        "install_id": install_ids[0] if install_ids else "",
-    }
-
-
-def parse_dyld_cache_blob(data, expected_uuid=None, require_images=True):
-    """Parse only the explicitly supported Apple dyld cache formatVersion 10."""
-    if len(data) < _DYLD_CACHE_HEADER_SIZE:
-        raise RunnerError("dyld cache header is truncated or unsupported")
-    magic = bytes(data[:16])
-    try:
-        magic_text = magic.rstrip(bytes([0, 32])).decode("ascii", "strict")
-    except UnicodeError as error:
-        raise RunnerError("dyld cache magic/architecture is not ASCII") from error
-    if not magic_text.startswith("dyld_v1 ") or len(magic_text) <= 8:
-        raise RunnerError("dyld cache magic/architecture is unsupported")
-    mapping_offset = _dyld_u32(data, 16, "mapping table offset")
-    mapping_count = _dyld_u32(data, 20, "mapping count")
-    cache_uuid_raw = bytes(_dyld_range(data, 88, 16, "cache UUID"))
-    cache_uuid = _dyld_uuid(cache_uuid_raw, "main/subcache")
-    if expected_uuid is not None and cache_uuid != expected_uuid:
-        raise RunnerError("dyld subcache UUID does not match main-cache subcache entry")
-    format_word = _dyld_u32(data, 220, "format version")
-    format_version = format_word & 0xFF
-    if format_version != _DYLD_CACHE_FORMAT_VERSION:
-        raise RunnerError("unsupported dyld cache formatVersion: " + str(format_version))
-    if mapping_offset != _DYLD_CACHE_HEADER_SIZE or mapping_count <= 0 or mapping_count > 4096:
-        raise RunnerError("dyld cache mapping table layout/count is unsupported")
-    _dyld_range(data, mapping_offset, mapping_count * _DYLD_CACHE_MAPPING_SIZE,
-                "mapping table")
-    mappings = []
-    previous_end = 0
-    for index in range(mapping_count):
-        offset = mapping_offset + index * _DYLD_CACHE_MAPPING_SIZE
-        address, size, file_offset, max_prot, init_prot = struct.unpack_from(
-            "<QQQII", data, offset
-        )
-        if (size <= 0 or address > (1 << 64) - size or file_offset > len(data)
-                or size > len(data) - file_offset or address < previous_end
-                or max_prot & ~7 or init_prot & ~7 or init_prot & ~max_prot):
-            raise RunnerError("dyld cache mapping is invalid, overlapping or out of bounds")
-        mappings.append({"address": address, "size": size, "file_offset": file_offset,
-                         "max_prot": max_prot, "init_prot": init_prot})
-        previous_end = address + size
-
-    images_text_offset = _dyld_u64(data, 136, "image-text table offset")
-    images_text_count = _dyld_u64(data, 144, "image-text count")
-    if images_text_count > 100000 or (require_images and images_text_count == 0):
-        raise RunnerError("dyld cache image-text table is empty or excessive")
-    if images_text_count:
-        _dyld_range(data, images_text_offset, images_text_count * _DYLD_CACHE_IMAGE_TEXT_SIZE,
-                    "image-text table")
-    elif images_text_offset:
-        raise RunnerError("dyld cache has image-text offset but zero count")
-    images, seen_paths, seen_uuids = [], set(), set()
-    for index in range(images_text_count):
-        offset = images_text_offset + index * _DYLD_CACHE_IMAGE_TEXT_SIZE
-        image_uuid = _dyld_uuid(bytes(data[offset:offset + 16]), "image-text")
-        load_address, text_size, path_offset = struct.unpack_from("<QII", data, offset + 16)
-        if image_uuid in seen_uuids or not _dyld_range_covered(mappings, load_address, text_size):
-            raise RunnerError("dyld cache image-text UUID is duplicate or text mapping is incomplete")
-        if path_offset >= len(data):
-            raise RunnerError("dyld cache image path offset is outside file")
-        path_end = data.find(b"\0", path_offset, min(len(data), path_offset + 4096))
-        if path_end < 0:
-            raise RunnerError("dyld cache image path is unterminated or too long")
-        try:
-            image_path = bytes(data[path_offset:path_end]).decode("utf-8", "strict")
-        except UnicodeError as error:
-            raise RunnerError("dyld cache image path is not UTF-8") from error
-        if not image_path.startswith("/") or image_path in seen_paths:
-            raise RunnerError("dyld cache image path is not absolute or is duplicated")
-        mapping = next((item for item in mappings
-                        if item["address"] <= load_address < item["address"] + item["size"]), None)
-        if mapping is None:
-            raise RunnerError("dyld cache image header has no file-backed mapping")
-        image_file_offset = mapping["file_offset"] + load_address - mapping["address"]
-        macho = _parse_dyld_cache_image(data, image_file_offset, image_uuid)
-        images.append({"path": image_path, "uuid": image_uuid,
-                       "load_address": load_address, "text_size": text_size,
-                       "macho": macho})
-        seen_paths.add(image_path)
-        seen_uuids.add(image_uuid)
-
-    shared_region_start = _dyld_u64(data, 224, "shared region start")
-    shared_region_size = _dyld_u64(data, 232, "shared region size")
-    max_slide = _dyld_u64(data, 240, "maximum cache slide")
-    if (shared_region_start == 0 or shared_region_size == 0
-            or shared_region_start > (1 << 64) - shared_region_size
-            or max_slide > shared_region_size):
-        raise RunnerError("dyld cache shared-region bounds are invalid")
-    subcache_offset = _dyld_u32(data, 392, "subcache array offset")
-    subcache_count = _dyld_u32(data, 396, "subcache array count")
-    cache_type = _dyld_u64(data, 104, "cache type")
-    if subcache_count > 256 or (subcache_count and cache_type != 2):
-        raise RunnerError("dyld cache subcache metadata is unsupported")
-    subcaches = []
-    if subcache_count:
-        _dyld_range(data, subcache_offset, subcache_count * _DYLD_SUBCACHE_ENTRY_SIZE,
-                    "subcache array")
-        suffixes, uuids, vm_offsets = set(), {cache_uuid}, set()
-        for index in range(subcache_count):
-            offset = subcache_offset + index * _DYLD_SUBCACHE_ENTRY_SIZE
-            sub_uuid = _dyld_uuid(bytes(data[offset:offset + 16]), "subcache")
-            vm_offset = _dyld_u64(data, offset + 16, "subcache VM offset")
-            raw_suffix = bytes(data[offset + 24:offset + 56])
-            if b"\0" not in raw_suffix:
-                raise RunnerError("dyld subcache suffix is not NUL terminated")
-            try:
-                suffix = raw_suffix.split(b"\0", 1)[0].decode("ascii", "strict")
-            except UnicodeError as error:
-                raise RunnerError("dyld subcache suffix is not ASCII") from error
-            if (not suffix.startswith(".") or "/" in suffix or "\\" in suffix
-                    or ".." in suffix or suffix in suffixes or sub_uuid in uuids
-                    or vm_offset == 0 or vm_offset >= shared_region_size
-                    or vm_offset in vm_offsets):
-                raise RunnerError("dyld subcache suffix/UUID/VM offset is invalid or duplicated")
-            suffixes.add(suffix)
-            uuids.add(sub_uuid)
-            vm_offsets.add(vm_offset)
-            subcaches.append({"uuid": sub_uuid, "vm_offset": vm_offset, "suffix": suffix})
-    elif subcache_offset != 0:
-        raise RunnerError("dyld cache has subcache offset but zero subcache count")
-    return {"format_version": format_version, "magic": magic_text,
-            "uuid": cache_uuid, "shared_region_start": shared_region_start,
-            "shared_region_size": shared_region_size, "max_slide": max_slide,
-            "mappings": mappings, "images": images, "subcaches": subcaches}
-
-
-def inspect_dyld_cache_set(main_cache_path):
-    """Hash and parse the main cache plus only suffix-named subcaches it declares."""
-    main_path = Path(main_cache_path)
-    if main_path.is_symlink() or not main_path.is_file():
-        raise RunnerError("dyld cache path is not a regular file")
-    cache_paths = [(main_path, None)]
-    inventories, seen_uuids = [], set()
-    for path, expected_uuid in cache_paths:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(path, flags)
-            before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or before.st_size < _DYLD_CACHE_HEADER_SIZE:
-                raise RunnerError("dyld cache file is not regular or is truncated")
-            with os.fdopen(fd, "rb", closefd=True) as stream:
-                fd = -1
-                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-                    parsed = parse_dyld_cache_blob(mapped, expected_uuid, require_images=(expected_uuid is None))
-                stream.seek(0)
-                hasher = hashlib.sha256()
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    hasher.update(chunk)
-                after = os.fstat(stream.fileno())
-            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
-                raise RunnerError("dyld cache file changed while being inspected")
-        except OSError as error:
-            raise RunnerError("cannot inspect dyld cache file: " + str(path)) from error
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        if parsed["uuid"] in seen_uuids:
-            raise RunnerError("duplicate UUID across main/subcache files")
-        seen_uuids.add(parsed["uuid"])
-        inventories.append({
-            "path": str(path.resolve()), "uuid": parsed["uuid"],
-            "sha256": hasher.hexdigest(), "device": before.st_dev, "inode": before.st_ino,
-            "size": before.st_size, "mtime_ns": before.st_mtime_ns,
-            "shared_region_start": parsed["shared_region_start"],
-            "shared_region_size": parsed["shared_region_size"], "max_slide": parsed["max_slide"],
-            "mappings": parsed["mappings"], "images": parsed["images"],
-        })
-        if len(inventories) == 1:
-            cache_paths.extend((Path(str(main_path) + item["suffix"]), item["uuid"])
-                               for item in parsed["subcaches"])
-    main_region_start = inventories[0]["shared_region_start"]
-    main_region_end = main_region_start + inventories[0]["shared_region_size"]
-    all_mappings, image_paths, image_uuids = [], set(), set()
-    for item in inventories:
-        if (item["shared_region_start"] != main_region_start
-                or item["shared_region_size"] != inventories[0]["shared_region_size"]
-                or item["max_slide"] != inventories[0]["max_slide"]):
-            raise RunnerError("main/subcache shared-region identity/bounds disagree")
-        for mapping in item["mappings"]:
-            if (mapping["address"] < main_region_start
-                    or mapping["address"] + mapping["size"] > main_region_end):
-                raise RunnerError("main/subcache mapping escapes declared shared-region bounds")
-            all_mappings.append((mapping["address"], mapping["address"] + mapping["size"]))
-        for image in item["images"]:
-            if image["path"] in image_paths or image["uuid"] in image_uuids:
-                raise RunnerError("duplicate image path/UUID across main/subcache files")
-            image_paths.add(image["path"])
-            image_uuids.add(image["uuid"])
-    all_mappings.sort()
-    if any(current[0] < previous[1] for previous, current in zip(all_mappings, all_mappings[1:])):
-        raise RunnerError("main/subcache VM mappings overlap")
-    return {
-        "files": inventories,
-        "images": [
-            {**image, "cache_path": item["path"]}
-            for item in inventories for image in item["images"]
-        ],
-    }
-
-
-def parse_dyld_all_image_infos(data, pointer_size=8):
-    """Parse the public dyld_all_image_infos prefix for version 15+."""
-    if pointer_size != 8:
-        raise RunnerError("32-bit dyld_all_image_infos is unsupported")
-    if len(data) < 184:
-        raise RunnerError("dyld_all_image_infos is truncated before shared-cache identity")
-    version = _dyld_u32(data, 0, "dyld_all_image_infos version")
-    if version < 15:
-        raise RunnerError("dyld_all_image_infos version lacks sharedCacheBaseAddress")
-    detached = data[24]
-    if detached not in (0, 1):
-        raise RunnerError("dyld_all_image_infos detached flag is invalid")
-    cache_slide = _dyld_u64(data, 152, "sharedCacheSlide")
-    cache_uuid = _dyld_uuid(bytes(_dyld_range(data, 160, 16, "sharedCacheUUID")), "runtime shared-cache")
-    cache_base = _dyld_u64(data, 176, "sharedCacheBaseAddress")
-    if detached or cache_base == 0:
-        raise RunnerError("process is detached from dyld shared cache or has no cache base")
-    return {"version": version, "shared_cache_uuid": cache_uuid, "shared_cache_base_address": cache_base,
-            "shared_cache_slide": cache_slide, "process_detached_from_shared_region": bool(detached)}
-
-
-def current_process_task_dyld_info():
-    """Read TASK_DYLD_INFO for this Python process only; never use as child evidence."""
-    if platform_name() != "darwin" or ctypes.sizeof(ctypes.c_void_p) != 8:
-        raise RunnerError("TASK_DYLD_INFO current-process adapter requires 64-bit macOS")
-    try:
-        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        task_self = ctypes.c_uint32.in_dll(libsystem, "mach_task_self_").value
-        task_info = libsystem.task_info
-        task_info.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
-        task_info.restype = ctypes.c_int
-        words = (ctypes.c_uint32 * 6)()
-        count = ctypes.c_uint32(6)
-        result = task_info(task_self, 17, words, ctypes.byref(count))
-        if result != 0 or count.value != 6:
-            raise RunnerError("TASK_DYLD_INFO failed or returned an unexpected structure size")
-        address = words[0] | (words[1] << 32)
-        size = words[2] | (words[3] << 32)
-        info_format = words[4]
-        if info_format != 0 or address == 0 or size < 184 or size > 65536:
-            raise RunnerError("TASK_DYLD_INFO address/size/format is unsupported")
-        parsed = parse_dyld_all_image_infos(ctypes.string_at(address, size), 8)
-        return {"scope": "current-process-only", "all_image_info_address": address,
-                "all_image_info_size": size, "all_image_info_format": info_format, **parsed}
-    except (OSError, ValueError, ctypes.ArgumentError) as error:
-        raise RunnerError("public TASK_DYLD_INFO current-process inspection failed") from error
-
-
-def parse_macho_file(path):
-    path = Path(path)
-    if path.is_symlink() or not path.is_file():
-        raise RunnerError("runtime image is not a regular file: " + str(path))
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-        status = os.fstat(fd)
-        if not stat.S_ISREG(status.st_mode) or status.st_size < 32:
-            raise RunnerError("runtime Mach-O file is truncated or not regular")
-        with os.fdopen(fd, "rb", closefd=True) as stream:
-            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                magic = _dyld_u32(data, 0, "runtime Mach-O magic")
-                if magic != 0xFEEDFACF:
-                    raise RunnerError("runtime image is not a supported 64-bit little-endian Mach-O")
-                header = _dyld_range(data, 0, 32, "runtime Mach-O header")
-                _, cpu_type, cpu_subtype, filetype, ncmds, sizeofcmds, flags, _ = struct.unpack(
-                    "<IiiIIIII", header
-                )
-                if (ncmds <= 0 or ncmds > 65536 or sizeofcmds < ncmds * 8
-                        or sizeofcmds > 16 * 1024 * 1024):
-                    raise RunnerError("runtime Mach-O load-command bounds are invalid")
-                commands = _dyld_range(data, 32, sizeofcmds, "runtime Mach-O load commands")
-                cursor, uuids, texts, install_ids = 0, [], [], []
-                for _ in range(ncmds):
-                    if cursor > len(commands) - 8:
-                        raise RunnerError("runtime Mach-O load-command header is truncated")
-                    command, command_size = struct.unpack_from("<II", commands, cursor)
-                    if (command_size < 8 or command_size % 8
-                            or command_size > len(commands) - cursor):
-                        raise RunnerError("runtime Mach-O load-command size/alignment invalid")
-                    if command == _DYLD_LC_UUID:
-                        if command_size != 24:
-                            raise RunnerError("runtime Mach-O LC_UUID size invalid")
-                        uuids.append(bytes(commands[cursor + 8:cursor + 24]).hex())
-                    elif command == 0x19:
-                        if command_size < 72:
-                            raise RunnerError("runtime LC_SEGMENT_64 is truncated")
-                        segment_name = bytes(commands[cursor + 8:cursor + 24]).split(b"\0", 1)[0]
-                        if segment_name == b"__TEXT":
-                            vmaddr, vmsize, fileoff = struct.unpack_from("<QQQ", commands, cursor + 24)
-                            texts.append({"vmaddr": vmaddr, "vmsize": vmsize, "fileoff": fileoff})
-                    elif command == 0x0D:
-                        if command_size < 24:
-                            raise RunnerError("runtime LC_ID_DYLIB is truncated")
-                        name_offset = struct.unpack_from("<I", commands, cursor + 8)[0]
-                        if name_offset < 24 or name_offset >= command_size:
-                            raise RunnerError("runtime LC_ID_DYLIB name offset invalid")
-                        end = commands.find(b"\0", cursor + name_offset, cursor + command_size)
-                        if end < 0:
-                            raise RunnerError("runtime LC_ID_DYLIB name is unterminated")
-                        try:
-                            install_ids.append(bytes(commands[cursor + name_offset:end]).decode("utf-8", "strict"))
-                        except UnicodeError as error:
-                            raise RunnerError("runtime LC_ID_DYLIB name is not UTF-8") from error
-                    cursor += command_size
-                if cursor != sizeofcmds or len(uuids) != 1 or len(texts) != 1 or len(install_ids) > 1:
-                    raise RunnerError("runtime Mach-O UUID/__TEXT/install-name inventory is ambiguous")
-                if texts[0]["vmsize"] <= 0 or texts[0]["vmaddr"] > (1 << 64) - texts[0]["vmsize"]:
-                    raise RunnerError("runtime Mach-O __TEXT bounds invalid")
-                return {
-                    "uuid": uuids[0], "cpu_type": cpu_type, "cpu_subtype": cpu_subtype,
-                    "filetype": filetype, "flags": flags, "text": texts[0],
-                    "install_id": install_ids[0] if install_ids else "",
-                }
-    except OSError as error:
-        raise RunnerError("cannot inspect runtime Mach-O file: " + str(path)) from error
-
-
-def _sidecar_identity_matches(path, identity):
-    if not isinstance(identity, dict):
-        return False
-    status = os.stat(path, follow_symlinks=False)
-    return (
-        stat.S_ISREG(status.st_mode)
-        and identity.get("device") == status.st_dev
-        and identity.get("inode") == status.st_ino
-        and identity.get("size") == status.st_size
-        and identity.get("mtime_seconds") == status.st_mtime_ns // 1_000_000_000
-        and identity.get("mtime_nanoseconds") == status.st_mtime_ns % 1_000_000_000
-    )
-
-
-def _sidecar_mapping_covers(mappings, pid, path, start, size, file_offset):
-    if (type(start) is not int or type(size) is not int or type(file_offset) is not int
-            or start < 0 or size <= 0 or start > (1 << 64) - size or file_offset < 0):
-        return False
-    cursor, end = start, start + size
-    candidates = sorted(
-        (item for item in mappings if item.get("pid") == pid and item.get("path") == path
-         and type(item.get("start")) is int and type(item.get("end")) is int
-         and item["start"] < end and item["end"] > start),
-        key=lambda item: item["start"],
-    )
-    for item in candidates:
-        overlap_start = max(cursor, item["start"])
-        overlap_end = min(end, item["end"])
-        if overlap_start > cursor:
-            return False
-        actual_offset = item["file_offset"] + overlap_start - item["start"]
-        expected_offset = file_offset + overlap_start - start
-        if actual_offset != expected_offset:
-            return False
-        cursor = max(cursor, overlap_end)
-        if cursor == end:
-            return True
-    return False
-
-
-def _validate_sidecar_mappings(mappings, pid, cache_inventory, hash_cache=None):
-    if not isinstance(mappings, list) or not mappings or len(mappings) > 16384:
-        raise RunnerError("child VM mapping evidence is missing or excessive")
-    seen = set()
-    hashes = {}
-    for item in mappings:
-        if not isinstance(item, dict):
-            raise RunnerError("child VM mapping record is not an object")
-        path = item.get("path")
-        start, end, offset = item.get("start"), item.get("end"), item.get("file_offset")
-        if (item.get("pid") != pid or not isinstance(path, str) or not path.startswith("/")
-                or type(start) is not int or type(end) is not int or type(offset) is not int
-                or start < 0 or end <= start or offset < 0):
-            raise RunnerError("child VM mapping has invalid PID/path/range")
-        key = (path, start, end, offset)
-        if key in seen:
-            raise RunnerError("duplicate child VM mapping record")
-        seen.add(key)
-        if (not Path(path).is_file() or Path(path).is_symlink()
-                or Path(path).resolve(strict=True) != Path(path)):
-            raise RunnerError("child VM mapping backing file is missing, symlinked or non-canonical")
-        status = os.stat(path, follow_symlinks=False)
-        identity = (item.get("device"), item.get("inode"), item.get("size"),
-                    item.get("mtime_seconds"), item.get("mtime_nanoseconds"))
-        actual = (status.st_dev, status.st_ino, status.st_size,
-                  status.st_mtime_ns // 1_000_000_000,
-                  status.st_mtime_ns % 1_000_000_000)
-        if not stat.S_ISREG(status.st_mode) or identity != actual:
-            raise RunnerError("child VM mapping file identity changed")
-        if path not in hashes:
-            if hash_cache is not None and path in hash_cache:
-                hashes[path] = hash_cache[path]
-            else:
-                hashes[path] = digest(path)
-                if hash_cache is not None:
-                    hash_cache[path] = hashes[path]
-    for cache_file in cache_inventory["files"]:
-        if cache_file["path"] not in hashes:
-            raise RunnerError("child did not map the declared main/subcache file")
-        if hashes[cache_file["path"]] != cache_file["sha256"]:
-            raise RunnerError("child cache mapping SHA256 differs from parsed cache file")
-    return hashes
-
-
-def _validate_sidecar_image_inventory(images, mappings, pid, cache_inventory, macho_cache=None):
-    if not isinstance(images, list) or not images or len(images) > 1024:
-        raise RunnerError("child loaded-image inventory is missing or excessive")
-    cache_images = cache_inventory["images"]
-    resolved, keys = [], set()
-    for image in images:
-        if not isinstance(image, dict):
-            raise RunnerError("child loaded-image entry is not an object")
-        header, slide, image_uuid = image.get("header_address"), image.get("slide"), image.get("uuid")
-        path, runtime_path = image.get("path"), image.get("runtime_path")
-        is_cache_image = image.get("is_cache_image")
-        valid_runtime_path = (
-            runtime_path == "" if is_cache_image is True
-            else isinstance(runtime_path, str) and runtime_path.startswith("/")
-        )
-        if (type(header) is not int or header <= 0 or type(slide) is not int
-                or not isinstance(image_uuid, str) or not re.fullmatch(r"[0-9a-f]{32}", image_uuid)
-                or not isinstance(path, str) or not path.startswith("/")
-                or len(path.encode("utf-8")) >= 1024
-                or type(is_cache_image) is not bool or not valid_runtime_path
-                or not isinstance(runtime_path, str) or len(runtime_path.encode("utf-8")) >= 1024):
-            raise RunnerError("child loaded-image identity/runtime path is malformed or excessive")
-        key = (header, slide, image_uuid)
-        if key in keys:
-            raise RunnerError("duplicate child loaded-image identity")
-        keys.add(key)
-        text_vmaddr, text_vmsize, text_fileoff = (
-            image.get("text_vmaddr"), image.get("text_vmsize"), image.get("text_fileoff")
-        )
-        if (type(text_vmaddr) is not int or type(text_vmsize) is not int
-                or type(text_fileoff) is not int or text_vmsize <= 0 or text_fileoff < 0
-                or text_vmaddr + slide != header):
-            raise RunnerError("child Mach-O __TEXT identity/range mismatch")
-        if not _sidecar_identity_matches(path, image.get("file_identity", {})):
-            raise RunnerError("child image backing-file identity changed")
-        if is_cache_image:
-            matches = [
-                cached for cached in cache_images
-                if cached["uuid"] == image_uuid and cached["load_address"] + slide == header
-                and cached["cache_path"] == path
-            ]
-            if len(matches) != 1:
-                raise RunnerError("child cached image does not uniquely match backing cache/UUID/address")
-            cached = matches[0]
-            resolved_runtime_path = cached["path"]
-            if (not isinstance(resolved_runtime_path, str)
-                    or not resolved_runtime_path.startswith("/")
-                    or len(resolved_runtime_path.encode("utf-8")) >= 1024):
-                raise RunnerError("cache image table has no valid absolute runtime path")
-            install_id = image.get("install_id")
-            if not isinstance(install_id, str) or len(install_id.encode("utf-8")) >= 1024:
-                raise RunnerError("cached Mach-O LC_ID_DYLIB is malformed")
-            if install_id.startswith("/"):
-                if install_id != resolved_runtime_path:
-                    raise RunnerError("absolute cache LC_ID_DYLIB does not match cache image path")
-            elif install_id and not install_id.startswith((
-                    "@rpath/", "@loader_path/", "@executable_path/")):
-                raise RunnerError("unsupported relative cache LC_ID_DYLIB")
-            if cached["macho"].get("install_id") != install_id:
-                raise RunnerError("cached Mach-O LC_ID_DYLIB differs from the mapped cache image")
-            if (not (cached["macho"]["flags"] & _DYLD_MH_DYLIB_IN_CACHE)
-                    or cached["macho"]["filetype"] != image.get("filetype")
-                    or cached["text_size"] != text_vmsize):
-                raise RunnerError("child cached Mach-O flags/filetype/text size disagree with cache image-text")
-            mapping = next((item for item in cache_inventory["files"]
-                            if item["path"] == cached["cache_path"]), None)
-            if mapping is None:
-                raise RunnerError("child cached image has no main/subcache file")
-            source_mapping = next((item for item in mapping["mappings"]
-                                   if item["address"] <= cached["load_address"]
-                                   < item["address"] + item["size"]), None)
-            if source_mapping is None:
-                raise RunnerError("cache image header is outside cache file mappings")
-            expected_offset = (source_mapping["file_offset"]
-                               + cached["load_address"] - source_mapping["address"])
-            if not _sidecar_mapping_covers(
-                    mappings, pid, path, header, text_vmsize, expected_offset):
-                raise RunnerError("child cache image __TEXT mapping is incomplete or has wrong file offsets")
-        else:
-            resolved_runtime = Path(runtime_path).resolve(strict=True)
-            resolved_backing = Path(path).resolve(strict=True)
-            if resolved_runtime != resolved_backing:
-                raise RunnerError("file-backed dyld runtime path does not resolve to the mapped backing file")
-            if macho_cache is not None and path in macho_cache:
-                macho = macho_cache[path]
-            else:
-                macho = parse_macho_file(path)
-                if macho_cache is not None:
-                    macho_cache[path] = macho
-            install_id = image.get("install_id")
-            if (macho["uuid"] != image_uuid or macho["filetype"] != image.get("filetype")
-                    or macho["flags"] != image.get("flags")
-                    or macho["text"] != {"vmaddr": text_vmaddr, "vmsize": text_vmsize,
-                                         "fileoff": text_fileoff}
-                    or macho["install_id"] != install_id):
-                raise RunnerError("child file-backed Mach-O identity differs from mapped file")
-            if not _sidecar_mapping_covers(
-                    mappings, pid, path, header, text_vmsize, text_fileoff):
-                raise RunnerError("child file-backed image __TEXT mapping is incomplete or offset-mismatched")
-            resolved_runtime_path = runtime_path
-        resolved.append({
-            "header_address": header, "slide": slide, "uuid": image_uuid,
-            "path": resolved_runtime_path, "backing_path": path, "install_id": install_id,
-        })
-    return resolved
-
-
-def validate_child_sidecar(document, *, child_pid, binary, executable_sha256,
-                           identity_digest, measurement_id, build_snapshot_id,
-                           benchmark_case, repetition, build_provenance,
-                           validation_cache=None):
-    wrapper_fields = {
-        "wrapper_version", "child_sidecar", "child_sidecar_sha256",
-        "file_hashes", "resolved_dependencies", "cache_files",
-    }
-    if isinstance(document, dict) and set(document) == wrapper_fields:
-        child_document = document["child_sidecar"]
-        if (document["wrapper_version"] != 1
-                or not isinstance(child_document, dict)
-                or hashlib.sha256(canonical(child_document)).hexdigest()
-                   != document["child_sidecar_sha256"]):
-            raise RunnerError("parent provenance envelope or child sidecar hash is invalid")
-        summary = validate_child_sidecar(
-            child_document, child_pid=child_pid, binary=binary,
-            executable_sha256=executable_sha256, identity_digest=identity_digest,
-            measurement_id=measurement_id, build_snapshot_id=build_snapshot_id,
-            benchmark_case=benchmark_case, repetition=repetition,
-            build_provenance=build_provenance, validation_cache=validation_cache,
-        )
-        if (document["file_hashes"] != summary["file_hashes"]
-                or document["resolved_dependencies"] != summary["resolved_dependencies"]
-                or document["cache_files"] != summary["cache_files"]):
-            raise RunnerError("parent provenance envelope differs from revalidated runtime file evidence")
-        return summary
-    if not isinstance(document, dict):
-        raise RunnerError("child provenance sidecar is not an object")
-    required = {
-        "schema_version", "observer_protocol_version", "status", "child_pid",
-        "identity_digest", "measurement_id", "build_snapshot_id", "executable_sha256",
-        "executable_path", "executable_file_identity", "benchmark_case", "repetition",
-        "repetition_count", "dyld_info_version", "shared_cache", "invocation_start_sequence",
-        "invocation_end_sequence", "final_sequence", "event_log_complete", "events",
-        "initial_images", "final_images", "initial_mappings", "final_mappings", "mappings",
-        "failure_flags", "benchmark_exit_status",
-    }
-    if set(document) != required:
-        raise RunnerError("child provenance sidecar schema has missing or unexpected fields")
-    if (document["schema_version"] != 1 or document["observer_protocol_version"] != 1
-            or document["status"] != "QUALIFIED" or document["child_pid"] != child_pid
-            or document["identity_digest"] != identity_digest
-            or document["measurement_id"] != measurement_id
-            or document["build_snapshot_id"] != build_snapshot_id
-            or document["executable_sha256"] != executable_sha256
-            or document["benchmark_case"] != benchmark_case
-            or document["repetition"] != repetition or document["repetition_count"] != 1
-            or document["benchmark_exit_status"] != 0 or document["failure_flags"] != []
-            or document["event_log_complete"] is not True):
-        raise RunnerError("child provenance sidecar does not match the pinned measurement identity")
-    binary = Path(binary).resolve(strict=True)
-    executable = Path(document["executable_path"])
-    if executable.resolve(strict=True) != binary or digest(binary) != executable_sha256:
-        raise RunnerError("actual child executable path/hash differs from pinned build")
-    if not _sidecar_identity_matches(binary, document["executable_file_identity"]):
-        raise RunnerError("actual child executable file identity differs from pinned build")
-    if type(document["dyld_info_version"]) is not int or document["dyld_info_version"] < 17:
-        raise RunnerError("child dyld_all_image_infos version is unsupported")
-    runtime = document["shared_cache"]
-    if (not isinstance(runtime, dict) or set(runtime) != {
-            "uuid", "base_address", "slide", "detached", "translated", "aot_present"}
-            or not isinstance(runtime["uuid"], str)
-            or not re.fullmatch(r"[0-9a-f]{32}", runtime["uuid"])
-            or type(runtime["base_address"]) is not int or type(runtime["slide"]) is not int
-            or runtime["base_address"] <= 0 or runtime["slide"] < 0
-            or runtime["detached"] is not False or runtime["translated"] is not False
-            or runtime["aot_present"] is not False):
-        raise RunnerError("child shared-cache runtime identity is detached, translated, AOT or malformed")
-
-    events = document["events"]
-    start_sequence, end_sequence, final_sequence = (
-        document["invocation_start_sequence"], document["invocation_end_sequence"],
-        document["final_sequence"],
-    )
-    if (not isinstance(events, list) or len(events) > 1024
-            or type(start_sequence) is not int or type(end_sequence) is not int
-            or type(final_sequence) is not int or start_sequence < 0
-            or start_sequence != end_sequence or final_sequence != len(events)):
-        raise RunnerError("child event journal sequence boundaries are invalid")
-    active = {}
-    initial_keys = None
-    for sequence, event in enumerate(events):
-        if not isinstance(event, dict) or set(event) != {
-                "sequence", "timestamp", "clock_domain", "kind", "phase",
-                "header_address", "slide", "uuid", "path"}:
-            raise RunnerError("child event record schema invalid")
-        if (event["sequence"] != sequence or type(event["timestamp"]) is not int
-                or event["timestamp"] <= 0 or event["clock_domain"] != "mach_absolute_time"
-                or event["kind"] not in ("ADD", "REMOVE") or type(event["phase"]) is not int
-                or event["phase"] not in (0, 1, 4)
-                or type(event["header_address"]) is not int or event["header_address"] <= 0
-                or type(event["slide"]) is not int
-                or not isinstance(event["uuid"], str)
-                or not re.fullmatch(r"[0-9a-f]{32}", event["uuid"])
-                or not isinstance(event["path"], str) or not event["path"].startswith("/")
-                or len(event["path"].encode("utf-8")) >= 1024):
-            raise RunnerError("child event record contains invalid or unqualified fields")
-        key = (event["header_address"], event["slide"], event["uuid"])
-        if event["kind"] == "ADD":
-            if key in active:
-                raise RunnerError("child event journal contains duplicate ADD")
-            active[key] = event["path"]
-        else:
-            if key not in active:
-                raise RunnerError("child event journal contains unmatched REMOVE")
-            if active[key] != event["path"]:
-                raise RunnerError("child REMOVE path differs from its matching ADD")
-            del active[key]
-        if sequence + 1 == start_sequence:
-            initial_keys = dict(active)
-        if start_sequence <= sequence < end_sequence:
-            raise RunnerError("child image event occurred during measured invocation")
-    if initial_keys is None:
-        if start_sequence == 0:
-            initial_keys = {}
-        else:
-            raise RunnerError("child event journal does not contain the invocation-start boundary")
-    initial_images = document["initial_images"]
-    final_images = document["final_images"]
-    def image_keys(images):
-        if not isinstance(images, list):
-            raise RunnerError("child image inventory is not a list")
-        return {
-            (item.get("header_address"), item.get("slide"), item.get("uuid")): item.get("path")
-            for item in images if isinstance(item, dict)
-        }
-    if image_keys(initial_images) != initial_keys or image_keys(final_images) != active:
-        raise RunnerError("child initial/final image inventories disagree with callback event replay")
-    event_paths = {
-        (item.get("header_address"), item.get("slide"), item.get("uuid")): item.get("path")
-        for item in initial_images + final_images if isinstance(item, dict)
-    }
-    for event in events:
-        key = (event["header_address"], event["slide"], event["uuid"])
-        if event_paths.get(key) != event["path"]:
-            raise RunnerError("child event path cannot be reconciled with initial/final image inventory")
-
-    cache_paths = sorted({
-        image["path"] for image in initial_images + final_images
-        if isinstance(image, dict) and image.get("is_cache_image") is True
-    })
-    if not cache_paths:
-        raise RunnerError("child did not report any MH_DYLIB_IN_CACHE image")
-    validation_cache = validation_cache if validation_cache is not None else {}
-    cache_inventories = validation_cache.setdefault("cache_inventories", {})
-    cache_matches = []
-    for path in cache_paths:
-        try:
-            if path in cache_inventories:
-                inventory = cache_inventories[path]
-            else:
-                inventory = inspect_dyld_cache_set(path)
-                cache_inventories[path] = inventory
-        except RunnerError:
-            continue
-        if inventory["files"][0]["uuid"] == runtime["uuid"]:
-            cache_matches.append(inventory)
-    if len(cache_matches) != 1:
-        raise RunnerError("child mapped main dyld shared cache is missing or ambiguous")
-    cache_inventory = cache_matches[0]
-    main_cache = cache_inventory["files"][0]
-    if (runtime["slide"] > main_cache["max_slide"]
-            or runtime["base_address"] != main_cache["shared_region_start"] + runtime["slide"]):
-        raise RunnerError("child runtime shared-cache base/slide differs from parsed cache header")
-
-    initial_mappings = document["initial_mappings"]
-    final_mappings = document["final_mappings"]
-    file_hashes = validation_cache.setdefault("file_hashes", {})
-    for cache_file in cache_inventory["files"]:
-        file_hashes.setdefault(cache_file["path"], cache_file["sha256"])
-    macho_cache = validation_cache.setdefault("macho", {})
-    _validate_sidecar_mappings(initial_mappings, child_pid, cache_inventory, file_hashes)
-    _validate_sidecar_mappings(final_mappings, child_pid, cache_inventory, file_hashes)
-    initial_resolved = _validate_sidecar_image_inventory(
-        initial_images, initial_mappings, child_pid, cache_inventory, macho_cache
-    )
-    final_resolved = _validate_sidecar_image_inventory(
-        final_images, final_mappings, child_pid, cache_inventory, macho_cache
-    )
-
-    dependencies = build_provenance.get("dependencies", {})
-    install_names = dependencies.get("runtime_install_names")
-    if not isinstance(install_names, list) or not install_names:
-        raise RunnerError("pinned build has no explicit runtime install-name inventory")
-    resolved_dependencies = []
-    for install_name in install_names:
-        matches = [image for image in final_resolved
-                   if image["install_id"] == install_name or image["path"] == install_name]
-        if len(matches) != 1:
-            raise RunnerError("runtime install name is absent or ambiguous in actual child image inventory: "
-                              + install_name)
-        resolved_dependencies.append({"install_name": install_name, **matches[0]})
-    current_paths = {
-        item["path"] for item in initial_mappings + final_mappings
-    }
-    current_paths.update(item["path"] for item in cache_inventory["files"])
-    validated_file_hashes = {
-        path: file_hashes[path] for path in sorted(current_paths) if path in file_hashes
-    }
-    if set(validated_file_hashes) != current_paths:
-        raise RunnerError("not every mapped runtime/cache file has a validated SHA256")
-    cache_file_summaries = [
-        {key: item[key] for key in (
-            "path", "uuid", "sha256", "device", "inode", "size", "mtime_ns",
-            "shared_region_start", "shared_region_size", "max_slide",
-        )}
-        for item in cache_inventory["files"]
-    ]
-    return {
-        "child_pid": child_pid,
-        "shared_cache_uuid": runtime["uuid"],
-        "shared_cache_slide": runtime["slide"],
-        "cache_files": cache_file_summaries,
-        "file_hashes": validated_file_hashes,
-        "initial_images": initial_resolved,
-        "final_images": final_resolved,
-        "resolved_dependencies": resolved_dependencies,
-    }
-
-
 def require_supported_cmake_generator(build):
     cache_path = Path(build) / "CMakeCache.txt"
     if not cache_path.is_file():
@@ -2261,6 +1699,170 @@ def require_supported_cmake_generator(build):
             "CMakeFiles/GraphicsEngineBenchmarks.dir/link.txt command; found " + actual
         )
     return generators[0]
+
+
+def declared_darwin_dependencies(binary, *, architecture=None, environment=None):
+    """Inspect declared dependencies, not actual runtime image mappings."""
+    architecture = architecture or platform.machine()
+    if architecture not in ("arm64", "x86_64"):
+        raise RunnerError("unsupported Darwin architecture")
+    if platform_name() != "darwin":
+        raise RunnerError("Darwin dependency inspection requires macOS")
+    env = darwin_child_environment()
+    if environment is not None and checked_darwin_environment(environment) != env:
+        raise RunnerError("dependency environment differs from pinned Darwin environment")
+    os_identity = darwin_os_identity()
+    try:
+        executable = Path(binary).resolve(strict=True)
+    except OSError as error:
+        raise RunnerError("Darwin executable cannot be resolved") from error
+    executable_dir = executable.parent
+    images = {}
+    edges = []
+    visited = set()
+
+    def inspect(path):
+        key = str(path)
+        if key in images:
+            return images[key]
+        if not path.is_file():
+            raise RunnerError("Mach-O dependency is not a regular file: " + key)
+        before = digest(path)
+        run_isolated(
+            ["lipo", "-verify_arch", architecture, key],
+            env=env, check=True, capture_output=True,
+        )
+        result = run_isolated(
+            ["otool", "-arch", architecture, "-l", key],
+            env=env, check=True, capture_output=True,
+        )
+        metadata = result.stdout
+        indices = re.findall(r"(?m)^Load command (\d+)\s*$", metadata)
+        commands = re.split(r"(?m)^Load command \d+\s*$", metadata)[1:]
+        if not commands or indices != [str(i) for i in range(len(commands))]:
+            raise RunnerError("missing Mach-O load commands: " + key)
+        dependencies = []
+        rpaths = []
+        supported = {
+            "LC_LOAD_DYLIB", "LC_LOAD_WEAK_DYLIB",
+            "LC_REEXPORT_DYLIB", "LC_LOAD_UPWARD_DYLIB",
+        }
+        for block in commands:
+            names = re.findall(r"(?m)^\s*cmd\s+(\S+)\s*$", block)
+            if len(names) != 1:
+                raise RunnerError("malformed Mach-O command: " + key)
+            kind = names[0]
+            if kind in supported or kind == "LC_RPATH":
+                field = "path" if kind == "LC_RPATH" else "name"
+                values = re.findall(
+                    rf"(?m)^\s*{field}\s+(.+?)\s+\(offset \d+\)\s*$",
+                    block,
+                )
+                if len(values) != 1:
+                    raise RunnerError("malformed Mach-O dependency: " + key)
+                if not values[0] or "\x00" in values[0]:
+                    raise RunnerError("invalid Mach-O dependency path: " + key)
+                if kind == "LC_RPATH":
+                    rpaths.append(values[0])
+                else:
+                    dependencies.append((kind, values[0]))
+            elif kind in ("LC_LAZY_LOAD_DYLIB", "LC_DYLD_ENVIRONMENT"):
+                raise RunnerError("unsupported Mach-O command: " + kind)
+        package = None if path == executable else package_provenance(path)
+        if path != executable and not package:
+            raise RunnerError("external dependency package provenance unavailable: " + key)
+        if digest(path) != before:
+            raise RunnerError("Mach-O changed during inspection: " + key)
+        record = {
+            "path": key, "sha256": before, "architecture": architecture,
+            "package": package, "dependencies": dependencies, "rpaths": rpaths,
+        }
+        images[key] = record
+        return record
+
+    def expand(value, loader):
+        for token, base in (("@loader_path/", loader.parent),
+                            ("@executable_path/", executable_dir)):
+            if value.startswith(token):
+                suffix = value[len(token):]
+                if not suffix or suffix.startswith("/") or "@" in suffix:
+                    raise RunnerError("invalid Mach-O relative path: " + value)
+                return base / suffix
+        if value.startswith("/"):
+            return Path(value)
+        raise RunnerError("unsupported Mach-O path: " + value)
+
+    def system_name(value):
+        # A declared absolute OS install name, not a physical mapping claim.
+        return (
+            value.startswith(("/usr/lib/", "/System/Library/"))
+            and Path(value).as_posix() == value
+            and ".." not in Path(value).parts
+            and "." not in value.split("/")
+            and "@" not in value
+        )
+
+    def resolve(name, loader, chain):
+        if system_name(name):
+            return "system", name, None
+        if name.startswith("@rpath/"):
+            suffix = name[len("@rpath/"):]
+            if (not suffix or suffix.startswith("/") or "@" in suffix
+                    or ".." in Path(suffix).parts):
+                raise RunnerError("invalid @rpath dependency: " + name)
+            candidates = [base / suffix for base in chain]
+        else:
+            candidates = [expand(name, loader)]
+        found = {}
+        for candidate in candidates:
+            value = str(candidate)
+            if system_name(value):
+                raise RunnerError("derived dependency aliases system namespace: " + name)
+            if candidate.is_file():
+                path = candidate.resolve(strict=True)
+                if system_name(str(path)):
+                    raise RunnerError("external dependency aliases system path")
+                found[("external", str(path))] = path
+        if len(found) != 1:
+            raise RunnerError("missing or ambiguous Darwin dependency: " + name)
+        (kind, identity), path = next(iter(found.items()))
+        return kind, identity, path
+
+    def visit(path, inherited):
+        record = inspect(path)
+        local = [expand(value, path).resolve(strict=False)
+                 for value in record["rpaths"]]
+        chain = tuple(dict.fromkeys(local + list(inherited)))
+        context = (str(path), chain)
+        if context in visited:
+            return
+        if len(visited) >= 4096:
+            raise RunnerError("Darwin dependency context limit exceeded")
+        visited.add(context)
+        for kind, name in record["dependencies"]:
+            target_kind, identity, target = resolve(name, path, chain)
+            edges.append({
+                "loader": str(path), "runpaths": [str(item) for item in chain],
+                "command": kind, "install_name": name,
+                "kind": target_kind, "identity": identity,
+            })
+            if target is not None:
+                visit(target, chain)
+
+    try:
+        visit(executable, ())
+        for key, record in images.items():
+            if digest(Path(key)) != record["sha256"]:
+                raise RunnerError("Mach-O changed during closure inspection: " + key)
+        darwin_child_environment()
+    except (OSError, subprocess.CalledProcessError, RecursionError) as error:
+        raise RunnerError("Darwin dependency inspection failed") from error
+    return {
+        "kind": "declared-darwin-closure-v1",
+        "os": os_identity,
+        "images": [images[key] for key in sorted(images)],
+        "edges": sorted(edges, key=canonical),
+    }
 
 
 def dependency_state(build, binary):
@@ -2300,6 +1902,7 @@ def dependency_state(build, binary):
                 runtime_install_names.append(value)
         if not runtime_install_names:
             raise RunnerError("otool returned no linked runtime install names")
+        declared_closure = declared_darwin_dependencies(binary)
     else:
         raise RunnerError("runtime dependency inspection unsupported")
     if not loaded and platform_name() != "darwin":
@@ -2324,7 +1927,11 @@ def dependency_state(build, binary):
               "runtime_inspection": loaded_text}
     if platform_name() == "darwin":
         result["runtime_install_names"] = sorted(runtime_install_names)
-        result["runtime_provenance"] = "deferred-to-each-actual-benchmark-child-sidecar"
+        result["runtime_provenance"] = (
+            "declared-link-closure; system libraries identified by exact OS build; "
+            "no claim of runtime mapped images or dlopen coverage"
+        )
+        result["declared_darwin_closure"] = declared_closure
     return result
 
 
@@ -2345,11 +1952,9 @@ def validate_manifest(document, identity_digest, expected):
             or type(document.get("complete")) is not bool):
         raise RunnerError("manifest expected/actual counts or membership invalid")
     base_fields = {"record_id", "transaction_id", "sha256", "path"}
-    provenance_fields = {"provenance_path", "provenance_sha256"}
     ids, txids = [], []
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) not in (
-                base_fields, base_fields | provenance_fields):
+        if not isinstance(entry, dict) or set(entry) != base_fields:
             raise RunnerError("manifest record schema invalid")
         record_id, txid = entry["record_id"], entry["transaction_id"]
         if not isinstance(record_id, str) or record_id not in expected:
@@ -2362,14 +1967,6 @@ def validate_manifest(document, identity_digest, expected):
         expected_path = RAW + "/" + label + "/" + filename
         if entry["path"] != expected_path or Path(entry["path"]).is_absolute() or ".." in Path(entry["path"]).parts:
             raise RunnerError("manifest record path invalid")
-        if "provenance_path" in entry:
-            expected_provenance = expected_path + ".provenance.json"
-            if (entry["provenance_path"] != expected_provenance
-                    or Path(entry["provenance_path"]).is_absolute()
-                    or ".." in Path(entry["provenance_path"]).parts
-                    or not isinstance(entry["provenance_sha256"], str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", entry["provenance_sha256"])):
-                raise RunnerError("manifest provenance path/hash invalid")
         ids.append(record_id)
         txids.append(txid)
     if len(ids) != len(set(ids)) or len(txids) != len(set(txids)):
@@ -2396,6 +1993,11 @@ def validate_raw(path, expected_hash):
 def commit_transaction(output, journal, records, expected, fault=None):
     if journal.get("state") == "RUNNING":
         raise RunnerError("cannot commit an observed child before its durable result is prepared")
+    legacy_sidecar_fields = {
+        "provenance_staging_path", "provenance_raw_path", "provenance_sha256",
+    }
+    if legacy_sidecar_fields.intersection(journal):
+        raise RunnerError("legacy observer sidecar journal is incompatible")
     stage, raw = Path(output) / journal["staging_path"], Path(output) / journal["raw_path"]
     record_id = journal["record_id"]
     if raw.exists():
@@ -2414,38 +2016,11 @@ def commit_transaction(output, journal, records, expected, fault=None):
     else:
         raise RunnerError("transaction has no valid staging or raw file")
 
-    provenance_entry = {}
-    if "provenance_staging_path" in journal:
-        provenance_stage = Path(output) / journal["provenance_staging_path"]
-        provenance_raw = Path(output) / journal["provenance_raw_path"]
-        if provenance_raw.exists():
-            if (provenance_raw.is_symlink()
-                    or digest(provenance_raw) != journal["provenance_sha256"]
-                    or provenance_stage.exists() or provenance_stage.is_symlink()):
-                raise RunnerError("published provenance conflicts with staging/journal")
-        elif provenance_stage.exists():
-            if provenance_stage.is_symlink() or digest(provenance_stage) != journal["provenance_sha256"]:
-                raise RunnerError("staged provenance hash mismatch")
-            provenance_raw.parent.mkdir(parents=True, exist_ok=True)
-            fsync_dir(provenance_raw.parent.parent)
-            os.replace(provenance_stage, provenance_raw)
-            fsync_dir(provenance_raw.parent)
-            fsync_dir(provenance_stage.parent)
-            if fault:
-                fault("provenance-published")
-        else:
-            raise RunnerError("transaction has no valid provenance sidecar")
-        provenance_entry = {
-            "provenance_path": journal["provenance_raw_path"],
-            "provenance_sha256": journal["provenance_sha256"],
-        }
-
     old = records.get(record_id)
     if old:
         expected_entry = {
             "record_id": record_id, "transaction_id": journal["transaction_id"],
             "sha256": journal["record_sha256"], "path": journal["raw_path"],
-            **provenance_entry,
         }
         if old != expected_entry:
             raise RunnerError("transaction conflicts with committed record")
@@ -2456,7 +2031,6 @@ def commit_transaction(output, journal, records, expected, fault=None):
         records[record_id] = {
             "record_id": record_id, "transaction_id": journal["transaction_id"],
             "sha256": journal["record_sha256"], "path": journal["raw_path"],
-            **provenance_entry,
         }
         write_manifest(output, journal["identity_digest"], records, expected)
         if fault:
@@ -2492,103 +2066,264 @@ def _process_is_alive(pid):
         return True
 
 
-def recover_observed_intent(output, journal, identity, identity_digest, expected,
-                            cases, validation_cache, apply):
-    fields = {
-        "protocol_version", "state", "transaction_id", "identity_digest", "record_id",
-        "staging_path", "raw_path", "record_sha256", "provenance_staging_path",
-        "provenance_raw_path", "provenance_sha256", "child_pid", "benchmark_case",
-        "repetition", "build_snapshot_id", "executable_sha256",
-    }
-    if not isinstance(journal, dict) or set(journal) != fields:
-        raise RunnerError("observed child transaction journal schema invalid")
-    txid, record_id = journal["transaction_id"], journal["record_id"]
-    if (journal["state"] not in ("RUNNING", "PREPARED")
-            or type(journal["protocol_version"]) is not int or journal["protocol_version"] != VERSION
-            or journal["identity_digest"] != identity_digest
-            or not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{32}", txid)
-            or not isinstance(record_id, str) or record_id not in expected
-            or journal["staging_path"] != f"{STAGING}/{txid}.benchmark"
-            or journal["provenance_staging_path"] != journal["staging_path"] + ".provenance"
-            or journal["raw_path"] != f"{RAW}/{record_id.split('/', 1)[0]}/{record_id.rsplit('/', 1)[-1]}"
-            or journal["provenance_raw_path"] != journal["raw_path"] + ".provenance.json"
-            or type(journal["child_pid"]) is not int or journal["child_pid"] < 0):
-        raise RunnerError("observed child transaction identity/path invalid")
-    label = record_id.split("/", 1)[0]
-    build_provenance = identity.get("builds", {}).get(label)
-    if not isinstance(build_provenance, dict):
-        raise RunnerError("observed child transaction has no pinned build snapshot")
-    benchmark_case, repetition = observed_record_case(record_id, cases)
-    build_snapshot_id = hashlib.sha256(canonical(build_provenance)).hexdigest()
-    executable_sha256 = build_provenance.get("binary", {}).get("sha256")
-    if (journal["benchmark_case"] != benchmark_case or journal["repetition"] != repetition
-            or journal["build_snapshot_id"] != build_snapshot_id
-            or journal["executable_sha256"] != executable_sha256):
-        raise RunnerError("observed child transaction differs from pinned build/matrix identity")
-
-    raw_path = output / journal["raw_path"]
-    stage_path = output / journal["staging_path"]
-    provenance_raw = output / journal["provenance_raw_path"]
-    provenance_stage = output / journal["provenance_staging_path"]
-    paths = (raw_path, stage_path, provenance_raw, provenance_stage)
-    if (any(path.is_symlink() or path.parent.is_symlink() for path in paths)
-            or (raw_path.exists() and stage_path.exists())
-            or (provenance_raw.exists() and provenance_stage.exists())):
-        raise RunnerError("observed child transaction has symlinked or ambiguous artifact paths")
-    pending_raw = raw_path if raw_path.is_file() else stage_path
-    pending_provenance = provenance_raw if provenance_raw.is_file() else provenance_stage
-    if not pending_raw.is_file() or not pending_provenance.is_file():
+def validate_fresh_darwin_lock(output, identity_digest, lock):
+    """Require the caller's actual, current OutputLock ownership."""
+    output = Path(output).resolve()
+    if (not isinstance(lock, OutputLock)
+            or not getattr(lock, "owned", False)
+            or getattr(lock, "guard_fd", None) is None
+            or getattr(lock, "digest", None) != identity_digest
+            or getattr(lock, "_darwin_recovery_validated", False) is not True):
         raise RunnerError(
-            "observed child intent has incomplete artifacts; refuse to re-execute an uncertain measurement"
+            "fresh Darwin commit requires an owned lock after full recovery"
         )
-    if (not pending_raw.resolve().is_relative_to(output.resolve())
-            or not pending_provenance.resolve().is_relative_to(output.resolve())):
-        raise RunnerError("observed child artifacts escape the durable session")
+    try:
+        if (Path(lock.output).resolve() != output
+                or Path(lock.path) != output / LOCK
+                or Path(lock.guard_path) != output / (LOCK + ".guard")
+                or lock.path.is_symlink() or lock.guard_path.is_symlink()):
+            raise RunnerError("fresh Darwin output lock paths are invalid")
+        fd_stat = os.fstat(lock.guard_fd)
+        path_stat = os.stat(lock.guard_path, follow_symlinks=False)
+        if (fd_stat.st_dev != path_stat.st_dev
+                or fd_stat.st_ino != path_stat.st_ino):
+            raise RunnerError("fresh Darwin output lock descriptor changed")
+        current = read_json(lock.path, "owned output lock")
+    except (OSError, AttributeError, TypeError) as error:
+        raise RunnerError("fresh Darwin output lock is unavailable") from error
+    if (not isinstance(current, dict)
+            or current.get("token") != lock.token
+            or current.get("pid") != os.getpid()
+            or current.get("identity_digest") != identity_digest
+            or current.get("host_id") != host_id()
+            or current.get("process_start") != process_start(os.getpid())):
+        raise RunnerError("fresh Darwin output lock ownership changed")
 
-    sidecar = read_json(pending_provenance, "observed child recovery sidecar")
-    if not isinstance(sidecar, dict) or set(sidecar) != {
-            "wrapper_version", "child_sidecar", "child_sidecar_sha256",
-            "file_hashes", "resolved_dependencies", "cache_files"}:
-        raise RunnerError("observed child recovery requires the parent-validated file hash envelope")
-    child_sidecar = sidecar.get("child_sidecar")
-    sidecar_pid = child_sidecar.get("child_pid") if isinstance(child_sidecar, dict) else None
-    child_pid = journal["child_pid"] or sidecar_pid
-    if type(child_pid) is not int or child_pid <= 0 or sidecar_pid != child_pid:
-        raise RunnerError("observed child PID is missing or disagrees with durable sidecar")
-    if _process_is_alive(child_pid):
-        raise RunnerError("observed benchmark child may still be running; wait before resuming")
-    if journal["state"] == "PREPARED":
-        if (not isinstance(journal["record_sha256"], str)
-                or not re.fullmatch(r"[0-9a-f]{64}", journal["record_sha256"])
-                or not isinstance(journal["provenance_sha256"], str)
-                or not re.fullmatch(r"[0-9a-f]{64}", journal["provenance_sha256"])
-                or digest(pending_raw) != journal["record_sha256"]
-                or digest(pending_provenance) != journal["provenance_sha256"]):
-            raise RunnerError("prepared observed child artifact hash mismatch")
-    elif journal["record_sha256"] is not None or journal["provenance_sha256"] is not None:
-        raise RunnerError("running observed child journal unexpectedly contains result hashes")
 
-    result = read_json(pending_raw, "observed child raw benchmark output")
-    validate_record_for_id(record_id, result, cases)
-    validate_child_sidecar(
-        sidecar, child_pid=child_pid, binary=build_provenance["binary"]["path"],
-        executable_sha256=executable_sha256, identity_digest=identity_digest,
-        measurement_id=record_id, build_snapshot_id=build_snapshot_id,
-        benchmark_case=benchmark_case, repetition=repetition,
-        build_provenance=build_provenance, validation_cache=validation_cache,
+def commit_fresh_darwin_transaction(output, identity_digest, expected,
+                                    cases, transaction, records, lock,
+                                    fault=None):
+    """Commit one new PREPARED transaction under an already-held session lock."""
+    if not isinstance(transaction, dict) or not isinstance(records, dict):
+        raise RunnerError("fresh Darwin transaction or records are invalid")
+    return recover_darwin_session(
+        output, identity_digest, expected, fault, cases,
+        True, False, False,
+        _fresh_transaction=transaction,
+        _fresh_records=records,
+        _output_lock=lock,
     )
-    prepared = dict(journal)
-    prepared["state"] = "PREPARED"
-    prepared["child_pid"] = child_pid
-    prepared["record_sha256"] = digest(pending_raw)
-    prepared["provenance_sha256"] = digest(pending_provenance)
-    if apply:
-        atomic_write(output / JOURNAL, canonical(prepared))
-    return prepared
+
+
+def recover_darwin_session(output, identity_digest, expected, fault, cases,
+                           apply, allow_completed, reject_pending,
+                           _fresh_transaction=None, _fresh_records=None,
+                           _output_lock=None):
+    """Validate the declared-closure session before any recovery mutation."""
+    output = Path(output)
+    fresh_commit = _fresh_transaction is not None
+    if fresh_commit != (_fresh_records is not None) or fresh_commit != (_output_lock is not None):
+        raise RunnerError("fresh Darwin commit arguments must be supplied together")
+    if fresh_commit:
+        if not apply:
+            raise RunnerError("fresh Darwin commit cannot use read-only recovery")
+        validate_fresh_darwin_lock(output, identity_digest, _output_lock)
+    require_compatible_darwin_session(output)
+    if cases is None:
+        raise RunnerError("Darwin recovery requires the canonical benchmark cases")
+    identity_path = output / IDENTITY
+    manifest_path = output / MANIFEST
+    journal_path = output / JOURNAL
+    staging = output / STAGING
+    raw_root = output / RAW
+    for path in (identity_path, manifest_path):
+        if path.is_symlink() or not path.is_file():
+            raise RunnerError("Darwin identity or manifest missing or symlinked")
+    for path in (staging, raw_root):
+        if path.is_symlink() or not path.is_dir():
+            raise RunnerError("Darwin transaction directory missing or symlinked")
+    identity = read_json(identity_path, "Darwin identity")
+    if (not isinstance(identity, dict)
+            or type(identity.get("protocol_version")) is not int
+            or identity["protocol_version"] != VERSION
+            or identity.get("observer_protocol") != DARWIN_SESSION_PROTOCOL
+            or not isinstance(identity.get("builds"), dict)):
+        raise RunnerError("Darwin recovery identity schema invalid")
+    base = {key: value for key, value in identity.items() if key != "builds"}
+    if hashlib.sha256(canonical(base)).hexdigest() != identity_digest:
+        raise RunnerError("Darwin recovery identity digest mismatch")
+    environment_sha256 = identity.get("darwin_child_environment_sha256")
+    if (not isinstance(environment_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", environment_sha256)
+            or environment_sha256 != darwin_environment_identity().get(
+                "darwin_child_environment_sha256")):
+        raise RunnerError("Darwin recovery pinned environment mismatch")
+    builds = identity["builds"]
+    labels = {"Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"}
+    if not set(builds) <= labels:
+        raise RunnerError("Darwin recovery build labels invalid")
+    document = read_json(manifest_path, "Darwin manifest")
+    records = validate_manifest(document, identity_digest, expected)
+    if document["complete"] != (set(records) == expected):
+        raise RunnerError("manifest completion flag inconsistent")
+    if fresh_commit:
+        if document["complete"] or records != _fresh_records:
+            raise RunnerError("fresh Darwin caller records differ from the durable manifest")
+        records = dict(records)
+
+    def pinned_build(record_id):
+        build = builds.get(record_id.split("/", 1)[0])
+        binary = build.get("binary") if isinstance(build, dict) else None
+        sha256 = binary.get("sha256") if isinstance(binary, dict) else None
+        if (not isinstance(sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", sha256)):
+            raise RunnerError("Darwin recovery record has no pinned build identity")
+        return build, sha256
+
+    def validate_payload(path, sha256, record_id):
+        if (path.is_symlink() or path.parent.is_symlink()
+                or not path.is_file()
+                or not path.resolve().is_relative_to(output.resolve())):
+            raise RunnerError("Darwin recovery payload missing or unsafe")
+        validate_raw(path, sha256)
+        validate_record_for_id(record_id, read_json(path, "Darwin recovery payload"), cases)
+        if digest(path) != sha256:
+            raise RunnerError("Darwin recovery payload changed during validation")
+
+    known_raw = set()
+    for record_id, entry in records.items():
+        if set(entry) != {"record_id", "transaction_id", "sha256", "path"}:
+            raise RunnerError("legacy child provenance is incompatible with Darwin recovery")
+        pinned_build(record_id)
+        if not fresh_commit:
+            validate_payload(output / entry["path"], entry["sha256"], record_id)
+        known_raw.add(entry["path"])
+
+    journal = None
+    pending_stage = None
+    if journal_path.is_symlink():
+        raise RunnerError("Darwin transaction journal is symlinked")
+    if journal_path.exists():
+        if reject_pending:
+            raise RunnerError("read-only verification refuses a pending Darwin transaction")
+        if not journal_path.is_file():
+            raise RunnerError("Darwin transaction journal is not a regular file")
+        journal = read_json(journal_path, "Darwin transaction journal")
+        if fresh_commit and journal != _fresh_transaction:
+            raise RunnerError("fresh Darwin in-memory transaction differs from durable journal")
+        fields = {
+            "protocol_version", "provenance_protocol", "state",
+            "transaction_id", "identity_digest", "record_id",
+            "staging_path", "raw_path", "record_sha256", "child_pid",
+            "return_code", "benchmark_case", "repetition",
+            "build_snapshot_id", "executable_sha256", "argv_sha256",
+            "environment_sha256",
+        }
+        if not isinstance(journal, dict) or set(journal) != fields:
+            raise RunnerError("Darwin transaction journal schema invalid")
+        if journal["state"] == "RUNNING":
+            raise RunnerError("Darwin RUNNING intent is uncertain; refusing recovery or replay")
+        txid, record_id = journal["transaction_id"], journal["record_id"]
+        if (journal["state"] != "PREPARED"
+                or type(journal["protocol_version"]) is not int
+                or journal["protocol_version"] != VERSION
+                or journal["provenance_protocol"] != DARWIN_SESSION_PROTOCOL
+                or journal["identity_digest"] != identity_digest
+                or not isinstance(txid, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", txid)
+                or not isinstance(record_id, str) or record_id not in expected
+                or type(journal["return_code"]) is not int
+                or journal["return_code"] != 0
+                or type(journal["child_pid"]) is not int
+                or journal["child_pid"] <= 0):
+            raise RunnerError("Darwin PREPARED transaction identity/state invalid")
+        for field in ("record_sha256", "argv_sha256", "environment_sha256",
+                      "build_snapshot_id", "executable_sha256"):
+            if (not isinstance(journal[field], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", journal[field])):
+                raise RunnerError("Darwin PREPARED transaction hash invalid: " + field)
+        if (journal["staging_path"] != f"{STAGING}/{txid}.benchmark"
+                or journal["raw_path"] != f"{RAW}/{record_id}"):
+            raise RunnerError("Darwin PREPARED transaction path invalid")
+        benchmark_case, repetition = observed_record_case(record_id, cases)
+        build, executable_sha256 = pinned_build(record_id)
+        if (journal["benchmark_case"] != benchmark_case
+                or type(journal["repetition"]) is not int
+                or journal["repetition"] != repetition
+                or journal["build_snapshot_id"] != hashlib.sha256(canonical(build)).hexdigest()
+                or journal["executable_sha256"] != executable_sha256
+                or journal["environment_sha256"] != environment_sha256):
+            raise RunnerError("Darwin PREPARED transaction differs from pinned identity")
+        expected_argv = darwin_measurement_argv(
+            build["binary"]["path"],
+            output / journal["staging_path"],
+            record_id,
+            benchmark_case,
+            repetition,
+            base.get("min_time"),
+        )
+        if hashlib.sha256(canonical(expected_argv)).hexdigest() != journal["argv_sha256"]:
+            raise RunnerError("Darwin PREPARED argv differs from canonical measurement")
+        if _process_is_alive(journal["child_pid"]):
+            raise RunnerError("Darwin PREPARED child may still be alive")
+        stage = output / journal["staging_path"]
+        raw = output / journal["raw_path"]
+        if (stage.is_symlink() or raw.is_symlink()
+                or stage.parent.is_symlink() or raw.parent.is_symlink()
+                or stage.exists() == raw.exists()):
+            raise RunnerError("Darwin PREPARED artifacts missing or ambiguous")
+        validate_payload(raw if raw.exists() else stage, journal["record_sha256"], record_id)
+        entry = {
+            "record_id": record_id, "transaction_id": txid,
+            "sha256": journal["record_sha256"], "path": journal["raw_path"],
+        }
+        if any(item["transaction_id"] == txid and key != record_id
+               for key, item in records.items()):
+            raise RunnerError("Darwin PREPARED duplicate transaction ID")
+        if record_id in records and (records[record_id] != entry or not raw.is_file()):
+            raise RunnerError("Darwin PREPARED conflicts with committed manifest record")
+        if fresh_commit and (
+                record_id in records or raw.exists() or not stage.is_file()
+                or not stage.resolve().is_relative_to(output.resolve())):
+            raise RunnerError("fresh Darwin PREPARED transaction is not an uncommitted staging result")
+        if raw.exists():
+            known_raw.add(journal["raw_path"])
+        else:
+            pending_stage = journal["staging_path"]
+
+    if fresh_commit:
+        if journal is None or pending_stage is None:
+            raise RunnerError("fresh Darwin commit requires exactly one staged PREPARED transaction")
+    else:
+        for path in raw_root.rglob("*"):
+            relative = path.relative_to(output).as_posix()
+            if path.is_symlink():
+                raise RunnerError("Darwin recovery contains symlinked raw artifact")
+            if path.is_dir():
+                if path.parent != raw_root or path.name not in labels:
+                    raise RunnerError("Darwin recovery contains unexpected raw directory")
+            elif not path.is_file() or relative not in known_raw:
+                raise RunnerError("Darwin recovery contains orphan raw artifact")
+    for path in staging.iterdir():
+        if (path.is_symlink() or not path.is_file()
+                or path.relative_to(output).as_posix() != pending_stage):
+            raise RunnerError("Darwin recovery contains orphan staging artifact")
+    if journal is not None and apply:
+        commit_transaction(output, journal, records, expected, fault)
+    elif journal is None and document["complete"] and not allow_completed:
+        raise RunnerError("completed experiment cannot be resumed or extended")
+    return records
 
 
 def recover(output, identity_digest, expected, fault=None, cases=None, apply=True,
             allow_completed=False, reject_pending=False, require_provenance=False):
+    if platform_name() == "darwin":
+        return recover_darwin_session(
+            output, identity_digest, expected, fault, cases, apply,
+            allow_completed, reject_pending,
+        )
+    if require_provenance:
+        raise RunnerError("Darwin provenance recovery requested on a non-Darwin platform")
     output = Path(output)
     manifest_path = output / MANIFEST
     if not manifest_path.is_file():
@@ -2602,7 +2337,6 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
         raise RunnerError("Darwin provenance verification requires the pinned identity file")
     else:
         identity = {}
-    provenance_validation_cache = {}
     for record_id, entry in records.items():
         parent = output / RAW / record_id.split("/", 1)[0]
         path = output / entry.get("path", "")
@@ -2613,49 +2347,7 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
         validate_raw(path, entry.get("sha256"))
         if cases is not None:
             validate_record_for_id(record_id, read_json(path, "committed raw record"), cases)
-        if require_provenance and "provenance_path" not in entry:
-            raise RunnerError("Darwin committed measurement lacks child provenance sidecar")
-        if "provenance_path" in entry:
-            provenance_path = output / entry["provenance_path"]
-            if (provenance_path.parent != parent
-                    or provenance_path.name != path.name + ".provenance.json"
-                    or provenance_path.is_symlink() or provenance_path.parent.is_symlink()
-                    or not provenance_path.resolve().is_relative_to(output.resolve())
-                    or digest(provenance_path) != entry["provenance_sha256"]):
-                raise RunnerError("committed child provenance sidecar missing or hash mismatch")
-            sidecar = read_json(provenance_path, "committed child provenance")
-            child_sidecar = sidecar.get("child_sidecar", sidecar) if isinstance(sidecar, dict) else None
-            if (require_provenance and set(sidecar) != {
-                    "wrapper_version", "child_sidecar", "child_sidecar_sha256",
-                    "file_hashes", "resolved_dependencies", "cache_files"}):
-                raise RunnerError("Darwin committed measurement lacks parent-validated file hash envelope")
-            if (not isinstance(child_sidecar, dict) or child_sidecar.get("status") != "QUALIFIED"
-                    or child_sidecar.get("identity_digest") != identity_digest
-                    or child_sidecar.get("measurement_id") != record_id):
-                raise RunnerError("committed child provenance identity/status mismatch")
-            if require_provenance:
-                label = record_id.split("/", 1)[0]
-                build_provenance = identity.get("builds", {}).get(label)
-                if not isinstance(build_provenance, dict):
-                    raise RunnerError("committed child provenance has no pinned build snapshot")
-                if record_id.endswith("/allocation-probe.json"):
-                    benchmark_case, repetition = "BM_EcsAllocationProbe", 0
-                else:
-                    match = re.fullmatch(r"(Debug|Release)-(alloc|timing)/(\d{3})-(\d{2})\.json",
-                                         record_id)
-                    if not match or cases is None or int(match.group(3)) >= len(cases):
-                        raise RunnerError("committed child provenance measurement ID is invalid")
-                    benchmark_case, repetition = cases[int(match.group(3))], int(match.group(4))
-                validate_child_sidecar(
-                    sidecar, child_pid=child_sidecar.get("child_pid"),
-                    binary=build_provenance["binary"]["path"],
-                    executable_sha256=build_provenance["binary"]["sha256"],
-                    identity_digest=identity_digest, measurement_id=record_id,
-                    build_snapshot_id=hashlib.sha256(canonical(build_provenance)).hexdigest(),
-                    benchmark_case=benchmark_case, repetition=repetition,
-                    build_provenance=build_provenance,
-                    validation_cache=provenance_validation_cache,
-                )
+
 
     staging, raw_root = output / STAGING, output / RAW
     if (not staging.is_dir() or not raw_root.is_dir() or staging.is_symlink()
@@ -2670,27 +2362,13 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
     if journal_was_present:
         journal = read_json(journal_path, "journal")
         if isinstance(journal, dict) and journal.get("state") in ("RUNNING", "PREPARED"):
-            if not require_provenance:
-                raise RunnerError("observed child journal requires Darwin provenance mode")
-            journal = recover_observed_intent(
-                output, journal, identity, identity_digest, expected, cases,
-                provenance_validation_cache, apply,
+            raise RunnerError(
+                "legacy observed-child journal is incompatible; refusing recovery"
             )
-            if apply:
-                commit_transaction(output, journal, records, expected, fault)
-                if journal_path.exists():
-                    raise RunnerError("recovered transaction journal was not durably removed")
-                journal_was_present = False
-                recovered_transaction = True
-                document = read_json(manifest_path, "recovered manifest")
         else:
-            if require_provenance:
-                raise RunnerError("Darwin pending measurement lacks durable observed-child intent")
             fields = {"protocol_version", "transaction_id", "identity_digest", "record_id",
                       "staging_path", "raw_path", "record_sha256"}
-            provenance_fields = {"provenance_staging_path", "provenance_raw_path",
-                                 "provenance_sha256"}
-            if not isinstance(journal, dict) or set(journal) not in (fields, fields | provenance_fields):
+            if not isinstance(journal, dict) or set(journal) != fields:
                 raise RunnerError("journal schema invalid")
             txid, record_id = journal["transaction_id"], journal["record_id"]
             if (type(journal["protocol_version"]) is not int or journal["protocol_version"] != VERSION
@@ -2702,19 +2380,6 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
                     or not isinstance(journal["record_sha256"], str)
                     or not re.fullmatch(r"[0-9a-f]{64}", journal["record_sha256"])):
                 raise RunnerError("journal identity/path invalid")
-            if require_provenance and not provenance_fields <= set(journal):
-                raise RunnerError("Darwin pending transaction has no child provenance sidecar")
-            if provenance_fields <= set(journal):
-                provenance_stage = journal["provenance_staging_path"]
-                provenance_raw = journal["provenance_raw_path"]
-                if (not isinstance(provenance_stage, str)
-                        or Path(provenance_stage).parent.as_posix() != STAGING
-                        or not re.fullmatch(r"[0-9a-f]{32}\.benchmark\.provenance",
-                                            Path(provenance_stage).name)
-                        or provenance_raw != journal["raw_path"] + ".provenance.json"
-                        or not isinstance(journal["provenance_sha256"], str)
-                        or not re.fullmatch(r"[0-9a-f]{64}", journal["provenance_sha256"])):
-                    raise RunnerError("journal provenance identity/path invalid")
             if any(item["transaction_id"] == txid and key != record_id
                    for key, item in records.items()):
                 raise RunnerError("duplicate transaction ID")
@@ -2731,24 +2396,6 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
                 raise RunnerError("pending transaction payload missing or hash mismatch")
             if cases is not None:
                 validate_record_for_id(record_id, read_json(pending_path, "pending transaction"), cases)
-            if provenance_fields <= set(journal):
-                provenance_raw_pending = output / journal["provenance_raw_path"]
-                provenance_stage_pending = output / journal["provenance_staging_path"]
-                if (provenance_raw_pending.is_symlink() or provenance_stage_pending.is_symlink()
-                        or provenance_raw_pending.parent.is_symlink()
-                        or provenance_stage_pending.parent.is_symlink()
-                        or (provenance_raw_pending.exists() and provenance_stage_pending.exists())):
-                    raise RunnerError("pending provenance paths are symlinked or ambiguous")
-                provenance_pending = (provenance_raw_pending if provenance_raw_pending.is_file()
-                                      else provenance_stage_pending)
-                if (not provenance_pending.is_file()
-                        or digest(provenance_pending) != journal["provenance_sha256"]):
-                    raise RunnerError("pending child provenance sidecar missing or hash mismatch")
-                sidecar = read_json(provenance_pending, "pending child provenance")
-                if (not isinstance(sidecar, dict) or sidecar.get("status") != "QUALIFIED"
-                        or sidecar.get("identity_digest") != identity_digest
-                        or sidecar.get("measurement_id") != record_id):
-                    raise RunnerError("pending child provenance identity/status mismatch")
             if apply:
                 commit_transaction(output, journal, records, expected, fault)
                 if journal_path.exists():
@@ -2761,23 +2408,19 @@ def recover(output, identity_digest, expected, fault=None, cases=None, apply=Tru
         raise RunnerError("orphan staging file without journal")
 
     known = {item["path"] for item in records.values()}
-    known.update(item["provenance_path"] for item in records.values()
-                 if "provenance_path" in item)
     pending_raw = journal["raw_path"] if journal_was_present else None
     pending_stage = journal["staging_path"] if journal_was_present else None
-    pending_provenance_raw = journal.get("provenance_raw_path") if journal_was_present else None
-    pending_provenance_stage = journal.get("provenance_staging_path") if journal_was_present else None
     if any(path.is_symlink() for path in raw_root.iterdir()):
         raise RunnerError("symlinked raw configuration directory")
     for path in raw_root.rglob("*"):
         relative = path.relative_to(output).as_posix()
         if path.is_file() and relative not in known and not (
-                not apply and relative in (pending_raw, pending_provenance_raw)):
+                not apply and relative == pending_raw):
             raise RunnerError(f"orphan raw file: {path}")
     for path in staging.iterdir():
         relative = path.relative_to(output).as_posix()
         if not (not apply and journal_was_present
-                and relative in (pending_stage, pending_provenance_stage)):
+                and relative == pending_stage):
             raise RunnerError(f"orphan staging file: {path}")
     if document.get("complete") != (set(records) == expected):
         raise RunnerError("manifest completion flag inconsistent")
@@ -2792,8 +2435,12 @@ def store_result(output, identity_digest, expected, records, record_id, document
                  fault=None, cases=None, provenance=None):
     if record_id not in expected or record_id in records or (Path(output) / JOURNAL).exists():
         raise RunnerError("unexpected/duplicate record or pending journal")
-    if platform_name() == "darwin" and provenance is None:
-        raise RunnerError("Darwin measurement cannot commit without actual-child provenance")
+    if platform_name() == "darwin":
+        raise RunnerError(
+            "Darwin measurement requires durable PREPARED transaction recovery"
+        )
+    if provenance is not None:
+        raise RunnerError("legacy child provenance is incompatible")
     if cases is not None:
         validate_record_for_id(record_id, document, cases)
     txid = uuid.uuid4().hex
@@ -2807,36 +2454,6 @@ def store_result(output, identity_digest, expected, records, record_id, document
         raise RunnerError("transaction directories must not be symlinks")
     if stage.exists() or stage.is_symlink() or raw.exists() or raw.is_symlink():
         raise RunnerError("transaction destination exists")
-
-    provenance_fields = {}
-    if provenance is not None:
-        provenance_stage_relative = provenance.get("staging_path")
-        provenance_sha256 = provenance.get("sha256")
-        if (not isinstance(provenance_stage_relative, str)
-                or Path(provenance_stage_relative).parent.as_posix() != STAGING
-                or not re.fullmatch(r"[0-9a-f]{32}\.benchmark\.provenance",
-                                    Path(provenance_stage_relative).name)
-                or not isinstance(provenance_sha256, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", provenance_sha256)):
-            raise RunnerError("child provenance transaction path/hash invalid")
-        provenance_stage = Path(output) / provenance_stage_relative
-        provenance_raw_relative = raw_relative + ".provenance.json"
-        provenance_raw = Path(output) / provenance_raw_relative
-        if (provenance_stage.is_symlink() or not provenance_stage.is_file()
-                or digest(provenance_stage) != provenance_sha256
-                or provenance_raw.exists() or provenance_raw.is_symlink()
-                or provenance_raw.parent.is_symlink()):
-            raise RunnerError("child provenance staging sidecar missing, changed or colliding")
-        sidecar = read_json(provenance_stage, "staged child provenance")
-        if (not isinstance(sidecar, dict) or sidecar.get("status") != "QUALIFIED"
-                or sidecar.get("identity_digest") != identity_digest
-                or sidecar.get("measurement_id") != record_id):
-            raise RunnerError("staged child provenance does not match measurement")
-        provenance_fields = {
-            "provenance_staging_path": provenance_stage_relative,
-            "provenance_raw_path": provenance_raw_relative,
-            "provenance_sha256": provenance_sha256,
-        }
 
     payload = canonical(document)
     with stage.open("xb") as stream:
@@ -2856,7 +2473,6 @@ def store_result(output, identity_digest, expected, records, record_id, document
         "identity_digest": identity_digest, "record_id": record_id,
         "staging_path": stage_relative, "raw_path": raw_relative,
         "record_sha256": hashlib.sha256(payload).hexdigest(),
-        **provenance_fields,
     }
     atomic_write(Path(output) / JOURNAL, canonical(journal), fault, "journal")
     if fault:
@@ -2875,8 +2491,11 @@ class OutputLock:
         self.token = uuid.uuid4().hex
         self.guard_fd = None
         self.owned = False
+        self._darwin_recovery_validated = False
 
     def acquire(self):
+        self._darwin_recovery_validated = False
+        require_compatible_darwin_session(self.output)
         guard_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         self.guard_fd = os.open(self.guard_path, guard_flags, 0o600)
         try:
@@ -2886,6 +2505,7 @@ class OutputLock:
             self.guard_fd = None
             raise RunnerError("output directory already has an active owner") from error
         try:
+            require_compatible_darwin_session(self.output)
             if self.path.exists():
                 if not self.recover_stale:
                     raise RunnerError("output lock metadata exists; explicit stale recovery required")
@@ -2933,6 +2553,7 @@ class OutputLock:
             raise RunnerError("experiment identity digest is invalid")
         if not self.owned:
             raise RunnerError("cannot update identity before acquiring output lock")
+        self._darwin_recovery_validated = False
         current = read_json(self.path, "owned lock")
         if current.get("token") != self.token or current.get("pid") != os.getpid():
             raise RunnerError("lock ownership changed before identity update")
@@ -2942,6 +2563,7 @@ class OutputLock:
 
 
     def release(self):
+        self._darwin_recovery_validated = False
         if self.guard_fd is None:
             return
         try:
@@ -2976,6 +2598,7 @@ class ReadOnlyOutputLock:
         self.guard_fd = None
 
     def acquire(self):
+        require_compatible_darwin_session(self.output)
         if self.guard_path.is_symlink() or not self.guard_path.is_file():
             raise RunnerError("read-only verification requires an existing regular lock guard")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -2992,6 +2615,11 @@ class ReadOnlyOutputLock:
                 os.close(self.guard_fd)
                 self.guard_fd = None
             raise RunnerError("cannot acquire existing read-only verification guard") from error
+        try:
+            require_compatible_darwin_session(self.output)
+        except BaseException:
+            self.release()
+            raise
         if self.lock_path.exists() or self.lock_path.is_symlink():
             self.release()
             raise RunnerError("output lock metadata exists; read-only verification refused")
@@ -3051,9 +2679,110 @@ def preserve_build_snapshot(source, destination, committed):
     copy_immutable(source, destination)
 
 
+def verify_live_darwin_build(root, output, label, base, identity_digest,
+                             provenance, *, host_provider=None, git_provider=None):
+    """Revalidate pinned identity and the current build without changing evidence."""
+    if platform_name() != "darwin":
+        raise RunnerError("Darwin live verification requires Darwin")
+
+    root = Path(root)
+    output = Path(output)
+    if label not in {
+            "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"}:
+        raise RunnerError("invalid Darwin build configuration")
+
+    if hashlib.sha256(canonical(base)).hexdigest() != identity_digest:
+        raise RunnerError("Darwin pinned base identity digest changed")
+    if base.get("observer_protocol") != DARWIN_SESSION_PROTOCOL:
+        raise RunnerError("incompatible Darwin live verification protocol")
+
+    identity_path = output / IDENTITY
+    if identity_path.is_symlink() or not identity_path.is_file():
+        raise RunnerError("Darwin pinned identity file missing or unsafe")
+    saved = read_json(identity_path, "Darwin pinned identity")
+    if (not isinstance(saved, dict)
+            or set(saved) != set(base) | {"builds"}
+            or {key: value for key, value in saved.items() if key != "builds"} != base
+            or not isinstance(saved.get("builds"), dict)
+            or saved["builds"].get(label) != provenance):
+        raise RunnerError("Darwin pinned identity or build provenance changed")
+
+    current = {
+        "machine": host_provider() if host_provider else host_state(),
+        "git": git_provider(root) if git_provider else git_state(root),
+        "cmake_version": command(["cmake", "--version"]),
+        "python_version": sys.version,
+        "environment": {key: os.environ.get(key) for key in ENV_KEYS},
+        "darwin_child_environment_sha256": darwin_environment_identity()["darwin_child_environment_sha256"],
+        "runner_path": str(Path(__file__).resolve()),
+        "runner_sha256": digest(__file__),
+    }
+    for field, value in current.items():
+        if field not in base or base[field] != value:
+            raise RunnerError("Darwin live base identity changed: " + field)
+
+    directory = output / label
+    build = directory / "build"
+    config, instrumentation = label.split("-", 1)
+    configure = ["cmake", "--preset", "benchmark", "-B", str(build),
+                 "-DCMAKE_BUILD_TYPE=" + config]
+    if instrumentation == "alloc":
+        configure.append("-DCMAKE_CXX_FLAGS=-DGE_WORKLOAD_COUNT_NEW")
+    build_args = ["cmake", "--build", str(build), "--target",
+                  "GraphicsEngineBenchmarks", "--verbose"]
+
+    cache = build / "CMakeCache.txt"
+    compile_db = build / "compile_commands.json"
+    build_log = directory / "build.log"
+    runtime_log = directory / "runtime-inspection.txt"
+    for path in (cache, compile_db, build_log, runtime_log):
+        if path.is_symlink() or not path.is_file():
+            raise RunnerError("Darwin immutable build evidence missing or unsafe: " + str(path))
+
+    binaries = [path for path in build.rglob("GraphicsEngineBenchmarks")
+                if path.is_file() and os.access(path, os.X_OK)]
+    if len(binaries) != 1:
+        raise RunnerError("expected exactly one executable benchmark binary")
+    binary = binaries[0]
+    listing = [str(binary), "--benchmark_list_tests=true",
+               "--benchmark_filter=^BM_EcsWorkload"]
+    current_build = {
+        "configure": configure,
+        "build": build_args,
+        "listing": listing,
+        "cmake_cache_sha256": digest(cache),
+        "compile_commands_sha256": digest(compile_db),
+        "compiler": compiler_state(cache.read_text()),
+        "binary": {"path": str(binary.resolve()), "sha256": digest(binary)},
+        "build_log_sha256": digest(build_log),
+    }
+    for field, value in current_build.items():
+        if provenance.get(field) != value:
+            raise RunnerError("Darwin live build evidence changed: " + field)
+
+    preserve_build_snapshot(cache, directory / "CMakeCache.txt", committed=True)
+    preserve_build_snapshot(compile_db, directory / "compile_commands.json", committed=True)
+    dependencies = dependency_state(build, binary)
+    runtime_raw = dependencies.pop("runtime_inspection")
+    if runtime_log.read_bytes() != runtime_raw.encode():
+        raise RunnerError("Darwin runtime inspection evidence changed")
+    current_build["dependencies"] = dependencies
+    if current_build != provenance:
+        raise RunnerError("Darwin live build dependency provenance changed")
+
+    if (darwin_environment_identity()["darwin_child_environment_sha256"]
+            != base["darwin_child_environment_sha256"]):
+        raise RunnerError("Darwin environment changed during live verification")
+    if digest(binary) != provenance["binary"]["sha256"]:
+        raise RunnerError("Darwin executable changed during live verification")
+    if read_json(identity_path, "Darwin pinned identity") != saved:
+        raise RunnerError("Darwin pinned identity changed during live verification")
+
+
 def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
               identity_digest, records, expected, phase="execute", resume=False,
-              fault_hook=None, boundary=None, allow_unprepared=False):
+              fault_hook=None, boundary=None, allow_unprepared=False, lock=None,
+              host_provider=None, git_provider=None):
     if phase not in ("prepare", "catalog", "execute"):
         raise RunnerError("unknown build phase: " + phase)
     label = config + ("-alloc" if alloc else "-timing")
@@ -3168,6 +2897,29 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
     current_saved = read_json(identity_path, "identity")
     if current_saved.get("builds", {}).get(label) != provenance:
         raise RunnerError("build provenance changed immediately before execution")
+
+    def darwin_live_preflight(environment):
+        pinned_environment = base.get("darwin_child_environment_sha256")
+        environment_sha256 = hashlib.sha256(canonical(environment)).hexdigest()
+        if (not isinstance(pinned_environment, str)
+                or environment_sha256 != pinned_environment):
+            raise RunnerError("Darwin child environment differs from pinned identity")
+
+        def verify():
+            validate_fresh_darwin_lock(output, identity_digest, lock)
+            verify_darwin_power_state(output)
+            current_environment = darwin_child_environment()
+            if hashlib.sha256(canonical(current_environment)).hexdigest() != pinned_environment:
+                raise RunnerError("Darwin child environment changed during measurement")
+            verify_live_darwin_build(
+                root, output, label, base, identity_digest, provenance,
+                host_provider=host_provider, git_provider=git_provider,
+            )
+            verify_darwin_power_state(output)
+
+        verify()
+        return verify
+
     if alloc:
         probe_id = label + "/allocation-probe.json"
         if not build_record_ids or build_record_ids[0] != probe_id:
@@ -3176,22 +2928,30 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
             if boundary:
                 boundary()
             if platform_name() == "darwin":
-                transaction = begin_observed_transaction(
+                transaction_id = uuid.uuid4().hex
+                probe_path = output / STAGING / (transaction_id + ".benchmark")
+                environment = darwin_child_environment()
+                args = darwin_measurement_argv(
+                    binary, probe_path, probe_id, "BM_EcsAllocationProbe",
+                    0, min_time,
+                )
+                preflight = darwin_live_preflight(environment)
+                transaction = begin_darwin_transaction(
                     output, identity_digest, expected, records, probe_id,
-                    "BM_EcsAllocationProbe", 0, provenance,
+                    "BM_EcsAllocationProbe", 0, provenance, args, environment,
+                    transaction_id=transaction_id,
                 )
-                probe_path = output / transaction["staging_path"]
-                args = [str(binary), "--benchmark_filter=^BM_EcsAllocationProbe$",
-                        "--benchmark_min_time=0.01s", "--benchmark_repetitions=1",
-                        "--benchmark_out_format=json", "--benchmark_out=" + str(probe_path)]
-                provenance_info = run_observed_child(args, output, transaction, binary, provenance, boundary=boundary)
-                result = read_json(probe_path, "allocation probe")
+                result = run_darwin_child(
+                    args, output, transaction, binary, provenance,
+                    environment, sorted(cases), preflight, preflight,
+                )
                 validate_probe(result)
-                commit_observed_result(
-                    output, identity_digest, expected, records, transaction,
-                    provenance_info["child_pid"], result, provenance_info,
-                    sorted(cases), provenance,
+                committed = commit_fresh_darwin_transaction(
+                    output, identity_digest, expected, sorted(cases),
+                    transaction, records, lock,
                 )
+                records.clear()
+                records.update(committed)
             else:
                 probe_path = output / STAGING / (uuid.uuid4().hex + ".probe")
                 args = [str(binary), "--benchmark_filter=^BM_EcsAllocationProbe$",
@@ -3215,14 +2975,21 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
             boundary()
         transaction = None
         transaction_id = None
+        environment = None
+        preflight = None
         if platform_name() == "darwin":
             transaction_id = uuid.uuid4().hex
             stage = output / STAGING / (transaction_id + ".benchmark")
+            environment = darwin_child_environment()
+            args = darwin_measurement_argv(
+                binary, stage, record_id, case, repetition, min_time,
+            )
+            preflight = darwin_live_preflight(environment)
         else:
             stage = output / STAGING / (uuid.uuid4().hex + ".benchmark")
-        args = [str(binary), "--benchmark_filter=^" + re.escape(case) + "$",
-                "--benchmark_repetitions=1", "--benchmark_min_time=" + min_time,
-                "--benchmark_out_format=json", "--benchmark_out=" + str(stage)]
+            args = [str(binary), "--benchmark_filter=^" + re.escape(case) + "$",
+                    "--benchmark_repetitions=1", "--benchmark_min_time=" + min_time,
+                    "--benchmark_out_format=json", "--benchmark_out=" + str(stage)]
         stable_args = args[:-1] + ["--benchmark_out=<transaction-staging-path>"]
         command_record = {"case": case, "repetition": repetition, "command": stable_args}
         record_index = int(record_id.rsplit("/", 1)[1].split("-", 1)[0])
@@ -3231,24 +2998,26 @@ def run_build(root, output, config, alloc, cases, repetitions, min_time, base,
             raise RunnerError("saved command differs from experiment")
         write_immutable(command_path, canonical(command_record))
         if platform_name() == "darwin":
-            transaction = begin_observed_transaction(
+            transaction = begin_darwin_transaction(
                 output, identity_digest, expected, records, record_id,
-                case, repetition, provenance, transaction_id=transaction_id,
+                case, repetition, provenance, args, environment,
+                transaction_id=transaction_id,
             )
-            provenance_info = run_observed_child(
-                args, output, transaction, binary, provenance, boundary=boundary
+            result = run_darwin_child(
+                args, output, transaction, binary, provenance,
+                environment, sorted(cases), preflight, preflight,
             )
         else:
             run_isolated(args, check=True)
-            provenance_info = None
-        result = read_json(stage, "benchmark output")
+            result = read_json(stage, "benchmark output")
         validate_record(result, case, alloc)
         if platform_name() == "darwin":
-            commit_observed_result(
-                output, identity_digest, expected, records, transaction,
-                provenance_info["child_pid"], result, provenance_info,
-                sorted(cases), provenance,
+            committed = commit_fresh_darwin_transaction(
+                output, identity_digest, expected, sorted(cases),
+                transaction, records, lock,
             )
+            records.clear()
+            records.update(committed)
         else:
             stage.unlink()
             store_result(output, identity_digest, expected, records, record_id, result,
@@ -3276,6 +3045,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
         parser.error("full experiment acceptance requires exactly five repetitions")
     root = Path(root_override).resolve() if root_override else Path(__file__).resolve().parents[3]
     output = args.output.resolve()
+    require_compatible_darwin_session(output)
     if lifecycle_mode == "prepare":
         output.mkdir(parents=True, exist_ok=True)
         args.resume = (output / IDENTITY).is_file()
@@ -3399,6 +3169,25 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             raise RunnerError("full experiment record count is not exactly 5,762")
         if args.smoke and (len(expected) != 38 or expected_measurements != 38):
             raise RunnerError("fixture smoke must plan exactly 38 records")
+        identity_path = output / IDENTITY
+        saved_identity_for_power = (
+            read_json(identity_path, "identity") if args.resume else None
+        )
+        initial_power_state = None
+        power_observation_sha256 = None
+        if platform_name() == "darwin":
+            if args.resume:
+                if not isinstance(saved_identity_for_power, dict):
+                    raise RunnerError("Darwin resume identity is invalid")
+                power_observation_sha256 = saved_identity_for_power.get("power_observation_sha256")
+                if (not isinstance(power_observation_sha256, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", power_observation_sha256)):
+                    raise RunnerError("Darwin resume power-observation digest is missing or invalid")
+            else:
+                initial_power_state = darwin_power_state()
+                power_observation_sha256 = hashlib.sha256(
+                    canonical(initial_power_state)
+                ).hexdigest()
         base = {
             "protocol_version": VERSION, "git": git, "machine": host,
             "cmake_version": cmake_version, "python_version": sys.version,
@@ -3410,13 +3199,15 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             "build_configurations": ["Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"],
             "configure_options": {"preset": "benchmark", "instrumentation": "GE_WORKLOAD_COUNT_NEW"},
             "seed_policy": "No runner seed override; benchmark implementation is pinned by exact Git commit/tree.",
-            "observer_protocol": "darwin-actual-child-v1" if platform_name() == "darwin" else "disabled",
+            "observer_protocol": session_provenance_protocol(),
         }
+        base.update(darwin_environment_identity())
+        if platform_name() == "darwin":
+            base["power_observation_sha256"] = power_observation_sha256
         identity_digest = hashlib.sha256(canonical(base)).hexdigest()
         lock.set_identity_digest(identity_digest)
-        identity_path = output / IDENTITY
         if args.resume:
-            saved = read_json(identity_path, "identity")
+            saved = saved_identity_for_power
             required_builds = {
                 "Debug-timing", "Debug-alloc", "Release-timing", "Release-alloc"
             }
@@ -3434,11 +3225,20 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 reject_pending=(lifecycle_mode == "verify"),
                 require_provenance=(platform_name() == "darwin"),
             )
+            if platform_name() == "darwin":
+                # recover(apply=False) above is deliberately read-only; only after
+                # it validates pending evidence do we compare the live power state.
+                verify_darwin_power_state(output)
         else:
             (output / RAW).mkdir()
             (output / STAGING).mkdir()
             fsync_dir(output)
             observations = observations_provider() if observations_provider else host_observations()
+            if platform_name() == "darwin":
+                if not isinstance(observations, dict) or initial_power_state is None:
+                    raise RunnerError("Darwin host observations are invalid")
+                observations = dict(observations)
+                observations["darwin_power_state"] = initial_power_state
             atomic_write(output / "host-observations.json", canonical(observations))
             atomic_write(identity_path, canonical({**base, "builds": {}}))
             write_manifest(output, identity_digest, {}, expected)
@@ -3447,6 +3247,8 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
         configurations = list(itertools.product(("Debug", "Release"), (False, True)))
         labels = [config + ("-alloc" if alloc else "-timing") for config, alloc in configurations]
         def boundary():
+            if platform_name() == "darwin":
+                verify_darwin_power_state(output)
             if lifecycle is not None:
                 lifecycle.boundary()
         paused = False
@@ -3458,7 +3260,8 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                     run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
                               base, identity_digest, records, expected, phase="prepare",
                               resume=args.resume, boundary=boundary,
-                              allow_unprepared=(lifecycle_mode == "prepare"))
+                              allow_unprepared=(lifecycle_mode == "prepare"),
+                              lock=lock, host_provider=host_provider, git_provider=git_provider)
                     if lifecycle_mode == "prepare":
                         commit_preparation_snapshot(output, identity_digest, label)
                     boundary()
@@ -3471,7 +3274,8 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                         boundary()
                         run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
                                   base, identity_digest, records, expected, phase="catalog",
-                                  resume=True if lifecycle_mode else args.resume, boundary=boundary)
+                                  resume=True if lifecycle_mode else args.resume, boundary=boundary,
+                                  lock=lock, host_provider=host_provider, git_provider=git_provider)
                         boundary()
                     except PauseRequested:
                         paused = True
@@ -3485,7 +3289,8 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                     boundary()
                     run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
                               base, identity_digest, records, expected, phase="catalog",
-                              resume=True, boundary=boundary)
+                              resume=True, boundary=boundary, lock=lock,
+                              host_provider=host_provider, git_provider=git_provider)
                     boundary()
                 except PauseRequested:
                     paused = True
@@ -3504,13 +3309,20 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 reject_pending=(lifecycle_mode == "verify"),
                 require_provenance=(platform_name() == "darwin"),
             )
+            if platform_name() == "darwin" and lifecycle_mode != "verify":
+                if not isinstance(lock, OutputLock) or not lock.owned:
+                    raise RunnerError("Darwin execution requires the owned output lock")
+                if (output / JOURNAL).exists():
+                    raise RunnerError("Darwin full recovery left a pending transaction")
+                lock._darwin_recovery_validated = True
         if lifecycle_mode in (None, "run") and not paused:
             for config, alloc in configurations:
                 try:
                     boundary()
                     run_build(root, output, config, alloc, cases, args.repetitions, args.min_time,
                               base, identity_digest, records, expected, phase="execute",
-                              resume=True, fault_hook=fault_hook, boundary=boundary)
+                              resume=True, fault_hook=fault_hook, boundary=boundary,
+                              lock=lock, host_provider=host_provider, git_provider=git_provider)
                     boundary()
                 except PauseRequested:
                     paused = True
@@ -3520,16 +3332,47 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 boundary()
             except PauseRequested:
                 paused = True
+        completed_pause = False
         if paused:
-            records = recover(
-                output, identity_digest, expected, cases=sorted(cases),
-                apply=(catalog_complete and lifecycle_mode != "verify"),
-                allow_completed=(lifecycle_mode == "verify"),
-                reject_pending=(lifecycle_mode == "verify"),
-                require_provenance=(platform_name() == "darwin"),
-            )
-            result = {"complete": False, "actual_count": len(records),
-                      "expected_count": len(expected), "status": "PAUSED"}
+            if platform_name() == "darwin":
+                manifest_document = read_json(output / MANIFEST, "Darwin pause manifest")
+                completed_without_pending = (
+                    manifest_document.get("complete") is True
+                    and not (output / JOURNAL).exists()
+                )
+                if completed_without_pending:
+                    records = recover(
+                        output, identity_digest, expected, cases=sorted(cases),
+                        apply=False, allow_completed=True, reject_pending=True,
+                        require_provenance=True,
+                    )
+                    if set(records) != expected or len(records) != expected_measurements:
+                        raise RunnerError(
+                            "completed Darwin pause has an invalid committed record count"
+                        )
+                    completed_pause = True
+                else:
+                    records = recover(
+                        output, identity_digest, expected, cases=sorted(cases),
+                        apply=(catalog_complete and lifecycle_mode != "verify"),
+                        allow_completed=(lifecycle_mode == "verify"),
+                        reject_pending=(lifecycle_mode == "verify"),
+                        require_provenance=True,
+                    )
+            else:
+                records = recover(
+                    output, identity_digest, expected, cases=sorted(cases),
+                    apply=(catalog_complete and lifecycle_mode != "verify"),
+                    allow_completed=(lifecycle_mode == "verify"),
+                    reject_pending=(lifecycle_mode == "verify"),
+                    require_provenance=False,
+                )
+            result = {
+                "complete": completed_pause,
+                "actual_count": len(records),
+                "expected_count": len(expected),
+                "status": "COMPLETE" if completed_pause else "PAUSED",
+            }
         elif lifecycle_mode in ("prepare", "verify"):
             result = {
                 "complete": (lifecycle_mode == "verify" and set(records) == expected),
@@ -3538,10 +3381,22 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
                 "status": "PREPARED" if lifecycle_mode == "prepare" else "VERIFIED",
             }
         else:
+            if platform_name() == "darwin":
+                # One full, read-only audit after the final commit and before COMPLETE.
+                records = recover(
+                    output, identity_digest, expected, cases=sorted(cases),
+                    apply=False, allow_completed=True, reject_pending=True,
+                    require_provenance=True,
+                )
+                if set(records) != expected or len(records) != expected_measurements:
+                    raise RunnerError("Darwin final completion audit found an incomplete record set")
             result = write_manifest(output, identity_digest, records, expected)
         if lifecycle is not None and lifecycle_mode != "verify":
-            if paused:
+            if paused and not completed_pause:
                 lifecycle.write_state(identity_digest, records, expected, "PAUSED")
+                lifecycle.consume_request()
+            elif completed_pause:
+                lifecycle.write_state(identity_digest, records, expected, "COMPLETE")
                 lifecycle.consume_request()
             elif lifecycle_mode == "prepare":
                 lifecycle.write_state(identity_digest, records, expected, "PREPARED")
@@ -3552,7 +3407,7 @@ def _main_legacy(argv=None, root_override=None, host_provider=None, git_provider
             if not result["complete"] or result["actual_count"] != expected_measurements:
                 raise RunnerError("experiment incomplete or raw record count invalid")
         verify_layout(output)
-    if lifecycle is not None and paused:
+    if lifecycle is not None and paused and not completed_pause:
         print("PAUSED_SAFE_TO_SHUT_DOWN")
         print(f"session={output}")
         print(f"identity={identity_digest}")
@@ -3574,6 +3429,7 @@ def main(argv=None, root_override=None, host_provider=None, git_provider=None,
         cli.add_argument("--recover-stale-lock", action="store_true")
         parsed = cli.parse_args(values)
         session = parsed.session.expanduser().resolve()
+        require_compatible_darwin_session(session)
         if mode == "pause":
             print(pause_session(session))
             return {"status": "PAUSE_REQUESTED"}

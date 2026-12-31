@@ -594,994 +594,1407 @@ class LinuxCpuInfoParserTests(unittest.TestCase):
             with self.assertRaisesRegex(RunnerError, "outside the four execution configurations"):
                 next_record_id({"a", "b"}, {})
 
-class DarwinFormatParserTests(unittest.TestCase):
+class DarwinSessionProtocolTests(unittest.TestCase):
     @staticmethod
-    def cache_blob(cache_uuid, *, cache_type=1, subcache=None, image=True, format_version=10,
-                   image_flags=0x80000000, image_uuid=None, text_size=256, mapping_base=None,
-                   install_id=""):
-        data = bytearray(4096)
-        data[:16] = b"dyld_v1  arm64e\0"
-        struct.pack_into("<II", data, 16, 552, 1)
-        data[88:104] = cache_uuid
-        struct.pack_into("<Q", data, 104, cache_type)
-        struct.pack_into("<I", data, 220, format_version)
-        base = 0x100000000
-        mapping_base = mapping_base or base
-        struct.pack_into("<QQQ", data, 224, base, 0x100000, 0x10000)
-        struct.pack_into("<QQQII", data, 552, mapping_base, 4096, 0, 7, 5)
-        if image:
-            image_uuid = image_uuid or (b"I" * 16)
-            struct.pack_into("<QQ", data, 136, 600, 1)
-            data[600:616] = image_uuid
-            struct.pack_into("<QII", data, 616, mapping_base + 1024, text_size, 700)
-            data[700:700 + len(b"/usr/lib/libfixture.dylib\0")] = b"/usr/lib/libfixture.dylib\0"
-            install_bytes = install_id.encode("utf-8") + (b"\0" if install_id else b"")
-            install_command_size = ((24 + len(install_bytes) + 7) // 8) * 8 if install_id else 0
-            command_count = 2 if install_id else 1
-            command_bytes = 24 + install_command_size
-            struct.pack_into(
-                "<IiiIIII", data, 1024, 0xFEEDFACF, 0x0100000C, 0, 6,
-                command_count, command_bytes, image_flags,
-            )
-            struct.pack_into("<II", data, 1056, 0x1B, 24)
-            data[1064:1080] = image_uuid
-            if install_id:
-                command_offset = 1080
-                struct.pack_into(
-                    "<IIIIII", data, command_offset, 0xD, install_command_size,
-                    24, 0, 0, 0,
-                )
-                data[command_offset + 24:command_offset + 24 + len(install_bytes)] = install_bytes
-        if subcache:
-            struct.pack_into("<II", data, 392, 800, 1)
-            data[800:816] = subcache[0]
-            struct.pack_into("<Q", data, 816, 0x1000)
-            suffix = subcache[1].encode("ascii")
-            data[824:824 + len(suffix)] = suffix
-        return bytes(data)
+    def snapshot(output):
+        return {
+            str(path.relative_to(output)):
+                None if path.is_dir() else path.read_bytes()
+            for path in output.rglob("*")
+        }
 
-    def test_parse_current_supported_cache_and_macho_uuid(self):
-        from run import parse_dyld_cache_blob
-        parsed = parse_dyld_cache_blob(self.cache_blob(b"C" * 16))
-        self.assertEqual(parsed["format_version"], 10)
-        self.assertEqual(parsed["uuid"], (b"C" * 16).hex())
-        self.assertEqual(parsed["images"][0]["uuid"], (b"I" * 16).hex())
-        self.assertEqual(parsed["images"][0]["macho"]["filetype"], 6)
-        self.assertTrue(parsed["images"][0]["macho"]["flags"] & 0x80000000)
-
-    def test_parse_main_and_declared_subcache_inventory_with_file_identity(self):
-        from run import inspect_dyld_cache_set
-        with tempfile.TemporaryDirectory() as temporary:
-            main = Path(temporary) / "dyld_shared_cache_arm64e"
-            sub_uuid = b"S" * 16
-            main.write_bytes(self.cache_blob(b"C" * 16, cache_type=2, subcache=(sub_uuid, ".01")))
-            Path(str(main) + ".01").write_bytes(
-                self.cache_blob(sub_uuid, cache_type=2, image=False, mapping_base=0x100001000)
-            )
-            result = inspect_dyld_cache_set(main)
-            self.assertEqual([item["uuid"] for item in result["files"]],
-                             [(b"C" * 16).hex(), sub_uuid.hex()])
-            self.assertEqual(len(result["images"]), 1)
-            self.assertEqual(len(result["files"][0]["sha256"]), 64)
-
-    def test_cache_parser_rejects_unknown_version_truncation_and_mapping_overflow(self):
-        from run import parse_dyld_cache_blob
-        with self.assertRaisesRegex(RunnerError, "unsupported dyld cache formatVersion"):
-            parse_dyld_cache_blob(self.cache_blob(b"C" * 16, format_version=11))
-        with self.assertRaisesRegex(RunnerError, "truncated or unsupported"):
-            parse_dyld_cache_blob(b"dyld_v1")
-        malformed = bytearray(self.cache_blob(b"C" * 16))
-        struct.pack_into("<I", malformed, 20, 0xFFFFFFFF)
-        with self.assertRaisesRegex(RunnerError, "mapping table layout/count is unsupported"):
-            parse_dyld_cache_blob(malformed)
-
-    def test_cache_parser_rejects_macho_flag_uuid_mapping_and_suffix_errors(self):
-        from run import parse_dyld_cache_blob
-        mismatched_uuid = bytearray(self.cache_blob(b"C" * 16, image_uuid=b"X" * 16))
-        mismatched_uuid[1064:1080] = b"Y" * 16
-        cases = [
-            (self.cache_blob(b"C" * 16, image_flags=0), "MH_DYLIB_IN_CACHE"),
-            (bytes(mismatched_uuid), "LC_UUID does not match"),
-            (self.cache_blob(b"C" * 16, text_size=8192), "text mapping is incomplete"),
-            (self.cache_blob(b"C" * 16, cache_type=2, subcache=(b"S" * 16, "../escape")),
-             "suffix/UUID/VM offset"),
-        ]
-        for blob, message in cases:
-            with self.subTest(message=message), self.assertRaisesRegex(RunnerError, message):
-                parse_dyld_cache_blob(blob)
-
-    def test_dyld_all_image_infos_version_size_uuid_base_and_detached_checks(self):
-        from run import parse_dyld_all_image_infos
-        payload = bytearray(184)
-        struct.pack_into("<I", payload, 0, 15)
-        struct.pack_into("<Q", payload, 152, 0x4000)
-        payload[160:176] = b"U" * 16
-        struct.pack_into("<Q", payload, 176, 0x180000000)
-        parsed = parse_dyld_all_image_infos(payload)
-        self.assertEqual(parsed["shared_cache_uuid"], (b"U" * 16).hex())
-        self.assertEqual(parsed["shared_cache_base_address"], 0x180000000)
-        self.assertEqual(parsed["shared_cache_slide"], 0x4000)
-        with self.assertRaisesRegex(RunnerError, "truncated"):
-            parse_dyld_all_image_infos(payload[:180])
-        struct.pack_into("<I", payload, 0, 14)
-        with self.assertRaisesRegex(RunnerError, "lacks sharedCacheBaseAddress"):
-            parse_dyld_all_image_infos(payload)
-        struct.pack_into("<I", payload, 0, 15)
-        payload[24] = 1
-        with self.assertRaisesRegex(RunnerError, "detached from dyld shared cache"):
-            parse_dyld_all_image_infos(payload)
-
-    def test_child_provenance_never_substitutes_current_process_or_partial_evidence(self):
-        from run import validate_child_sidecar
-        fixture = CompiledObserverProtocolTests()
-        with tempfile.TemporaryDirectory() as temporary:
-            document, binary, provenance, identity, measurement, build_id = (
-                fixture._sidecar_fixture(Path(temporary))
-            )
-            arguments = {
-                "child_pid": 700, "binary": binary,
-                "executable_sha256": document["executable_sha256"],
-                "identity_digest": identity, "measurement_id": measurement,
-                "build_snapshot_id": build_id, "benchmark_case": CASE,
-                "repetition": 0, "build_provenance": provenance,
-            }
-            self.assertEqual(validate_child_sidecar(document, **arguments)["child_pid"], 700)
-            invalid = json.loads(json.dumps(document))
-            invalid["child_pid"] = 701
-            with self.assertRaisesRegex(RunnerError, "pinned measurement identity"):
-                validate_child_sidecar(invalid, **arguments)
-            invalid = json.loads(json.dumps(document))
-            invalid["events"] = []
-            with self.assertRaisesRegex(RunnerError, "event journal sequence boundaries"):
-                validate_child_sidecar(invalid, **arguments)
-            invalid = json.loads(json.dumps(document))
-            invalid["final_mappings"][0]["pid"] = 701
-            invalid["mappings"] = invalid["final_mappings"]
-            with self.assertRaisesRegex(RunnerError, "invalid PID/path/range"):
-                validate_child_sidecar(invalid, **arguments)
-
-    def test_cache_runtime_path_uses_image_text_not_relative_lc_id(self):
-        from run import validate_child_sidecar
-
-        fixture = CompiledObserverProtocolTests()
-        parser_fixture = DarwinFormatParserTests()
-        install_names = (
-            "@rpath/libfixture.dylib",
-            "@loader_path/libfixture.dylib",
-            "@executable_path/libfixture.dylib",
-            "/usr/lib/libfixture.dylib",
-        )
-        for install_name in install_names:
-            with tempfile.TemporaryDirectory() as temporary:
-                document, binary, provenance, identity, measurement, _ = (
-                    fixture._sidecar_fixture(Path(temporary))
-                )
-                cache_path = Path(document["initial_images"][0]["path"])
-                cache_path.write_bytes(
-                    parser_fixture.cache_blob(b"C" * 16, install_id=install_name)
-                )
-                status = os.stat(cache_path, follow_symlinks=False)
-                file_identity = {
-                    "device": status.st_dev,
-                    "inode": status.st_ino,
-                    "size": status.st_size,
-                    "mtime_seconds": status.st_mtime_ns // 1_000_000_000,
-                    "mtime_nanoseconds": status.st_mtime_ns % 1_000_000_000,
-                }
-                for image in document["initial_images"] + document["final_images"]:
-                    image["runtime_path"] = ""
-                    image["install_id"] = install_name
-                    image["file_identity"] = file_identity
-                for mapping in (
-                    document["initial_mappings"] + document["final_mappings"]
-                    + document["mappings"]
-                ):
-                    mapping.update(file_identity)
-
-                candidate_provenance = json.loads(json.dumps(provenance))
-                candidate_provenance["dependencies"]["runtime_install_names"] = [install_name]
-                candidate_build_id = hashlib.sha256(canonical(candidate_provenance)).hexdigest()
-                document["build_snapshot_id"] = candidate_build_id
-                arguments = {
-                    "child_pid": 700,
-                    "binary": binary,
-                    "executable_sha256": document["executable_sha256"],
-                    "identity_digest": identity,
-                    "measurement_id": measurement,
-                    "build_snapshot_id": candidate_build_id,
-                    "benchmark_case": CASE,
-                    "repetition": 0,
-                    "build_provenance": candidate_provenance,
-                }
-                result = validate_child_sidecar(document, **arguments)
-                resolved = result["final_images"][0]
-                self.assertEqual(resolved["path"], "/usr/lib/libfixture.dylib")
-                self.assertEqual(resolved["backing_path"], str(cache_path.resolve()))
-                self.assertEqual(resolved["install_id"], install_name)
-
-        with tempfile.TemporaryDirectory() as temporary:
-            document, binary, provenance, identity, measurement, build_id = (
-                fixture._sidecar_fixture(Path(temporary))
-            )
-            arguments = {
-                "child_pid": 700,
-                "binary": binary,
-                "executable_sha256": document["executable_sha256"],
-                "identity_digest": identity,
-                "measurement_id": measurement,
-                "build_snapshot_id": build_id,
-                "benchmark_case": CASE,
-                "repetition": 0,
-                "build_provenance": provenance,
-            }
-            invalid = json.loads(json.dumps(document))
-            invalid["initial_images"][0]["install_id"] = "/usr/lib/libother.dylib"
-            invalid["final_images"][0]["install_id"] = "/usr/lib/libother.dylib"
-            with self.assertRaisesRegex(RunnerError, "absolute cache LC_ID_DYLIB"):
-                validate_child_sidecar(invalid, **arguments)
-
-            invalid = json.loads(json.dumps(document))
-            invalid["initial_images"][0]["install_id"] = "relative/libfixture.dylib"
-            invalid["final_images"][0]["install_id"] = "relative/libfixture.dylib"
-            with self.assertRaisesRegex(RunnerError, "unsupported relative cache LC_ID_DYLIB"):
-                validate_child_sidecar(invalid, **arguments)
-
-            invalid = json.loads(json.dumps(document))
-            invalid["initial_images"][0]["runtime_path"] = "/usr/lib/libfixture.dylib"
-            invalid["final_images"][0]["runtime_path"] = "/usr/lib/libfixture.dylib"
-            with self.assertRaisesRegex(RunnerError, "runtime path is malformed"):
-                validate_child_sidecar(invalid, **arguments)
-
-            invalid = json.loads(json.dumps(document))
-            for image in invalid["initial_images"] + invalid["final_images"]:
-                image["file_identity"]["inode"] += 1
-            with self.assertRaisesRegex(RunnerError, "backing-file identity changed"):
-                validate_child_sidecar(invalid, **arguments)
-
-
-    def test_child_provenance_requires_full_same_pid_cache_mapping_and_runtime_identity(self):
-        from run import validate_child_sidecar
-        fixture = CompiledObserverProtocolTests()
-        with tempfile.TemporaryDirectory() as temporary:
-            document, binary, provenance, identity, measurement, build_id = (
-                fixture._sidecar_fixture(Path(temporary))
-            )
-            arguments = {
-                "child_pid": 700, "binary": binary,
-                "executable_sha256": document["executable_sha256"],
-                "identity_digest": identity, "measurement_id": measurement,
-                "build_snapshot_id": build_id, "benchmark_case": CASE,
-                "repetition": 0, "build_provenance": provenance,
-            }
-            proof = validate_child_sidecar(document, **arguments)
-            self.assertEqual(proof["child_pid"], 700)
-            self.assertEqual(proof["shared_cache_uuid"], (b"C" * 16).hex())
-            self.assertEqual(proof["cache_files"][0]["uuid"], (b"C" * 16).hex())
-            invalid = json.loads(json.dumps(document))
-            invalid["final_mappings"][0]["end"] -= 1
-            invalid["mappings"] = invalid["final_mappings"]
-            with self.assertRaisesRegex(RunnerError, "cache image __TEXT mapping"):
-                validate_child_sidecar(invalid, **arguments)
-            invalid = json.loads(json.dumps(document))
-            invalid["shared_cache"]["slide"] = 0x20000
-            with self.assertRaisesRegex(RunnerError, "base/slide differs"):
-                validate_child_sidecar(invalid, **arguments)
-
-    def test_current_process_task_adapter_fails_closed_off_macos(self):
-        from run import current_process_task_dyld_info
+    def test_linux_discriminator_unchanged(self):
+        import run
         with mock.patch("run.platform_name", return_value="linux"):
-            with self.assertRaisesRegex(RunnerError, "requires 64-bit macOS"):
-                current_process_task_dyld_info()
+            self.assertEqual(run.session_provenance_protocol(), "disabled")
 
-class CompiledObserverProtocolTests(unittest.TestCase):
-    def test_bounded_event_journal_compiles_and_checks_concurrency_boundaries(self):
-        compiler = shutil.which("c++") or shutil.which("clang++")
-        if compiler is None:
-            self.skipTest("no C++ compiler available for deterministic observer protocol test")
-        repository = Path(__file__).resolve().parents[3]
-        observer_dir = repository / "benchmarks" / "main_executor"
-        source = observer_dir / "dyld_observer.cpp"
-        self.assertTrue(source.is_file())
-        harness = r"""
-#include <dyld_observer.h>
-#include <array>
-#include <atomic>
-#include <cassert>
-#include <memory>
-#include <string>
-#include <thread>
-#include <vector>
-using namespace NBenchmarks::NDyldObserver;
-struct SDyldInfoBoundsFixture {
-    uint32_t version = 17;
-    bool processDetachedFromSharedRegion = false;
-    uintptr_t sharedCacheBaseAddress = 1;
-    uint64_t sharedCacheSlide = 0;
-    std::array<uint8_t, 16> sharedCacheUUID{};
-    uint32_t aotInfoCount = 0;
-    uintptr_t aotInfoArray = 0;
-    uintptr_t aotSharedCacheBaseAddress = 0;
-    std::array<uint8_t, 16> aotSharedCacheUUID{};
-};
-int main() {
-    constexpr std::size_t supportedVersionOnlySize =
-            offsetof(SDyldInfoBoundsFixture, version) + sizeof(decltype(SDyldInfoBoundsFixture::version));
-    constexpr std::size_t requiredDyldInfoSize =
-            offsetof(SDyldInfoBoundsFixture, aotSharedCacheUUID) +
-            sizeof(decltype(SDyldInfoBoundsFixture::aotSharedCacheUUID));
-    const SDyldInfoBoundsFixture truncatedInfo{};
-    assert(truncatedInfo.version == 17);
-    assert(supportedVersionOnlySize < requiredDyldInfoSize);
-    assert(!IsDyldInfoSizeSufficientForTesting(supportedVersionOnlySize, requiredDyldInfoSize));
-    assert(!IsDyldInfoSizeSufficientForTesting(requiredDyldInfoSize - 1, requiredDyldInfoSize));
-    assert(IsDyldInfoSizeSufficientForTesting(requiredDyldInfoSize, requiredDyldInfoSize));
-    assert(IsDyldInfoSizeSufficientForTesting(requiredDyldInfoSize + 1, requiredDyldInfoSize));
-
-    std::array<uint8_t, 16> uuid{};
-    uuid[0] = 0x41;
-    char boundedPath[PATH_CAPACITY]{};
-    assert(CopyBoundedPath(boundedPath, sizeof(boundedPath), "/tmp/observer-image"));
-    assert(std::string(boundedPath) == "/tmp/observer-image");
-    std::string tooLongPath(PATH_CAPACITY, 'x');
-    assert(!CopyBoundedPath(boundedPath, sizeof(boundedPath), tooLongPath.c_str()));
-    assert(!CopyBoundedPath(boundedPath, sizeof(boundedPath), ""));
-    const std::array<const char*, 4> installIds = {
-        "@rpath/libfixture.dylib", "@loader_path/libfixture.dylib",
-        "@executable_path/libfixture.dylib", "/usr/lib/libfixture.dylib"
-    };
-    for (const char* installId: installIds) {
-        char runtimePath[PATH_CAPACITY]{};
-        assert(SelectRuntimePath(true, "/System/Library/dyld/dyld_shared_cache_arm64e",
-                                 installId, runtimePath, sizeof(runtimePath)));
-        assert(runtimePath[0] == 0);
-        assert(SelectRuntimePath(false, "/usr/lib/libfixture.dylib",
-                                 installId, runtimePath, sizeof(runtimePath)));
-        assert(std::string(runtimePath) == "/usr/lib/libfixture.dylib");
-    }
-    char invalidRuntimePath[PATH_CAPACITY]{};
-    assert(!SelectRuntimePath(true, "relative/cache", "@rpath/libfixture.dylib",
-                              invalidRuntimePath, sizeof(invalidRuntimePath)));
-    auto journal = std::make_unique<CEventJournal>();
-    journal->SetPhase(EPhase::RECONCILING);
-    assert(journal->RecordForTesting(EEventKind::ADD, 0x1000, 0, uuid, 1, nullptr, nullptr));
-    assert(journal->RecordForTesting(EEventKind::ADD, 0x2000, 0, uuid, 2, nullptr, nullptr));
-    assert(journal->RecordForTesting(EEventKind::REMOVE, 0x1000, 0, uuid, 3, nullptr, nullptr));
-    std::vector<SEvent> events;
-    std::vector<SEvent> active;
-    assert(journal->CopyEvents(events));
-    assert(journal->Replay(events, active));
-    assert(events.size() == 3 && active.size() == 1 && active[0].Header == 0x2000);
-
-    auto duplicate = std::make_unique<CEventJournal>();
-    duplicate->SetPhase(EPhase::RECONCILING);
-    duplicate->RecordForTesting(EEventKind::ADD, 0x2100, 0, uuid, 6, nullptr, nullptr);
-    duplicate->RecordForTesting(EEventKind::ADD, 0x2100, 0, uuid, 7, nullptr, nullptr);
-    assert(duplicate->CopyEvents(events));
-    assert(!duplicate->Replay(events, active));
-    auto unmatched = std::make_unique<CEventJournal>();
-    unmatched->SetPhase(EPhase::RECONCILING);
-    unmatched->RecordForTesting(EEventKind::REMOVE, 0x2200, 0, uuid, 8, nullptr, nullptr);
-    assert(unmatched->CopyEvents(events));
-    assert(!unmatched->Replay(events, active));
-
-    auto clean = std::make_unique<CEventJournal>();
-    clean->SetPhase(EPhase::RECONCILING);
-    assert(clean->RecordForTesting(EEventKind::ADD, 0x3000, 0, uuid, 4, nullptr, nullptr));
-    uint64_t before = 0, boundary = 0, after = 0;
-    assert(clean->TryStableSnapshot(before));
-    clean->SetPhase(EPhase::TRANSITION);
-    assert(clean->TryStableSnapshot(boundary) && boundary == before);
-    clean->SetPhase(EPhase::MEASUREMENT_WINDOW);
-    assert(clean->TryStableSnapshot(after) && after == boundary);
-    clean->SetPhase(EPhase::TRANSITION);
-    assert(clean->TryStableSnapshot(after) && after == before);
-    clean->SetPhase(EPhase::FINALIZING);
-    assert(clean->RecordForTesting(EEventKind::ADD, 0x3100, 0, uuid, 10, nullptr, nullptr));
-    assert(!clean->IsFailed());
-
-    auto during = std::make_unique<CEventJournal>();
-    during->SetPhase(EPhase::MEASUREMENT_WINDOW);
-    assert(!during->RecordForTesting(EEventKind::ADD, 0x4000, 0, uuid, 5, nullptr, nullptr));
-    assert(during->IsFailed());
-    auto transition = std::make_unique<CEventJournal>();
-    transition->SetPhase(EPhase::TRANSITION);
-    assert(!transition->RecordForTesting(EEventKind::ADD, 0x4100, 0, uuid, 9, nullptr, nullptr));
-    assert(transition->IsFailed());
-
-    auto concurrent = std::make_unique<CEventJournal>();
-    std::atomic<uint32_t> entered{0};
-    std::atomic<bool> release{false};
-    auto record = [&](uintptr_t header) {
-        concurrent->RecordForTesting(EEventKind::ADD, header, 0, uuid, header,
-                                    &entered, &release);
-    };
-    std::thread first(record, 0x5000);
-    std::thread second(record, 0x6000);
-    while (entered.load(std::memory_order_acquire) != 2) {
-        std::this_thread::yield();
-    }
-    release.store(true, std::memory_order_release);
-    first.join();
-    second.join();
-    assert(concurrent->IsFailed());
-    assert(concurrent->GetCount() == 2);
-    assert(concurrent->CopyEvents(events));
-    assert(events[0].Sequence == 0 && events[1].Sequence == 1);
-
-    auto overflow = std::make_unique<CEventJournal>();
-    for (uint64_t index = 0; index < EVENT_CAPACITY + 1; ++index) {
-        overflow->RecordForTesting(EEventKind::ADD, 0x7000 + index, 0, uuid,
-                                  index + 10, nullptr, nullptr);
-    }
-    assert(overflow->IsFailed() && overflow->GetCount() == EVENT_CAPACITY + 1);
-    assert(!overflow->CopyEvents(events));
-
-    auto unpublished = std::make_unique<CEventJournal>();
-    unpublished->ReserveUnpublishedForTesting();
-    assert(!unpublished->CopyEvents(events));
-
-    auto metadata = std::make_unique<CEventJournal>();
-    SEvent image{};
-    image.Kind = EEventKind::ADD;
-    image.Header = 0x9000;
-    image.Slide = 0x1000;
-    image.Uuid = uuid;
-    image.Timestamp = 99;
-    image.IsValid = true;
-    image.FileType = 6;
-    image.Flags = 0x80000000U;
-    image.TextVmAddress = 0x8000;
-    image.TextVmSize = 4096;
-    image.TextFileOffset = 0;
-    image.InstallId[0] = '/';
-    image.InstallId[1] = 'x';
-    image.InstallId[2] = 0;
-    image.InstallIdLength = 2;
-    assert(metadata->RecordImage(image));
-    assert(metadata->CopyEvents(events) && events.size() == 1);
-    assert(events[0].FileType == 6 && events[0].Flags == 0x80000000U);
-    assert(events[0].TextVmAddress == 0x8000 && events[0].TextVmSize == 4096);
-    assert(events[0].InstallIdLength == 2 && std::string(events[0].InstallId.data()) == "/x");
-    return 0;
-}
-"""
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            harness_path = directory / "observer_protocol_test.cpp"
-            executable = directory / "observer_protocol_test"
-            harness_path.write_text(harness)
-            subprocess.run([
-                compiler, "-std=c++20", "-pthread", "-DGRAPHICS_ENGINE_DYLD_OBSERVER_TESTING",
-                "-I", str(observer_dir), str(source), str(harness_path), "-o", str(executable),
-            ], check=True, capture_output=True, text=True)
-            subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-
-        cpp_source = source.read_text()
-        bounds_check = cpp_source.split("const std::size_t requiredInfoSize", 1)[1].split(
-            "mach_vm_address_t regionAddress", 1
-        )[0]
-        for field in (
-            "version", "processDetachedFromSharedRegion", "sharedCacheBaseAddress",
-            "sharedCacheSlide", "sharedCacheUUID", "aotInfoCount", "aotInfoArray",
-            "aotSharedCacheBaseAddress", "aotSharedCacheUUID",
-        ):
-            self.assertIn(f"offsetof(dyld_all_image_infos, {field})", bounds_check)
-            self.assertIn(f"sizeof(decltype(dyld_all_image_infos::{field}))", bounds_check)
-        self.assertIn("IsDyldInfoSizeSufficient", bounds_check)
-        region_validation = cpp_source.index("taskInfo.all_image_info_size > regionSize")
-        info_cast = cpp_source.index("reinterpret_cast<const dyld_all_image_infos*>")
-        aot_uuid_read = cpp_source.index("information->aotSharedCacheUUID")
-        self.assertLess(region_validation, info_cast)
-        self.assertLess(info_cast, aot_uuid_read)
-        self.assertNotIn("taskInfo.all_image_info_size <", cpp_source[aot_uuid_read: aot_uuid_read + 500])
-        callback = cpp_source.split("void CObserver::OnImage", 1)[1].split(
-            "bool CObserver::Start", 1
-        )[0]
-        for forbidden in ("std::string", "std::mutex", "malloc(", "open(", "sha256",
-                          "_dyld_image_count", "_dyld_get_image_name", "proc_pidinfo"):
-            self.assertNotIn(forbidden, callback)
-        self.assertNotIn("_dyld_image_count", cpp_source)
-        self.assertNotIn("_dyld_get_image_header", cpp_source)
-        self.assertNotIn("_dyld_get_image_vmaddr_slide", cpp_source)
-        self.assertNotIn("_dyld_get_image_name", cpp_source)
-        self.assertIn("SelectRuntimePath(image.IsCacheImage", cpp_source)
-        self.assertIn("image.RuntimePath.assign(runtimePath.data())", cpp_source)
-        self.assertIn("return isCacheImage || CopyBoundedPath(runtimePath, capacity, backingPath);",
-                      cpp_source)
-        self.assertIn("resolvedImage->IsCacheImage ? resolvedImage->BackingPath.c_str()",
-                      cpp_source)
-        callback_parser = cpp_source.split("bool ParseCallbackImage", 1)[1].split(
-            "std::string JsonEscape", 1
-        )[0]
-        for forbidden in ("std::string", "std::vector", "std::mutex", "malloc(",
-                          "new ", "open(", "proc_pidinfo", "mach_vm_region"):
-            self.assertNotIn(forbidden, callback_parser)
-
-    def _sidecar_fixture(self, directory):
-        from run import digest
-        cache_path = directory / "dyld_shared_cache_arm64e"
-        cache_path.write_bytes(DarwinFormatParserTests.cache_blob(b"C" * 16))
-        binary = directory / "benchmark-fixture"
-        binary.write_bytes(b"immutable executable fixture")
-        cache_status = os.stat(cache_path, follow_symlinks=False)
-        binary_status = os.stat(binary, follow_symlinks=False)
-        cache_identity = {
-            "device": cache_status.st_dev, "inode": cache_status.st_ino,
-            "size": cache_status.st_size, "mtime_seconds": cache_status.st_mtime_ns // 1_000_000_000,
-            "mtime_nanoseconds": cache_status.st_mtime_ns % 1_000_000_000,
-        }
-        binary_identity = {
-            "device": binary_status.st_dev, "inode": binary_status.st_ino,
-            "size": binary_status.st_size, "mtime_seconds": binary_status.st_mtime_ns // 1_000_000_000,
-            "mtime_nanoseconds": binary_status.st_mtime_ns % 1_000_000_000,
-        }
-        header = 0x100000400 + 0x4000
-        image = {
-            "header_address": header, "slide": 0x4000, "uuid": (b"I" * 16).hex(),
-            "path": str(cache_path.resolve()), "runtime_path": "",
-            "install_id": "", "filetype": 6,
-            "flags": 0x80000000, "text_vmaddr": 0x100000400,
-            "text_vmsize": 256, "text_fileoff": 0, "is_cache_image": True,
-            "file_identity": cache_identity,
-        }
-        mapping = {
-            "pid": 700, "path": str(cache_path.resolve()), "start": header,
-            "end": header + 256, "file_offset": 1024,
-            "device": cache_status.st_dev, "inode": cache_status.st_ino,
-            "size": cache_status.st_size, "mtime_seconds": cache_status.st_mtime_ns // 1_000_000_000,
-            "mtime_nanoseconds": cache_status.st_mtime_ns % 1_000_000_000,
-        }
-        identity_digest = "a" * 64
-        measurement_id = "Debug-timing/000-00.json"
-        build_provenance = {
-            "binary": {"path": str(binary.resolve()), "sha256": digest(binary)},
-            "dependencies": {"runtime_install_names": ["/usr/lib/libfixture.dylib"]},
-        }
-        build_snapshot_id = hashlib.sha256(canonical(build_provenance)).hexdigest()
-        document = {
-            "schema_version": 1, "observer_protocol_version": 1, "status": "QUALIFIED",
-            "child_pid": 700, "identity_digest": identity_digest,
-            "measurement_id": measurement_id, "build_snapshot_id": build_snapshot_id,
-            "executable_sha256": digest(binary), "executable_path": str(binary.resolve()),
-            "executable_file_identity": binary_identity,
-            "benchmark_case": CASE, "repetition": 0, "repetition_count": 1,
-            "dyld_info_version": 17,
-            "shared_cache": {
-                "uuid": (b"C" * 16).hex(), "base_address": 0x100004000,
-                "slide": 0x4000, "detached": False, "translated": False, "aot_present": False,
-            },
-            "invocation_start_sequence": 1, "invocation_end_sequence": 1,
-            "final_sequence": 1, "event_log_complete": True,
-            "events": [{
-                "sequence": 0, "timestamp": 10, "clock_domain": "mach_absolute_time",
-                "kind": "ADD", "phase": 0, "header_address": header, "slide": 0x4000,
-                "uuid": (b"I" * 16).hex(), "path": str(cache_path.resolve()),
-            }],
-            "initial_images": [image], "final_images": [image],
-            "initial_mappings": [mapping], "final_mappings": [mapping], "mappings": [mapping],
-            "failure_flags": [], "benchmark_exit_status": 0,
-        }
-        return document, binary, build_provenance, identity_digest, measurement_id, build_snapshot_id
-
-    def test_actual_child_sidecar_positive_and_tamper_negatives(self):
-        from run import validate_child_sidecar
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            document, binary, provenance, identity, measurement, build_id = self._sidecar_fixture(directory)
-            arguments = {
-                "child_pid": 700, "binary": binary,
-                "executable_sha256": document["executable_sha256"],
-                "identity_digest": identity, "measurement_id": measurement,
-                "build_snapshot_id": build_id, "benchmark_case": CASE,
-                "repetition": 0, "build_provenance": provenance,
-            }
-            result = validate_child_sidecar(document, **arguments)
-            self.assertEqual(result["child_pid"], 700)
-            self.assertEqual(result["shared_cache_uuid"], (b"C" * 16).hex())
-            self.assertEqual(result["final_images"][0]["path"], "/usr/lib/libfixture.dylib")
-            envelope = {
-                "wrapper_version": 1, "child_sidecar": document,
-                "child_sidecar_sha256": hashlib.sha256(canonical(document)).hexdigest(),
-                "file_hashes": result["file_hashes"],
-                "resolved_dependencies": result["resolved_dependencies"],
-                "cache_files": result["cache_files"],
-            }
-            self.assertEqual(validate_child_sidecar(envelope, **arguments), result)
-            tampered_envelope = json.loads(json.dumps(envelope))
-            cache_path = next(iter(tampered_envelope["file_hashes"]))
-            tampered_envelope["file_hashes"][cache_path] = "0" * 64
-            with self.assertRaisesRegex(RunnerError, "envelope differs"):
-                validate_child_sidecar(tampered_envelope, **arguments)
-
-            invalid = json.loads(json.dumps(document))
-            invalid["child_pid"] = 701
-            with self.assertRaisesRegex(RunnerError, "pinned measurement identity"):
-                validate_child_sidecar(invalid, **arguments)
-
-            invalid = json.loads(json.dumps(document))
-            invalid["events"][0]["phase"] = 3
-            with self.assertRaisesRegex(RunnerError, "event record contains invalid"):
-                validate_child_sidecar(invalid, **arguments)
-
-            invalid = json.loads(json.dumps(document))
-            invalid["final_mappings"][0]["file_offset"] += 1
-            invalid["mappings"] = invalid["final_mappings"]
-            with self.assertRaisesRegex(RunnerError, "cache image __TEXT mapping"):
-                validate_child_sidecar(invalid, **arguments)
-
-            invalid = json.loads(json.dumps(document))
-            invalid["invocation_end_sequence"] = 2
-            with self.assertRaisesRegex(RunnerError, "sequence boundaries"):
-                validate_child_sidecar(invalid, **arguments)
-
-    def test_file_backed_child_image_requires_matching_macho_and_vm_file_offset(self):
-        from run import digest, validate_child_sidecar
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            document, binary, provenance, identity, measurement, _ = self._sidecar_fixture(directory)
-            external = directory / "libfixture_external.dylib"
-            uuid = b"F" * 16
-            install_name = b"/usr/lib/libfixture_external.dylib\0"
-            data = bytearray(4096)
-            sizeofcmds = 24 + 72 + 64
-            struct.pack_into("<IiiIIIII", data, 0, 0xFEEDFACF, 0x0100000C, 0, 6, 3,
-                             sizeofcmds, 0, 0)
-            cursor = 32
-            struct.pack_into("<II", data, cursor, 0x1B, 24)
-            data[cursor + 8:cursor + 24] = uuid
-            cursor += 24
-            struct.pack_into("<II16sQQQQiiII", data, cursor, 0x19, 72, b"__TEXT",
-                             0x200000000, 4096, 0, 4096, 7, 5, 0, 0)
-            cursor += 72
-            struct.pack_into("<IIIIII", data, cursor, 0x0D, 64, 24, 0, 0, 0)
-            data[cursor + 24:cursor + 24 + len(install_name)] = install_name
-            external.write_bytes(data)
-            status = os.stat(external, follow_symlinks=False)
-            file_identity = {
-                "device": status.st_dev, "inode": status.st_ino, "size": status.st_size,
-                "mtime_seconds": status.st_mtime_ns // 1_000_000_000,
-                "mtime_nanoseconds": status.st_mtime_ns % 1_000_000_000,
-            }
-            header = 0x200001000
-            image = {
-                "header_address": header, "slide": 0x1000, "uuid": uuid.hex(),
-                "path": str(external.resolve()), "runtime_path": str(external.resolve()),
-                "install_id": install_name[:-1].decode(),
-                "filetype": 6, "flags": 0, "text_vmaddr": 0x200000000,
-                "text_vmsize": 4096, "text_fileoff": 0, "is_cache_image": False,
-                "file_identity": file_identity,
-            }
-            mapping = {
-                "pid": 700, "path": str(external.resolve()), "start": header,
-                "end": header + 4096, "file_offset": 0, "device": status.st_dev,
-                "inode": status.st_ino, "size": status.st_size,
-                "mtime_seconds": status.st_mtime_ns // 1_000_000_000,
-                "mtime_nanoseconds": status.st_mtime_ns % 1_000_000_000,
-            }
-            document["initial_images"].append(image)
-            document["final_images"].append(image)
-            document["events"].append({
-                "sequence": 1, "timestamp": 11, "clock_domain": "mach_absolute_time",
-                "kind": "ADD", "phase": 1, "header_address": header, "slide": 0x1000,
-                "uuid": uuid.hex(), "path": str(external.resolve()),
-            })
-            document["initial_mappings"].append(mapping)
-            document["final_mappings"].append(mapping)
-            document["mappings"] = document["final_mappings"]
-            document["invocation_start_sequence"] = 2
-            document["invocation_end_sequence"] = 2
-            document["final_sequence"] = 2
-            provenance["dependencies"]["runtime_install_names"].append(
-                "/usr/lib/libfixture_external.dylib"
-            )
-            build_id = hashlib.sha256(canonical(provenance)).hexdigest()
-            document["build_snapshot_id"] = build_id
-            result = validate_child_sidecar(
-                document, child_pid=700, binary=binary,
-                executable_sha256=digest(binary), identity_digest=identity,
-                measurement_id=measurement, build_snapshot_id=build_id,
-                benchmark_case=CASE, repetition=0,
-                build_provenance=provenance,
-            )
-            self.assertEqual(len(result["final_images"]), 2)
-            self.assertIn("/usr/lib/libfixture_external.dylib",
-                          [item["install_name"] for item in result["resolved_dependencies"]])
-
-    def test_pause_at_observed_child_launch_boundary_removes_unstarted_intent(self):
+    def test_old_sessions_rejected_without_mutation(self):
+        import json
+        import tempfile
+        from pathlib import Path
         import run
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            (output / ".staging").mkdir()
-            (output / "raw").mkdir()
-            expected = {"Debug-timing/000-00.json"}
-            records = {}
-            write_manifest(output, IDENTITY_DIGEST, records, expected)
-            document, binary, build_provenance, identity, measurement, build_id = (
-                self._sidecar_fixture(output)
-            )
-            with mock.patch.object(run, "platform_name", return_value="darwin"):
-                transaction = run.begin_observed_transaction(
-                    output, identity, expected, records, measurement,
-                    CASE, 0, build_provenance,
-                )
-                def pause_boundary():
-                    raise RunnerError("pause requested before child launch")
-                with mock.patch("run.subprocess.Popen") as popen:
-                    with self.assertRaisesRegex(RunnerError, "pause requested before child launch"):
-                        run.run_observed_child(
-                            ["benchmark", "--benchmark_out=" + str(output / transaction["staging_path"])],
-                            output, transaction, binary, build_provenance,
-                            boundary=pause_boundary,
-                        )
-                popen.assert_not_called()
-            self.assertFalse((output / run.JOURNAL).exists())
-            self.assertFalse((output / transaction["staging_path"]).exists())
-            self.assertFalse((output / transaction["provenance_staging_path"]).exists())
 
-    def test_observed_child_waits_for_natural_completion_and_commits_on_pause_signal(self):
+        for status in ("PREPARED", "PAUSED", "PARTIAL"):
+            for pending in (False, True):
+                for mode in ("prepare", "run", "verify", "pause", "legacy"):
+                    with self.subTest(status=status, pending=pending, mode=mode):
+                        with tempfile.TemporaryDirectory() as directory:
+                            output = Path(directory)
+                            (output / run.IDENTITY).write_text(json.dumps({
+                                "protocol_version": run.VERSION,
+                                "observer_protocol": "darwin-actual-child-v1",
+                                "builds": {},
+                            }))
+                            (output / run.LIFECYCLE_STATE).write_text(
+                                json.dumps({"status": status})
+                            )
+                            if pending:
+                                (output / run.JOURNAL).write_text(
+                                    '{"status":"RUNNING"}'
+                                )
+                                staging = output / run.STAGING
+                                staging.mkdir()
+                                (staging / "old.benchmark.provenance").write_bytes(
+                                    b"old observer evidence"
+                                )
+                            before = self.snapshot(output)
+                            args = (
+                                [str(output), "--resume"] if mode == "legacy"
+                                else [mode, "--session", str(output)]
+                            )
+                            with mock.patch("run.platform_name", return_value="darwin"):
+                                with self.assertRaisesRegex(
+                                        run.RunnerError, "incompatible Darwin"):
+                                    run.main(args)
+                            self.assertEqual(before, self.snapshot(output))
+
+    def test_old_session_rejected_by_direct_lock_and_pause(self):
+        import tempfile
+        from pathlib import Path
         import run
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            (output / ".staging").mkdir()
-            (output / "raw").mkdir()
-            expected = {"Debug-timing/000-00.json"}
-            records = {}
-            write_manifest(output, IDENTITY_DIGEST, records, expected)
-            document, binary, build_provenance, identity, measurement, build_id = (
-                self._sidecar_fixture(output)
-            )
-            (output / "identity.json").write_bytes(canonical({
-                "builds": {"Debug-timing": build_provenance},
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / run.IDENTITY).write_bytes(b"{}")
+            before = self.snapshot(output)
+            with mock.patch("run.platform_name", return_value="darwin"):
+                for lock_type in (run.OutputLock, run.ReadOnlyOutputLock):
+                    with self.assertRaisesRegex(run.RunnerError, "incompatible Darwin"):
+                        lock_type(output, "0" * 64).acquire()
+                    self.assertEqual(before, self.snapshot(output))
+                with self.assertRaisesRegex(run.RunnerError, "incompatible Darwin"):
+                    run.pause_session(output)
+                self.assertEqual(before, self.snapshot(output))
+
+    def test_new_identity_allows_concurrent_pause_request(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import run
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / run.IDENTITY).write_text(json.dumps({
+                "protocol_version": run.VERSION,
+                "observer_protocol": run.DARWIN_SESSION_PROTOCOL,
             }))
-            with mock.patch.object(run, "platform_name", return_value="darwin"):
-                transaction = run.begin_observed_transaction(
-                    output, identity, expected, records, measurement,
-                    CASE, 0, build_provenance,
+            with mock.patch("run.platform_name", return_value="darwin"):
+                run.require_compatible_darwin_session(output)
+                self.assertEqual(run.pause_session(output),
+                                 "pause request durably recorded")
+                self.assertEqual(run.pause_session(output),
+                                 "pause already requested")
+            self.assertTrue((output / run.PAUSE_REQUEST).is_file())
+            self.assertFalse((output / run.LOCK).exists())
+            self.assertFalse((output / (run.LOCK + ".guard")).exists())
+
+    def test_uninitialized_startup_and_old_artifacts(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import run
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with mock.patch("run.platform_name", return_value="darwin"):
+                run.require_compatible_darwin_session(output)
+                state = output / run.LIFECYCLE_STATE
+                state.write_text(json.dumps({
+                    "status": "PAUSED",
+                    "observer_protocol": run.DARWIN_SESSION_PROTOCOL,
+                }))
+                run.require_compatible_darwin_session(output)
+                state.write_text('{"status":"PAUSED"}')
+                before = self.snapshot(output)
+                with self.assertRaisesRegex(run.RunnerError, "incompatible Darwin"):
+                    run.require_compatible_darwin_session(output)
+                self.assertEqual(before, self.snapshot(output))
+                state.unlink()
+                (output / run.JOURNAL).write_bytes(b"{}")
+                before = self.snapshot(output)
+                with self.assertRaisesRegex(run.RunnerError, "incompatible artifacts"):
+                    run.require_compatible_darwin_session(output)
+                self.assertEqual(before, self.snapshot(output))
+
+
+class DarwinPinnedEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(mock.patch.stopall)
+        mock.patch("run._DARWIN_CHILD_ENV", None).start()
+        mock.patch("run.platform_name", return_value="darwin").start()
+        mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True).start()
+
+    def test_environment_pin_returns_independent_copy(self):
+        from run import darwin_child_environment
+        first = darwin_child_environment()
+        first["PATH"] = "/changed"
+        self.assertEqual(darwin_child_environment(), {"PATH": "/usr/bin:/bin"})
+
+    def test_environment_change_after_pin_is_rejected(self):
+        from run import darwin_child_environment
+        darwin_child_environment()
+        os.environ["PATH"] = "/changed"
+        with self.assertRaisesRegex(RunnerError, "environment changed"):
+            darwin_child_environment()
+
+    def test_override_is_rejected_before_spawn(self):
+        from run import run_isolated
+        os.environ["DYLD_INSERT_LIBRARIES"] = "/tmp/example.dylib"
+        with mock.patch("run.subprocess.run") as spawn:
+            with self.assertRaisesRegex(RunnerError, "DYLD overrides"):
+                run_isolated(["sw_vers"])
+            spawn.assert_not_called()
+
+    def test_commands_use_pinned_environment(self):
+        from run import run_isolated
+        completed = subprocess.CompletedProcess(["sw_vers"], 0, "27.2.1", "")
+        with mock.patch("run.subprocess.run", return_value=completed) as spawn:
+            run_isolated(["sw_vers"], capture_output=True)
+            self.assertEqual(spawn.call_args.kwargs["env"], dict(os.environ))
+            run_isolated(["otool"], capture_output=True)
+            self.assertEqual(spawn.call_args.kwargs["env"], dict(os.environ))
+
+    def test_explicit_environment_mismatch_is_rejected(self):
+        from run import run_isolated
+        with mock.patch("run.subprocess.run") as spawn:
+            with self.assertRaisesRegex(RunnerError, "differs from pinned"):
+                run_isolated(["sw_vers"], env={"PATH": "/different"})
+            spawn.assert_not_called()
+
+    def test_linux_default_spawn_does_not_override_environment(self):
+        from run import run_isolated
+        completed = subprocess.CompletedProcess(["example"], 0)
+        with mock.patch("run.platform_name", return_value="linux"):
+            with mock.patch("run.subprocess.run", return_value=completed) as spawn:
+                run_isolated(["example"])
+                self.assertNotIn("env", spawn.call_args.kwargs)
+
+    def test_host_identity_preserves_stable_fields(self):
+        from run import host_state
+        def capture(build, policy):
+            outputs = [
+                "MacFixture\n8\n8\n17179869184\n",
+                "27.2.1\n",
+                build + "\n",
+                policy + "\n",
+            ]
+            with mock.patch("run.command", side_effect=outputs):
+                with mock.patch("run.host_id", return_value="fixture-host-id"):
+                    return host_state()
+
+        first = capture("27C101", "AC Power: lowpowermode 0")
+        self.assertEqual(first["host_id"], "fixture-host-id")
+        self.assertEqual(first["cpu"]["physical_cpu_count"], 8)
+        self.assertEqual(first["cpu"]["logical_cpu_count"], 8)
+        self.assertEqual(first["ram"], {"bytes": 17179869184})
+        self.assertIsNone(first["cpu_affinity"])
+        self.assertEqual(first["os_identity"], {
+            "product_version": "27.2.1", "build_version": "27C101",
+        })
+        for field in ("host", "os", "kernel", "architecture", "python"):
+            self.assertTrue(first[field])
+        self.assertEqual(canonical(first), canonical(
+            capture("27C101", "AC Power: lowpowermode 0")))
+        self.assertNotEqual(canonical(first), canonical(
+            capture("27C102", "AC Power: lowpowermode 0")))
+        self.assertNotEqual(canonical(first), canonical(
+            capture("27C101", "AC Power: lowpowermode 1")))
+
+
+class DeclaredDarwinDependencyTests(unittest.TestCase):
+    def test_os_build_identity(self):
+        from run import darwin_os_identity
+        with mock.patch("run.command", side_effect=["27.2.1\n", "27C101\n"]):
+            self.assertEqual(darwin_os_identity(), {
+                "product_version": "27.2.1", "build_version": "27C101",
+            })
+
+    def test_unknown_os_build_is_rejected(self):
+        from run import darwin_os_identity
+        with mock.patch("run.command", side_effect=["27.2.1", "unknown"]):
+            with self.assertRaises(RunnerError):
+                darwin_os_identity()
+
+    def test_loader_overrides_are_rejected(self):
+        from run import checked_darwin_environment
+        for key in ("DYLD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+                    "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
+            with self.subTest(key=key):
+                with self.assertRaises(RunnerError):
+                    checked_darwin_environment({key: "/tmp/example"})
+
+    def test_checked_environment_is_copied(self):
+        from run import checked_darwin_environment
+        source = {"PATH": "/usr/bin:/bin"}
+        result = checked_darwin_environment(source)
+        self.assertEqual(source, result)
+        self.assertIsNot(source, result)
+
+    def test_unknown_architecture_is_rejected(self):
+        from run import declared_darwin_dependencies
+        with self.assertRaises(RunnerError):
+            declared_darwin_dependencies("unused", architecture="unknown",
+                                         environment={})
+
+
+class DarwinDeclaredClosureTests(unittest.TestCase):
+    def setUp(self):
+        import run
+        self.run = run
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.exe = self.make_file("benchmark")
+        self.lib = self.make_file("libfixture.dylib")
+        self.inventories = {}
+        self.receipt = {"version": "1.0", "receipt_sha256": "a" * 64}
+        self.os_identity = {
+            "product_version": "27.2.1", "build_version": "27C101",
+        }
+        self.environment = {"PATH": "/usr/bin:/bin"}
+        self.commands = []
+        patches = (
+            mock.patch("run.platform_name", return_value="darwin"),
+            mock.patch("run._DARWIN_CHILD_ENV", None),
+            mock.patch.dict(os.environ, self.environment, clear=True),
+            mock.patch("run.darwin_os_identity", side_effect=lambda: dict(self.os_identity)),
+            mock.patch("run.package_provenance", side_effect=lambda path: dict(self.receipt)),
+            mock.patch("run.run_isolated", side_effect=self.fake_command),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def make_file(self, name):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode("utf-8"))
+        return path
+
+    def fake_command(self, args, **kwargs):
+        self.assertEqual(kwargs.get("env"), self.environment)
+        self.commands.append(tuple(args))
+        if args[0] == "lipo":
+            self.assertEqual(args[1:3], ["-verify_arch", "arm64"])
+            return subprocess.CompletedProcess(args, 0, "", "")
+        self.assertEqual(args[:4], ["otool", "-arch", "arm64", "-l"])
+        return subprocess.CompletedProcess(
+            args, 0, self.inventories[args[-1]], "",
+        )
+
+    def inventory(self, path, *commands):
+        blocks = []
+        for index, (kind, value) in enumerate(commands):
+            field = "path" if kind == "LC_RPATH" else "name"
+            blocks.append(
+                f"Load command {index}\n"
+                f"          cmd {kind}\n"
+                "      cmdsize 48\n"
+                f"         {field} {value} (offset 24)\n"
+            )
+        if not blocks:
+            blocks.append(
+                "Load command 0\n"
+                "      cmd LC_UUID\n"
+                "  cmdsize 24\n"
+                "     uuid 00000000-0000-0000-0000-000000000001\n"
+            )
+        self.inventories[str(path)] = str(path) + ":\n" + "".join(blocks)
+
+    def resolve(self):
+        return self.run.declared_darwin_dependencies(
+            self.exe, architecture="arm64",
+        )
+
+    def test_absolute_dependency_and_cycle(self):
+        self.inventory(self.exe, ("LC_LOAD_DYLIB", str(self.lib)))
+        self.inventory(self.lib, ("LC_LOAD_DYLIB", str(self.exe)))
+        result = self.resolve()
+        self.assertEqual(len(result["images"]), 2)
+        self.assertEqual(len(result["edges"]), 2)
+        self.assertEqual(canonical(result), canonical(self.resolve()))
+        self.assertIn(("lipo", "-verify_arch", "arm64", str(self.lib)), self.commands)
+
+    def test_executable_and_loader_relative_dependencies(self):
+        nested = self.make_file("nested/libnested.dylib")
+        self.inventory(self.exe, ("LC_LOAD_DYLIB", "@executable_path/nested/libnested.dylib"))
+        self.inventory(nested, ("LC_LOAD_DYLIB", "@loader_path/../libfixture.dylib"))
+        self.inventory(self.lib)
+        result = self.resolve()
+        self.assertEqual(len(result["images"]), 3)
+        self.assertEqual(len(result["edges"]), 2)
+
+    def test_inherited_rpath_context(self):
+        loader = self.make_file("Frameworks/libloader.dylib")
+        target = self.make_file("Frameworks/libtarget.dylib")
+        self.inventory(
+            self.exe, ("LC_RPATH", "@executable_path/Frameworks"),
+            ("LC_LOAD_DYLIB", "@rpath/libloader.dylib"),
+        )
+        self.inventory(loader, ("LC_LOAD_DYLIB", "@rpath/libtarget.dylib"))
+        self.inventory(target)
+        result = self.resolve()
+        self.assertEqual(len(result["images"]), 3)
+        edge = next(item for item in result["edges"] if item["loader"] == str(loader))
+        self.assertEqual(edge["identity"], str(target))
+        self.assertEqual(edge["runpaths"], [str(target.parent)])
+
+    def test_missing_external_dependency(self):
+        self.inventory(self.exe, ("LC_LOAD_WEAK_DYLIB", str(self.root / "missing.dylib")))
+        with self.assertRaisesRegex(RunnerError, "missing or ambiguous"):
+            self.resolve()
+
+    def test_ambiguous_rpath_dependency(self):
+        first = self.make_file("first/libduplicate.dylib")
+        second = self.make_file("second/libduplicate.dylib")
+        self.inventory(
+            self.exe, ("LC_RPATH", str(first.parent)),
+            ("LC_RPATH", str(second.parent)),
+            ("LC_LOAD_DYLIB", "@rpath/libduplicate.dylib"),
+        )
+        with self.assertRaisesRegex(RunnerError, "missing or ambiguous"):
+            self.resolve()
+
+    def test_declared_system_install_name(self):
+        name = "/usr/lib/libSystem.B.dylib"
+        self.inventory(self.exe, ("LC_LOAD_DYLIB", name))
+        result = self.resolve()
+        self.assertEqual(len(result["images"]), 1)
+        self.assertEqual(result["edges"][0]["kind"], "system")
+        self.assertEqual(result["edges"][0]["identity"], name)
+
+    def test_derived_system_namespace_is_rejected(self):
+        self.inventory(
+            self.exe, ("LC_RPATH", "/usr/lib"),
+            ("LC_LOAD_DYLIB", "@rpath/libSystem.B.dylib"),
+        )
+        with self.assertRaisesRegex(RunnerError, "aliases system namespace"):
+            self.resolve()
+
+    def test_malformed_or_unsupported_commands(self):
+        for kind, value in (
+                ("LC_LOAD_DYLIB", "@unknown/lib.dylib"),
+                ("LC_LOAD_DYLIB", "@rpath//lib.dylib"),
+                ("LC_LAZY_LOAD_DYLIB", str(self.lib)),
+                ("LC_DYLD_ENVIRONMENT", "DYLD_LIBRARY_PATH=/tmp")):
+            with self.subTest(kind=kind, value=value):
+                self.inventory(self.exe, (kind, value))
+                with self.assertRaises(RunnerError):
+                    self.resolve()
+        self.inventories[str(self.exe)] = "Load command 0\ncmd LC_LOAD_DYLIB\n"
+        with self.assertRaisesRegex(RunnerError, "malformed"):
+            self.resolve()
+
+    def test_architecture_validation_failure(self):
+        self.inventory(self.exe)
+        with mock.patch("run.run_isolated", side_effect=subprocess.CalledProcessError(
+                1, ["lipo", "-verify_arch", "arm64"])):
+            with self.assertRaisesRegex(RunnerError, "inspection failed"):
+                self.resolve()
+
+    def test_fingerprint_changes_with_hash_receipt_and_os(self):
+        self.inventory(self.exe, ("LC_LOAD_DYLIB", str(self.lib)))
+        self.inventory(self.lib)
+        first = canonical(self.resolve())
+        self.lib.write_bytes(b"changed library")
+        second = canonical(self.resolve())
+        self.assertNotEqual(first, second)
+        self.receipt["version"] = "2.0"
+        third = canonical(self.resolve())
+        self.assertNotEqual(second, third)
+        self.os_identity["build_version"] = "27C102"
+        self.assertNotEqual(third, canonical(self.resolve()))
+
+    def test_override_rejected_before_inspection(self):
+        os.environ["DYLD_LIBRARY_PATH"] = "/tmp"
+        with self.assertRaisesRegex(RunnerError, "DYLD overrides"):
+            self.resolve()
+        self.assertEqual(self.commands, [])
+
+
+
+class DarwinEffectiveEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        self.environment = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/fixture",
+            "LANG": "en_US.UTF-8",
+            "TMPDIR": "/tmp/fixture",
+            "CC": "/usr/bin/clang",
+            "SSH_CONNECTION": "first-session",
+            "SHLVL": "1",
+            "GITHUB_TOKEN": "synthetic-secret",
+        }
+
+    def test_volatile_environment_is_not_inherited_or_hashed(self):
+        from run import checked_darwin_environment
+        first = checked_darwin_environment(self.environment)
+        changed = dict(self.environment)
+        changed.update({
+            "SSH_CONNECTION": "second-session",
+            "SHLVL": "9",
+            "GITHUB_TOKEN": "different-synthetic-secret",
+            "SSH_AUTH_SOCK": "/tmp/new-agent",
+        })
+        second = checked_darwin_environment(changed)
+        self.assertEqual(first, second)
+        self.assertEqual(first, {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/fixture",
+            "LANG": "en_US.UTF-8",
+            "TMPDIR": "/tmp/fixture",
+            "CC": "/usr/bin/clang",
+        })
+
+    def test_identity_digest_matches_effective_environment_across_processes(self):
+        from run import canonical, darwin_environment_identity
+        from run import checked_darwin_environment
+        expected = hashlib.sha256(
+            canonical(checked_darwin_environment(self.environment))
+        ).hexdigest()
+        with mock.patch("run.platform_name", return_value="darwin"):
+            with mock.patch("run._DARWIN_CHILD_ENV", None), \
+                 mock.patch.dict(os.environ, self.environment, clear=True):
+                first = darwin_environment_identity()
+            changed = dict(self.environment, SSH_CONNECTION="new", SHLVL="8")
+            with mock.patch("run._DARWIN_CHILD_ENV", None), \
+                 mock.patch.dict(os.environ, changed, clear=True):
+                second = darwin_environment_identity()
+        self.assertEqual(first, {"darwin_child_environment_sha256": expected})
+        self.assertEqual(first, second)
+
+    def test_relevant_environment_change_invalidates_identity(self):
+        from run import darwin_environment_identity
+        with mock.patch("run.platform_name", return_value="darwin"):
+            with mock.patch("run._DARWIN_CHILD_ENV", None), \
+                 mock.patch.dict(os.environ, self.environment, clear=True):
+                saved = darwin_environment_identity()
+                os.environ["CC"] = "/other/clang"
+                with self.assertRaisesRegex(RunnerError, "environment changed"):
+                    darwin_environment_identity()
+            changed = dict(self.environment, CC="/other/clang")
+            with mock.patch("run._DARWIN_CHILD_ENV", None), \
+                 mock.patch.dict(os.environ, changed, clear=True):
+                restarted = darwin_environment_identity()
+        self.assertNotEqual(saved, restarted)
+
+    def test_excluded_dyld_override_still_rejected(self):
+        from run import checked_darwin_environment
+        changed = dict(self.environment, DYLD_UNKNOWN_OVERRIDE="value")
+        with self.assertRaisesRegex(RunnerError, "unsupported DYLD overrides"):
+            checked_darwin_environment(changed)
+
+    def test_actual_subprocess_receives_exact_effective_environment(self):
+        from run import run_isolated, darwin_child_environment
+        with mock.patch("run.platform_name", return_value="darwin"), \
+             mock.patch("run._DARWIN_CHILD_ENV", None), \
+             mock.patch.dict(os.environ, self.environment, clear=True), \
+             mock.patch("run.subprocess.run") as child:
+            child.return_value.returncode = 0
+            run_isolated(["synthetic-command"])
+            self.assertEqual(
+                child.call_args.kwargs["env"], darwin_child_environment(),
+            )
+            self.assertNotIn("GITHUB_TOKEN", child.call_args.kwargs["env"])
+            self.assertNotIn("SSH_CONNECTION", child.call_args.kwargs["env"])
+
+    def test_linux_identity_has_no_additional_environment_fields(self):
+        from run import darwin_environment_identity
+        with mock.patch("run.platform_name", return_value="linux"), \
+             mock.patch("run.darwin_child_environment") as child_environment:
+            self.assertEqual(darwin_environment_identity(), {})
+            child_environment.assert_not_called()
+
+
+class DarwinLiveBuildVerificationTests(unittest.TestCase):
+    def setUp(self):
+        import run
+
+        self.runner = run
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.output = self.root / "session"
+        self.label = "Debug-timing"
+        self.directory = self.output / self.label
+        self.build = self.directory / "build"
+        self.build.mkdir(parents=True)
+        self.binary = self.build / "GraphicsEngineBenchmarks"
+        self.binary.write_bytes(b"fixture executable")
+        self.binary.chmod(0o755)
+        self.cache = self.build / "CMakeCache.txt"
+        self.cache.write_text("fixture cache\n")
+        self.compile_db = self.build / "compile_commands.json"
+        self.compile_db.write_text("[]\n")
+        self.build_log = self.directory / "build.log"
+        self.build_log.write_text("fixture build\n")
+        self.runtime_log = self.directory / "runtime-inspection.txt"
+        self.runtime_log.write_text("fixture runtime inspection\n")
+
+        for source in (self.cache, self.compile_db):
+            (self.directory / source.name).write_bytes(source.read_bytes())
+
+        self.host = {"host": "fixture", "os_build": "27A100"}
+        self.git = {"commit": "a" * 40, "tree": "b" * 40}
+        self.environment = {"PATH": "/usr/bin:/bin"}
+        self.environment_hash = hashlib.sha256(
+            run.canonical(self.environment)
+        ).hexdigest()
+        self.compiler = {"path": "/fixture/clang", "version": "fixture"}
+        self.dependencies = {
+            "declared_darwin_closure": {
+                "images": [{"path": "/fixture/lib.dylib", "sha256": "d" * 64}],
+            },
+        }
+
+        self.base = {
+            "protocol_version": run.VERSION,
+            "observer_protocol": run.DARWIN_SESSION_PROTOCOL,
+            "machine": dict(self.host),
+            "git": dict(self.git),
+            "cmake_version": "cmake version fixture\n",
+            "python_version": sys.version,
+            "environment": {key: os.environ.get(key) for key in run.ENV_KEYS},
+            "darwin_child_environment_sha256": self.environment_hash,
+            "runner_path": str(Path(run.__file__).resolve()),
+            "runner_sha256": run.digest(run.__file__),
+        }
+        self.identity_digest = hashlib.sha256(canonical(self.base)).hexdigest()
+        self.provenance = {
+            "configure": [
+                "cmake", "--preset", "benchmark", "-B", str(self.build),
+                "-DCMAKE_BUILD_TYPE=Debug",
+            ],
+            "build": [
+                "cmake", "--build", str(self.build), "--target",
+                "GraphicsEngineBenchmarks", "--verbose",
+            ],
+            "listing": [
+                str(self.binary), "--benchmark_list_tests=true",
+                "--benchmark_filter=^BM_EcsWorkload",
+            ],
+            "cmake_cache_sha256": run.digest(self.cache),
+            "compile_commands_sha256": run.digest(self.compile_db),
+            "compiler": dict(self.compiler),
+            "binary": {
+                "path": str(self.binary.resolve()),
+                "sha256": run.digest(self.binary),
+            },
+            "build_log_sha256": run.digest(self.build_log),
+            "dependencies": json.loads(json.dumps(self.dependencies)),
+        }
+        self.identity_path = self.output / run.IDENTITY
+        self.identity_path.write_bytes(canonical({
+            **self.base, "builds": {self.label: self.provenance},
+        }))
+
+        for target, value in (
+            ("platform_name", lambda: "darwin"),
+            ("host_state", lambda: dict(self.host)),
+            ("git_state", lambda root: dict(self.git)),
+            ("command", lambda args: "cmake version fixture\n"),
+            ("darwin_child_environment", lambda: dict(self.environment)),
+            ("compiler_state", lambda cache: dict(self.compiler)),
+            ("dependency_state", self.dependency_state),
+        ):
+            patcher = mock.patch.object(run, target, side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def dependency_state(self, build, binary):
+        self.assertEqual(build, self.build)
+        self.assertEqual(binary, self.binary)
+        return {
+            **json.loads(json.dumps(self.dependencies)),
+            "runtime_inspection": "fixture runtime inspection\n",
+        }
+
+    def snapshot(self):
+        return {
+            str(path.relative_to(self.output)): path.read_bytes()
+            for path in self.output.rglob("*")
+            if path.is_file()
+        }
+
+    def verify(self, **providers):
+        self.runner.verify_live_darwin_build(
+            self.root, self.output, self.label, self.base,
+            self.identity_digest, self.provenance, **providers,
+        )
+
+    def assert_rejected_unchanged(self, message):
+        before = self.snapshot()
+        with self.assertRaisesRegex(RunnerError, message):
+            self.verify()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_live_verification_is_read_only(self):
+        before = self.snapshot()
+        self.verify()
+        self.verify()
+        self.assertEqual(self.snapshot(), before)
+        self.runner.host_state.assert_called()
+        self.runner.git_state.assert_called_with(self.root)
+
+    def test_explicit_fixture_providers(self):
+        before = self.snapshot()
+        self.verify(
+            host_provider=lambda: dict(self.host),
+            git_provider=lambda root: dict(self.git),
+        )
+        self.assertEqual(self.snapshot(), before)
+        self.runner.host_state.assert_not_called()
+        self.runner.git_state.assert_not_called()
+
+    def test_changed_host_rejected(self):
+        self.host["os_build"] = "27A101"
+        self.assert_rejected_unchanged("identity changed: machine")
+
+    def test_changed_git_rejected(self):
+        self.git["tree"] = "e" * 40
+        self.assert_rejected_unchanged("identity changed: git")
+
+    def test_changed_environment_rejected(self):
+        self.environment["PATH"] = "/changed/bin"
+        self.assert_rejected_unchanged(
+            "identity changed: darwin_child_environment_sha256"
+        )
+
+    def test_changed_runner_rejected(self):
+        original_digest = self.runner.digest
+
+        def changed_digest(path):
+            if Path(path).resolve() == Path(self.runner.__file__).resolve():
+                return "e" * 64
+            return original_digest(path)
+
+        with mock.patch.object(self.runner, "digest", side_effect=changed_digest):
+            self.assert_rejected_unchanged("identity changed: runner_sha256")
+
+    def test_changed_binary_rejected(self):
+        self.binary.write_bytes(b"changed executable")
+        self.assert_rejected_unchanged("build evidence changed: binary")
+
+    def test_changed_cache_rejected(self):
+        self.cache.write_text("changed cache\n")
+        self.assert_rejected_unchanged("build evidence changed: cmake_cache_sha256")
+
+    def test_changed_compile_database_rejected(self):
+        self.compile_db.write_text("[{}]\n")
+        self.assert_rejected_unchanged(
+            "build evidence changed: compile_commands_sha256"
+        )
+
+    def test_changed_build_log_rejected(self):
+        self.build_log.write_text("changed build\n")
+        self.assert_rejected_unchanged("build evidence changed: build_log_sha256")
+
+    def test_changed_runtime_inspection_rejected(self):
+        self.runtime_log.write_text("changed runtime inspection\n")
+        self.assert_rejected_unchanged("runtime inspection evidence changed")
+
+    def test_changed_dependency_rejected(self):
+        self.dependencies["declared_darwin_closure"]["images"][0]["sha256"] = "e" * 64
+        self.assert_rejected_unchanged("dependency provenance changed")
+
+    def test_changed_identity_rejected(self):
+        saved = json.loads(self.identity_path.read_text())
+        saved["machine"]["os_build"] = "27A101"
+        self.identity_path.write_bytes(canonical(saved))
+        self.assert_rejected_unchanged("pinned identity or build provenance changed")
+
+    def test_environment_change_during_verification_rejected(self):
+        self.runner.darwin_child_environment.side_effect = [
+            dict(self.environment), {"PATH": "/changed/bin"},
+        ]
+        self.assert_rejected_unchanged(
+            "environment changed during live verification"
+        )
+
+
+class DarwinPreparedRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        from run import canonical, VERSION, DARWIN_SESSION_PROTOCOL
+        from run import IDENTITY, write_manifest
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.output = Path(temporary.name).resolve()
+        (self.output / ".staging").mkdir()
+        (self.output / "raw").mkdir()
+        (self.output / ".runner.lock.guard").touch()
+        self.binary = self.output / "GraphicsEngineBenchmarks"
+        self.binary.write_bytes(b"synthetic executable")
+        self.environment = {"PATH": "/usr/bin:/bin"}
+        self.environment_sha256 = hashlib.sha256(
+            canonical(self.environment)
+        ).hexdigest()
+        self.base = {
+            "protocol_version": VERSION,
+            "observer_protocol": DARWIN_SESSION_PROTOCOL,
+            "darwin_child_environment_sha256": self.environment_sha256,
+            "min_time": "0.1s",
+        }
+        self.identity_digest = hashlib.sha256(canonical(self.base)).hexdigest()
+        self.build = {
+            "binary": {
+                "path": str(self.binary),
+                "sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(),
+            },
+        }
+        self.identity = {
+            **self.base,
+            "builds": {"Debug-timing": self.build},
+        }
+        (self.output / IDENTITY).write_bytes(canonical(self.identity))
+        self.record_id = "Debug-timing/000-00.json"
+        self.expected = {self.record_id}
+        self.cases = [CASE]
+        self.txid = "a" * 32
+        self.stage = self.output / ".staging" / (self.txid + ".benchmark")
+        self.raw = self.output / "raw" / self.record_id
+        from run import darwin_measurement_argv
+        self.args = darwin_measurement_argv(
+            self.binary, self.stage, self.record_id, CASE, 0,
+            self.base["min_time"],
+        )
+        write_manifest(self.output, self.identity_digest, {}, self.expected)
+        for target, value in (
+                ("run.platform_name", "darwin"),
+                ("run.darwin_child_environment", self.environment),
+                ("run._process_is_alive", False)):
+            patcher = mock.patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def snapshot(self):
+        return {
+            path.relative_to(self.output).as_posix():
+                path.read_bytes() if path.is_file() else None
+            for path in self.output.rglob("*")
+        }
+
+    def prepare(self):
+        from run import begin_darwin_transaction, record_darwin_child_pid
+        from run import prepare_darwin_transaction
+        transaction = begin_darwin_transaction(
+            self.output, self.identity_digest, self.expected, {},
+            self.record_id, CASE, 0, self.build, self.args,
+            self.environment, transaction_id=self.txid,
+        )
+        self.stage.write_text(json.dumps(result_document(instrumented=False)))
+        record_darwin_child_pid(self.output, transaction, 12345)
+        prepare_darwin_transaction(
+            self.output, transaction, 12345, 0, self.cases, lambda: None,
+        )
+        return transaction
+
+    def recover(self, **kwargs):
+        from run import recover
+        return recover(
+            self.output, self.identity_digest, self.expected,
+            cases=self.cases, require_provenance=True, **kwargs,
+        )
+
+    def replace_journal(self, journal):
+        from run import JOURNAL, canonical
+        (self.output / JOURNAL).write_bytes(canonical(journal))
+
+    def assert_rejected_unchanged(self, pattern, **kwargs):
+        before = self.snapshot()
+        with self.assertRaisesRegex(RunnerError, pattern):
+            self.recover(**kwargs)
+        self.assertEqual(self.snapshot(), before)
+
+    def commit_fresh(self, transaction, records=None, lock=None):
+        from run import commit_fresh_darwin_transaction
+        from run import OutputLock
+        if records is None:
+            records = {}
+        if lock is None:
+            lock = OutputLock(self.output, self.identity_digest)
+        with lock:
+            lock._darwin_recovery_validated = True
+            return commit_fresh_darwin_transaction(
+                self.output, self.identity_digest, self.expected,
+                self.cases, transaction, records, lock,
+            )
+
+    def test_locked_fresh_prepared_transaction_commits(self):
+        from run import JOURNAL
+        transaction = self.prepare()
+        original_records = {}
+        committed = self.commit_fresh(transaction, original_records)
+        self.assertEqual(original_records, {})
+        self.assertIn(self.record_id, committed)
+        self.assertTrue(self.raw.is_file())
+        self.assertFalse(self.stage.exists())
+        self.assertFalse((self.output / JOURNAL).exists())
+        self.assertEqual(committed[self.record_id]["transaction_id"], self.txid)
+
+    def test_fresh_commit_without_owned_lock_is_rejected_unchanged(self):
+        from run import commit_fresh_darwin_transaction, OutputLock
+        transaction = self.prepare()
+        before = self.snapshot()
+        lock = OutputLock(self.output, self.identity_digest)
+        with self.assertRaisesRegex(RunnerError, "owned lock after full recovery"):
+            commit_fresh_darwin_transaction(
+                self.output, self.identity_digest, self.expected,
+                self.cases, transaction, {}, lock,
+            )
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_commit_rejects_manifest_records_mismatch(self):
+        transaction = self.prepare()
+        before = self.snapshot()
+        with self.assertRaisesRegex(RunnerError, "caller records"):
+            self.commit_fresh(transaction, {"unexpected": {}})
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_commit_rejects_in_memory_journal_mismatch(self):
+        transaction = self.prepare()
+        before = self.snapshot()
+        altered = dict(transaction)
+        altered["state"] = "RUNNING"
+        with self.assertRaisesRegex(RunnerError, "in-memory transaction"):
+            self.commit_fresh(altered)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_commit_rejects_corrupt_staging_payload(self):
+        transaction = self.prepare()
+        self.stage.write_text("{}")
+        before = self.snapshot()
+        with self.assertRaisesRegex(RunnerError, "hash mismatch|changed during validation|invalid"):
+            self.commit_fresh(transaction)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_commit_rejects_extra_staging_artifact(self):
+        transaction = self.prepare()
+        extra = self.output / ".staging" / "orphan.benchmark"
+        extra.write_text("{}")
+        before = self.snapshot()
+        with self.assertRaisesRegex(RunnerError, "orphan staging"):
+            self.commit_fresh(transaction)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_commit_rejects_unowned_and_wrong_lock(self):
+        from run import OutputLock, commit_fresh_darwin_transaction
+        transaction = self.prepare()
+        before = self.snapshot()
+        lock = OutputLock(self.output, self.identity_digest)
+        with self.assertRaisesRegex(RunnerError, "owned lock after full recovery"):
+            commit_fresh_darwin_transaction(
+                self.output, self.identity_digest, self.expected,
+                self.cases, transaction, {}, lock,
+            )
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_commit_rejects_wrong_lock_token(self):
+        from run import OutputLock, commit_fresh_darwin_transaction
+        transaction = self.prepare()
+        lock = OutputLock(self.output, self.identity_digest)
+        with lock:
+            lock._darwin_recovery_validated = True
+            original_token = lock.token
+            lock.token = "f" * 32
+            before = self.snapshot()
+            with self.assertRaisesRegex(RunnerError, "ownership changed"):
+                commit_fresh_darwin_transaction(
+                    self.output, self.identity_digest, self.expected,
+                    self.cases, transaction, {}, lock,
                 )
-            child_document = json.loads(json.dumps(document))
-            child_document["child_pid"] = 700
-            child_document["benchmark_case"] = CASE
-            for key in ("initial_mappings", "final_mappings", "mappings"):
-                for mapping in child_document[key]:
-                    mapping["pid"] = 700
+            lock.token = original_token
+            self.assertEqual(self.snapshot(), before)
 
-            class FakeChild:
-                pid = 700
-                wait_calls = 0
+    def test_fresh_commit_rejects_duplicate_transaction_id(self):
+        from run import canonical, write_manifest
+        previous_id = "Debug-timing/000-01.json"
+        self.expected.add(previous_id)
+        previous_path = self.output / "raw" / previous_id
+        previous_path.parent.mkdir(parents=True, exist_ok=True)
+        previous_payload = canonical(result_document(instrumented=False))
+        previous_path.write_bytes(previous_payload)
+        previous = {
+            previous_id: {
+                "record_id": previous_id,
+                "transaction_id": self.txid,
+                "sha256": hashlib.sha256(previous_payload).hexdigest(),
+                "path": "raw/" + previous_id,
+            },
+        }
+        write_manifest(
+            self.output, self.identity_digest, previous, self.expected,
+        )
+        transaction = self.prepare()
+        before = self.snapshot()
+        with self.assertRaisesRegex(RunnerError, "duplicate transaction ID"):
+            self.commit_fresh(transaction, previous)
+        self.assertEqual(self.snapshot(), before)
 
-                def __init__(self, args, **kwargs):
-                    self.args = args
-                    self.kwargs = kwargs
+    def test_fresh_commit_does_not_rehash_previous_raw_payloads(self):
+        from run import canonical, write_manifest, digest
+        previous_id = "Debug-timing/000-01.json"
+        self.expected.add(previous_id)
+        previous_path = self.output / "raw" / previous_id
+        previous_path.parent.mkdir(parents=True, exist_ok=True)
+        previous_payload = canonical(result_document(instrumented=False))
+        previous_path.write_bytes(previous_payload)
+        previous = {
+            previous_id: {
+                "record_id": previous_id,
+                "transaction_id": "b" * 32,
+                "sha256": hashlib.sha256(previous_payload).hexdigest(),
+                "path": "raw/" + previous_id,
+            },
+        }
+        write_manifest(
+            self.output, self.identity_digest, previous, self.expected,
+        )
+        transaction = self.prepare()
+        with mock.patch("run.digest", wraps=digest) as digest_spy:
+            committed = self.commit_fresh(transaction, previous)
+        hashed_paths = {
+            Path(call.args[0]) for call in digest_spy.call_args_list
+        }
+        self.assertNotIn(previous_path, hashed_paths)
+        self.assertIn(self.record_id, committed)
 
-                def wait(self):
-                    self.wait_calls += 1
-                    run._PAUSE_SIGNAL = True
-                    benchmark_path = next(
-                        item.split("=", 1)[1] for item in self.args
-                        if item.startswith("--benchmark_out=")
-                    )
-                    sidecar_path = next(
-                        item.split("=", 1)[1] for item in self.args
-                        if item.startswith("--ge-observer-sidecar=")
-                    )
-                    Path(benchmark_path).write_bytes(
-                        canonical(result_document(instrumented=False))
-                    )
-                    Path(sidecar_path).write_bytes(canonical(child_document))
-                    return 0
+    def test_output_lock_recovery_validation_flag_lifecycle(self):
+        from run import OutputLock
+        lock = OutputLock(self.output, self.identity_digest)
+        lock.acquire()
+        try:
+            self.assertFalse(lock._darwin_recovery_validated)
+            lock._darwin_recovery_validated = True
+            lock.set_identity_digest(self.identity_digest)
+            self.assertFalse(lock._darwin_recovery_validated)
+            lock._darwin_recovery_validated = True
+        finally:
+            lock.release()
+        self.assertFalse(lock._darwin_recovery_validated)
 
-            child = FakeChild([])
-            def fake_popen(args, **kwargs):
-                child.args = args
-                child.kwargs = kwargs
+    def test_canonical_timing_argv(self):
+        from run import darwin_measurement_argv
+        argv = darwin_measurement_argv(
+            self.binary, self.stage, self.record_id, CASE, 0, "0.1s",
+        )
+        self.assertEqual(argv, self.args)
+        self.assertEqual(argv[0], str(self.binary.resolve()))
+        self.assertEqual(argv[-1], "--benchmark_out=" + str(self.stage.resolve()))
+
+    def test_canonical_allocation_probe_argv(self):
+        from run import darwin_measurement_argv
+        argv = darwin_measurement_argv(
+            self.binary,
+            self.output / ".staging" / ("b" * 32 + ".benchmark"),
+            "Debug-alloc/allocation-probe.json",
+            "BM_EcsAllocationProbe", 0, "0.1s",
+        )
+        self.assertEqual(argv[1], "--benchmark_filter=^BM_EcsAllocationProbe$")
+        self.assertIn("--benchmark_min_time=0.01s", argv)
+        self.assertIn("--benchmark_repetitions=1", argv)
+
+    def test_invalid_canonical_argv_inputs_rejected(self):
+        from run import darwin_measurement_argv
+        invalid = (
+            (self.binary, self.stage, self.record_id, CASE, -1, "0.1s"),
+            (self.binary, self.stage, self.record_id, CASE, 0, "invalid"),
+            (self.binary, self.stage, self.record_id, "", 0, "0.1s"),
+        )
+        for arguments in invalid:
+            with self.subTest(arguments=arguments[3:]):
+                with self.assertRaises(RunnerError):
+                    darwin_measurement_argv(*arguments)
+
+    def test_recovery_rejects_noncanonical_argv_hash(self):
+        transaction = self.prepare()
+        self.replace_journal(dict(transaction, argv_sha256="0" * 64))
+        self.assert_rejected_unchanged("argv differs from canonical measurement")
+
+    def test_recovery_rejects_duplicate_transaction_id(self):
+        from run import digest, write_manifest
+        second_id = "Debug-timing/000-01.json"
+        self.expected.add(second_id)
+        second_raw = self.output / "raw" / second_id
+        second_raw.parent.mkdir(parents=True, exist_ok=True)
+        second_raw.write_text(json.dumps(result_document(instrumented=False)))
+        entry = {
+            "record_id": second_id,
+            "transaction_id": self.txid,
+            "sha256": digest(second_raw),
+            "path": "raw/" + second_id,
+        }
+        write_manifest(
+            self.output, self.identity_digest, {second_id: entry}, self.expected,
+        )
+        self.prepare()
+        self.assert_rejected_unchanged("duplicate transaction ID")
+
+    def test_recovery_rejects_conflicting_manifest_entry(self):
+        from run import digest, write_manifest
+        transaction = self.prepare()
+        self.raw.parent.mkdir(parents=True, exist_ok=True)
+        self.stage.rename(self.raw)
+        conflicting = {
+            self.record_id: {
+                "record_id": self.record_id,
+                "transaction_id": "b" * 32,
+                "sha256": digest(self.raw),
+                "path": transaction["raw_path"],
+            },
+        }
+        write_manifest(
+            self.output, self.identity_digest, conflicting, self.expected,
+        )
+        self.assert_rejected_unchanged("conflicts with committed manifest record")
+
+    def test_prepared_staging_recovery(self):
+        from run import JOURNAL, MANIFEST
+        transaction = self.prepare()
+        records = self.recover()
+        self.assertEqual(set(records), self.expected)
+        self.assertEqual(records[self.record_id]["sha256"], transaction["record_sha256"])
+        self.assertEqual(set(records[self.record_id]), {
+            "record_id", "transaction_id", "sha256", "path",
+        })
+        self.assertTrue(self.raw.is_file())
+        self.assertFalse(self.stage.exists())
+        self.assertFalse((self.output / JOURNAL).exists())
+        self.assertTrue(json.loads((self.output / MANIFEST).read_text())["complete"])
+
+    def test_prepared_read_only_validation(self):
+        self.prepare()
+        before = self.snapshot()
+        self.assertEqual(self.recover(apply=False), {})
+        self.assertEqual(self.snapshot(), before)
+        self.assert_rejected_unchanged("pending Darwin transaction",
+                                       apply=False, reject_pending=True)
+
+    def test_raw_published_recovery(self):
+        self.prepare()
+        self.raw.parent.mkdir()
+        self.stage.rename(self.raw)
+        records = self.recover()
+        self.assertEqual(set(records), self.expected)
+
+    def test_manifest_committed_recovery(self):
+        from run import JOURNAL, write_manifest
+        transaction = self.prepare()
+        self.raw.parent.mkdir()
+        self.stage.rename(self.raw)
+        records = {self.record_id: {
+            "record_id": self.record_id, "transaction_id": self.txid,
+            "sha256": transaction["record_sha256"], "path": transaction["raw_path"],
+        }}
+        write_manifest(self.output, self.identity_digest, records, self.expected)
+        before = self.snapshot()
+        self.assertEqual(self.recover(apply=False), records)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.recover(), records)
+        self.assertFalse((self.output / JOURNAL).exists())
+        self.assertEqual(self.recover(allow_completed=True), records)
+
+    def test_running_intents_never_recover(self):
+        transaction = self.prepare()
+        transaction.update(state="RUNNING", return_code=None, record_sha256=None)
+        for pid in (0, 12345):
+            for alive in (False, True):
+                with self.subTest(pid=pid, alive=alive):
+                    transaction["child_pid"] = pid
+                    self.replace_journal(transaction)
+                    with mock.patch("run._process_is_alive", return_value=alive):
+                        self.assert_rejected_unchanged("RUNNING intent")
+
+    def test_invalid_prepared_fields_never_mutate(self):
+        transaction = self.prepare()
+        variants = {
+            "record_sha256": "0" * 64,
+            "identity_digest": "0" * 64,
+            "build_snapshot_id": "0" * 64,
+            "executable_sha256": "0" * 64,
+            "environment_sha256": "0" * 64,
+            "staging_path": ".staging/wrong.benchmark",
+            "raw_path": "raw/wrong.json",
+            "benchmark_case": "wrong-case",
+            "repetition": 1,
+            "child_pid": 0,
+            "return_code": 1,
+        }
+        for field, value in variants.items():
+            with self.subTest(field=field):
+                self.replace_journal(dict(transaction, **{field: value}))
+                self.assert_rejected_unchanged("Darwin|hash mismatch")
+
+    def test_live_prepared_child_never_recovers(self):
+        self.prepare()
+        with mock.patch("run._process_is_alive", return_value=True):
+            self.assert_rejected_unchanged("may still be alive")
+
+    def test_changed_effective_environment_never_recovers(self):
+        self.prepare()
+        with mock.patch("run.darwin_child_environment", return_value={"PATH": "/other"}):
+            self.assert_rejected_unchanged("pinned environment mismatch")
+
+    def test_orphan_artifacts_rejected_before_commit(self):
+        self.prepare()
+        orphan = self.stage.parent / "legacy.benchmark.provenance"
+        orphan.write_bytes(b"legacy sidecar")
+        self.assert_rejected_unchanged("orphan staging artifact")
+        orphan.unlink()
+        self.raw.parent.mkdir()
+        orphan = self.raw.parent / "orphan.json"
+        orphan.write_bytes(b"orphan raw")
+        self.assert_rejected_unchanged("orphan raw artifact")
+
+    def test_legacy_or_unqualified_journal_rejected(self):
+        transaction = self.prepare()
+        self.replace_journal(dict(transaction, provenance_sha256="0" * 64))
+        self.assert_rejected_unchanged("journal schema invalid")
+        plain = {key: transaction[key] for key in (
+            "protocol_version", "transaction_id", "identity_digest",
+            "record_id", "staging_path", "raw_path", "record_sha256",
+        )}
+        self.replace_journal(plain)
+        self.assert_rejected_unchanged("journal schema invalid")
+
+    def test_store_result_cannot_bypass_darwin_intent(self):
+        from run import store_result
+        before = self.snapshot()
+        for provenance in (None, {"sha256": "0" * 64}):
+            with self.assertRaisesRegex(RunnerError, "durable PREPARED"):
+                store_result(
+                    self.output, self.identity_digest, self.expected, {},
+                    self.record_id, result_document(instrumented=False),
+                    cases=self.cases, provenance=provenance,
+                )
+        self.assertEqual(self.snapshot(), before)
+
+
+class DarwinDurableLaunchIntentTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.output = Path(self.temporary.name).resolve()
+        (self.output / ".staging").mkdir()
+        (self.output / "raw").mkdir()
+        self.binary = self.output / "GraphicsEngineBenchmarks"
+        self.binary.write_bytes(b"pinned executable")
+        self.provenance = {
+            "binary": {
+                "path": str(self.binary.resolve()),
+                "sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(),
+            },
+            "build_marker": "synthetic-test-snapshot",
+        }
+        self.environment = {"PATH": "/usr/bin:/bin"}
+        environment_patch = mock.patch(
+            "run.darwin_child_environment", return_value=self.environment,
+        )
+        environment_patch.start()
+        self.addCleanup(environment_patch.stop)
+        self.args = [
+            str(self.binary),
+            "--benchmark_filter=^BM_EcsWorkloadScan/1000/2/8/0/real_time$",
+            "--benchmark_out=" + str(self.output / ".staging" / ("a" * 32 + ".benchmark")),
+        ]
+        self.expected = {"Debug-timing/000-00.json"}
+        self.cases = [CASE]
+        self.record_id = "Debug-timing/000-00.json"
+
+    def begin(self, boundary=None):
+        from run import begin_darwin_transaction
+        return begin_darwin_transaction(
+            self.output, IDENTITY_DIGEST, self.expected, {},
+            self.record_id, CASE, 0, self.provenance,
+            self.args, self.environment, transaction_id="a" * 32, boundary=boundary,
+        )
+
+    def test_intent_is_durable_before_spawn_and_has_no_sidecar(self):
+        from run import JOURNAL, begin_darwin_transaction
+        with mock.patch("run.platform_name", return_value="darwin"):
+            transaction = self.begin()
+        journal = json.loads((self.output / JOURNAL).read_text())
+        self.assertEqual(journal, transaction)
+        self.assertEqual(journal["state"], "RUNNING")
+        self.assertEqual(journal["child_pid"], 0)
+        self.assertIsNone(journal["record_sha256"])
+        self.assertFalse(any(path.name.endswith(".provenance")
+                             for path in (self.output / ".staging").iterdir()))
+
+    def test_pid_is_durably_recorded_before_child_wait(self):
+        from run import JOURNAL, record_darwin_child_pid
+        with mock.patch("run.platform_name", return_value="darwin"):
+            transaction = self.begin()
+        updated = record_darwin_child_pid(self.output, transaction, 12345)
+        journal = json.loads((self.output / JOURNAL).read_text())
+        self.assertEqual(journal["child_pid"], 12345)
+        self.assertEqual(updated["state"], "RUNNING")
+        self.assertIsNone(updated["record_sha256"])
+
+    def test_uncertain_pid_zero_intent_cannot_be_prepared(self):
+        from run import prepare_darwin_transaction
+        with mock.patch("run.platform_name", return_value="darwin"):
+            transaction = self.begin()
+        with self.assertRaisesRegex(RunnerError, "successful launch intent"):
+            prepare_darwin_transaction(
+                self.output, transaction, 12345, 0, self.cases, lambda: None,
+            )
+        self.assertEqual(transaction["state"], "RUNNING")
+        self.assertEqual(transaction["child_pid"], 0)
+
+    def test_changed_executable_is_rejected_before_spawn(self):
+        from run import run_darwin_child
+        with mock.patch("run.platform_name", return_value="darwin"):
+            transaction = self.begin()
+        self.binary.write_bytes(b"changed executable")
+        spawn = mock.Mock()
+        with mock.patch("run.platform_name", return_value="darwin"), \
+             mock.patch("run.subprocess.Popen", spawn):
+            with self.assertRaisesRegex(RunnerError, "launch inputs"):
+                run_darwin_child(
+                    self.args, self.output, transaction, self.binary,
+                    self.provenance, self.environment, self.cases,
+                    lambda: None, lambda: None,
+                )
+        spawn.assert_not_called()
+
+    def test_failed_child_retains_running_intent(self):
+        from run import JOURNAL, record_darwin_child_pid, prepare_darwin_transaction
+        with mock.patch("run.platform_name", return_value="darwin"):
+            transaction = self.begin()
+        record_darwin_child_pid(self.output, transaction, 12345)
+        with mock.patch("run._process_is_alive", return_value=False):
+            with self.assertRaisesRegex(RunnerError, "successful launch intent"):
+                prepare_darwin_transaction(
+                    self.output, transaction, 12345, 86,
+                    self.cases, lambda: None,
+                )
+        journal = json.loads((self.output / JOURNAL).read_text())
+        self.assertEqual(journal["state"], "RUNNING")
+        self.assertEqual(journal["child_pid"], 12345)
+        self.assertIsNone(journal["record_sha256"])
+
+    def test_postflight_failure_never_prepares_result(self):
+        from run import JOURNAL, record_darwin_child_pid, prepare_darwin_transaction
+        with mock.patch("run.platform_name", return_value="darwin"):
+            transaction = self.begin()
+        stage = self.output / transaction["staging_path"]
+        stage.write_text(json.dumps(result_document(instrumented=False)))
+        record_darwin_child_pid(self.output, transaction, 12345)
+        with mock.patch("run._process_is_alive", return_value=False):
+            with self.assertRaisesRegex(RunnerError, "host identity changed"):
+                prepare_darwin_transaction(
+                    self.output, transaction, 12345, 0, self.cases,
+                    lambda: (_ for _ in ()).throw(RunnerError("host identity changed")),
+                )
+        journal = json.loads((self.output / JOURNAL).read_text())
+        self.assertEqual(journal["state"], "RUNNING")
+        self.assertIsNone(journal["record_sha256"])
+
+    def test_successful_ordinary_child_is_durably_prepared(self):
+        from run import JOURNAL, run_darwin_child, digest
+        document = result_document(instrumented=False)
+        preflight = mock.Mock()
+        postflight = mock.Mock()
+        with mock.patch("run.platform_name", return_value="darwin"):
+            transaction = self.begin()
+            stage = self.output / transaction["staging_path"]
+            child = mock.Mock(pid=12345)
+
+            def spawn(args, **kwargs):
+                journal = json.loads((self.output / JOURNAL).read_text())
+                self.assertEqual(journal["state"], "RUNNING")
+                self.assertEqual(journal["child_pid"], 0)
+                self.assertEqual(args, self.args)
+                self.assertEqual(kwargs["env"], self.environment)
+                self.assertTrue(kwargs["start_new_session"])
+                self.assertEqual(args[0], str(self.binary))
+                self.assertIn("--benchmark_out=" + str(stage), args)
+                preflight.assert_called_once_with()
                 return child
 
-            prior_pause = run._PAUSE_SIGNAL
-            run._PAUSE_SIGNAL = False
-            try:
-                with mock.patch.object(run, "platform_name", return_value="darwin"), \
-                     mock.patch("run.subprocess.Popen", side_effect=fake_popen):
-                    provenance_info = run.run_observed_child(
-                        ["benchmark", "--benchmark_out=" + str(output / transaction["staging_path"])],
-                        output, transaction, binary, build_provenance
-                    )
-                    raw_result = run.read_json(output / transaction["staging_path"], "fake child output")
-                    run.commit_observed_result(
-                        output, identity, expected, records, transaction, child.pid,
-                        raw_result, provenance_info, [CASE], build_provenance,
-                    )
-                self.assertEqual(child.wait_calls, 1)
-                self.assertTrue(child.kwargs["start_new_session"])
-                self.assertTrue(run._PAUSE_SIGNAL)
-                self.assertIn(measurement, records)
-                self.assertTrue((output / records[measurement]["path"]).is_file())
-                self.assertTrue((output / records[measurement]["provenance_path"]).is_file())
-                self.assertFalse((output / run.JOURNAL).exists())
-            finally:
-                run._PAUSE_SIGNAL = prior_pause
-
-    def test_observed_running_intent_recovers_only_after_child_exit_without_reexecution(self):
-        import run
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            (output / ".staging").mkdir()
-            (output / "raw").mkdir()
-            expected = {"Debug-timing/000-00.json"}
-            records = {}
-            write_manifest(output, IDENTITY_DIGEST, records, expected)
-            document, binary, build_provenance, identity, measurement, build_id = (
-                self._sidecar_fixture(output)
-            )
-            (output / "identity.json").write_bytes(canonical({
-                "builds": {"Debug-timing": build_provenance},
-            }))
-            with mock.patch.object(run, "platform_name", return_value="darwin"):
-                transaction = run.begin_observed_transaction(
-                    output, identity, expected, records, measurement,
-                    CASE, 0, build_provenance,
-                )
-            child_pid = 99999999
-            document["child_pid"] = child_pid
-            document["benchmark_case"] = CASE
-            for key in ("initial_mappings", "final_mappings", "mappings"):
-                for mapping in document[key]:
-                    mapping["pid"] = child_pid
-            from run import digest, validate_child_sidecar
-            summary = validate_child_sidecar(
-                document, child_pid=child_pid, binary=binary,
-                executable_sha256=digest(binary), identity_digest=identity,
-                measurement_id=measurement, build_snapshot_id=build_id,
-                benchmark_case=CASE, repetition=0, build_provenance=build_provenance,
-            )
-            envelope = {
-                "wrapper_version": 1, "child_sidecar": document,
-                "child_sidecar_sha256": hashlib.sha256(canonical(document)).hexdigest(),
-                "file_hashes": summary["file_hashes"],
-                "resolved_dependencies": summary["resolved_dependencies"],
-                "cache_files": summary["cache_files"],
-            }
-            (output / transaction["staging_path"]).write_bytes(
-                canonical(result_document(instrumented=False))
-            )
-            (output / transaction["provenance_staging_path"]).write_bytes(canonical(envelope))
-            with mock.patch.object(run, "_process_is_alive", return_value=False):
-                unchanged = recover(
-                    output, identity, expected, cases=[CASE], apply=False,
-                    require_provenance=True,
-                )
-                self.assertEqual(unchanged, {})
-                journal = json.loads((output / run.JOURNAL).read_text())
+            def wait():
+                journal = json.loads((self.output / JOURNAL).read_text())
+                self.assertEqual(journal["child_pid"], 12345)
                 self.assertEqual(journal["state"], "RUNNING")
-                committed = recover(
-                    output, identity, expected, cases=[CASE], apply=True,
-                    require_provenance=True,
-                )
-            entry = committed[measurement]
-            self.assertTrue((output / entry["path"]).is_file())
-            self.assertTrue((output / entry["provenance_path"]).is_file())
-            self.assertFalse((output / run.JOURNAL).exists())
-            self.assertTrue(run.read_json(output / run.MANIFEST, "completed manifest")["complete"])
-            manifest_path = output / run.MANIFEST
-            raw_path = output / entry["path"]
-            provenance_path = output / entry["provenance_path"]
-            before = {
-                path: hashlib.sha256(path.read_bytes()).hexdigest()
-                for path in (manifest_path, raw_path, provenance_path)
-            }
-            verified = recover(
-                output, identity, expected, cases=[CASE], apply=False,
-                allow_completed=True, reject_pending=True, require_provenance=True,
-            )
-            self.assertEqual(verified, committed)
-            self.assertEqual(
-                recover(
-                    output, identity, expected, cases=[CASE], apply=False,
-                    allow_completed=True, reject_pending=True, require_provenance=True,
-                ),
-                committed,
-            )
-            after = {
-                path: hashlib.sha256(path.read_bytes()).hexdigest()
-                for path in (manifest_path, raw_path, provenance_path)
-            }
-            self.assertEqual(after, before)
-            with self.assertRaisesRegex(RunnerError, "cannot be resumed or extended"):
-                recover(
-                    output, identity, expected, cases=[CASE],
-                    require_provenance=True,
-                )
+                stage.write_text(json.dumps(document))
+                return 0
 
-    def test_observed_running_intent_refuses_a_live_child_or_missing_sidecar(self):
-        import run
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            (output / ".staging").mkdir()
-            (output / "raw").mkdir()
-            expected = {"Debug-timing/000-00.json"}
-            records = {}
-            write_manifest(output, IDENTITY_DIGEST, records, expected)
-            document, binary, build_provenance, identity, measurement, build_id = (
-                self._sidecar_fixture(output)
-            )
-            (output / "identity.json").write_bytes(canonical({
-                "builds": {"Debug-timing": build_provenance},
-            }))
-            with mock.patch.object(run, "platform_name", return_value="darwin"):
-                transaction = run.begin_observed_transaction(
-                    output, identity, expected, records, measurement,
-                    CASE, 0, build_provenance,
+            child.wait.side_effect = wait
+            with mock.patch("run.subprocess.Popen", side_effect=spawn) as popen, \
+                 mock.patch("run._process_is_alive", return_value=False):
+                result = run_darwin_child(
+                    self.args, self.output, transaction, self.binary,
+                    self.provenance, self.environment, self.cases,
+                    preflight, postflight,
                 )
-            (output / transaction["staging_path"]).write_bytes(
-                canonical(result_document(instrumented=False))
-            )
-            document["child_pid"] = 99999999
-            document["benchmark_case"] = CASE
-            for key in ("initial_mappings", "final_mappings", "mappings"):
-                for mapping in document[key]:
-                    mapping["pid"] = 99999999
-            from run import digest, validate_child_sidecar
-            summary = validate_child_sidecar(
-                document, child_pid=99999999, binary=binary,
-                executable_sha256=digest(binary), identity_digest=identity,
-                measurement_id=measurement, build_snapshot_id=build_id,
-                benchmark_case=CASE, repetition=0, build_provenance=build_provenance,
-            )
-            envelope = {
-                "wrapper_version": 1, "child_sidecar": document,
-                "child_sidecar_sha256": hashlib.sha256(canonical(document)).hexdigest(),
-                "file_hashes": summary["file_hashes"],
-                "resolved_dependencies": summary["resolved_dependencies"],
-                "cache_files": summary["cache_files"],
-            }
-            (output / transaction["provenance_staging_path"]).write_bytes(canonical(envelope))
-            with mock.patch.object(run, "_process_is_alive", return_value=True):
-                with self.assertRaisesRegex(RunnerError, "may still be running"):
-                    recover(output, identity, expected, cases=[CASE], require_provenance=True)
-            (output / transaction["provenance_staging_path"]).unlink()
-            with mock.patch.object(run, "_process_is_alive", return_value=False):
-                with self.assertRaisesRegex(RunnerError, "incomplete artifacts"):
-                    recover(output, identity, expected, cases=[CASE], require_provenance=True)
+            popen.assert_called_once()
+            child.wait.assert_called_once_with()
+            postflight.assert_called_once_with()
+        self.assertEqual(result, document)
+        journal = json.loads((self.output / JOURNAL).read_text())
+        self.assertEqual(journal, transaction)
+        self.assertEqual(journal["state"], "PREPARED")
+        self.assertEqual(journal["return_code"], 0)
+        self.assertEqual(journal["record_sha256"], digest(stage))
+        self.assertFalse((self.output / journal["raw_path"]).exists())
 
-    def test_observed_raw_and_sidecar_transaction_recovery_boundaries(self):
-        from run import store_result
-        for boundary in ("raw-published", "provenance-published",
-                         "manifest-committed", "journal-removed"):
-            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as temporary:
-                output = Path(temporary)
-                (output / ".staging").mkdir()
-                (output / "raw").mkdir()
-                expected = {"Debug-alloc/000-00.json", "Debug-alloc/000-01.json",
-                            "Debug-alloc/allocation-probe.json"}
-                records = {}
-                write_manifest(output, IDENTITY_DIGEST, records, expected)
-                sidecar_name = "b" * 32 + ".benchmark.provenance"
-                sidecar_relative = ".staging/" + sidecar_name
-                sidecar_payload = canonical({
-                    "status": "QUALIFIED", "identity_digest": IDENTITY_DIGEST,
-                    "measurement_id": "Debug-alloc/000-00.json",
-                })
-                (output / sidecar_relative).write_bytes(sidecar_payload)
-                provenance = {
-                    "staging_path": sidecar_relative,
-                    "sha256": hashlib.sha256(sidecar_payload).hexdigest(),
-                }
-                def fault(name):
-                    if name == boundary:
-                        raise RuntimeError("injected " + name)
-                with self.assertRaisesRegex(RuntimeError, "injected"):
-                    store_result(
-                        output, IDENTITY_DIGEST, expected, records,
-                        "Debug-alloc/000-00.json", result_document(),
-                        fault=fault, provenance=provenance,
-                    )
-                recovered = recover(output, IDENTITY_DIGEST, expected, apply=True)
-                entry = recovered["Debug-alloc/000-00.json"]
-                self.assertIn("provenance_sha256", entry)
-                self.assertTrue((output / entry["path"]).is_file())
-                self.assertEqual(
-                    hashlib.sha256((output / entry["provenance_path"]).read_bytes()).hexdigest(),
-                    entry["provenance_sha256"],
+    def test_wrong_argv_rejected_before_intent(self):
+        from run import JOURNAL
+        original = list(self.args)
+        variants = [
+            ["/usr/bin/true", *original[1:]],
+            [*original[:-1], "--benchmark_out=/tmp/wrong.benchmark"],
+            [*original, original[-1]],
+            original[:-1],
+        ]
+        with mock.patch("run.platform_name", return_value="darwin"):
+            for args in variants:
+                with self.subTest(args=args):
+                    self.args = args
+                    with self.assertRaisesRegex(RunnerError, "argv"):
+                        self.begin()
+                    self.assertFalse((self.output / JOURNAL).exists())
+
+    def test_unpinned_environment_rejected_before_intent(self):
+        from run import JOURNAL
+        with mock.patch("run.platform_name", return_value="darwin"), \
+             mock.patch("run.darwin_child_environment", return_value={"PATH": "/other"}):
+            with self.assertRaisesRegex(RunnerError, "pinned environment"):
+                self.begin()
+        self.assertFalse((self.output / JOURNAL).exists())
+
+    def test_prelaunch_pause_leaves_no_intent(self):
+        from run import JOURNAL, PauseRequested
+        boundary = mock.Mock(side_effect=PauseRequested())
+        with mock.patch("run.platform_name", return_value="darwin"):
+            with self.assertRaises(PauseRequested):
+                self.begin(boundary=boundary)
+            self.assertFalse((self.output / JOURNAL).exists())
+            transaction = self.begin()
+        boundary.assert_called_once_with()
+        self.assertEqual(transaction["child_pid"], 0)
+
+    def test_postflight_result_mutation_never_prepares(self):
+        from run import JOURNAL, record_darwin_child_pid, prepare_darwin_transaction
+        with mock.patch("run.platform_name", return_value="darwin"):
+            transaction = self.begin()
+        stage = self.output / transaction["staging_path"]
+        document = result_document(instrumented=False)
+        stage.write_text(json.dumps(document))
+        record_darwin_child_pid(self.output, transaction, 12345)
+
+        def mutate():
+            document["benchmarks"][0]["real_time"] = 20.0
+            stage.write_text(json.dumps(document))
+
+        with mock.patch("run._process_is_alive", return_value=False):
+            with self.assertRaisesRegex(RunnerError, "changed during postflight"):
+                prepare_darwin_transaction(
+                    self.output, transaction, 12345, 0, self.cases, mutate,
                 )
+        journal = json.loads((self.output / JOURNAL).read_text())
+        self.assertEqual(journal["state"], "RUNNING")
+        self.assertIsNone(journal["record_sha256"])
 
 
 class LifecycleContractTests(unittest.TestCase):
@@ -3163,6 +3576,760 @@ class FullRunnerFixtureIntegrationTests(unittest.TestCase):
             )
             self.assertTrue(completed["complete"])
             self.assertEqual(completed["actual_count"], 38)
+
+
+class DarwinFakeLifecycleIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        import run
+
+        self.run = run
+        self.fixture = FullRunnerFixtureIntegrationTests(
+            "test_catalog_ignores_realistic_stderr_warnings"
+        )
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.tearDown)
+
+        self.fixture.platform_patch.stop()
+        self.fixture.platform_patch = mock.patch(
+            "run.platform_name", return_value="darwin"
+        )
+        self.fixture.platform_patch.start()
+
+        self.output = self.fixture.output
+        self.root = self.fixture.root
+        self.cases = sorted(run.matrix())
+        self.smoke_cases = sorted(run.smoke_matrix())
+
+        # Preserve the module-level child environment across tests.
+        self._missing = object()
+        previous = getattr(run, "_DARWIN_CHILD_ENV", self._missing)
+        if isinstance(previous, dict):
+            previous = dict(previous)
+        self._previous_child_env = previous
+
+        def restore_child_environment():
+            if self._previous_child_env is self._missing:
+                if hasattr(run, "_DARWIN_CHILD_ENV"):
+                    delattr(run, "_DARWIN_CHILD_ENV")
+            else:
+                run._DARWIN_CHILD_ENV = self._previous_child_env
+
+        self.addCleanup(restore_child_environment)
+
+        self.host = json.loads(self.fixture.env["GE_FIXTURE_HOST"])
+        self.git = json.loads(self.fixture.env["GE_FIXTURE_GIT"])
+
+        self.providers = {
+            "root_override": self.root,
+            "host_provider": lambda: self.host,
+            "git_provider": lambda ignored: self.git,
+            "observations_provider": lambda: {"meminfo": "MemFree: 1"},
+        }
+
+        # The real Darwin environment projection excludes these fixture-only
+        # variables. All fake tools therefore use embedded absolute paths.
+        self.fixture.env = {
+            key: value
+            for key, value in self.fixture.env.items()
+            if not key.startswith("DYLD_")
+        }
+
+        self._install_fake_cmake()
+        self._install_fake_benchmark()
+
+    def _install_fake_cmake(self):
+        fixture = self.fixture
+        compiler = str(fixture.compiler.resolve())
+        archive = str(fixture.archive.resolve())
+        binary_source = str(
+            Path(fixture.env["GE_FIXTURE_BINARY_SOURCE"]).resolve()
+        )
+
+        script = textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json
+            import shutil
+            import sys
+            from pathlib import Path
+
+            COMPILER = {compiler!r}
+            ARCHIVE = {archive!r}
+            BINARY_SOURCE = {binary_source!r}
+
+            args = sys.argv[1:]
+
+            if args == ["--version"]:
+                print("cmake version 3.30.0-fixture")
+                raise SystemExit(0)
+
+            if "--preset" in args:
+                build = Path(args[args.index("-B") + 1])
+                build.mkdir(parents=True, exist_ok=True)
+
+                (build / "CMakeCache.txt").write_text(
+                    "CMAKE_CXX_COMPILER:FILEPATH=" + COMPILER + "\\n"
+                    "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\\n",
+                    encoding="utf-8",
+                )
+
+                (build / "compile_commands.json").write_text(
+                    json.dumps([{{
+                        "directory": str(build),
+                        "file": "fixture.cpp",
+                        "command": COMPILER + " -std=c++23 -c fixture.cpp",
+                    }}]),
+                    encoding="utf-8",
+                )
+
+                print("configured")
+                raise SystemExit(0)
+
+            if "--build" in args:
+                build = Path(args[args.index("--build") + 1])
+                target = (
+                    build / "CMakeFiles"
+                    / "GraphicsEngineBenchmarks.dir"
+                )
+                target.mkdir(parents=True, exist_ok=True)
+
+                binary = build / "GraphicsEngineBenchmarks"
+
+                (target / "link.txt").write_text(
+                    COMPILER + " -o " + str(binary) + " " + ARCHIVE,
+                    encoding="utf-8",
+                )
+
+                shutil.copyfile(BINARY_SOURCE, binary)
+                binary.chmod(0o755)
+
+                print("built")
+                raise SystemExit(0)
+
+            raise SystemExit("unexpected fake CMake arguments: " + repr(args))
+        """)
+
+        fixture._write_tool("cmake", script)
+
+    def _install_fake_benchmark(self):
+        invocation_log = str(self.fixture.invocations.resolve())
+        cases = self.cases
+
+        script = textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json
+            import sys
+            from pathlib import Path
+
+            CASES = {cases!r}
+            INVOCATIONS = {invocation_log!r}
+
+            if "--benchmark_list_tests=true" in sys.argv:
+                print("\\n".join(CASES))
+                raise SystemExit(0)
+
+            pattern = next(
+                item.split("=", 1)[1]
+                for item in sys.argv
+                if item.startswith("--benchmark_filter=")
+            )
+
+            case = (
+                "BM_EcsAllocationProbe"
+                if "AllocationProbe" in pattern
+                else pattern[1:-1]
+            )
+
+            output = Path(next(
+                item.split("=", 1)[1]
+                for item in sys.argv
+                if item.startswith("--benchmark_out=")
+            ))
+
+            label = Path(__file__).parent.parent.name
+
+            with open(INVOCATIONS, "a", encoding="utf-8") as stream:
+                stream.write(label + ":" + case + "\\n")
+
+            record = {{
+                "name": case,
+                "run_name": case,
+                "run_type": "iteration",
+                "iterations": 1,
+                "error_occurred": False,
+            }}
+
+            if case != "BM_EcsAllocationProbe":
+                instrumented = "-alloc" in label
+                record.update({{
+                    "real_time": 1.0,
+                    "time_unit": "ns",
+                    "items_per_second": 1.0,
+                    "process_peak_rss_available": 1,
+                    "process_peak_rss_bytes": 4096,
+                    "allocations_available": int(instrumented),
+                }})
+
+                if instrumented:
+                    record["cpp_new_calls_per_iteration"] = 0.0
+
+            output.write_text(
+                json.dumps({{"benchmarks": [record]}}),
+                encoding="utf-8",
+            )
+        """)
+
+        source = Path(self.fixture.env["GE_FIXTURE_BINARY_SOURCE"])
+        source.write_text(script, encoding="utf-8")
+
+    def _dependency_state(self, build, binary):
+        return {
+            "runtime_inspection": "synthetic Darwin dependency inspection\n",
+            "dependencies": [
+                {
+                    "path": str(self.fixture.shared.resolve()),
+                    "sha256": hashlib.sha256(
+                        self.fixture.shared.read_bytes()
+                    ).hexdigest(),
+                },
+            ],
+        }
+
+    def _invoke(self, mode, pause_after=None):
+        self.run._PAUSE_SIGNAL = False
+
+        args = [
+            str(self.output),
+            "--smoke",
+            "--repetitions", "1",
+            "--min-time", "0.001s",
+        ]
+
+        if mode != "prepare":
+            args.append("--resume")
+
+        def fault_hook(record_id):
+            if record_id == pause_after:
+                self.run.pause_session(self.output)
+
+        return self.run._main_legacy(
+            args,
+            **self.providers,
+            fault_hook=fault_hook if pause_after is not None else None,
+            lifecycle_mode=mode,
+            lifecycle=self.run.Lifecycle(self.output, None),
+        )
+
+    def test_prepare_pause_resume_final_pause_and_read_only_verify(self):
+        run = self.run
+
+        with mock.patch.dict(os.environ, self.fixture.env), \
+             mock.patch(
+                 "run.dependency_state",
+                 side_effect=self._dependency_state,
+             ):
+
+            # 1. Preparation: four actual fake builds and catalog checks.
+            prepared = self._invoke("prepare")
+            self.assertEqual(prepared["status"], "PREPARED")
+            self.assertEqual(prepared["actual_count"], 0)
+
+            expected = run.planned(run.smoke_matrix(), 1)
+            ordered = run.ordered_measurement_ids(expected)
+
+            self.assertEqual(len(ordered), 38)
+
+            # Nine Debug-timing records precede the Debug-alloc probe.
+            first_timing = ordered[0]
+            allocation_probe = next(
+                record_id
+                for record_id in ordered
+                if record_id.endswith("/allocation-probe.json")
+            )
+
+            self.assertEqual(
+                ordered.index(allocation_probe), 9
+            )
+
+            final_record = ordered[-1]
+
+            # 2. First durable timing commit, then pause.
+            first_pause = self._invoke(
+                "run", pause_after=first_timing
+            )
+
+            self.assertEqual(first_pause["status"], "PAUSED")
+            self.assertEqual(first_pause["actual_count"], 1)
+            self.assertFalse(
+                (self.output / run.JOURNAL).exists()
+            )
+
+            state = json.loads(
+                (self.output / run.LIFECYCLE_STATE).read_text()
+            )
+            self.assertEqual(state["status"], "PAUSED")
+            self.assertEqual(
+                state["next_record_id"],
+                ordered[1],
+            )
+
+            # 3. Resume through remaining timing records and allocation probe.
+            second_pause = self._invoke(
+                "run", pause_after=allocation_probe
+            )
+
+            self.assertEqual(second_pause["status"], "PAUSED")
+            self.assertEqual(second_pause["actual_count"], 10)
+            self.assertFalse(
+                (self.output / run.JOURNAL).exists()
+            )
+
+            state = json.loads(
+                (self.output / run.LIFECYCLE_STATE).read_text()
+            )
+            self.assertEqual(state["status"], "PAUSED")
+            self.assertEqual(
+                state["next_record_id"],
+                ordered[10],
+            )
+
+            # 4. Final record requests pause after its durable commit.
+            final_pause = self._invoke(
+                "run", pause_after=final_record
+            )
+
+            self.assertTrue(final_pause["complete"])
+            self.assertEqual(final_pause["status"], "COMPLETE")
+            self.assertEqual(final_pause["actual_count"], 38)
+            self.assertEqual(final_pause["expected_count"], 38)
+
+            self.assertFalse(
+                (self.output / run.JOURNAL).exists()
+            )
+            self.assertFalse(
+                (self.output / run.PAUSE_REQUEST).exists()
+            )
+            self.assertEqual(
+                list((self.output / run.STAGING).iterdir()),
+                [],
+            )
+
+            state = json.loads(
+                (self.output / run.LIFECYCLE_STATE).read_text()
+            )
+            self.assertEqual(state["status"], "COMPLETE")
+
+            manifest = json.loads(
+                (self.output / run.MANIFEST).read_text()
+            )
+            self.assertTrue(manifest["complete"])
+            self.assertEqual(manifest["actual_count"], 38)
+
+            raw_before = {
+                path.relative_to(self.output).as_posix(): path.read_bytes()
+                for path in (self.output / run.RAW).rglob("*")
+                if path.is_file()
+            }
+
+            self.assertEqual(len(raw_before), 38)
+
+            # Every manifest entry must be unique and point to a real file.
+            transaction_ids = [
+                entry["transaction_id"]
+                for entry in manifest["records"]
+            ]
+            self.assertEqual(
+                len(transaction_ids),
+                len(set(transaction_ids)),
+            )
+
+            # 5. Full read-only verification.
+            verified = self._invoke("verify")
+
+            self.assertTrue(verified["complete"])
+            self.assertEqual(verified["status"], "VERIFIED")
+            self.assertEqual(verified["actual_count"], 38)
+
+            raw_after = {
+                path.relative_to(self.output).as_posix(): path.read_bytes()
+                for path in (self.output / run.RAW).rglob("*")
+                if path.is_file()
+            }
+
+            self.assertEqual(raw_after, raw_before)
+
+            self.assertFalse(
+                (self.output / run.JOURNAL).exists()
+            )
+            self.assertEqual(
+                list((self.output / run.STAGING).iterdir()),
+                [],
+            )
+
+        # Preparation and verification must not launch measurement children.
+        invocations = self.fixture.invocations.read_text().splitlines()
+
+        self.assertEqual(len(invocations), 38)
+        self.assertEqual(len(invocations), len(set(invocations)))
+
+        # Check that both allocation probes and all ordinary measurements ran.
+        self.assertEqual(
+            sum("BM_EcsAllocationProbe" in item for item in invocations),
+            2,
+        )
+        self.assertEqual(
+            sum("BM_EcsAllocationProbe" not in item for item in invocations),
+            36,
+        )
+
+    def test_normal_run_performs_final_full_audit(self):
+        run = self.run
+        self._invoke("prepare")
+        completed = self._invoke("run")
+        self.assertTrue(completed["complete"])
+        state = run.read_json(self.output / run.LIFECYCLE_STATE, "lifecycle state")
+        self.assertEqual(state["status"], "COMPLETE")
+        manifest = run.read_json(self.output / run.MANIFEST, "manifest")
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(manifest["actual_count"], 38)
+
+    def test_corrupt_early_raw_record_blocks_normal_completion(self):
+        run = self.run
+        self._invoke("prepare")
+        ordered = run.ordered_measurement_ids(run.planned(run.smoke_matrix(), 1))
+        corrupted = {}
+
+        def corrupt_after_first_commit(record_id):
+            if record_id != ordered[0] or corrupted:
+                return
+            manifest = run.read_json(self.output / run.MANIFEST, "manifest")
+            entry = next(item for item in manifest["records"] if item["record_id"] == record_id)
+            path = self.output / entry["path"]
+            path.write_bytes(path.read_bytes() + b"\ncorrupted-after-commit")
+            corrupted["path"] = path
+            corrupted["bytes"] = path.read_bytes()
+
+        args = [str(self.output), "--smoke", "--repetitions", "1", "--min-time", "0.001s", "--resume"]
+        with self.assertRaisesRegex(RunnerError, "raw|payload|hash|checksum"):
+            run._main_legacy(
+                args, **self.providers, fault_hook=corrupt_after_first_commit,
+                lifecycle_mode="run", lifecycle=run.Lifecycle(self.output, None),
+            )
+        self.assertTrue(corrupted)
+        self.assertEqual(corrupted["path"].read_bytes(), corrupted["bytes"])
+        state = run.read_json(self.output / run.LIFECYCLE_STATE, "lifecycle state")
+        self.assertNotEqual(state["status"], "COMPLETE")
+        self.assertFalse((self.output / run.JOURNAL).exists())
+        self.assertEqual(list((self.output / run.STAGING).iterdir()), [])
+
+    def test_power_source_change_during_child_blocks_commit(self):
+        run = self.run
+        def observed_power():
+            invocations = self.fixture.invocations
+            count = len(invocations.read_text().splitlines()) if invocations.exists() else 0
+            source = "Battery Power" if count else "AC Power"
+            return {"source": source, "effective_mode": {"powermode": "2"}}
+
+        with mock.patch("run.darwin_power_state", side_effect=observed_power):
+            self._invoke("prepare")
+            with self.assertRaisesRegex(RunnerError, "power condition changed"):
+                self._invoke("run")
+        manifest = run.read_json(self.output / run.MANIFEST, "manifest")
+        self.assertEqual(manifest["actual_count"], 0)
+        self.assertEqual(list((self.output / run.RAW).rglob("*.json")), [])
+
+    def test_power_mode_change_during_child_blocks_commit(self):
+        run = self.run
+        def observed_power():
+            invocations = self.fixture.invocations
+            count = len(invocations.read_text().splitlines()) if invocations.exists() else 0
+            mode = "0" if count else "2"
+            return {"source": "AC Power", "effective_mode": {"powermode": mode}}
+
+        with mock.patch("run.darwin_power_state", side_effect=observed_power):
+            self._invoke("prepare")
+            with self.assertRaisesRegex(RunnerError, "power condition changed"):
+                self._invoke("run")
+        manifest = run.read_json(self.output / run.MANIFEST, "manifest")
+        self.assertEqual(manifest["actual_count"], 0)
+        self.assertEqual(list((self.output / run.RAW).rglob("*.json")), [])
+
+    def test_resume_power_mismatch_follows_read_only_recovery(self):
+        run = self.run
+        self._invoke("prepare")
+        manifest_before = (self.output / run.MANIFEST).read_bytes()
+        original_recover = run.recover
+        calls = []
+
+        def observe_recover(*args, **kwargs):
+            calls.append(dict(kwargs))
+            return original_recover(*args, **kwargs)
+
+        changed = {"source": "Battery Power", "effective_mode": {"powermode": "2"}}
+        with mock.patch("run.recover", side_effect=observe_recover), \
+             mock.patch("run.darwin_power_state", return_value=changed):
+            with self.assertRaisesRegex(RunnerError, "power condition changed"):
+                self._invoke("run")
+        self.assertTrue(calls)
+        self.assertTrue(all(call.get("apply") is False for call in calls))
+        self.assertEqual((self.output / run.MANIFEST).read_bytes(), manifest_before)
+
+
+# Inject a deterministic pmset-equivalent observation at the lifecycle fixture seam.
+# Individual tests can still override run.darwin_power_state with a nested mock.patch.
+_DarwinFakeLifecycleIntegrationTests_original_setUp = getattr(
+    DarwinFakeLifecycleIntegrationTests, "setUp", unittest.TestCase.setUp
+)
+
+def _darwin_fake_lifecycle_setUp_with_power(self):
+    _DarwinFakeLifecycleIntegrationTests_original_setUp(self)
+    power_patch = mock.patch(
+        "run.darwin_power_state",
+        return_value={"source": "AC Power", "effective_mode": {"powermode": "2"}},
+    )
+    power_patch.start()
+    self.addCleanup(power_patch.stop)
+    environment_patch = mock.patch.dict(os.environ, self.fixture.env)
+    environment_patch.start()
+    self.addCleanup(environment_patch.stop)
+    dependency_patch = mock.patch("run.dependency_state", side_effect=self._dependency_state)
+    dependency_patch.start()
+    self.addCleanup(dependency_patch.stop)
+
+DarwinFakeLifecycleIntegrationTests.setUp = _darwin_fake_lifecycle_setUp_with_power
+
+
+class DarwinPowerStateTests(unittest.TestCase):
+    @staticmethod
+    def outputs(source="AC Power", mode_line="powermode 2"):
+        battery = f"Now drawing from '{source}'\n -InternalBattery-0 95%; AC attached; present: true\n"
+        settings = "System-wide power settings:\n  SleepDisabled 0\nCurrently in use:\n  sleep 10\n  " + mode_line + "\n"
+        return battery, settings
+
+    def test_reads_powermode_variant(self):
+        from run import darwin_power_state
+        battery, settings = self.outputs()
+        with mock.patch("run.platform_name", return_value="darwin"), \
+             mock.patch("run.command", side_effect=[battery, settings]) as command:
+            self.assertEqual(darwin_power_state(), {
+                "source": "AC Power", "effective_mode": {"powermode": "2"},
+            })
+        self.assertEqual(command.call_args_list, [
+            mock.call(["pmset", "-g", "batt"]), mock.call(["pmset", "-g", "live"]),
+        ])
+
+    def test_reads_low_power_mode_variant_without_guessing_powermode(self):
+        from run import darwin_power_state
+        battery, settings = self.outputs(mode_line="lowpowermode 1")
+        with mock.patch("run.platform_name", return_value="darwin"), \
+             mock.patch("run.command", side_effect=[battery, settings]):
+            self.assertEqual(darwin_power_state()["effective_mode"], {"lowpowermode": "1"})
+
+    def test_ac_to_battery_change_is_rejected(self):
+        import run
+        from run import canonical, verify_darwin_power_state
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            pinned = {"source": "AC Power", "effective_mode": {"powermode": "2"}}
+            (output / "host-observations.json").write_bytes(canonical({"darwin_power_state": pinned}))
+            (output / run.IDENTITY).write_bytes(canonical({"power_observation_sha256": hashlib.sha256(canonical(pinned)).hexdigest()}))
+            changed = {"source": "Battery Power", "effective_mode": {"powermode": "2"}}
+            with mock.patch("run.platform_name", return_value="darwin"), \
+                 mock.patch("run.darwin_power_state", return_value=changed):
+                with self.assertRaisesRegex(RunnerError, "power condition changed"):
+                    verify_darwin_power_state(output)
+
+    def test_mode_change_is_rejected(self):
+        import run
+        from run import canonical, verify_darwin_power_state
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            pinned = {"source": "AC Power", "effective_mode": {"powermode": "2"}}
+            (output / "host-observations.json").write_bytes(canonical({"darwin_power_state": pinned}))
+            (output / run.IDENTITY).write_bytes(canonical({"power_observation_sha256": hashlib.sha256(canonical(pinned)).hexdigest()}))
+            changed = {"source": "AC Power", "effective_mode": {"powermode": "0"}}
+            with mock.patch("run.platform_name", return_value="darwin"), \
+                 mock.patch("run.darwin_power_state", return_value=changed):
+                with self.assertRaisesRegex(RunnerError, "power condition changed"):
+                    verify_darwin_power_state(output)
+
+    def test_tampered_pinned_observation_is_rejected(self):
+        import run
+        from run import canonical, verify_darwin_power_state
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            pinned = {"source": "AC Power", "effective_mode": {"powermode": "2"}}
+            (output / "host-observations.json").write_bytes(canonical({"darwin_power_state": pinned}))
+            digest = hashlib.sha256(canonical(pinned)).hexdigest()
+            (output / run.IDENTITY).write_bytes(canonical({"power_observation_sha256": digest}))
+            altered = {"source": "Battery Power", "effective_mode": {"powermode": "2"}}
+            (output / "host-observations.json").write_bytes(canonical({"darwin_power_state": altered}))
+            with mock.patch("run.platform_name", return_value="darwin"):
+                with self.assertRaisesRegex(RunnerError, "integrity mismatch"):
+                    verify_darwin_power_state(output)
+
+    def test_malformed_or_unavailable_power_output_fails_closed(self):
+        from run import darwin_power_state
+        battery, settings = self.outputs()
+        cases = (
+            ("Now drawing from 'Unknown Power'\n", settings),
+            (battery, "Currently in use:\n  sleep 10\n"),
+            (battery, "Currently in use:\n  powermode 7\n"),
+        )
+        for source_output, settings_output in cases:
+            with self.subTest(source=source_output, settings=settings_output):
+                with mock.patch("run.platform_name", return_value="darwin"), \
+                     mock.patch("run.command", side_effect=[source_output, settings_output]):
+                    with self.assertRaises(RunnerError):
+                        darwin_power_state()
+        with mock.patch("run.platform_name", return_value="darwin"), \
+             mock.patch("run.command", side_effect=RunnerError("pmset unavailable")):
+            with self.assertRaisesRegex(RunnerError, "pmset unavailable"):
+                darwin_power_state()
+
+
+
+class DarwinRecoveryDispatchTests(unittest.TestCase):
+    def test_darwin_recovery_cannot_be_bypassed_by_false_flag(self):
+        import run
+
+        marker = object()
+        with (
+            mock.patch("run.platform_name", return_value="darwin"),
+            mock.patch("run.recover_darwin_session", return_value=marker) as recovery,
+        ):
+            result = run.recover(
+                Path("unused-session"),
+                "a" * 64,
+                set(),
+                require_provenance=False,
+            )
+
+        self.assertIs(result, marker)
+        recovery.assert_called_once()
+
+    def test_non_darwin_rejects_darwin_provenance_request_without_mutation(self):
+        import run
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "unused-session"
+
+            with (
+                mock.patch("run.platform_name", return_value="linux"),
+                mock.patch("run.recover_darwin_session") as recovery,
+            ):
+                with self.assertRaisesRegex(
+                    RunnerError, "non-Darwin platform"
+                ):
+                    run.recover(
+                        output,
+                        "a" * 64,
+                        set(),
+                        require_provenance=True,
+                    )
+
+            recovery.assert_not_called()
+            self.assertFalse(output.exists())
+
+
+class LegacyJournalRecoveryTests(TransactionFixture):
+    def _snapshot_all(self):
+        snapshot = {}
+        for path in sorted(self.output.rglob("*")):
+            relative = path.relative_to(self.output).as_posix()
+            if path.is_symlink():
+                snapshot[relative] = ("symlink", os.readlink(path))
+            elif path.is_dir():
+                snapshot[relative] = ("directory", None)
+            elif path.is_file():
+                snapshot[relative] = ("file", path.read_bytes())
+            else:
+                snapshot[relative] = ("other", None)
+        return snapshot
+
+    def test_legacy_observer_journal_is_rejected_without_mutation(self):
+        import copy
+        import run
+        from run import JOURNAL, canonical, read_json
+
+        def interrupt_after_durable_journal(event):
+            if event == "journal-durable":
+                raise RuntimeError("simulated interruption")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
+            self.store(fault=interrupt_after_durable_journal)
+
+        journal_path = self.output / JOURNAL
+        original_journal_bytes = journal_path.read_bytes()
+        original_journal = read_json(journal_path, "journal")
+
+        legacy_fields = {
+            "provenance_staging_path": "raw/legacy-sidecar.json",
+            "provenance_raw_path": "raw/legacy-sidecar.json",
+            "provenance_sha256": "0" * 64,
+        }
+
+        for field, value in legacy_fields.items():
+            with self.subTest(field=field):
+                journal = copy.deepcopy(original_journal)
+                journal[field] = value
+                journal_path.write_bytes(canonical(journal))
+
+                before = self._snapshot_all()
+                records_before = copy.deepcopy(self.records)
+
+                for apply in (False, True):
+                    with self.assertRaisesRegex(
+                        RunnerError, "journal schema invalid"
+                    ):
+                        run.recover(
+                            self.output,
+                            IDENTITY_DIGEST,
+                            self.expected,
+                            apply=apply,
+                        )
+
+                    self.assertEqual(self._snapshot_all(), before)
+                    self.assertEqual(self.records, records_before)
+
+                events = []
+
+                with self.assertRaisesRegex(
+                    RunnerError,
+                    "legacy observer sidecar journal is incompatible",
+                ):
+                    run.commit_transaction(
+                        self.output,
+                        journal,
+                        self.records,
+                        self.expected,
+                        fault=lambda event: events.append(event),
+                    )
+
+                self.assertEqual(events, [])
+                self.assertEqual(self._snapshot_all(), before)
+                self.assertEqual(self.records, records_before)
+
+        # Restore the authentic journal and prove ordinary Linux recovery
+        # still commits the original durable transaction successfully.
+        journal_path.write_bytes(original_journal_bytes)
+
+        recovered = self.recover()
+
+        record_id = "Debug-alloc/000-00.json"
+        self.assertIn(record_id, recovered)
+        self.assertEqual(recovered[record_id]["record_id"], record_id)
+
+        committed_path = self.output / recovered[record_id]["path"]
+        self.assertTrue(committed_path.is_file())
+        self.assertFalse(
+            (self.output / original_journal["staging_path"]).exists()
+        )
+        self.assertFalse(journal_path.exists())
+
+        self.assertEqual(
+            self.records,
+            records_before,
+        )
 
 
 if __name__ == "__main__":
