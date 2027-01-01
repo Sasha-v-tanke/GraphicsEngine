@@ -388,22 +388,23 @@ def _reserved_job(root: Path, status: str) -> tuple[JobStore, JobImport]:
 
 
 _RESERVATION_PROCESS = """
+import asyncio
 import json
 import os
 import sys
 from pathlib import Path
-from uuid import UUID
 
-from performance_hub.application.import_service import JobImport, finalize_job_run
-from performance_hub.application.job_state import FailureStep, JobFailure, JobState
+from performance_hub.application.job_runner import JobRunner
+from performance_hub.application.job_state import JobState
 from performance_hub.application.job_store import JobStore
-from performance_hub.application.presets import RunConfig
+from performance_hub.application.presets import PresetsService, RunConfig
+from performance_hub.config import Settings
 
-phase, root, native_import, job_id, snapshot, reason = sys.argv[1:]
+phase, root, native_import, snapshot = sys.argv[1:]
 root = Path(root)
 root.mkdir(parents=True, exist_ok=True)
-store = JobStore(root)
 if phase == 'reserve':
+    store = JobStore(root)
     record = store.create(RunConfig.model_validate_json(snapshot))
     store.update(record.id, JobState('running'), None)
     row = store.get(record.id)
@@ -411,23 +412,18 @@ if phase == 'reserve':
     print(json.dumps({'job_id': str(record.id), 'run_id': row['run_link_id']}), flush=True)
     os._exit(86)
 
-row = store.get(UUID(job_id))
-assert row is not None and row['run_id'] is None
-job = JobImport(
-    UUID(job_id), json.loads(row['snapshot']), UUID(row['run_link_id']),
-    row['created_at'], row['started_at'],
-)
-outcome = finalize_job_run(root, Path(native_import), job, 'failed', reason)
-store.update(job.job_id, JobState('failed', JobFailure(FailureStep.EXECUTION, reason)), None)
-store.publish_run(job.job_id, outcome.run_id)
-print(json.dumps({'run_id': outcome.run_id, 'status': outcome.status,
-                  'failure_reason': outcome.failure_reason}), flush=True)
-store.close()
+settings = Settings(repository_root=root.parent, data_root=root, native_import=Path(native_import))
+presets = PresetsService(root, settings.repository_root)
+runner = JobRunner(settings, presets, Path(native_import))
+async def recover():
+    await runner.start()
+    await runner.shutdown()
+asyncio.run(recover())
 """
 
 
 def _reservation_child(
-    phase: str, root: Path, native_import: Path, job_id: str, reason: str
+    phase: str, root: Path, native_import: Path
 ) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     source = str(Path(__file__).resolve().parents[1] / "src")
@@ -442,9 +438,7 @@ def _reservation_child(
             phase,
             str(root),
             str(native_import),
-            job_id,
             _reservation_snapshot().model_dump_json(),
-            reason,
         ],
         env=environment,
         capture_output=True,
@@ -469,25 +463,39 @@ def test_real_native_terminal_lifecycle_recovers_each_crash_window(
     reason = "execution: process exited during native lifecycle test"
 
     if crash_point == "reservation-before-ensure":
-        reserved = _reservation_child("reserve", root, native_import, "", reason)
+        reserved = _reservation_child("reserve", root, native_import)
         assert reserved.returncode == 86, reserved.stderr
         identity = json.loads(reserved.stdout)
         assert not (root / "performance-hub.sqlite3").exists()
-        recovered = _reservation_child("recover", root, native_import, identity["job_id"], reason)
+        recovered = _reservation_child("recover", root, native_import)
         assert recovered.returncode == 0, recovered.stderr
-        assert json.loads(recovered.stdout) == {
-            "run_id": identity["run_id"],
-            "status": "failed",
-            "failure_reason": reason,
-        }
+        assert not recovered.stdout
         with closing(sqlite3.connect(root / "jobs.sqlite3")) as db:
             assert db.execute(
-                "SELECT run_link_id,run_id,status FROM jobs WHERE id=?", (identity["job_id"],)
-            ).fetchone() == (identity["run_id"], identity["run_id"], "failed")
+                "SELECT id,run_link_id,run_id,status,failure_step,failure_message,ended_at "
+                "FROM jobs"
+            ).fetchall() == [
+                (
+                    identity["job_id"],
+                    identity["run_id"],
+                    identity["run_id"],
+                    "interrupted",
+                    None,
+                    None,
+                    None,
+                )
+            ]
         with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
             assert db.execute(
                 "SELECT run_id,status,failure_reason,canonical_job_id FROM runs"
-            ).fetchall() == [(identity["run_id"], "failed", reason, identity["job_id"])]
+            ).fetchall() == [
+                (
+                    identity["run_id"],
+                    "interrupted",
+                    "interrupted while backend was unavailable",
+                    identity["job_id"],
+                )
+            ]
         return
 
     store, job = _reserved_job(root, "running")

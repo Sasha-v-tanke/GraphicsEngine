@@ -532,7 +532,7 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                   "INSERT INTO metric_aggregates VALUES('legacy-staged','[\"Stage\",\"cpu\"]','frame_time','mean',17);"
                   "INSERT INTO metric_aggregates VALUES('legacy-failed','[\"Failed\",\"cpu\"]','frame_time','max',23);"
                   "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
-                  "VALUES('legacy-run','legacy.txt','fnv1a64:0',12,'text');"
+                  "VALUES('legacy-run','legacy.txt','fnv1a64:a0f6535582e853a0',12,'text');"
                   "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
                   "VALUES('legacy-staged','legacy.txt','fnv1a64:staged',12,'text');"
                   "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
@@ -612,7 +612,7 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                     "FROM artifacts ORDER BY run_id",
                     {
                             "legacy-failed|legacy.txt|fnv1a64:failed|12|text",
-                            "legacy-run|legacy.txt|fnv1a64:0|12|text",
+                            "legacy-run|legacy.txt|fnv1a64:a0f6535582e853a0|12|text",
                             "legacy-staged|legacy.txt|fnv1a64:staged|12|text",
                     });
         expect_rows("SELECT job_id||'|'||metadata_json FROM job_metadata ORDER BY job_id",
@@ -765,7 +765,8 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
                                  &statement,
                                  nullptr) == SQLITE_OK);
         CHECK(sqlite3_step(statement) == SQLITE_ROW);
-        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) == "fnv1a64:0");
+        CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0))) ==
+              "fnv1a64:a0f6535582e853a0");
         CHECK(sqlite3_column_int(statement, 1) == 12);
         CHECK(std::string(reinterpret_cast<const char*>(sqlite3_column_text(statement, 2))) == "text");
         sqlite3_finalize(statement);
@@ -776,7 +777,15 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
     CHECK(migrated.has_value());
     CHECK(std::filesystem::exists(artifact));
     CHECK(std::filesystem::file_size(artifact) == 12);
+    {
+        std::ifstream file(artifact, std::ios::binary);
+        CHECK(std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()) == "legacy-bytes");
+    }
     CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
+    CHECK(Rows(raw,
+               "SELECT run_id,relative_path,content_hash,byte_size,type FROM artifacts WHERE run_id='legacy-run'") ==
+          (std::vector<std::vector<std::string>>{
+                  {"legacy-run", "legacy.txt", "fnv1a64:a0f6535582e853a0", "12", "text"}}));
     CHECK(sqlite3_prepare_v2(
                   raw,
                   "SELECT "
@@ -1346,6 +1355,11 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
             environment_fingerprint,build_fingerprint,run_config_json,history_seq,created_at_utc)
             VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','staged','runner',NULL,'job-b','rev-b',
                 'env-b','build-b','{"snapshot":"staged-v2"}',2,'2026-02-05T03:00:00Z');
+        INSERT INTO runs(run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,
+            environment_fingerprint,build_fingerprint,run_config_json,history_seq,created_at_utc)
+            VALUES('cccccccc-cccc-4ccc-8ccc-cccccccccccc','completed','import',
+                '2026-02-06T03:04:05Z','2026-02-06T03:05:05Z','job-c','rev-c',
+                'env-c','build-c','{"snapshot":"completed-v2"}',3,'2026-02-06T03:00:00Z');
         INSERT INTO run_cases VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','["Scene","cpu"]','measured');
         INSERT INTO run_cases VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','["Scene","cpu"]','measured');
         INSERT INTO metric_descriptors VALUES('frame_time','render','ns','minimize','mean');
@@ -1361,6 +1375,8 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
             'fnv1a64:a41dbb7831756ebd',15,'text');
         INSERT INTO artifacts VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','report.txt',
             'fnv1a64:a48a7451fdfd09b4',15,'text');
+        INSERT INTO artifacts VALUES('cccccccc-cccc-4ccc-8ccc-cccccccccccc','report.txt',
+            'fnv1a64:53104e0c08f3992f',18,'text');
         COMMIT;
     )sql";
     CHECK(sqlite3_exec(raw, downgrade, nullptr, nullptr, nullptr) == SQLITE_OK);
@@ -1368,8 +1384,10 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
     CHECK(sqlite3_close(raw) == SQLITE_OK);
     const auto artifact = root / "runs" / "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" / "report.txt";
     const auto staged_artifact = root / "runs" / "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" / "report.txt";
+    const auto completed_artifact = root / "runs" / "cccccccc-cccc-4ccc-8ccc-cccccccccccc" / "report.txt";
     std::filesystem::create_directories(artifact.parent_path());
     std::filesystem::create_directories(staged_artifact.parent_path());
+    std::filesystem::create_directories(completed_artifact.parent_path());
     {
         std::ofstream file(artifact, std::ios::binary);
         file << "failed-v2-bytes";
@@ -1377,6 +1395,10 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
     {
         std::ofstream file(staged_artifact, std::ios::binary);
         file << "staged-v2-bytes";
+    }
+    {
+        std::ofstream file(completed_artifact, std::ios::binary);
+        file << "completed-v2-bytes";
     }
     const auto read_bytes = [&] {
         std::ifstream file(database, std::ios::binary);
@@ -1399,6 +1421,7 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
         CHECK(read_bytes() == before);
         CHECK(std::filesystem::file_size(artifact) == 15);
         CHECK(std::filesystem::file_size(staged_artifact) == 15);
+        CHECK(std::filesystem::file_size(completed_artifact) == 18);
         {
             std::ifstream file(artifact, std::ios::binary);
             CHECK(std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()) ==
@@ -1408,6 +1431,11 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
             std::ifstream file(staged_artifact, std::ios::binary);
             CHECK(std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()) ==
                   "staged-v2-bytes");
+        }
+        {
+            std::ifstream file(completed_artifact, std::ios::binary);
+            CHECK(std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()) ==
+                  "completed-v2-bytes");
         }
     }
     auto migrated = ph::Storage::Open(root);
@@ -1428,7 +1456,7 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
     CHECK(sqlite3_column_int(check, 1) == 2);
     CHECK(sqlite3_column_int(check, 2) == 2);
     CHECK(sqlite3_column_int(check, 3) == 2);
-    CHECK(sqlite3_column_int(check, 4) == 2);
+    CHECK(sqlite3_column_int(check, 4) == 3);
     sqlite3_finalize(check);
     const auto expected_runs = std::vector{
             std::vector<std::string>{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -1535,19 +1563,34 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
                                      "fnv1a64:a48a7451fdfd09b4",
                                      "15",
                                      "text"},
+            std::vector<std::string>{"cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                                     "report.txt",
+                                     "fnv1a64:53104e0c08f3992f",
+                                     "18",
+                                     "text"},
     };
     CHECK(Rows(raw, "SELECT run_id,relative_path,content_hash,byte_size,type FROM artifacts ORDER BY run_id") ==
           expected_artifacts);
+    CHECK(Rows(raw, "SELECT status,source FROM runs WHERE run_id='cccccccc-cccc-4ccc-8ccc-cccccccccccc'") ==
+          (std::vector<std::vector<std::string>>{{"completed", "import"}}));
     CHECK(!std::filesystem::exists(artifact));
     CHECK(!std::filesystem::exists(staged_artifact));
+    CHECK(std::filesystem::exists(completed_artifact));
+    CHECK(std::filesystem::file_size(completed_artifact) == 18);
+    {
+        std::ifstream file(completed_artifact, std::ios::binary);
+        CHECK(std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()) ==
+              "completed-v2-bytes");
+    }
     CHECK(sqlite3_exec(raw, "UPDATE sqlite_sequence SET seq=0 WHERE name='artifacts'", nullptr, nullptr, nullptr) ==
           SQLITE_OK);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
     CHECK(!ph::Storage::Open(root).has_value());
     CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
-    CHECK(sqlite3_exec(raw, "UPDATE sqlite_sequence SET seq=1 WHERE name='artifacts'", nullptr, nullptr, nullptr) ==
+    CHECK(sqlite3_exec(raw, "UPDATE sqlite_sequence SET seq=3 WHERE name='artifacts'", nullptr, nullptr, nullptr) ==
           SQLITE_OK);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
+    CHECK(ph::Storage::Open(root).has_value());
 }
 } // namespace
 
