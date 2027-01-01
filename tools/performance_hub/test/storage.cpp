@@ -608,6 +608,15 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
             "create-tag-projection",
             "record-schema-version",
             "validate-schema",
+            "v3-create-replacements",
+            "v3-copy-rows",
+            "v3-drop-old-tables",
+            "v3-install-tables",
+            "v3-restore-indexes",
+            "v3-init-sequences",
+            "v3-record-version",
+            "v3-check-integrity",
+            "v3-validate-schema",
     };
     for (const char* phase: phases) {
         SetMigrationFailpoint(phase);
@@ -761,6 +770,57 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
     CHECK(sqlite3_column_type(statement, 6) == SQLITE_NULL);
     sqlite3_finalize(statement);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
+
+    CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 5> identity_columns{{
+            {"run_cases", "case_row_id"},
+            {"metric_descriptors", "descriptor_row_id"},
+            {"metric_samples", "sample_row_id"},
+            {"metric_aggregates", "aggregate_row_id"},
+            {"artifacts", "artifact_row_id"},
+    }};
+    for (const auto& [table, column]: identity_columns) {
+        const auto query = "SELECT COUNT(*),COUNT(DISTINCT " + std::string(column) + "),MIN(" + std::string(column) +
+                           "),MAX(" + std::string(column) + ") FROM " + std::string(table);
+        CHECK(sqlite3_prepare_v2(raw, query.c_str(), -1, &statement, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(statement, 0) == sqlite3_column_int(statement, 1));
+        CHECK(sqlite3_column_int(statement, 2) == 1);
+        CHECK(sqlite3_column_int(statement, 3) == sqlite3_column_int(statement, 0));
+        sqlite3_finalize(statement);
+        CHECK(sqlite3_prepare_v2(raw, "SELECT seq FROM sqlite_sequence WHERE name=?", -1, &statement, nullptr) ==
+              SQLITE_OK);
+        CHECK(sqlite3_bind_text(statement, 1, table.data(), static_cast<int>(table.size()), SQLITE_TRANSIENT) ==
+              SQLITE_OK);
+        CHECK(sqlite3_step(statement) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(statement, 0) >= 1);
+        sqlite3_finalize(statement);
+    }
+    CHECK(sqlite3_exec(raw, "VACUUM", nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "DELETE FROM artifacts WHERE artifact_row_id=3", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3* restored = nullptr;
+    const auto restored_path = root / "logical-restore.sqlite3";
+    CHECK(sqlite3_open(restored_path.c_str(), &restored) == SQLITE_OK);
+    sqlite3_backup* backup = sqlite3_backup_init(restored, "main", raw, "main");
+    CHECK(backup != nullptr);
+    CHECK(sqlite3_backup_step(backup, -1) == SQLITE_DONE);
+    CHECK(sqlite3_backup_finish(backup) == SQLITE_OK);
+    CHECK(sqlite3_exec(restored,
+                       "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+                       "VALUES('legacy-run','new.txt','fnv1a64:0',0,'text')",
+                       nullptr,
+                       nullptr,
+                       nullptr) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(restored,
+                             "SELECT artifact_row_id FROM artifacts WHERE relative_path='new.txt'",
+                             -1,
+                             &statement,
+                             nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(statement, 0) > 3);
+    sqlite3_finalize(statement);
+    CHECK(sqlite3_close(restored) == SQLITE_OK);
+    CHECK(sqlite3_close(raw) == SQLITE_OK);
 }
 
 void ConcurrentJobRunOperationsAreIdempotentAndBounded(const std::filesystem::path& root) {
@@ -880,10 +940,7 @@ void ConcurrentJobRunOperationsAreIdempotentAndBounded(const std::filesystem::pa
     CHECK(reconcile_errors.load() == 0);
     CHECK(std::chrono::steady_clock::now() - reconcile_started < std::chrono::seconds(5));
     CHECK(!initial->ReconcileJobRunLink("legacy-other", staged->id, legacy.run_config_json));
-    CHECK(!initial->ReconcileJobRunLink(
-            legacy.job_id,
-            staged->id,
-            R"({"runner_snapshot":{"immutable":"different"}})"));
+    CHECK(!initial->ReconcileJobRunLink(legacy.job_id, staged->id, R"({"runner_snapshot":{"immutable":"different"}})"));
 
     sqlite3* database = nullptr;
     CHECK(sqlite3_open((root / "performance-hub.sqlite3").c_str(), &database) == SQLITE_OK);
@@ -945,7 +1002,7 @@ void OldSchemaMigrationAndForeignKeys(const std::filesystem::path& root) {
     CHECK(!storage->List(0).has_value());
     sqlite3* newer = nullptr;
     CHECK(sqlite3_open(database.c_str(), &newer) == SQLITE_OK);
-    CHECK(sqlite3_exec(newer, "INSERT INTO schema_migrations VALUES(3, 'future')", nullptr, nullptr, nullptr) ==
+    CHECK(sqlite3_exec(newer, "INSERT INTO schema_migrations VALUES(4, 'future')", nullptr, nullptr, nullptr) ==
           SQLITE_OK);
     sqlite3_close(newer);
     CHECK(!ph::Storage::Open(root).has_value());
@@ -1088,6 +1145,116 @@ void StreamingBoundsAndErrors() {
     broken_output.setstate(std::ios::badbit);
     CHECK(!ph::detail::CopyArtifactBytes(valid, broken_output, 16384).has_value());
 }
+void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
+    {
+        auto initial = ph::Storage::Open(root);
+        CHECK(initial.has_value());
+    }
+    const auto database = root / "performance-hub.sqlite3";
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "PRAGMA foreign_keys=OFF", nullptr, nullptr, nullptr) == SQLITE_OK);
+    constexpr const char* downgrade = R"sql(
+        BEGIN IMMEDIATE;
+        DROP TABLE metric_samples; DROP TABLE metric_aggregates; DROP TABLE artifacts;
+        DROP TABLE run_cases; DROP TABLE metric_descriptors;
+        CREATE TABLE run_cases(run_id TEXT NOT NULL REFERENCES runs(run_id),case_key TEXT NOT NULL,
+            outcome TEXT NOT NULL,PRIMARY KEY(run_id,case_key));
+        CREATE TABLE metric_descriptors(metric_id TEXT PRIMARY KEY,group_path TEXT NOT NULL,unit TEXT NOT NULL,
+            optimization TEXT NOT NULL CHECK(optimization IN ('minimize','maximize','neutral')),
+            allowed_aggregates TEXT NOT NULL);
+        CREATE TABLE metric_samples(run_id TEXT NOT NULL,case_key TEXT NOT NULL,
+            metric_id TEXT NOT NULL REFERENCES metric_descriptors(metric_id),
+            repetition INTEGER NOT NULL CHECK(repetition >= 0),value REAL NOT NULL,
+            PRIMARY KEY(run_id,case_key,metric_id,repetition),
+            FOREIGN KEY(run_id,case_key) REFERENCES run_cases(run_id,case_key));
+        CREATE TABLE metric_aggregates(run_id TEXT NOT NULL,case_key TEXT NOT NULL,
+            metric_id TEXT NOT NULL REFERENCES metric_descriptors(metric_id),
+            aggregate_name TEXT NOT NULL,value REAL NOT NULL,
+            PRIMARY KEY(run_id,case_key,metric_id,aggregate_name),
+            FOREIGN KEY(run_id,case_key) REFERENCES run_cases(run_id,case_key));
+        CREATE TABLE artifacts(run_id TEXT NOT NULL REFERENCES runs(run_id), relative_path TEXT NOT NULL,
+            content_hash TEXT NOT NULL, byte_size INTEGER NOT NULL CHECK(byte_size >= 0), type TEXT NOT NULL,
+            PRIMARY KEY(run_id, relative_path));
+        CREATE INDEX run_cases_lookup_idx ON run_cases(run_id,case_key);
+        CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key);
+        CREATE INDEX metric_samples_lookup_idx ON metric_samples(run_id,case_key,metric_id);
+        DELETE FROM schema_migrations WHERE version=3;
+        INSERT INTO runs(run_id,status,source,started_at_utc,job_id,git_revision,
+            environment_fingerprint,build_fingerprint,run_config_json,history_seq)
+            VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','failed','runner',NULL,'job-a','rev',
+                'env','build','{}',1);
+        INSERT INTO runs(run_id,status,source,started_at_utc,job_id,git_revision,
+            environment_fingerprint,build_fingerprint,run_config_json,history_seq)
+            VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','staged','runner',NULL,'job-b','rev',
+                'env','build','{}',2);
+        INSERT INTO run_cases VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','["Scene","cpu"]','measured');
+        INSERT INTO run_cases VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','["Scene","cpu"]','measured');
+        INSERT INTO metric_descriptors VALUES('frame_time','render','ns','minimize','mean');
+        INSERT INTO metric_samples VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','["Scene","cpu"]',
+            'frame_time',0,42);
+        INSERT INTO metric_aggregates VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','["Scene","cpu"]',
+            'frame_time','mean',42);
+        INSERT INTO artifacts VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','report.txt',
+            'fnv1a64:cbf29ce484222325',0,'text');
+        COMMIT;
+    )sql";
+    CHECK(sqlite3_exec(raw, downgrade, nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_close(raw) == SQLITE_OK);
+    const auto artifact = root / "runs" / "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" / "report.txt";
+    std::filesystem::create_directories(artifact.parent_path());
+    std::ofstream(artifact, std::ios::binary).close();
+    const auto read_bytes = [&] {
+        std::ifstream file(database, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+    const auto before = read_bytes();
+    constexpr std::array phases{"v3-create-replacements",
+                                "v3-copy-rows",
+                                "v3-drop-old-tables",
+                                "v3-install-tables",
+                                "v3-restore-indexes",
+                                "v3-init-sequences",
+                                "v3-record-version",
+                                "v3-check-integrity",
+                                "v3-validate-schema"};
+    for (const char* phase: phases) {
+        SetMigrationFailpoint(phase);
+        CHECK(!ph::Storage::Open(root).has_value());
+        ClearMigrationFailpoint();
+        CHECK(read_bytes() == before);
+        CHECK(std::filesystem::file_size(artifact) == 0);
+    }
+    auto migrated = ph::Storage::Open(root);
+    CHECK(migrated.has_value());
+    CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
+    sqlite3_stmt* check = nullptr;
+    CHECK(sqlite3_prepare_v2(raw,
+                             "SELECT (SELECT MAX(version) FROM schema_migrations),"
+                             "(SELECT COUNT(*) FROM run_cases),"
+                             "(SELECT COUNT(*) FROM metric_samples),"
+                             "(SELECT COUNT(*) FROM metric_aggregates),"
+                             "(SELECT COUNT(*) FROM artifacts)",
+                             -1,
+                             &check,
+                             nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(check) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(check, 0) == 3);
+    CHECK(sqlite3_column_int(check, 1) == 2);
+    CHECK(sqlite3_column_int(check, 2) == 1);
+    CHECK(sqlite3_column_int(check, 3) == 1);
+    CHECK(sqlite3_column_int(check, 4) == 1);
+    sqlite3_finalize(check);
+    CHECK(sqlite3_exec(raw, "UPDATE sqlite_sequence SET seq=0 WHERE name='artifacts'", nullptr, nullptr, nullptr) ==
+          SQLITE_OK);
+    CHECK(sqlite3_close(raw) == SQLITE_OK);
+    CHECK(!ph::Storage::Open(root).has_value());
+    CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "UPDATE sqlite_sequence SET seq=1 WHERE name='artifacts'", nullptr, nullptr, nullptr) ==
+          SQLITE_OK);
+    CHECK(sqlite3_close(raw) == SQLITE_OK);
+}
 } // namespace
 
 int main() {
@@ -1097,6 +1264,7 @@ int main() {
     RejectsUnsafeArtifacts(root / "unsafe");
     OldSchemaMigrationAndForeignKeys(root / "migration");
     LegacyV1MigrationPreservesImportKeyAndRollsBack(root / "legacy-v1");
+    ExistingV2IdentityMigrationRollsBack(root / "legacy-v2");
     EnsuredJobRunIsIdempotentAndTerminal(root / "ensured-job-run");
     CreatesOfflineStageWithNativeProvenanceAndTags(root / "offline-provenance");
     ReconcilesOnlyCompletedLegacyImportWithExactSnapshot(root / "legacy-job-reconcile");

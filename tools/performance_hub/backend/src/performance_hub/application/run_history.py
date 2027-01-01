@@ -289,6 +289,67 @@ _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_ARTIFACT_SCAN_BYTES = 64 * 1024 * 1024
 
 
+def _anchor_fingerprint(
+    root: Path,
+    kind: str,
+    run_id: UUID,
+    last: list[int],
+    case_id: str | None,
+    db: sqlite3.Connection | None = None,
+) -> str | None:
+    """Resolve an explicit identity to its immutable business key within this Run."""
+    statements = {
+        "cases": (
+            "SELECT run_id,case_key FROM run_cases WHERE case_row_id=? AND run_id=?",
+            (last[0], str(run_id)),
+        ),
+        "metrics": (
+            "SELECT c.run_id,c.case_key,d.metric_id FROM run_cases c "
+            "JOIN metric_descriptors d ON d.descriptor_row_id=? "
+            "WHERE c.case_row_id=? AND c.run_id=? AND EXISTS "
+            "(SELECT 1 FROM metric_samples s WHERE s.run_id=c.run_id "
+            "AND s.case_key=c.case_key AND s.metric_id=d.metric_id)",
+            (last[1] if len(last) > 1 else 0, last[0], str(run_id)),
+        ),
+        "aggregates": (
+            "SELECT run_id,case_key,metric_id,aggregate_name FROM metric_aggregates "
+            "WHERE aggregate_row_id=? AND run_id=?",
+            (last[0], str(run_id)),
+        ),
+        "samples": (
+            "SELECT run_id,case_key,metric_id,repetition FROM metric_samples "
+            "WHERE sample_row_id=? AND run_id=? AND case_key=?",
+            (last[0], str(run_id), case_id),
+        ),
+        "sample_aggregates": (
+            "SELECT run_id,case_key,metric_id,aggregate_name FROM metric_aggregates "
+            "WHERE aggregate_row_id=? AND run_id=? AND case_key=?",
+            (last[0], str(run_id), case_id),
+        ),
+        "artifacts": (
+            "SELECT run_id,relative_path FROM artifacts WHERE artifact_row_id=? AND run_id=?",
+            (last[0], str(run_id)),
+        ),
+    }
+    query, parameters = statements[kind]
+    if db is None:
+        database = _database(root)
+        with closing(
+            sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)
+        ) as opened:
+            row = opened.execute(query, parameters).fetchone()
+    else:
+        row = db.execute(query, parameters).fetchone()
+    if row is None:
+        return None
+    canonical = json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _missing_anchor() -> ApiError:
+    return ApiError(409, "cursor_anchor_missing", "Collection cursor anchor is no longer available")
+
+
 def _bounded_response(value: dict[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str).encode(
         "utf-8"
@@ -310,6 +371,9 @@ def _sign_collection_cursor(
     last: list[int],
     case_id: str | None = None,
 ) -> str:
+    fingerprint = _anchor_fingerprint(root, kind, run_id, last, case_id)
+    if fingerprint is None:
+        raise _missing_anchor()
     payload: dict[str, Any] = {
         "v": 2,
         "api_version": 2,
@@ -317,6 +381,7 @@ def _sign_collection_cursor(
         "run_id": str(run_id),
         "limit": limit,
         "last": last,
+        "anchor_fingerprint": fingerprint,
     }
     if case_id is not None:
         payload["case_digest"] = hashlib.sha256(case_id.encode("utf-8")).hexdigest()
@@ -349,12 +414,21 @@ def _verify_collection_cursor(
     run_id: UUID,
     limit: int,
     case_id: str | None = None,
+    db: sqlite3.Connection | None = None,
 ) -> list[Any] | None:
     if token is None:
         return None
     try:
         payload = _decode_signed_token(root, token)
-        expected_keys = {"v", "api_version", "kind", "run_id", "limit", "last"}
+        expected_keys = {
+            "v",
+            "api_version",
+            "kind",
+            "run_id",
+            "limit",
+            "last",
+            "anchor_fingerprint",
+        }
         if case_id is not None:
             expected_keys.add("case_digest")
         if (
@@ -372,6 +446,8 @@ def _verify_collection_cursor(
                 and payload["case_digest"] != hashlib.sha256(case_id.encode("utf-8")).hexdigest()
             )
             or not isinstance(payload["last"], list)
+            or not isinstance(payload["anchor_fingerprint"], str)
+            or len(payload["anchor_fingerprint"]) != 64
         ):
             raise ValueError("cursor scope")
         lengths = {
@@ -383,12 +459,16 @@ def _verify_collection_cursor(
             "artifacts": 1,
         }
         last = payload["last"]
-        if (
-            len(last) != lengths[kind]
-            or not all(type(item) is int and item > 0 for item in last)
-        ):
+        if len(last) != lengths[kind] or not all(type(item) is int and item > 0 for item in last):
             raise ValueError("cursor position")
+        fingerprint = _anchor_fingerprint(root, kind, run_id, last, case_id, db)
+        if fingerprint is None or not hmac.compare_digest(
+            fingerprint, payload["anchor_fingerprint"]
+        ):
+            raise _missing_anchor()
         return last
+    except ApiError:
+        raise
     except (
         ValueError,
         TypeError,
@@ -404,7 +484,19 @@ def _verify_collection_cursor(
         ) from None
 
 
-def _artifact_id(root: Path, run_id: UUID, row_id: int) -> str:
+def _artifact_fingerprint(run_id: UUID, row: sqlite3.Row) -> str:
+    identity = [
+        str(run_id),
+        row["relative_path"],
+        row["content_hash"],
+        row["byte_size"],
+        row["type"],
+    ]
+    canonical = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _artifact_id(root: Path, run_id: UUID, row: sqlite3.Row) -> str:
     return _sign_cursor(
         root,
         {
@@ -412,16 +504,17 @@ def _artifact_id(root: Path, run_id: UUID, row_id: int) -> str:
             "api_version": 2,
             "kind": "artifact",
             "run_id": str(run_id),
-            "row_id": row_id,
+            "row_id": int(row["cursor_rowid"]),
+            "metadata_fingerprint": _artifact_fingerprint(run_id, row),
         },
     )
 
 
-def _artifact_row_id_from_id(root: Path, run_id: UUID, artifact_id: str) -> int:
+def _artifact_row_id_from_id(root: Path, run_id: UUID, artifact_id: str) -> tuple[int, str]:
     try:
         payload = _decode_signed_token(root, artifact_id)
         if (
-            set(payload) != {"v", "api_version", "kind", "run_id", "row_id"}
+            set(payload) != {"v", "api_version", "kind", "run_id", "row_id", "metadata_fingerprint"}
             or type(payload["v"]) is not int
             or payload["v"] != 2
             or type(payload["api_version"]) is not int
@@ -430,9 +523,11 @@ def _artifact_row_id_from_id(root: Path, run_id: UUID, artifact_id: str) -> int:
             or payload["run_id"] != str(run_id)
             or type(payload["row_id"]) is not int
             or payload["row_id"] <= 0
+            or not isinstance(payload["metadata_fingerprint"], str)
+            or len(payload["metadata_fingerprint"]) != 64
         ):
             raise ValueError("artifact token scope")
-        return payload["row_id"]
+        return payload["row_id"], payload["metadata_fingerprint"]
     except (
         ValueError,
         TypeError,
@@ -728,23 +823,28 @@ def read_run_v2(
             raise ApiError(422, "invalid_limit", f"{name} limit must be between 1 and {maximum}")
     row = _run_row(root, run_id)
     database = _database(root)
-    case_after = _verify_collection_cursor(root, case_cursor, "cases", run_id, case_limit)
-    metric_after = _verify_collection_cursor(root, metric_cursor, "metrics", run_id, metric_limit)
-    aggregate_after = _verify_collection_cursor(
-        root, aggregate_cursor, "aggregates", run_id, aggregate_limit
-    )
-    artifact_after = _verify_collection_cursor(
-        root, artifact_cursor, "artifacts", run_id, artifact_limit
-    )
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        case_after = _verify_collection_cursor(
+            root, case_cursor, "cases", run_id, case_limit, db=db
+        )
+        metric_after = _verify_collection_cursor(
+            root, metric_cursor, "metrics", run_id, metric_limit, db=db
+        )
+        aggregate_after = _verify_collection_cursor(
+            root, aggregate_cursor, "aggregates", run_id, aggregate_limit, db=db
+        )
+        artifact_after = _verify_collection_cursor(
+            root, artifact_cursor, "artifacts", run_id, artifact_limit, db=db
+        )
         case_rows = db.execute(
-            "SELECT c.rowid AS cursor_rowid,c.case_key AS case_id,c.outcome,"
+            "SELECT c.case_row_id AS cursor_rowid,c.case_key AS case_id,c.outcome,"
             "(SELECT COUNT(*) FROM metric_samples s "
             "WHERE s.run_id=c.run_id AND s.case_key=c.case_key) AS sample_count "
             "FROM run_cases c WHERE c.run_id=? AND "
             "(?=0 OR c.case_key>(SELECT last.case_key FROM run_cases last "
-            "WHERE last.rowid=? AND last.run_id=?)) "
+            "WHERE last.case_row_id=? AND last.run_id=?)) "
             "ORDER BY c.case_key LIMIT ?",
             (
                 str(run_id),
@@ -755,7 +855,7 @@ def read_run_v2(
             ),
         ).fetchall()
         metric_rows = db.execute(
-            "SELECT c.rowid AS case_cursor_rowid,d.rowid AS metric_cursor_rowid,"
+            "SELECT c.case_row_id AS case_cursor_rowid,d.descriptor_row_id AS metric_cursor_rowid,"
             "s.case_key,s.metric_id,d.group_path,d.unit,d.optimization,"
             "COUNT(*) AS sample_count,MIN(s.value) AS minimum,MAX(s.value) AS maximum,"
             "AVG(s.value) AS mean "
@@ -764,7 +864,8 @@ def read_run_v2(
             "WHERE s.run_id=? AND c.outcome='measured' AND "
             "(?=0 OR (s.case_key,s.metric_id)>(SELECT last_case.case_key,last_metric.metric_id "
             "FROM run_cases last_case JOIN metric_descriptors last_metric "
-            "ON last_metric.rowid=? WHERE last_case.rowid=? AND last_case.run_id=?)) "
+            "ON last_metric.descriptor_row_id=? WHERE last_case.case_row_id=? AND "
+            "last_case.run_id=?)) "
             "GROUP BY s.case_key,s.metric_id,d.group_path,d.unit,d.optimization "
             "ORDER BY s.case_key,s.metric_id LIMIT ?",
             (
@@ -777,13 +878,14 @@ def read_run_v2(
             ),
         ).fetchall()
         aggregate_rows = db.execute(
-            "SELECT a.rowid AS cursor_rowid,a.case_key,a.metric_id,a.aggregate_name,a.value "
+            "SELECT a.aggregate_row_id AS "
+            "cursor_rowid,a.case_key,a.metric_id,a.aggregate_name,a.value "
             "FROM metric_aggregates a JOIN run_cases c "
             "ON c.run_id=a.run_id AND c.case_key=a.case_key "
             "WHERE a.run_id=? AND c.outcome='measured' AND "
             "(?=0 OR (a.case_key,a.metric_id,a.aggregate_name)>("
             "SELECT last.case_key,last.metric_id,last.aggregate_name FROM metric_aggregates last "
-            "WHERE last.rowid=? AND last.run_id=?)) "
+            "WHERE last.aggregate_row_id=? AND last.run_id=?)) "
             "ORDER BY a.case_key,a.metric_id,a.aggregate_name LIMIT ?",
             (
                 str(run_id),
@@ -794,10 +896,11 @@ def read_run_v2(
             ),
         ).fetchall()
         artifact_rows = db.execute(
-            "SELECT a.rowid AS cursor_rowid,a.relative_path,a.content_hash,a.byte_size,a.type "
+            "SELECT a.artifact_row_id AS "
+            "cursor_rowid,a.relative_path,a.content_hash,a.byte_size,a.type "
             "FROM artifacts a WHERE a.run_id=? AND "
             "(?=0 OR a.relative_path>(SELECT last.relative_path FROM artifacts last "
-            "WHERE last.rowid=? AND last.run_id=?)) "
+            "WHERE last.artifact_row_id=? AND last.run_id=?)) "
             "ORDER BY a.relative_path LIMIT ?",
             (
                 str(run_id),
@@ -908,21 +1011,21 @@ def read_run_v2(
         },
         "metrics": {
             "items": [
-                    {
-                        key: value
-                        for key, value in dict(item).items()
-                        if key not in {"case_cursor_rowid", "metric_cursor_rowid"}
-                    }
-                    for item in metric_items
-                ],
+                {
+                    key: value
+                    for key, value in dict(item).items()
+                    if key not in {"case_cursor_rowid", "metric_cursor_rowid"}
+                }
+                for item in metric_items
+            ],
             "next_cursor": metric_next,
             "availability": "available" if metric_items or metric_cursor else "absent",
         },
         "aggregates": {
             "items": [
-                    {key: value for key, value in dict(item).items() if key != "cursor_rowid"}
-                    for item in aggregate_items
-                ],
+                {key: value for key, value in dict(item).items() if key != "cursor_rowid"}
+                for item in aggregate_items
+            ],
             "next_cursor": aggregate_next,
             "availability": "available" if aggregate_items or aggregate_cursor else "absent",
         },
@@ -965,7 +1068,7 @@ def _open_artifact_fd(root: Path, run_id: UUID, relative: Path) -> int:
 
 def _artifact_metadata(root: Path, run_id: UUID, row: sqlite3.Row) -> dict[str, Any]:
     relative = Path(row["relative_path"])
-    artifact_id = _artifact_id(root, run_id, int(row["cursor_rowid"]))
+    artifact_id = _artifact_id(root, run_id, row)
     status = "available"
     if row["type"] not in {"benchmark-json", "json", "log", "text"}:
         status = "unsupported"
@@ -1026,14 +1129,17 @@ def read_case_samples_v2(
         raise ApiError(422, "invalid_limit", "sample limit must be between 1 and 1000")
     if type(aggregate_limit) is not int or not 1 <= aggregate_limit <= _MAX_DETAIL_PAGE:
         raise ApiError(422, "invalid_limit", "aggregate limit must be between 1 and 100")
-    sample_after = _verify_collection_cursor(root, cursor, "samples", run_id, limit, case_id)
-    aggregate_after = _verify_collection_cursor(
-        root, aggregate_cursor, "sample_aggregates", run_id, aggregate_limit, case_id
-    )
     _run_row(root, run_id)
     database = _database(root)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        sample_after = _verify_collection_cursor(
+            root, cursor, "samples", run_id, limit, case_id, db
+        )
+        aggregate_after = _verify_collection_cursor(
+            root, aggregate_cursor, "sample_aggregates", run_id, aggregate_limit, case_id, db
+        )
         case = db.execute(
             "SELECT outcome FROM run_cases WHERE run_id=? AND case_key=?",
             (str(run_id), case_id),
@@ -1041,13 +1147,14 @@ def read_case_samples_v2(
         if case is None:
             raise ApiError(404, "case_not_found", "Run case does not exist")
         rows = db.execute(
-            "SELECT s.rowid AS cursor_rowid,s.metric_id,d.group_path,d.unit,d.optimization,"
+            "SELECT s.sample_row_id AS cursor_rowid,s.metric_id,d.group_path,d.unit,d.optimization,"
             "s.repetition,s.value "
             "FROM metric_samples s JOIN metric_descriptors d ON d.metric_id=s.metric_id "
             "JOIN run_cases c ON c.run_id=s.run_id AND c.case_key=s.case_key "
             "WHERE s.run_id=? AND s.case_key=? AND c.outcome='measured' AND "
             "(?=0 OR (s.repetition,s.metric_id)>(SELECT last.repetition,last.metric_id "
-            "FROM metric_samples last WHERE last.rowid=? AND last.run_id=? AND last.case_key=?)) "
+            "FROM metric_samples last WHERE last.sample_row_id=? AND last.run_id=? AND "
+            "last.case_key=?)) "
             "ORDER BY s.repetition,s.metric_id LIMIT ?",
             (
                 str(run_id),
@@ -1060,13 +1167,13 @@ def read_case_samples_v2(
             ),
         ).fetchall()
         aggregates = db.execute(
-            "SELECT a.rowid AS cursor_rowid,a.metric_id,d.unit,a.aggregate_name,a.value "
+            "SELECT a.aggregate_row_id AS cursor_rowid,a.metric_id,d.unit,a.aggregate_name,a.value "
             "FROM metric_aggregates a JOIN metric_descriptors d ON d.metric_id=a.metric_id "
             "JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
             "WHERE a.run_id=? AND a.case_key=? AND c.outcome='measured' AND "
             "(?=0 OR (a.metric_id,a.aggregate_name)>(SELECT last.metric_id,last.aggregate_name "
             "FROM metric_aggregates last "
-            "WHERE last.rowid=? AND last.run_id=? AND last.case_key=?)) "
+            "WHERE last.aggregate_row_id=? AND last.run_id=? AND last.case_key=?)) "
             "ORDER BY a.metric_id,a.aggregate_name LIMIT ?",
             (
                 str(run_id),
@@ -1135,16 +1242,18 @@ def read_artifacts_v2(
 ) -> dict[str, Any]:
     if type(limit) is not int or not 1 <= limit <= _MAX_ARTIFACT_PAGE:
         raise ApiError(422, "invalid_limit", "artifact limit must be between 1 and 25")
-    after = _verify_collection_cursor(root, cursor, "artifacts", run_id, limit)
     _run_row(root, run_id)
     database = _database(root)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        after = _verify_collection_cursor(root, cursor, "artifacts", run_id, limit, db=db)
         rows = db.execute(
-            "SELECT a.rowid AS cursor_rowid,a.relative_path,a.content_hash,a.byte_size,a.type "
+            "SELECT a.artifact_row_id AS "
+            "cursor_rowid,a.relative_path,a.content_hash,a.byte_size,a.type "
             "FROM artifacts a WHERE a.run_id=? AND "
             "(?=0 OR a.relative_path>(SELECT last.relative_path FROM artifacts last "
-            "WHERE last.rowid=? AND last.run_id=?)) "
+            "WHERE last.artifact_row_id=? AND last.run_id=?)) "
             "ORDER BY a.relative_path LIMIT ?",
             (
                 str(run_id),
@@ -1187,16 +1296,18 @@ def read_artifacts_v2(
 
 def download_artifact_v2(root: Path, run_id: UUID, artifact_id: str) -> tuple[bytes, str, str]:
     _run_row(root, run_id)
-    artifact_row_id = _artifact_row_id_from_id(root, run_id, artifact_id)
+    artifact_row_id, fingerprint = _artifact_row_id_from_id(root, run_id, artifact_id)
     database = _database(root)
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
         record = db.execute(
             "SELECT relative_path,content_hash,byte_size,type FROM artifacts "
-            "WHERE run_id=? AND rowid=?",
+            "WHERE run_id=? AND artifact_row_id=?",
             (str(run_id), artifact_row_id),
         ).fetchone()
     if record is None:
+        raise ApiError(404, "artifact_not_found", "Registered Run artifact does not exist")
+    if not hmac.compare_digest(_artifact_fingerprint(run_id, record), fingerprint):
         raise ApiError(404, "artifact_not_found", "Registered Run artifact does not exist")
     if record["type"] not in {"benchmark-json", "json", "log", "text"}:
         raise ApiError(422, "artifact_unsupported", "Artifact type is not supported for download")

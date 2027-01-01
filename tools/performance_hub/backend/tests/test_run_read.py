@@ -12,6 +12,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from performance_hub.api.dependencies import get_jobs
+from performance_hub.api.errors import ApiError
+from performance_hub.application import run_history
 from performance_hub.application.presets import PresetInput, PresetsService
 from performance_hub.application.run_read import list_runs, read_run
 from performance_hub.config import Settings
@@ -367,8 +369,9 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
             "history_seq INTEGER NOT NULL UNIQUE,created_at_utc TEXT)"
         )
         db.execute(
-            "CREATE TABLE run_cases (run_id TEXT,case_key TEXT,outcome TEXT,"
-            "PRIMARY KEY(run_id,case_key))"
+            "CREATE TABLE run_cases (case_row_id INTEGER PRIMARY KEY AUTOINCREMENT,run_id "
+            "TEXT,case_key TEXT,outcome TEXT,"
+            "UNIQUE(run_id,case_key))"
         )
         db.execute(
             "CREATE TABLE run_tags (key TEXT NOT NULL,value TEXT NOT NULL,run_id TEXT NOT NULL,"
@@ -436,26 +439,31 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
         db.execute("CREATE INDEX run_tags_lookup_idx ON run_tags(key,value,run_id)")
         db.execute("CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key)")
         db.execute(
-            "CREATE TABLE metric_descriptors (metric_id TEXT PRIMARY KEY,group_path TEXT NOT NULL,"
+            "CREATE TABLE metric_descriptors (descriptor_row_id INTEGER PRIMARY KEY "
+            "AUTOINCREMENT,metric_id TEXT UNIQUE,group_path TEXT NOT NULL,"
             "unit TEXT NOT NULL,optimization TEXT NOT NULL,allowed_aggregates TEXT NOT NULL)"
         )
         db.execute(
-            "CREATE TABLE metric_samples (run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
+            "CREATE TABLE metric_samples (sample_row_id INTEGER PRIMARY KEY "
+            "AUTOINCREMENT,run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
             "metric_id TEXT NOT NULL,repetition INTEGER NOT NULL,value REAL NOT NULL,"
-            "PRIMARY KEY(run_id,case_key,metric_id,repetition))"
+            "UNIQUE(run_id,case_key,metric_id,repetition))"
         )
         db.execute(
-            "CREATE TABLE metric_aggregates (run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
+            "CREATE TABLE metric_aggregates (aggregate_row_id INTEGER PRIMARY KEY "
+            "AUTOINCREMENT,run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
             "metric_id TEXT NOT NULL,aggregate_name TEXT NOT NULL,value REAL NOT NULL,"
-            "PRIMARY KEY(run_id,case_key,metric_id,aggregate_name))"
+            "UNIQUE(run_id,case_key,metric_id,aggregate_name))"
         )
         db.execute(
-            "CREATE TABLE artifacts (run_id TEXT NOT NULL,relative_path TEXT NOT NULL,"
+            "CREATE TABLE artifacts (artifact_row_id INTEGER PRIMARY KEY "
+            "AUTOINCREMENT,run_id TEXT NOT NULL,relative_path TEXT NOT NULL,"
             "content_hash TEXT NOT NULL,byte_size INTEGER NOT NULL,type TEXT NOT NULL,"
-            "PRIMARY KEY(run_id,relative_path))"
+            "UNIQUE(run_id,relative_path))"
         )
         db.execute(
-            "INSERT INTO metric_descriptors VALUES "
+            "INSERT INTO "
+            "metric_descriptors(metric_id,group_path,unit,optimization,allowed_aggregates) VALUES "
             "('draw_calls','render','count','minimize','mean'),"
             "('frame_time','render','ns','minimize','mean')"
         )
@@ -528,28 +536,32 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
                 db.execute("INSERT INTO run_tags VALUES ('host','linux',?)", (run_id,))
         case_key = json.dumps(["Scene", "cpu"], separators=(",", ":"))
         db.execute(
-            "INSERT INTO run_cases VALUES (?, ?, 'measured')",
+            "INSERT INTO run_cases(run_id,case_key,outcome) VALUES (?, ?, 'measured')",
             (run_ids[0], case_key),
         )
         skipped_case_key = json.dumps(["Skipped", "cpu"], separators=(",", ":"))
         db.execute(
-            "INSERT INTO run_cases VALUES (?, ?, 'skipped')",
+            "INSERT INTO run_cases(run_id,case_key,outcome) VALUES (?, ?, 'skipped')",
             (run_ids[0], skipped_case_key),
         )
         db.execute(
-            "INSERT INTO metric_samples VALUES (?, ?, 'draw_calls', 0, 42)",
+            "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) VALUES "
+            "(?, ?, 'draw_calls', 0, 42)",
             (run_ids[0], case_key),
         )
         db.execute(
-            "INSERT INTO metric_samples VALUES (?, ?, 'frame_time', 0, 16000)",
+            "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) VALUES "
+            "(?, ?, 'frame_time', 0, 16000)",
             (run_ids[0], case_key),
         )
         db.execute(
-            "INSERT INTO metric_samples VALUES (?, ?, 'frame_time', 1, 17000)",
+            "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) VALUES "
+            "(?, ?, 'frame_time', 1, 17000)",
             (run_ids[0], case_key),
         )
         db.execute(
-            "INSERT INTO metric_aggregates VALUES (?, ?, 'frame_time', 'mean', 16500)",
+            "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+            "VALUES (?, ?, 'frame_time', 'mean', 16500)",
             (run_ids[0], case_key),
         )
         artifact_bytes = b'{"run":"evidence"}'
@@ -560,10 +572,214 @@ def _create_v2_database(root: Path, count: int = 5) -> list[str]:
         artifact_path.parent.mkdir(parents=True)
         artifact_path.write_bytes(artifact_bytes)
         db.execute(
-            "INSERT INTO artifacts VALUES (?, 'reports/report.json', ?, ?, 'benchmark-json')",
+            "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+            "VALUES (?, 'reports/report.json', ?, ?, 'benchmark-json')",
             (run_ids[0], f"fnv1a64:{artifact_hash:x}", len(artifact_bytes)),
         )
     return run_ids
+
+
+@pytest.mark.parametrize(
+    "kind", ["cases", "metrics", "aggregates", "samples", "sample_aggregates", "artifacts"]
+)
+@pytest.mark.parametrize("change", ["missing", "mismatched"])
+def test_v2_collection_cursor_rejects_changed_logical_anchor(
+    tmp_path: Path, kind: str, change: str
+) -> None:
+    root = tmp_path / "data"
+    run_id = UUID(_create_v2_database(root)[0])
+    case_id = json.dumps(["Scene", "cpu"], separators=(",", ":"))
+    database = root / "performance-hub.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+            "VALUES (?, ?, 'frame_time', 'max', 17000)",
+            (str(run_id), case_id),
+        )
+        db.execute(
+            "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+            "VALUES (?, 'reports/z.json', 'fnv1a64:0', 0, 'json')",
+            (str(run_id),),
+        )
+    detail = run_history.read_run_v2(
+        root, run_id, case_limit=1, metric_limit=1, aggregate_limit=1, artifact_limit=1
+    )
+    if kind in {"samples", "sample_aggregates"}:
+        page = run_history.read_case_samples_v2(root, run_id, case_id, 1, None, 1, None)
+        cursor = page["next_cursor"] if kind == "samples" else page["aggregates"]["next_cursor"]
+
+        def call():
+            return run_history.read_case_samples_v2(
+                root,
+                run_id,
+                case_id,
+                1,
+                cursor if kind == "samples" else None,
+                1,
+                cursor if kind == "sample_aggregates" else None,
+            )
+    elif kind == "artifacts":
+        cursor = run_history.read_artifacts_v2(root, run_id, 1, None)["next_cursor"]
+
+        def call():
+            return run_history.read_artifacts_v2(root, run_id, 1, cursor)
+    else:
+        cursor = detail[kind]["next_cursor"]
+
+        def call():
+            name = kind[:-1] if kind != "cases" else "case"
+            return run_history.read_run_v2(
+                root, run_id, **{f"{name}_limit": 1, f"{name}_cursor": cursor}
+            )
+
+    assert cursor
+    table, identity, field = {
+        "cases": ("run_cases", "case_row_id", "case_key"),
+        "metrics": ("metric_descriptors", "descriptor_row_id", "metric_id"),
+        "aggregates": ("metric_aggregates", "aggregate_row_id", "aggregate_name"),
+        "samples": ("metric_samples", "sample_row_id", "repetition"),
+        "sample_aggregates": ("metric_aggregates", "aggregate_row_id", "aggregate_name"),
+        "artifacts": ("artifacts", "artifact_row_id", "relative_path"),
+    }[kind]
+    payload = run_history._decode_signed_token(root, cursor)
+    row_id = payload["last"][-1]
+    with closing(sqlite3.connect(database)) as db, db:
+        if change == "missing":
+            db.execute(f"DELETE FROM {table} WHERE {identity}=?", (row_id,))
+        else:
+            value = db.execute(
+                f"SELECT {field} FROM {table} WHERE {identity}=?", (row_id,)
+            ).fetchone()[0]
+            db.execute(
+                f"UPDATE {table} SET {field}=? WHERE {identity}=?",
+                (str(value) + "-changed", row_id),
+            )
+    with pytest.raises(ApiError) as error:
+        call()
+    assert (error.value.status, error.value.code) == (409, "cursor_anchor_missing")
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("relative_path", "reports/renamed.json"),
+        ("content_hash", "fnv1a64:changed"),
+        ("byte_size", 99),
+        ("type", "unsupported"),
+    ],
+)
+def test_v2_artifact_token_binds_explicit_id_and_stored_metadata(
+    tmp_path: Path, field: str, replacement: str | int
+) -> None:
+    root = tmp_path / "data"
+    run_id = UUID(_create_v2_database(root)[0])
+    token = run_history.read_artifacts_v2(root, run_id, 1, None)["items"][0]["artifact_id"]
+    payload = run_history._decode_signed_token(root, token)
+    wrong_id = dict(payload, row_id=payload["row_id"] + 100)
+    tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+    for candidate in (run_history._sign_cursor(root, wrong_id), tampered):
+        with pytest.raises(ApiError) as error:
+            run_history.download_artifact_v2(root, run_id, candidate)
+        assert error.value.code == "artifact_not_found"
+    database = root / "performance-hub.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            f"UPDATE artifacts SET {field}=? WHERE artifact_row_id=?",
+            (replacement, payload["row_id"]),
+        )
+    with pytest.raises(ApiError) as error:
+        run_history.download_artifact_v2(root, run_id, token)
+    assert (error.value.status, error.value.code) == (404, "artifact_not_found")
+
+
+def test_v2_cursor_rejects_signed_cross_run_and_fingerprint_changes(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    run_ids = _create_v2_database(root)
+    run_id = UUID(run_ids[0])
+    cursor = run_history.read_run_v2(root, run_id, case_limit=1)["cases"]["next_cursor"]
+    assert cursor
+    payload = run_history._decode_signed_token(root, cursor)
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
+        db.execute(
+            "INSERT INTO run_cases(run_id,case_key,outcome) VALUES (?, ?, 'measured')",
+            (run_ids[1], '["Other","cpu"]'),
+        )
+        other_id = db.execute(
+            "SELECT case_row_id FROM run_cases WHERE run_id=?", (run_ids[1],)
+        ).fetchone()[0]
+    for changed in (
+        dict(payload, last=[other_id]),
+        dict(payload, anchor_fingerprint="0" * 64),
+    ):
+        signed = run_history._sign_cursor(root, changed)
+        with pytest.raises(ApiError) as error:
+            run_history.read_run_v2(root, run_id, case_limit=1, case_cursor=signed)
+        assert (error.value.status, error.value.code) == (409, "cursor_anchor_missing")
+
+
+def test_v3_explicit_ids_survive_vacuum_and_logical_restore(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    run_id = _create_v2_database(root)[0]
+    source = root / "performance-hub.sqlite3"
+    identities = {
+        "run_cases": "case_row_id",
+        "metric_descriptors": "descriptor_row_id",
+        "metric_samples": "sample_row_id",
+        "metric_aggregates": "aggregate_row_id",
+        "artifacts": "artifact_row_id",
+    }
+    with closing(sqlite3.connect(source)) as db, db:
+        before = {
+            table: db.execute(f"SELECT {column} FROM {table} ORDER BY {column}").fetchall()
+            for table, column in identities.items()
+        }
+        db.execute(
+            "DELETE FROM metric_samples WHERE sample_row_id="
+            "(SELECT MAX(sample_row_id) FROM metric_samples)"
+        )
+        high_water = dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
+        db.commit()
+        db.execute("VACUUM")
+        for table, column in identities.items():
+            current = db.execute(f"SELECT {column} FROM {table} ORDER BY {column}").fetchall()
+            expected = before[table][:-1] if table == "metric_samples" else before[table]
+            assert current == expected
+        dump = "\n".join(db.iterdump())
+    restored = tmp_path / "restored.sqlite3"
+    with closing(sqlite3.connect(restored)) as db, db:
+        db.executescript(dump)
+        assert dict(db.execute("SELECT name,seq FROM sqlite_sequence")) == high_water
+        db.execute(
+            "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
+            "VALUES (?, ?, 'frame_time', 9, 1)",
+            (run_id, json.dumps(["Scene", "cpu"], separators=(",", ":"))),
+        )
+        new_id = db.execute("SELECT MAX(sample_row_id) FROM metric_samples").fetchone()[0]
+        assert new_id > high_water["metric_samples"]
+
+
+def test_v3_anchor_and_collection_queries_use_indexes(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    run_id = _create_v2_database(root)[0]
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+        for table, column in {
+            "run_cases": "case_row_id",
+            "metric_descriptors": "descriptor_row_id",
+            "metric_samples": "sample_row_id",
+            "metric_aggregates": "aggregate_row_id",
+            "artifacts": "artifact_row_id",
+        }.items():
+            plan = db.execute(
+                f"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {column}=?", (1,)
+            ).fetchall()
+            assert any("USING INTEGER PRIMARY KEY" in row[3] for row in plan)
+        for table, key in (("run_cases", "case_key"), ("artifacts", "relative_path")):
+            plan = db.execute(
+                f"EXPLAIN QUERY PLAN SELECT {key} FROM {table} "
+                f"WHERE run_id=? AND {key}>? ORDER BY {key} LIMIT ?",
+                (run_id, "", 1),
+            ).fetchall()
+            assert any("SEARCH" in row[3] and "INDEX" in row[3] for row in plan)
 
 
 def test_v2_history_cursor_is_signed_query_bound_and_high_water_stable(tmp_path: Path) -> None:
@@ -715,17 +931,24 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
     }
     with closing(sqlite3.connect(data_root / "performance-hub.sqlite3")) as db, db:
         for case_key in case_keys:
-            db.execute("INSERT INTO run_cases VALUES (?, ?, 'measured')", (run_ids[0], case_key))
             db.execute(
-                "INSERT INTO metric_samples VALUES (?, ?, 'draw_calls', 0, 7)",
+                "INSERT INTO run_cases(run_id,case_key,outcome) VALUES (?, ?, 'measured')",
                 (run_ids[0], case_key),
             )
             db.execute(
-                "INSERT INTO metric_aggregates VALUES (?, ?, 'draw_calls', 'mean', 7)",
+                "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
+                "VALUES (?, ?, 'draw_calls', 0, 7)",
+                (run_ids[0], case_key),
+            )
+            db.execute(
+                "INSERT INTO "
+                "metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) VALUES "
+                "(?, ?, 'draw_calls', 'mean', 7)",
                 (run_ids[0], case_key),
             )
         db.execute(
-            "INSERT INTO metric_aggregates VALUES (?, ?, 'frame_time', 'max', 17000)",
+            "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+            "VALUES (?, ?, 'frame_time', 'max', 17000)",
             (run_ids[0], json.dumps(["Scene", "cpu"], separators=(",", ":"))),
         )
         for relative, payload in extra_artifacts.items():
@@ -736,7 +959,8 @@ def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) 
             artifact_path.parent.mkdir(parents=True, exist_ok=True)
             artifact_path.write_bytes(payload)
             db.execute(
-                "INSERT INTO artifacts VALUES (?, ?, ?, ?, 'benchmark-json')",
+                "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+                "VALUES (?, ?, ?, ?, 'benchmark-json')",
                 (run_ids[0], relative, f"fnv1a64:{value:x}", len(payload)),
             )
 
@@ -1333,24 +1557,35 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
         path.write_bytes(payload)
         with closing(sqlite3.connect(database)) as db, db:
             db.execute(
-                "INSERT INTO artifacts VALUES (?, ?, ?, ?, 'text')",
+                "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+                "VALUES (?, ?, ?, ?, 'text')",
                 (run_ids[0], relative, f"fnv1a64:{value:x}", len(payload)),
             )
 
     with closing(sqlite3.connect(database)) as db, db:
-        db.execute("INSERT INTO run_cases VALUES (?, ?, 'measured')", (run_ids[0], long_case))
-        db.execute("INSERT INTO run_cases VALUES (?, ?, 'measured')", (run_ids[0], second_case))
+        db.execute(
+            "INSERT INTO run_cases(run_id,case_key,outcome) VALUES (?, ?, 'measured')",
+            (run_ids[0], long_case),
+        )
+        db.execute(
+            "INSERT INTO run_cases(run_id,case_key,outcome) VALUES (?, ?, 'measured')",
+            (run_ids[0], second_case),
+        )
         db.executemany(
-            "INSERT INTO metric_descriptors VALUES (?, 'long', 'count', 'neutral', 'mean')",
+            "INSERT INTO "
+            "metric_descriptors(metric_id,group_path,unit,optimization,allowed_aggregates) "
+            "VALUES (?, 'long', 'count', 'neutral', 'mean')",
             [(metric_a,), (metric_b,)],
         )
         for metric in (metric_a, metric_b):
             db.execute(
-                "INSERT INTO metric_samples VALUES (?, ?, ?, 0, 7)",
+                "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
+                "VALUES (?, ?, ?, 0, 7)",
                 (run_ids[0], long_case, metric),
             )
         db.executemany(
-            "INSERT INTO metric_aggregates VALUES (?, ?, ?, ?, 7)",
+            "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+            "VALUES (?, ?, ?, ?, 7)",
             [
                 (run_ids[0], long_case, metric_a, aggregate_a),
                 (run_ids[0], long_case, metric_a, aggregate_b),
@@ -1397,10 +1632,13 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
             json.dumps(["Skipped", "cpu"], separators=(",", ":")),
             second_case,
         ]
-        assert client.get(
-            f"/api/v2/runs/{run_ids[1]}",
-            params={"case_limit": 1, "case_cursor": first["cases"]["next_cursor"]},
-        ).status_code == 422
+        assert (
+            client.get(
+                f"/api/v2/runs/{run_ids[1]}",
+                params={"case_limit": 1, "case_cursor": first["cases"]["next_cursor"]},
+            ).status_code
+            == 422
+        )
 
         metric_items = list(first["metrics"]["items"])
         cursor = first["metrics"]["next_cursor"]
@@ -1430,9 +1668,7 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
             aggregate_items.extend(page["items"])
             cursor = page["next_cursor"]
         long_aggregate_names = {
-            item["aggregate_name"]
-            for item in aggregate_items
-            if item["case_key"] == long_case
+            item["aggregate_name"] for item in aggregate_items if item["case_key"] == long_case
         }
         assert long_aggregate_names == {aggregate_a, aggregate_b}
 
@@ -1464,14 +1700,15 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
         tampered = sample_first["next_cursor"][:-1] + (
             "A" if sample_first["next_cursor"][-1] != "A" else "B"
         )
-        assert client.get(
-            f"/api/v2/runs/{run_ids[0]}/cases/{encoded_case}/samples",
-            params={"cursor": tampered},
-        ).status_code == 422
-
-        artifact_page = client.get(
-            f"/api/v2/runs/{run_ids[0]}/artifacts?limit=1"
+        assert (
+            client.get(
+                f"/api/v2/runs/{run_ids[0]}/cases/{encoded_case}/samples",
+                params={"cursor": tampered},
+            ).status_code
+            == 422
         )
+
+        artifact_page = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts?limit=1")
         assert artifact_page.status_code == 200, artifact_page.text
         artifact_items = list(artifact_page.json()["items"])
         cursor = artifact_page.json()["next_cursor"]
@@ -1490,11 +1727,12 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
         assert all(len(item["artifact_id"]) < 512 for item in long_items)
         expected_payloads = (b"long-artifact-a", b"long-artifact-b")
         for item, expected in zip(long_items, expected_payloads, strict=True):
-            download = client.get(
-                f"/api/v2/runs/{run_ids[0]}/artifacts/{item['artifact_id']}"
-            )
+            download = client.get(f"/api/v2/runs/{run_ids[0]}/artifacts/{item['artifact_id']}")
             assert download.status_code == 200, download.text
             assert download.content == expected
-        assert client.get(
-            f"/api/v2/runs/{run_ids[1]}/artifacts/{long_items[0]['artifact_id']}"
-        ).status_code == 404
+        assert (
+            client.get(
+                f"/api/v2/runs/{run_ids[1]}/artifacts/{long_items[0]['artifact_id']}"
+            ).status_code
+            == 404
+        )

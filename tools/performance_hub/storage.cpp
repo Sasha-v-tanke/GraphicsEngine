@@ -23,7 +23,7 @@ namespace graphics_engine::performance_hub {
 namespace {
 
 constexpr std::uintmax_t kMaxArtifactBytes = 64U * 1024U * 1024U;
-constexpr int kSchemaVersion = 2;
+constexpr int kSchemaVersion = 3;
 
 void CrashAfterTestPoint(const std::string_view point) {
 #if defined(GRAPHICS_ENGINE_PERFORMANCE_HUB_TESTING)
@@ -536,12 +536,12 @@ std::string NormalizeSql(std::string_view sql) {
     std::string normalized;
     normalized.reserve(sql.size());
     for (const char character: sql)
-        if (!std::isspace(static_cast<unsigned char>(character)))
+        if (!std::isspace(static_cast<unsigned char>(character)) && character != '"')
             normalized.push_back(character);
     return normalized;
 }
 
-Result<void> ValidateV2Schema(sqlite3* database) {
+Result<void> ValidateV2Schema(sqlite3* database, bool version_three = false) {
     constexpr std::array<std::string_view, 20> columns{"canonical_job_id",
                                                        "import_key",
                                                        "legacy_import_key",
@@ -612,6 +612,37 @@ Result<void> ValidateV2Schema(sqlite3* database) {
     Statement tags(database, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_tags'");
     if (!tags.ready() || sqlite3_step(tags.get()) != SQLITE_ROW)
         return std::unexpected(MakeError(ErrorCode::migration, "missing v2 run_tags projection"));
+    if (!version_three) {
+        constexpr std::array<std::pair<std::string_view, std::string_view>, 4> expected_tables{{
+                {"run_cases",
+                 "CREATE TABLE run_cases(run_id TEXT NOT NULL REFERENCES runs(run_id),"
+                 "case_key TEXT NOT NULL,outcome TEXT NOT NULL,PRIMARY KEY(run_id,case_key))"},
+                {"metric_descriptors",
+                 "CREATE TABLE metric_descriptors(metric_id TEXT PRIMARY KEY,group_path TEXT NOT NULL,"
+                 "unit TEXT NOT NULL,optimization TEXT NOT NULL "
+                 "CHECK(optimization IN ('minimize','maximize','neutral')),allowed_aggregates TEXT NOT NULL)"},
+                {"metric_samples",
+                 "CREATE TABLE metric_samples(run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
+                 "metric_id TEXT NOT NULL REFERENCES metric_descriptors(metric_id),"
+                 "repetition INTEGER NOT NULL CHECK(repetition >= 0),value REAL NOT NULL,"
+                 "PRIMARY KEY(run_id,case_key,metric_id,repetition),"
+                 "FOREIGN KEY(run_id,case_key) REFERENCES run_cases(run_id,case_key))"},
+                {"metric_aggregates",
+                 "CREATE TABLE metric_aggregates(run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
+                 "metric_id TEXT NOT NULL REFERENCES metric_descriptors(metric_id),"
+                 "aggregate_name TEXT NOT NULL,value REAL NOT NULL,"
+                 "PRIMARY KEY(run_id,case_key,metric_id,aggregate_name),"
+                 "FOREIGN KEY(run_id,case_key) REFERENCES run_cases(run_id,case_key))"},
+        }};
+        for (const auto& [name, expected]: expected_tables) {
+            Statement actual(database, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?");
+            if (!actual.ready() || !Bind(database, actual.get(), 1, name) || sqlite3_step(actual.get()) != SQLITE_ROW)
+                return std::unexpected(MakeError(ErrorCode::migration, "missing v2 table: " + std::string(name)));
+            const auto* sql = sqlite3_column_text(actual.get(), 0);
+            if (sql == nullptr || NormalizeSql(reinterpret_cast<const char*>(sql)) != NormalizeSql(expected))
+                return std::unexpected(MakeError(ErrorCode::migration, "incompatible v2 table: " + std::string(name)));
+        }
+    }
     Statement artifact_schema(database, "SELECT sql FROM sqlite_master WHERE type='table' AND name='artifacts'");
     if (!artifact_schema.ready() || sqlite3_step(artifact_schema.get()) != SQLITE_ROW) {
         return std::unexpected(MakeError(ErrorCode::migration, "missing v2 artifacts table"));
@@ -622,8 +653,13 @@ Result<void> ValidateV2Schema(sqlite3* database) {
             "relative_path TEXT NOT NULL, content_hash TEXT NOT NULL, "
             "byte_size INTEGER NOT NULL CHECK(byte_size >= 0), type TEXT NOT NULL, "
             "PRIMARY KEY(run_id, relative_path))";
-    if (artifact_sql == nullptr ||
-        NormalizeSql(reinterpret_cast<const char*>(artifact_sql)) != NormalizeSql(expected_artifacts)) {
+    constexpr std::string_view expected_artifacts_v3 =
+            "CREATE TABLE artifacts(artifact_row_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "run_id TEXT NOT NULL REFERENCES runs(run_id),relative_path TEXT NOT NULL,"
+            "content_hash TEXT NOT NULL,byte_size INTEGER NOT NULL CHECK(byte_size >= 0),"
+            "type TEXT NOT NULL,UNIQUE(run_id,relative_path))";
+    if (artifact_sql == nullptr || NormalizeSql(reinterpret_cast<const char*>(artifact_sql)) !=
+                                           NormalizeSql(version_three ? expected_artifacts_v3 : expected_artifacts)) {
         return std::unexpected(
                 MakeError(ErrorCode::migration, "v2 artifacts constraints or foreign key differ from contract"));
     }
@@ -649,6 +685,9 @@ bool ShouldFailMigrationAfter(const std::string_view phase) {
     const char* configured = std::getenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_MIGRATION_FAIL_AFTER");
     return configured != nullptr && phase == configured;
 }
+
+Result<void> MigrateV2ToV3(sqlite3* database, bool in_migration = false);
+Result<void> ValidateV3Schema(sqlite3* database);
 
 Result<void> MigrateV1ToV2(sqlite3* database) {
     // The compatibility columns remain byte-for-byte intact. New semantic identity starts unknown.
@@ -760,6 +799,8 @@ Result<void> MigrateV1ToV2(sqlite3* database) {
         return fail(result.error());
     if (ShouldFailMigrationAfter("validate-schema"))
         return fail(MakeError(ErrorCode::migration, "test fault injected after migration schema validation"));
+    if (auto result = MigrateV2ToV3(database, true); !result)
+        return fail(result.error());
     if (auto result = Sql(database, sqlite3_exec(database, "COMMIT", nullptr, nullptr, nullptr), "commit v2 migration");
         !result)
         return fail(result.error());
@@ -768,7 +809,195 @@ Result<void> MigrateV1ToV2(sqlite3* database) {
                           "restore foreign keys");
         !result)
         return std::unexpected(result.error());
-    return ValidateV2Schema(database);
+    return ValidateV3Schema(database);
+}
+
+Result<void> ValidateV3Schema(sqlite3* database) {
+    if (auto result = ValidateV2Schema(database, true); !result)
+        return result;
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 5> identities{{
+            {"run_cases", "case_row_id"},
+            {"metric_descriptors", "descriptor_row_id"},
+            {"metric_samples", "sample_row_id"},
+            {"metric_aggregates", "aggregate_row_id"},
+            {"artifacts", "artifact_row_id"},
+    }};
+    constexpr std::array<std::string_view, 5> schemas{{
+            "CREATE TABLE run_cases(case_row_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "run_id TEXT NOT NULL REFERENCES runs(run_id),case_key TEXT NOT NULL,"
+            "outcome TEXT NOT NULL,UNIQUE(run_id,case_key))",
+            "CREATE TABLE metric_descriptors(descriptor_row_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "metric_id TEXT UNIQUE,group_path TEXT NOT NULL,unit TEXT NOT NULL,"
+            "optimization TEXT NOT NULL CHECK(optimization IN ('minimize','maximize','neutral')),"
+            "allowed_aggregates TEXT NOT NULL)",
+            "CREATE TABLE metric_samples(sample_row_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
+            "metric_id TEXT NOT NULL REFERENCES metric_descriptors(metric_id),"
+            "repetition INTEGER NOT NULL CHECK(repetition >= 0),value REAL NOT NULL,"
+            "UNIQUE(run_id,case_key,metric_id,repetition),"
+            "FOREIGN KEY(run_id,case_key) REFERENCES run_cases(run_id,case_key))",
+            "CREATE TABLE metric_aggregates(aggregate_row_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "run_id TEXT NOT NULL,case_key TEXT NOT NULL,"
+            "metric_id TEXT NOT NULL REFERENCES metric_descriptors(metric_id),"
+            "aggregate_name TEXT NOT NULL,value REAL NOT NULL,"
+            "UNIQUE(run_id,case_key,metric_id,aggregate_name),"
+            "FOREIGN KEY(run_id,case_key) REFERENCES run_cases(run_id,case_key))",
+            "CREATE TABLE artifacts(artifact_row_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "run_id TEXT NOT NULL REFERENCES runs(run_id),relative_path TEXT NOT NULL,"
+            "content_hash TEXT NOT NULL,byte_size INTEGER NOT NULL CHECK(byte_size >= 0),"
+            "type TEXT NOT NULL,UNIQUE(run_id,relative_path))",
+    }};
+    for (std::size_t index = 0; index < identities.size(); ++index) {
+        const auto [table, column] = identities[index];
+        Statement definition(database, "SELECT sql FROM sqlite_master WHERE type='table' AND name=?");
+        if (!definition.ready() || !Bind(database, definition.get(), 1, table) ||
+            sqlite3_step(definition.get()) != SQLITE_ROW)
+            return std::unexpected(MakeError(ErrorCode::migration, "missing v3 identity table"));
+        const auto* sql = sqlite3_column_text(definition.get(), 0);
+        if (sql == nullptr || NormalizeSql(reinterpret_cast<const char*>(sql)) != NormalizeSql(schemas[index]))
+            return std::unexpected(MakeError(ErrorCode::migration, "invalid v3 identity definition"));
+        Statement sequence(database, "SELECT seq FROM sqlite_sequence WHERE name=?");
+        if (!sequence.ready() || !Bind(database, sequence.get(), 1, table) ||
+            sqlite3_step(sequence.get()) != SQLITE_ROW)
+            return std::unexpected(MakeError(ErrorCode::migration, "missing v3 identity sequence"));
+        const auto high_water = sqlite3_column_int64(sequence.get(), 0);
+        Statement maximum(database,
+                          ("SELECT COALESCE(MAX(" + std::string(column) + "),0) FROM " + std::string(table)).c_str());
+        if (!maximum.ready() || sqlite3_step(maximum.get()) != SQLITE_ROW ||
+            high_water < sqlite3_column_int64(maximum.get(), 0))
+            return std::unexpected(MakeError(ErrorCode::migration, "invalid v3 identity high-water mark"));
+    }
+    for (const auto index: {"run_cases_lookup_idx", "metric_samples_lookup_idx"}) {
+        Statement present(database, "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?");
+        if (!present.ready() || !Bind(database, present.get(), 1, index) || sqlite3_step(present.get()) != SQLITE_ROW)
+            return std::unexpected(MakeError(ErrorCode::migration, "missing v3 lookup index"));
+    }
+    Statement foreign_keys(database, "PRAGMA foreign_key_check");
+    if (!foreign_keys.ready() || sqlite3_step(foreign_keys.get()) != SQLITE_DONE)
+        return std::unexpected(MakeError(ErrorCode::migration, "v3 foreign-key integrity check failed"));
+    return {};
+}
+
+Result<void> MigrateV2ToV3(sqlite3* database, bool in_migration) {
+    if (auto result = ValidateV2Schema(database); !result)
+        return result;
+    if (!in_migration)
+        if (auto result = Sql(database,
+                              sqlite3_exec(database, "PRAGMA foreign_keys=OFF", nullptr, nullptr, nullptr),
+                              "disable foreign keys for v3 rebuild");
+            !result)
+            return result;
+    auto fail = [&](const Error& error) -> Result<void> {
+        sqlite3_exec(database, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_exec(database, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr);
+        return std::unexpected(error);
+    };
+    if (!in_migration)
+        if (auto result = Sql(database,
+                              sqlite3_exec(database, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr),
+                              "begin v3 migration");
+            !result)
+            return fail(result.error());
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 8> phases{{
+            {"v3-create-replacements", R"sql(
+                CREATE TABLE run_cases_v3(case_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),case_key TEXT NOT NULL,
+                    outcome TEXT NOT NULL,UNIQUE(run_id,case_key));
+                CREATE TABLE metric_descriptors_v3(descriptor_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    metric_id TEXT UNIQUE,group_path TEXT NOT NULL,unit TEXT NOT NULL,
+                    optimization TEXT NOT NULL CHECK(optimization IN ('minimize','maximize','neutral')),
+                    allowed_aggregates TEXT NOT NULL);
+                CREATE TABLE metric_samples_v3(sample_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,case_key TEXT NOT NULL,
+                    metric_id TEXT NOT NULL REFERENCES metric_descriptors(metric_id),
+                    repetition INTEGER NOT NULL CHECK(repetition >= 0),value REAL NOT NULL,
+                    UNIQUE(run_id,case_key,metric_id,repetition),
+                    FOREIGN KEY(run_id,case_key) REFERENCES run_cases(run_id,case_key));
+                CREATE TABLE metric_aggregates_v3(aggregate_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,case_key TEXT NOT NULL,
+                    metric_id TEXT NOT NULL REFERENCES metric_descriptors(metric_id),
+                    aggregate_name TEXT NOT NULL,value REAL NOT NULL,
+                    UNIQUE(run_id,case_key,metric_id,aggregate_name),
+                    FOREIGN KEY(run_id,case_key) REFERENCES run_cases(run_id,case_key));
+                CREATE TABLE artifacts_v3(artifact_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),relative_path TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,byte_size INTEGER NOT NULL CHECK(byte_size >= 0),
+                    type TEXT NOT NULL,UNIQUE(run_id,relative_path));
+            )sql"},
+            {"v3-copy-rows", R"sql(
+                INSERT INTO run_cases_v3(run_id,case_key,outcome)
+                    SELECT run_id,case_key,outcome FROM run_cases ORDER BY run_id,case_key;
+                INSERT INTO metric_descriptors_v3(metric_id,group_path,unit,optimization,allowed_aggregates)
+                    SELECT metric_id,group_path,unit,optimization,allowed_aggregates
+                    FROM metric_descriptors ORDER BY metric_id;
+                INSERT INTO metric_samples_v3(run_id,case_key,metric_id,repetition,value)
+                    SELECT run_id,case_key,metric_id,repetition,value FROM metric_samples
+                    ORDER BY run_id,case_key,metric_id,repetition;
+                INSERT INTO metric_aggregates_v3(run_id,case_key,metric_id,aggregate_name,value)
+                    SELECT run_id,case_key,metric_id,aggregate_name,value FROM metric_aggregates
+                    ORDER BY run_id,case_key,metric_id,aggregate_name;
+                INSERT INTO artifacts_v3(run_id,relative_path,content_hash,byte_size,type)
+                    SELECT run_id,relative_path,content_hash,byte_size,type FROM artifacts
+                    ORDER BY run_id,relative_path;
+            )sql"},
+            {"v3-drop-old-tables", R"sql(
+                DROP TABLE metric_samples; DROP TABLE metric_aggregates; DROP TABLE artifacts;
+                DROP TABLE run_cases; DROP TABLE metric_descriptors;
+            )sql"},
+            {"v3-install-tables", R"sql(
+                ALTER TABLE run_cases_v3 RENAME TO run_cases;
+                ALTER TABLE metric_descriptors_v3 RENAME TO metric_descriptors;
+                ALTER TABLE metric_samples_v3 RENAME TO metric_samples;
+                ALTER TABLE metric_aggregates_v3 RENAME TO metric_aggregates;
+                ALTER TABLE artifacts_v3 RENAME TO artifacts;
+            )sql"},
+            {"v3-restore-indexes", R"sql(
+                CREATE INDEX run_cases_lookup_idx ON run_cases(run_id,case_key);
+                CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key);
+                CREATE INDEX metric_samples_lookup_idx ON metric_samples(run_id,case_key,metric_id);
+            )sql"},
+            {"v3-init-sequences", R"sql(
+                INSERT INTO sqlite_sequence(name,seq)
+                    SELECT name,0 FROM (SELECT 'run_cases' AS name UNION ALL
+                        SELECT 'metric_descriptors' UNION ALL SELECT 'metric_samples' UNION ALL
+                        SELECT 'metric_aggregates' UNION ALL SELECT 'artifacts') candidates
+                    WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence existing WHERE existing.name=candidates.name);
+            )sql"},
+            {"v3-record-version",
+             "INSERT INTO schema_migrations(version,applied_at_utc) "
+             "VALUES(3,strftime('%Y-%m-%dT%H:%M:%SZ','now'));"},
+            {"v3-check-integrity", "PRAGMA integrity_check;"},
+    }};
+    for (const auto& [phase, sql]: phases) {
+        if (auto result = Sql(database, sqlite3_exec(database, sql.data(), nullptr, nullptr, nullptr), phase); !result)
+            return fail(result.error());
+        if (phase == "v3-check-integrity") {
+            Statement integrity(database, "PRAGMA integrity_check");
+            if (!integrity.ready() || sqlite3_step(integrity.get()) != SQLITE_ROW ||
+                sqlite3_column_type(integrity.get(), 0) != SQLITE_TEXT ||
+                std::string_view(reinterpret_cast<const char*>(sqlite3_column_text(integrity.get(), 0))) != "ok" ||
+                sqlite3_step(integrity.get()) != SQLITE_DONE)
+                return fail(MakeError(ErrorCode::migration, "v3 integrity check failed"));
+        }
+        if (ShouldFailMigrationAfter(phase))
+            return fail(
+                    MakeError(ErrorCode::migration, "test fault injected after migration phase " + std::string(phase)));
+    }
+    if (auto result = ValidateV3Schema(database); !result)
+        return fail(result.error());
+    if (ShouldFailMigrationAfter("v3-validate-schema"))
+        return fail(MakeError(ErrorCode::migration, "test fault injected after v3 schema validation"));
+    if (in_migration)
+        return {};
+    if (auto result = Sql(database, sqlite3_exec(database, "COMMIT", nullptr, nullptr, nullptr), "commit v3 migration");
+        !result)
+        return fail(result.error());
+    if (auto result = Sql(database,
+                          sqlite3_exec(database, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr),
+                          "restore foreign keys");
+        !result)
+        return std::unexpected(result.error());
+    return ValidateV3Schema(database);
 }
 
 Result<void> RecoverPublishedDirectories(sqlite3* database, const std::filesystem::path& runs_directory) {
@@ -1036,15 +1265,23 @@ Result<Storage> Storage::Open(const std::filesystem::path& root) {
             delete impl;
             return std::unexpected(result.error());
         }
-        version = 2;
+        version = 3;
     }
-    // Validate the complete v2 schema before recovery or serving any API.
-    if (version != 2) {
+    if (version == 2) {
+        if (auto result = MigrateV2ToV3(impl->database); !result) {
+            sqlite3_close(impl->database);
+            delete impl;
+            return std::unexpected(result.error());
+        }
+        version = 3;
+    }
+    // Validate the complete v3 schema before recovery or serving any API.
+    if (version != 3) {
         sqlite3_close(impl->database);
         delete impl;
         return std::unexpected(MakeError(ErrorCode::migration, "unsupported native storage schema"));
     }
-    if (auto result = ValidateV2Schema(impl->database); !result) {
+    if (auto result = ValidateV3Schema(impl->database); !result) {
         sqlite3_close(impl->database);
         delete impl;
         return std::unexpected(result.error());

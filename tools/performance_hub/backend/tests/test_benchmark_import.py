@@ -351,7 +351,7 @@ def test_metric_snapshot_reopens_with_exact_units_and_case_filter(
     )
     assert import_report(source, root, native_import).run_id == result.run_id
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
-        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (2,)
+        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (3,)
 
 
 def _reserved_job(root: Path, status: str) -> tuple[JobStore, JobImport]:
@@ -474,9 +474,9 @@ def test_real_native_import_artifact_crash_and_job_link_recovery(
         with pytest.raises(ImportServiceError):
             import_report(source, root, native_import, job=job)
         with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
-            assert db.execute(
-                "SELECT run_id,status FROM runs"
-            ).fetchall() == [(str(job.run_link_id), "staged")]
+            assert db.execute("SELECT run_id,status FROM runs").fetchall() == [
+                (str(job.run_link_id), "staged")
+            ]
             assert db.execute(
                 "SELECT COUNT(*) FROM artifacts WHERE run_id=?", (str(job.run_link_id),)
             ).fetchone() == (0,)
@@ -492,9 +492,9 @@ def test_real_native_import_artifact_crash_and_job_link_recovery(
     )
     assert (immutable.run_id, immutable.status) == (str(job.run_link_id), "completed")
     with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
-        assert db.execute(
-            "SELECT run_id,status,canonical_job_id FROM runs"
-        ).fetchall() == [(str(job.run_link_id), "completed", str(job.job_id))]
+        assert db.execute("SELECT run_id,status,canonical_job_id FROM runs").fetchall() == [
+            (str(job.run_link_id), "completed", str(job.job_id))
+        ]
         assert db.execute(
             "SELECT COUNT(*) FROM run_cases WHERE run_id=?", (str(job.run_link_id),)
         ).fetchone() == (1,)
