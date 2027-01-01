@@ -256,7 +256,16 @@ TEST(VulkanMemoryAllocator, ObserverCallbackStateSurvivesConcurrentTeardown) {
 
 class SubmissionProbe final {
 public:
-    SubmissionProbe() {
+    enum class Attachment {
+        Eager,
+        AfterDeviceCreation
+    };
+
+    explicit SubmissionProbe(Attachment attachment = Attachment::Eager)
+        : m_deferred(attachment == Attachment::AfterDeviceCreation) {
+        if (m_deferred) {
+            return;
+        }
         m_active = this;
         vkGetSemaphoreCounterValue = ReadCounter;
         m_createSemaphore = vkCreateSemaphore;
@@ -276,6 +285,10 @@ public:
     }
 
     ~SubmissionProbe() {
+        if (m_deferred) {
+            Detach();
+            return;
+        }
         if (m_gate != VK_NULL_HANDLE && m_gatedValue == 0) {
             vkDestroySemaphore(Device, m_gate, nullptr);
             m_gate = VK_NULL_HANDLE;
@@ -303,6 +316,116 @@ public:
         vkCreateImageView = m_createView;
         vkUpdateDescriptorSets = m_updateDescriptors;
         m_active = nullptr;
+    }
+
+    [[nodiscard]] bool AttachAfterDeviceCreation(const NVulkan::NInternal::VulkanBufferDestructionObserver& observer) {
+        if (!m_deferred || m_attached || m_active != nullptr || !observer.IsRegistered()) {
+            return false;
+        }
+
+        const auto readCounter = vkGetSemaphoreCounterValue;
+        const auto createSemaphore = vkCreateSemaphore;
+        const auto submit = vkQueueSubmit2;
+        const auto bindVertex = vkCmdBindVertexBuffers;
+        const auto destroyBuffer = vkDestroyBuffer;
+        const auto bindDescriptor = vkCmdBindDescriptorSets;
+        const auto freeDescriptors = vkFreeDescriptorSets;
+        const auto begin = vkBeginCommandBuffer;
+        const auto execute = vkCmdExecuteCommands;
+        const auto draw = vkCmdDrawIndexed;
+        const auto present = vkQueuePresentKHR;
+        const auto waitIdle = vkDeviceWaitIdle;
+        const auto createView = vkCreateImageView;
+        const auto updateDescriptors = vkUpdateDescriptorSets;
+        if (readCounter == nullptr || readCounter == ReadCounter || createSemaphore == nullptr ||
+            createSemaphore == CreateSemaphore || submit == nullptr || submit == Submit || bindVertex == nullptr ||
+            bindVertex == BindVertex || destroyBuffer == nullptr || destroyBuffer == DestroyBuffer ||
+            bindDescriptor == nullptr || bindDescriptor == BindDescriptor || freeDescriptors == nullptr ||
+            freeDescriptors == FreeDescriptors || begin == nullptr || begin == BeginCommands || execute == nullptr ||
+            execute == ExecuteCommands || draw == nullptr || draw == DrawIndexed || present == nullptr ||
+            present == Present || waitIdle == nullptr || waitIdle == Drain || createView == nullptr ||
+            createView == CreateImageView || updateDescriptors == nullptr || updateDescriptors == UpdateDescriptors) {
+            return false;
+        }
+
+        m_readCounter = readCounter;
+        m_createSemaphore = createSemaphore;
+        m_submit = submit;
+        m_bindVertex = bindVertex;
+        m_destroyBuffer = destroyBuffer;
+        m_bindDescriptor = bindDescriptor;
+        m_freeDescriptors = freeDescriptors;
+        m_begin = begin;
+        m_execute = execute;
+        m_draw = draw;
+        m_present = present;
+        m_waitIdle = waitIdle;
+        m_createView = createView;
+        m_updateDescriptors = updateDescriptors;
+
+        m_active = this;
+        vkGetSemaphoreCounterValue = ReadCounter;
+        vkCreateSemaphore = CreateSemaphore;
+        vkQueueSubmit2 = Submit;
+        vkCmdBindVertexBuffers = BindVertex;
+        vkDestroyBuffer = DestroyBuffer;
+        vkCmdBindDescriptorSets = BindDescriptor;
+        vkFreeDescriptorSets = FreeDescriptors;
+        vkBeginCommandBuffer = BeginCommands;
+        vkCmdExecuteCommands = ExecuteCommands;
+        vkCmdDrawIndexed = DrawIndexed;
+        vkQueuePresentKHR = Present;
+        vkDeviceWaitIdle = Drain;
+        vkCreateImageView = CreateImageView;
+        vkUpdateDescriptorSets = UpdateDescriptors;
+        m_attached = true;
+        return true;
+    }
+
+    void Detach() {
+        if (!m_deferred || !m_attached) {
+            return;
+        }
+        if (m_gate != VK_NULL_HANDLE || !m_deferredPresents.empty()) {
+            ADD_FAILURE() << "SubmissionProbe detached before native work was drained";
+        }
+        if (m_queries != VK_NULL_HANDLE) {
+            if (Device != VK_NULL_HANDLE) {
+                WaitIdle();
+                vkDestroyQueryPool(Device, m_queries, nullptr);
+            } else {
+                ADD_FAILURE() << "SubmissionProbe query pool has no callback-provided device";
+            }
+            m_queries = VK_NULL_HANDLE;
+        }
+        if (m_active != this) {
+            ADD_FAILURE() << "SubmissionProbe active instance changed before detach";
+        }
+#define RESTORE_PROBE_SLOT(slot, wrapper, original)                                                                    \
+    if (slot == wrapper) {                                                                                             \
+        slot = original;                                                                                               \
+    } else {                                                                                                           \
+        ADD_FAILURE() << "SubmissionProbe dispatch replaced before detach: " #slot;                                    \
+    }
+        RESTORE_PROBE_SLOT(vkGetSemaphoreCounterValue, ReadCounter, m_readCounter);
+        RESTORE_PROBE_SLOT(vkCreateSemaphore, CreateSemaphore, m_createSemaphore);
+        RESTORE_PROBE_SLOT(vkQueueSubmit2, Submit, m_submit);
+        RESTORE_PROBE_SLOT(vkCmdBindVertexBuffers, BindVertex, m_bindVertex);
+        RESTORE_PROBE_SLOT(vkDestroyBuffer, DestroyBuffer, m_destroyBuffer);
+        RESTORE_PROBE_SLOT(vkCmdBindDescriptorSets, BindDescriptor, m_bindDescriptor);
+        RESTORE_PROBE_SLOT(vkFreeDescriptorSets, FreeDescriptors, m_freeDescriptors);
+        RESTORE_PROBE_SLOT(vkBeginCommandBuffer, BeginCommands, m_begin);
+        RESTORE_PROBE_SLOT(vkCmdExecuteCommands, ExecuteCommands, m_execute);
+        RESTORE_PROBE_SLOT(vkCmdDrawIndexed, DrawIndexed, m_draw);
+        RESTORE_PROBE_SLOT(vkQueuePresentKHR, Present, m_present);
+        RESTORE_PROBE_SLOT(vkDeviceWaitIdle, Drain, m_waitIdle);
+        RESTORE_PROBE_SLOT(vkCreateImageView, CreateImageView, m_createView);
+        RESTORE_PROBE_SLOT(vkUpdateDescriptorSets, UpdateDescriptors, m_updateDescriptors);
+#undef RESTORE_PROBE_SLOT
+        if (m_active == this) {
+            m_active = nullptr;
+        }
+        m_attached = false;
     }
 
     void WaitIdle() const {
@@ -718,20 +841,22 @@ private:
     };
 
     inline static SubmissionProbe* m_active = nullptr;
-    PFN_vkGetSemaphoreCounterValue m_readCounter = vkGetSemaphoreCounterValue;
+    bool m_deferred = false;
+    bool m_attached = false;
+    PFN_vkGetSemaphoreCounterValue m_readCounter = m_deferred ? nullptr : vkGetSemaphoreCounterValue;
     PFN_vkCreateSemaphore m_createSemaphore = nullptr;
-    PFN_vkQueueSubmit2 m_submit = vkQueueSubmit2;
-    PFN_vkCmdBindVertexBuffers m_bindVertex = vkCmdBindVertexBuffers;
-    PFN_vkDestroyBuffer m_destroyBuffer = vkDestroyBuffer;
-    PFN_vkCmdBindDescriptorSets m_bindDescriptor = vkCmdBindDescriptorSets;
-    PFN_vkFreeDescriptorSets m_freeDescriptors = vkFreeDescriptorSets;
-    PFN_vkBeginCommandBuffer m_begin = vkBeginCommandBuffer;
-    PFN_vkCmdExecuteCommands m_execute = vkCmdExecuteCommands;
-    PFN_vkCmdDrawIndexed m_draw = vkCmdDrawIndexed;
-    PFN_vkQueuePresentKHR m_present = vkQueuePresentKHR;
-    PFN_vkDeviceWaitIdle m_waitIdle = vkDeviceWaitIdle;
-    PFN_vkCreateImageView m_createView = vkCreateImageView;
-    PFN_vkUpdateDescriptorSets m_updateDescriptors = vkUpdateDescriptorSets;
+    PFN_vkQueueSubmit2 m_submit = m_deferred ? nullptr : vkQueueSubmit2;
+    PFN_vkCmdBindVertexBuffers m_bindVertex = m_deferred ? nullptr : vkCmdBindVertexBuffers;
+    PFN_vkDestroyBuffer m_destroyBuffer = m_deferred ? nullptr : vkDestroyBuffer;
+    PFN_vkCmdBindDescriptorSets m_bindDescriptor = m_deferred ? nullptr : vkCmdBindDescriptorSets;
+    PFN_vkFreeDescriptorSets m_freeDescriptors = m_deferred ? nullptr : vkFreeDescriptorSets;
+    PFN_vkBeginCommandBuffer m_begin = m_deferred ? nullptr : vkBeginCommandBuffer;
+    PFN_vkCmdExecuteCommands m_execute = m_deferred ? nullptr : vkCmdExecuteCommands;
+    PFN_vkCmdDrawIndexed m_draw = m_deferred ? nullptr : vkCmdDrawIndexed;
+    PFN_vkQueuePresentKHR m_present = m_deferred ? nullptr : vkQueuePresentKHR;
+    PFN_vkDeviceWaitIdle m_waitIdle = m_deferred ? nullptr : vkDeviceWaitIdle;
+    PFN_vkCreateImageView m_createView = m_deferred ? nullptr : vkCreateImageView;
+    PFN_vkUpdateDescriptorSets m_updateDescriptors = m_deferred ? nullptr : vkUpdateDescriptorSets;
     std::mutex m_recordingMutex;
     std::condition_variable m_secondaryReady;
     std::size_t m_secondaryArrivals = 0;
@@ -1862,7 +1987,7 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
                                                  ++validationErrors;
                                                  std::cerr << message << '\n';
                                              }};
-        SubmissionProbe probe;
+        SubmissionProbe probe{SubmissionProbe::Attachment::AfterDeviceCreation};
         NVulkan::NInternal::VulkanBufferDestructionObserver bufferObserver;
         std::unique_ptr<ProbeGameOutput> output;
         {
@@ -1871,6 +1996,33 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         }
         ProbeGameOutput* outputProbe = output.get();
         NApplication::NRuntime::PresentationRuntime presentation{std::move(output)};
+        std::unique_ptr<NEngine::Engine> engine;
+        ScopeExit cleanup{[&] {
+            if (probe.HasGate()) {
+                EXPECT_TRUE(probe.ReleaseGateAndWait(std::chrono::seconds{5}));
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            while (presentation.GetDiagnostics().Completed < presentation.GetDiagnostics().Submitted &&
+                   std::chrono::steady_clock::now() < deadline) {
+                try {
+                    presentation.Pump(160, 120);
+                } catch (...) {
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            if (engine) {
+                engine->Stop();
+            }
+            if (probe.Device != VK_NULL_HANDLE) {
+                probe.WaitIdle();
+            }
+            if (!probe.HasGate()) {
+                probe.PresentDrainedFrames();
+            }
+            probe.Detach();
+        }};
+        ASSERT_TRUE(probe.AttachAfterDeviceCreation(bufferObserver));
         presentation.Start();
 
         NScene::SceneManager scenes;
@@ -1927,8 +2079,8 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
                 },
                 [&] { presentation.Drain(); });
         NApplication::NRuntime::SceneRuntime* host = frameRuntime.get();
-        auto engine = NEngine::NRuntime::EngineFactory::Create({.MaxActiveFrames = 2, .WorkerCount = 2},
-                                                               std::move(frameRuntime));
+        engine = NEngine::NRuntime::EngineFactory::Create({.MaxActiveFrames = 2, .WorkerCount = 2},
+                                                          std::move(frameRuntime));
         engine->Start();
 
         const auto pumpUntilSubmitted = [&](std::uint64_t expected) {
@@ -1965,26 +2117,6 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
                            std::chrono::seconds{5}) &&
                    presentation.GetDiagnostics().Completed >= expected && !engine->GetLastError();
         };
-
-        ScopeExit cleanup{[&] {
-            if (probe.HasGate()) {
-                (void)probe.ReleaseGateAndWait(std::chrono::seconds{5});
-            }
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-            while (presentation.GetDiagnostics().Completed < presentation.GetDiagnostics().Submitted &&
-                   std::chrono::steady_clock::now() < deadline) {
-                try {
-                    presentation.Pump(160, 120);
-                } catch (...) {
-                    break;
-                }
-                std::this_thread::yield();
-            }
-            engine->Stop();
-            if (!probe.HasGate()) {
-                probe.PresentDrainedFrames();
-            }
-        }};
 
         ASSERT_TRUE(submitFrame([&](NScene::SceneManager& registry) { registry.Activate(sceneA); }, 1U));
         ASSERT_TRUE(waitForCompletion(1U));
@@ -2122,9 +2254,6 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         EXPECT_FALSE(probe.FreedBeforeDrain);
         EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);
         EXPECT_EQ(validationErrors.load(), 0U);
-
-        engine->Stop();
-        cleanup.Dismiss();
     } catch (const NCommon::Exception& error) {
         if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors.load() == 0U) {
             GTEST_SKIP() << error.GetMessage();
