@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -386,12 +387,17 @@ public:
         if (!m_deferred || !m_attached) {
             return;
         }
-        if (m_gate != VK_NULL_HANDLE || !m_deferredPresents.empty()) {
-            ADD_FAILURE() << "SubmissionProbe detached before native work was drained";
+        if (m_gate != VK_NULL_HANDLE || !m_deferredPresents.empty() ||
+            (!m_idleConfirmed && !m_deviceLost &&
+             (Device != VK_NULL_HANDLE || FrameSubmissions != 0 || !UploadTimelines.empty()))) {
+            ADD_FAILURE() << "SubmissionProbe detach without confirmed native drain or device loss";
+            std::abort();
         }
         if (m_queries != VK_NULL_HANDLE) {
             if (Device != VK_NULL_HANDLE) {
-                WaitIdle();
+                if (!m_deviceLost) {
+                    WaitIdle();
+                }
                 vkDestroyQueryPool(Device, m_queries, nullptr);
             } else {
                 ADD_FAILURE() << "SubmissionProbe query pool has no callback-provided device";
@@ -426,6 +432,36 @@ public:
             m_active = nullptr;
         }
         m_attached = false;
+    }
+
+    [[nodiscard]] bool IsDeviceLost() const noexcept {
+        return m_deviceLost;
+    }
+
+    void ConfirmIdle(VkResult result) {
+        if (result == VK_SUCCESS) {
+            m_idleConfirmed = true;
+        } else if (result == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+        } else {
+            ADD_FAILURE() << "SubmissionProbe native idle could not be confirmed: " << result;
+            std::abort();
+        }
+    }
+
+    void AbandonAfterDeviceLoss() {
+        if (!m_deviceLost) {
+            ADD_FAILURE() << "SubmissionProbe cannot abandon live native work";
+            std::abort();
+        }
+        if (m_gate != VK_NULL_HANDLE) {
+            vkDestroySemaphore(Device, m_gate, nullptr);
+            m_gate = VK_NULL_HANDLE;
+            m_gateSignaled = false;
+            m_gatedTimeline = VK_NULL_HANDLE;
+            m_gatedValue = 0;
+        }
+        m_deferredPresents.clear();
     }
 
     void WaitIdle() const {
@@ -509,6 +545,7 @@ public:
                                                .value = 1};
             const VkResult signaled = vkSignalSemaphore(Device, &signal);
             if (signaled != VK_SUCCESS) {
+                m_deviceLost = signaled == VK_ERROR_DEVICE_LOST;
                 return false;
             }
             m_gateSignaled = true;
@@ -527,6 +564,7 @@ public:
                                        .pValues = &m_gatedValue};
         const VkResult result = vkWaitSemaphores(Device, &wait, static_cast<std::uint64_t>(timeout.count()));
         if (result != VK_SUCCESS) {
+            m_deviceLost = result == VK_ERROR_DEVICE_LOST;
             return false;
         }
         vkDestroySemaphore(Device, m_gate, nullptr);
@@ -843,6 +881,8 @@ private:
     inline static SubmissionProbe* m_active = nullptr;
     bool m_deferred = false;
     bool m_attached = false;
+    bool m_idleConfirmed = false;
+    bool m_deviceLost = false;
     PFN_vkGetSemaphoreCounterValue m_readCounter = m_deferred ? nullptr : vkGetSemaphoreCounterValue;
     PFN_vkCreateSemaphore m_createSemaphore = nullptr;
     PFN_vkQueueSubmit2 m_submit = m_deferred ? nullptr : vkQueueSubmit2;
@@ -1960,6 +2000,48 @@ private:
     std::function<void()> m_callback;
 };
 
+void CleanupDeferredProbe(SubmissionProbe& probe,
+                          NApplication::NRuntime::PresentationRuntime& presentation,
+                          NEngine::Engine* engine) {
+    if (probe.HasGate()) {
+        const bool released = probe.ReleaseGateAndWait(std::chrono::seconds{5});
+        EXPECT_TRUE(released);
+        if (!released) {
+            if (probe.IsDeviceLost()) {
+                probe.AbandonAfterDeviceLoss();
+            } else {
+                ADD_FAILURE() << "SubmissionProbe gate release was not confirmed; refusing blocking shutdown";
+                std::abort();
+            }
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (presentation.GetDiagnostics().Completed < presentation.GetDiagnostics().Submitted &&
+           std::chrono::steady_clock::now() < deadline) {
+        try {
+            presentation.Pump(160, 120);
+        } catch (...) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    if (engine != nullptr) {
+        engine->Stop();
+    }
+    if (probe.Device != VK_NULL_HANDLE && !probe.IsDeviceLost()) {
+        probe.ConfirmIdle(vkDeviceWaitIdle(probe.Device));
+    }
+    if (probe.IsDeviceLost()) {
+        probe.AbandonAfterDeviceLoss();
+    } else if (!probe.HasGate()) {
+        probe.PresentDrainedFrames();
+        if (probe.Device != VK_NULL_HANDLE) {
+            probe.ConfirmIdle(vkDeviceWaitIdle(probe.Device));
+        }
+    }
+    probe.Detach();
+}
+
 template<typename Predicate>
 bool WaitUntil(Predicate predicate, std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -1997,31 +2079,7 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         ProbeGameOutput* outputProbe = output.get();
         NApplication::NRuntime::PresentationRuntime presentation{std::move(output)};
         std::unique_ptr<NEngine::Engine> engine;
-        ScopeExit cleanup{[&] {
-            if (probe.HasGate()) {
-                EXPECT_TRUE(probe.ReleaseGateAndWait(std::chrono::seconds{5}));
-            }
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-            while (presentation.GetDiagnostics().Completed < presentation.GetDiagnostics().Submitted &&
-                   std::chrono::steady_clock::now() < deadline) {
-                try {
-                    presentation.Pump(160, 120);
-                } catch (...) {
-                    break;
-                }
-                std::this_thread::yield();
-            }
-            if (engine) {
-                engine->Stop();
-            }
-            if (probe.Device != VK_NULL_HANDLE) {
-                probe.WaitIdle();
-            }
-            if (!probe.HasGate()) {
-                probe.PresentDrainedFrames();
-            }
-            probe.Detach();
-        }};
+        ScopeExit cleanup{[&] { CleanupDeferredProbe(probe, presentation, engine.get()); }};
         ASSERT_TRUE(probe.AttachAfterDeviceCreation(bufferObserver));
         presentation.Start();
 
@@ -2260,6 +2318,109 @@ TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
         }
         throw;
     }
+}
+
+TEST(SubmissionProbeCleanup, ExceptionAfterGatedFrameDrainsBeforeDetach) {
+    std::atomic_uint validationErrors{0};
+    bool cleaned = false;
+    const auto leaveAfterGate = [&] {
+        NWindow::WindowRuntime runtime;
+        NWindow::WindowConfig windowConfig{NWindow::EWindowType::GLFW};
+        windowConfig.Size = {.Width = 160, .Height = 120};
+        NWindow::Window window{windowConfig};
+        AutomaticScene scene;
+        NGraphics::PresentationConfig config{.MaxActiveFrames = 2,
+                                             .RequireValidation = true,
+                                             .ValidationErrorHandler = [&](std::string_view message) {
+                                                 ++validationErrors;
+                                                 std::cerr << message << '\n';
+                                             }};
+        SubmissionProbe probe{SubmissionProbe::Attachment::AfterDeviceCreation};
+        NVulkan::NInternal::VulkanBufferDestructionObserver bufferObserver;
+        std::unique_ptr<ProbeGameOutput> output;
+        {
+            NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver resolverScope{bufferObserver, vkGetDeviceProcAddr};
+            output = std::make_unique<ProbeGameOutput>(window, config, scene);
+        }
+        NApplication::NRuntime::PresentationRuntime presentation{std::move(output)};
+        std::unique_ptr<NEngine::Engine> engine;
+        ScopeExit cleanup{[&] {
+            CleanupDeferredProbe(probe, presentation, engine.get());
+            cleaned = true;
+        }};
+        ASSERT_TRUE(probe.AttachAfterDeviceCreation(bufferObserver));
+        presentation.Start();
+
+        NScene::SceneManager scenes;
+        const NScene::SceneHandle sceneHandle = scenes.CreateScene("probe-exception-cleanup");
+        const std::shared_ptr<NScene::Scene> source = scenes.Acquire(sceneHandle);
+        const NEcs::Entity object = source->GetWorld().CreateEntity();
+        source->GetWorld().AddComponent<NRenderer::TransformComponent>(object);
+        source->GetWorld().AddComponent<NRenderer::RenderableComponent>(
+                object,
+                NRenderer::RenderableComponent{scene.Shared.Mesh, scene.Shared.Material});
+
+        auto frameRuntime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                scene.Shared.Resources,
+                [&](const auto& frame, const auto&, const auto& snapshot, const auto& plan) {
+                    presentation.Consume(frame, snapshot, plan);
+                },
+                [&] { presentation.Drain(); });
+        NApplication::NRuntime::SceneRuntime* host = frameRuntime.get();
+        engine = NEngine::NRuntime::EngineFactory::Create({.MaxActiveFrames = 2, .WorkerCount = 2},
+                                                          std::move(frameRuntime));
+        engine->Start();
+        const auto submitFrame = [&](std::function<void(NScene::SceneManager&)> publish, std::uint64_t expected) {
+            const auto frame = host->TryBeginFrame(*engine, scenes, publish);
+            if (!frame || !engine->CompleteUserUpdate(*frame)) {
+                return false;
+            }
+            const bool drawn = WaitUntil(
+                    [&] {
+                        const bool accepted = engine->Draw();
+                        presentation.Pump(160, 120);
+                        return accepted || engine->GetLastError().has_value();
+                    },
+                    std::chrono::seconds{5});
+            return drawn && !engine->GetLastError() &&
+                   WaitUntil(
+                           [&] {
+                               presentation.Pump(160, 120);
+                               return presentation.GetDiagnostics().Submitted >= expected ||
+                                      engine->GetLastError().has_value();
+                           },
+                           std::chrono::seconds{5}) &&
+                   presentation.GetDiagnostics().Submitted >= expected && !engine->GetLastError();
+        };
+
+        ASSERT_TRUE(submitFrame([&](NScene::SceneManager& registry) { registry.Activate(sceneHandle); }, 1U));
+        ASSERT_TRUE(WaitUntil(
+                [&] {
+                    presentation.Pump(160, 120);
+                    (void)engine->CanAcceptUpdate();
+                    return presentation.GetDiagnostics().Completed >= 1U && engine->GetGpuRecycledFrameCount() >= 1U;
+                },
+                std::chrono::seconds{5}));
+        probe.GateNextFrame();
+        ASSERT_TRUE(submitFrame({}, 2U));
+        ASSERT_TRUE(probe.IsGatedCompletionPending());
+        throw std::runtime_error("leave after native gate for cleanup regression");
+    };
+    bool caughtGateExit = false;
+    try {
+        leaveAfterGate();
+    } catch (const NCommon::Exception& error) {
+        if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors.load() == 0U) {
+            GTEST_SKIP() << error.GetMessage();
+        }
+        throw;
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "leave after native gate for cleanup regression");
+        caughtGateExit = true;
+    }
+    EXPECT_TRUE(caughtGateExit);
+    EXPECT_TRUE(cleaned);
+    EXPECT_EQ(validationErrors.load(), 0U);
 }
 
 } // namespace
