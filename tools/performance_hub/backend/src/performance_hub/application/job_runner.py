@@ -8,12 +8,21 @@ import os
 import sqlite3
 import stat
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import TypeVar
 from uuid import UUID
 
 from performance_hub.api.errors import ApiError
-from performance_hub.application.import_service import JobImport, import_report
+from performance_hub.application.import_service import (
+    JobImport,
+    TerminalOutcome,
+    finalize_job_run,
+    import_report,
+    open_native_storage,
+    read_legacy_runner_links,
+    reconcile_legacy_job_link,
+)
 from performance_hub.application.job_execution import (
     StepFailed,
     UnsupportedJob,
@@ -22,7 +31,13 @@ from performance_hub.application.job_execution import (
     prepare,
 )
 from performance_hub.application.job_process import JobStopped, run_command
-from performance_hub.application.job_state import FailureStep, JobEvent, JobFailure, transition_job
+from performance_hub.application.job_state import (
+    FailureStep,
+    JobEvent,
+    JobFailure,
+    JobState,
+    transition_job,
+)
 from performance_hub.application.job_store import JobStore
 from performance_hub.application.jobs import (
     JobKindFilter,
@@ -94,14 +109,15 @@ class JobRunner(JobsService):
                             "Another local Performance Hub runner is active"
                         ) from error
                     await asyncio.sleep(0.05)
+            await asyncio.to_thread(
+                open_native_storage, self._settings.data_root, self._native_import
+            )
             self._artifacts.mkdir(mode=0o700, exist_ok=True)
             if self._artifacts.is_symlink():
                 raise RuntimeError("Job artifacts directory must not be a symlink")
             self._store = JobStore(self._settings.data_root)
             try:
-                for row in self._store.unfinished():
-                    event = JobEvent.CANCELLED if row["cancel_requested"] else JobEvent.INTERRUPTED
-                    self._advance(UUID(row["id"]), event)
+                await self._reconcile_startup()
             except BaseException:
                 self._store.close()
                 raise
@@ -110,6 +126,223 @@ class JobRunner(JobsService):
             raise
         self._lock_fd = lock_fd
         self._worker = asyncio.create_task(self._work())
+
+    def _job_import(self, row: sqlite3.Row) -> JobImport:
+        if row["run_link_id"] is None:
+            raise RuntimeError("Measurement Job has no durable Run reservation")
+        return JobImport(
+            UUID(row["id"]),
+            json.loads(row["snapshot"]),
+            UUID(row["run_link_id"]),
+            row["created_at"],
+            row["started_at"],
+        )
+
+    def _verify_native_run(self, row: sqlite3.Row) -> None:
+        database = self._settings.data_root / "performance-hub.sqlite3"
+        if database.is_symlink() or not database.is_file():
+            raise RuntimeError("Native Run database is unavailable during startup reconciliation")
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            native = db.execute(
+                "SELECT run_id,job_id,canonical_job_id,run_config_json,status,source "
+                "FROM runs WHERE run_id=?",
+                (row["run_id"],),
+            ).fetchone()
+        if native is None:
+            raise RuntimeError("JobStore publishes a RunId that does not exist in native storage")
+        snapshot = json.loads(native["run_config_json"]).get("runner_snapshot")
+        if (
+            native["job_id"] != row["id"]
+            or native["canonical_job_id"] != row["id"]
+            or native["source"] not in ("runner", "import")
+            or snapshot != json.loads(row["snapshot"])
+            or native["status"] != row["status"]
+        ):
+            raise RuntimeError("JobStore and native Run disagree on immutable lifecycle evidence")
+
+    async def _finish_measurement(
+        self,
+        job_id: UUID,
+        state: JobState,
+        reason: str,
+        *,
+        end_observed: bool = True,
+    ) -> JobRecord:
+        row = self._job(job_id)
+        if state.status not in ("failed", "interrupted", "cancelled"):
+            raise ValueError(
+                "Only failed, interrupted or cancelled Jobs need terminal Run creation"
+            )
+        job = self._job_import(row)
+        requested_reason = (
+            f"{state.failure.step.value}: {state.failure.message}"
+            if state.status == "failed" and state.failure is not None
+            else reason
+        )
+        outcome = await asyncio.to_thread(
+            finalize_job_run,
+            self._settings.data_root,
+            self._native_import,
+            job,
+            state.status,
+            requested_reason,
+        )
+        if outcome.run_id != str(job.run_link_id):
+            raise RuntimeError("Native terminal publication changed the reserved RunId")
+        if outcome.status == "failed":
+            stored_reason = outcome.failure_reason or requested_reason
+            step_name, separator, message = stored_reason.partition(":")
+            try:
+                failure_step = (
+                    FailureStep(step_name)
+                    if separator
+                    else (
+                        state.failure.step if state.failure is not None else FailureStep.EXECUTION
+                    )
+                )
+            except ValueError:
+                failure_step = (
+                    state.failure.step if state.failure is not None else FailureStep.EXECUTION
+                )
+            effective = JobState(
+                "failed",
+                JobFailure(failure_step, message.strip() if separator else stored_reason),
+            )
+        elif outcome.status == "completed":
+            effective = JobState("completed")
+        else:
+            effective = JobState(outcome.status)
+        if row["status"] in ("completed", "failed", "interrupted", "cancelled"):
+            if row["status"] != effective.status:
+                raise RuntimeError(
+                    "Terminal Job status conflicts with its already-published native Run"
+                )
+            self._store.publish_run(job_id, outcome.run_id)
+        else:
+            self._store.update(job_id, effective, outcome.run_id, end_observed=end_observed)
+        self._refresh()
+        return self._store.record(self._job(job_id))
+
+    async def _reconcile_startup(self) -> None:
+        rows = self._store.measurement_reservations()
+        jobs_by_id = {row["id"]: row for row in rows}
+        legacy_links = await asyncio.to_thread(read_legacy_runner_links, self._settings.data_root)
+        seen_jobs: set[str] = set()
+        seen_runs: set[str] = set()
+        for native in legacy_links:
+            canonical_job_id = native["canonical_job_id"]
+            job_id = native["job_id"]
+            row = jobs_by_id.get(job_id)
+            if canonical_job_id is None and row is None:
+                if native["source"] == "runner":
+                    raise RuntimeError("Orphaned runner Run has no matching JobStore record")
+                if native["source"] != "import":
+                    continue
+                try:
+                    UUID(job_id)
+                except ValueError:
+                    pass
+                else:
+                    raise RuntimeError("Orphaned runner import has no matching JobStore record")
+            try:
+                config = json.loads(native["run_config_json"])
+            except (TypeError, ValueError) as error:
+                if canonical_job_id is None and row is None and native["source"] == "import":
+                    continue
+                raise RuntimeError("Run has invalid immutable config JSON") from error
+            snapshot = config.get("runner_snapshot")
+            if snapshot is None:
+                if canonical_job_id is not None or row is not None or native["source"] == "runner":
+                    raise RuntimeError(
+                        "JobStore and native Run disagree on immutable lifecycle evidence: "
+                        "legacy Job Run is missing its immutable runner snapshot"
+                    )
+                continue
+            if row is None:
+                raise RuntimeError("Runner-backed Run has no matching JobStore record")
+            if native["source"] not in ("runner", "import"):
+                raise RuntimeError("Job Run has an unsupported native source")
+            run_id = native["run_id"]
+            if (
+                row["kind"] != "measurement"
+                or row["run_link_id"] != run_id
+                or native["source"] not in ("runner", "import")
+                or snapshot != json.loads(row["snapshot"])
+                or (row["run_id"] is not None and row["run_id"] != run_id)
+                or native["status"]
+                not in (
+                    "staged",
+                    "completed",
+                    "failed",
+                    "interrupted",
+                    "cancelled",
+                )
+            ):
+                raise RuntimeError(
+                    "JobId-to-RunId reservation or immutable snapshot is inconsistent"
+                )
+            if canonical_job_id is None:
+                if (
+                    job_id in seen_jobs
+                    or run_id in seen_runs
+                    or native["source"] != "import"
+                    or row["status"] != native["status"]
+                    or row["status"] not in ("completed", "failed")
+                ):
+                    raise RuntimeError(
+                        "Legacy JobId-to-RunId evidence is ambiguous or inconsistent"
+                    )
+                seen_jobs.add(job_id)
+                seen_runs.add(run_id)
+                await asyncio.to_thread(
+                    reconcile_legacy_job_link,
+                    self._settings.data_root,
+                    self._native_import,
+                    UUID(job_id),
+                    run_id,
+                    native["run_config_json"],
+                )
+                if row["run_id"] is None:
+                    self._store.publish_run(UUID(job_id), run_id)
+            else:
+                if canonical_job_id != job_id:
+                    raise RuntimeError("Native Run is canonically linked to a different Job")
+                if row["status"] in ("completed", "failed", "interrupted", "cancelled"):
+                    if row["status"] != native["status"]:
+                        raise RuntimeError(
+                            "Terminal Job status conflicts with its canonical native Run"
+                        )
+                elif row["status"] not in ("preparing", "building", "running", "importing"):
+                    raise RuntimeError("Canonical Run is attached to a non-runnable Job state")
+        for row in rows:
+            job_id = UUID(row["id"])
+            status = row["status"]
+            if status in ("preparing", "building", "running"):
+                event = JobEvent.CANCELLED if row["cancel_requested"] else JobEvent.INTERRUPTED
+                recovered = transition_job(self._store.state(row), event, row["kind"])
+                await self._finish_measurement(
+                    job_id,
+                    recovered,
+                    "cancelled while backend was unavailable"
+                    if recovered.status == "cancelled"
+                    else "interrupted while backend was unavailable",
+                    end_observed=False,
+                )
+            elif status in ("failed", "interrupted", "cancelled"):
+                if row["run_id"] is None:
+                    await self._finish_measurement(
+                        job_id,
+                        self._store.state(row),
+                        "terminal Job recovered during startup",
+                        end_observed=False,
+                    )
+                else:
+                    self._verify_native_run(row)
+            elif status == "completed":
+                if row["run_id"] is None:
+                    raise RuntimeError("Completed measurement Job has no published RunId")
+                self._verify_native_run(row)
 
     async def shutdown(self) -> None:
         self.close()
@@ -171,6 +404,7 @@ class JobRunner(JobsService):
         except ApiError:
             raise
         except OSError as error:
+            logger.exception("Run history listing failed")
             raise ApiError(503, "storage_unavailable", "Run storage is unavailable") from error
 
     async def get_run(self, run_id: UUID, case_limit: int, case_cursor: str | None) -> dict:
@@ -213,6 +447,12 @@ class JobRunner(JobsService):
     async def cancel_job(self, job_id: UUID) -> JobRecord:
         row = self._job(job_id)
         if row["status"] == "queued":
+            if row["kind"] == "measurement":
+                return await self._finish_measurement(
+                    job_id,
+                    JobState("cancelled"),
+                    "cancelled before execution",
+                )
             return self._advance(job_id, JobEvent.CANCELLED)
         if row["status"] == "importing":
             raise ApiError(409, "job_importing", "Job is publishing its Run")
@@ -284,12 +524,13 @@ class JobRunner(JobsService):
                 step = FailureStep.IMPORT
             # An interrupted backend can replay this step against the same report.
             # The importer resolves already committed bytes to the original RunId.
+            current_row = self._job(job_id)
             outcome = await asyncio.to_thread(
                 import_report,
                 report,
                 self._settings.data_root,
                 self._native_import,
-                job=JobImport(job_id, json.loads(row["snapshot"])),
+                job=self._job_import(current_row),
             )
         except JobStopped:
             event = (
@@ -297,13 +538,52 @@ class JobRunner(JobsService):
                 if self._job(job_id)["cancel_requested"]
                 else JobEvent.INTERRUPTED
             )
-            self._advance(job_id, event)
+            if self._job(job_id)["kind"] == "measurement":
+                await self._finish_measurement(
+                    job_id,
+                    JobState("cancelled" if event == JobEvent.CANCELLED else "interrupted"),
+                    "cancelled by request"
+                    if event == JobEvent.CANCELLED
+                    else "execution interrupted",
+                )
+            else:
+                self._advance(job_id, event)
         except UnsupportedJob:
             self._advance(job_id, JobEvent.UNSUPPORTED)
         except Exception as error:
             if isinstance(error, StepFailed):
                 step = error.step
             logger.exception("Job %s failed during %s", job_id, step)
-            self._advance(job_id, JobFailure(step, str(error)[:4096]))
+            failure = JobFailure(step, str(error)[:4096])
+            if self._job(job_id)["kind"] == "measurement":
+                await self._finish_measurement(
+                    job_id,
+                    JobState("failed", failure),
+                    f"{step.value}: {failure.message}",
+                )
+            else:
+                self._advance(job_id, failure)
         else:
-            self._advance(job_id, JobEvent.IMPORT_SUCCEEDED, outcome.run_id)
+            if not isinstance(outcome, TerminalOutcome):
+                self._advance(job_id, JobEvent.IMPORT_SUCCEEDED, outcome.run_id)
+            elif outcome.status == "completed":
+                self._advance(job_id, JobEvent.IMPORT_SUCCEEDED, outcome.run_id)
+            elif outcome.status == "failed":
+                reason = outcome.failure_reason or "Native Run was already failed"
+                await self._finish_measurement(
+                    job_id,
+                    JobState("failed", JobFailure(FailureStep.IMPORT, reason)),
+                    reason,
+                )
+            elif outcome.status == "interrupted":
+                await self._finish_measurement(
+                    job_id,
+                    JobState("interrupted"),
+                    outcome.failure_reason or "Native Run was already interrupted",
+                )
+            elif outcome.status == "cancelled":
+                await self._finish_measurement(
+                    job_id,
+                    JobState("cancelled"),
+                    outcome.failure_reason or "Native Run was already cancelled",
+                )

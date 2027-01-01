@@ -31,7 +31,13 @@ using Result = std::expected<T, Error>;
 enum class RunStatus {
     staged,
     completed,
-    failed
+    failed,
+    interrupted,
+    cancelled
+};
+struct RunTag {
+    std::string key;
+    std::string value;
 };
 struct RunDraft {
     std::string source;
@@ -40,6 +46,21 @@ struct RunDraft {
     std::string environment_fingerprint;
     std::string build_fingerprint;
     std::string run_config_json;
+    std::optional<std::string> started_at_utc;
+    std::optional<std::string> created_at_utc;
+    std::optional<std::string> git_branch;
+    std::optional<bool> git_dirty;
+    std::optional<std::string> tags_json;
+    std::optional<std::string> build_profile;
+    std::optional<std::string> preset_id;
+    std::optional<int> preset_revision;
+    std::optional<std::string> machine_name;
+    std::optional<std::string> os;
+    std::optional<std::string> architecture;
+    std::optional<std::string> compiler;
+    std::optional<std::string> cpu;
+    std::optional<std::string> gpu;
+    std::vector<RunTag> tags;
 };
 struct Run {
     std::string id;
@@ -116,6 +137,11 @@ public:
                                 const std::vector<ArtifactInput>& artifacts,
                                 const MeasurementsInput& measurements);
     Result<void> Fail(const std::string& run_id, std::string_view reason);
+    Result<Run> EnsureJobRun(const RunDraft& draft, std::string_view job_id, std::string_view run_id);
+    Result<void>
+    ReconcileJobRunLink(std::string_view job_id, std::string_view run_id, std::string_view immutable_snapshot);
+    Result<void> FinalizeJobRun(std::string_view run_id, RunStatus status, std::string_view reason = {});
+
     // Completed runs are returned only after all recorded files pass size/hash verification.
     Result<Run> Read(std::string_view run_id) const;
     // Metadata-only pagination; use Read for artifact integrity verification.

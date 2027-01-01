@@ -60,7 +60,91 @@ class JobStore:
                         )
                         self._db.execute("DROP TABLE jobs_v1")
                     self._db.execute("PRAGMA user_version = 2")
-                elif version != 2:
+                    version = 2
+                if version == 2:
+                    self._db.execute("ALTER TABLE jobs ADD COLUMN run_link_id TEXT")
+                    self._db.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT")
+                    self._db.execute("ALTER TABLE jobs ADD COLUMN ended_at TEXT")
+                    rows = self._db.execute(
+                        "SELECT id, kind, run_id FROM jobs ORDER BY rowid"
+                    ).fetchall()
+                    for row in rows:
+                        if row["kind"] == "measurement":
+                            link_id = row["run_id"] or str(uuid4())
+                            self._db.execute(
+                                "UPDATE jobs SET run_link_id=? WHERE id=?",
+                                (link_id, row["id"]),
+                            )
+                    self._db.execute(
+                        "CREATE UNIQUE INDEX jobs_run_link_id_idx "
+                        "ON jobs(run_link_id) WHERE run_link_id IS NOT NULL"
+                    )
+                    self._db.execute(
+                        "CREATE UNIQUE INDEX jobs_run_id_idx "
+                        "ON jobs(run_id) WHERE run_id IS NOT NULL"
+                    )
+                    self._db.execute("PRAGMA user_version = 3")
+                    version = 3
+                if version == 3:
+                    if not self._db.in_transaction:
+                        self._db.execute("BEGIN IMMEDIATE")
+                    self._db.execute("DROP INDEX IF EXISTS jobs_run_link_id_idx")
+                    self._db.execute("DROP INDEX IF EXISTS jobs_run_id_idx")
+                    self._db.execute("ALTER TABLE jobs RENAME TO jobs_v3")
+                    self._db.execute(
+                        """
+                        CREATE TABLE jobs (
+                            id TEXT NOT NULL UNIQUE,
+                            created_at TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            snapshot TEXT NOT NULL,
+                            kind TEXT NOT NULL DEFAULT 'measurement',
+                            failure_step TEXT,
+                            failure_message TEXT,
+                            cancel_requested INTEGER NOT NULL DEFAULT 0,
+                            run_id TEXT,
+                            run_link_id TEXT,
+                            started_at TEXT,
+                            ended_at TEXT,
+                            CHECK (kind IN ('measurement', 'build')),
+                            CHECK (
+                                status != 'completed'
+                                OR (kind = 'measurement' AND run_id IS NOT NULL)
+                                OR (kind = 'build' AND run_id IS NULL)
+                            ),
+                            CHECK (
+                                run_id IS NULL
+                                OR (
+                                    kind = 'measurement'
+                                    AND status IN (
+                                        'completed', 'failed', 'interrupted', 'cancelled'
+                                    )
+                                )
+                            ),
+                            CHECK (kind != 'build' OR status NOT IN ('running', 'importing')),
+                            CHECK ((status = 'failed') = (failure_step IS NOT NULL))
+                        )
+                        """
+                    )
+                    self._db.execute(
+                        "INSERT INTO jobs(rowid,id,created_at,status,snapshot,kind,failure_step,"
+                        "failure_message,cancel_requested,run_id,run_link_id,started_at,ended_at) "
+                        "SELECT rowid,id,created_at,status,snapshot,kind,failure_step,"
+                        "failure_message,"
+                        "cancel_requested,run_id,run_link_id,started_at,ended_at FROM jobs_v3"
+                    )
+                    self._db.execute("DROP TABLE jobs_v3")
+                    self._db.execute(
+                        "CREATE UNIQUE INDEX jobs_run_link_id_idx "
+                        "ON jobs(run_link_id) WHERE run_link_id IS NOT NULL"
+                    )
+                    self._db.execute(
+                        "CREATE UNIQUE INDEX jobs_run_id_idx "
+                        "ON jobs(run_id) WHERE run_id IS NOT NULL"
+                    )
+                    self._db.execute("PRAGMA user_version = 4")
+                    version = 4
+                if version != 4:
                     raise RuntimeError("Unsupported job database schema")
         except BaseException:
             self.close()
@@ -118,12 +202,14 @@ class JobStore:
         )
         with self._db:
             self._db.execute(
-                "INSERT INTO jobs(id, created_at, status, snapshot) VALUES (?, ?, ?, ?)",
+                "INSERT INTO jobs(id, created_at, status, snapshot, run_link_id) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     str(record.id),
                     record.created_at.isoformat(),
                     record.status,
                     snapshot.model_dump_json(),
+                    str(uuid4()),
                 ),
             )
         return record
@@ -172,18 +258,71 @@ class JobStore:
             "SELECT * FROM jobs WHERE status IN ('preparing', 'building', 'running')"
         ).fetchall()
 
-    def update(self, job_id: UUID, state: JobState, run_id: str | None) -> None:
+    def update(
+        self,
+        job_id: UUID,
+        state: JobState,
+        run_id: str | None,
+        *,
+        end_observed: bool = True,
+    ) -> None:
         failure = state.failure
         with self._db:
+            row = self.get(job_id)
+            if row is None:
+                raise KeyError(job_id)
+            if run_id is not None and run_id != row["run_link_id"]:
+                raise ValueError("RunId does not match the reserved RunId")
+            now = datetime.now(UTC).isoformat()
+            started_at = now if state.status in ("running", "importing") else None
+            ended_at = (
+                now
+                if end_observed
+                and state.status
+                in ("completed", "failed", "interrupted", "cancelled", "unsupported")
+                else None
+            )
             self._db.execute(
-                "UPDATE jobs SET status=?, failure_step=?, failure_message=?, run_id=? WHERE id=?",
+                "UPDATE jobs SET status=?, failure_step=?, failure_message=?, "
+                "run_id=COALESCE(?,run_id), started_at=COALESCE(started_at,?), "
+                "ended_at=COALESCE(ended_at,?) WHERE id=?",
                 (
                     state.status,
                     failure.step if failure else None,
                     failure.message if failure else None,
                     run_id,
+                    started_at,
+                    ended_at,
                     str(job_id),
                 ),
+            )
+
+    def measurement_reservations(self) -> list[sqlite3.Row]:
+        return self._db.execute(
+            "SELECT * FROM jobs WHERE kind='measurement' ORDER BY rowid"
+        ).fetchall()
+
+    def publish_run(self, job_id: UUID, run_id: str) -> None:
+        if not run_id:
+            raise ValueError("RunId is required")
+        with self._db:
+            row = self.get(job_id)
+            if row is None:
+                raise KeyError(job_id)
+            if row["kind"] != "measurement" or row["status"] not in (
+                "completed",
+                "failed",
+                "interrupted",
+                "cancelled",
+            ):
+                raise ValueError("Only terminal measurement jobs can publish a Run")
+            if row["run_id"] is not None and row["run_id"] != run_id:
+                raise ValueError("Job already publishes a different RunId")
+            if row["run_link_id"] != run_id:
+                raise ValueError("RunId does not match the reserved RunId")
+            self._db.execute(
+                "UPDATE jobs SET run_id=? WHERE id=? AND (run_id IS NULL OR run_id=?)",
+                (run_id, str(job_id), run_id),
             )
 
     def request_cancel(self, job_id: UUID) -> None:

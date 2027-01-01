@@ -234,3 +234,91 @@ executable to enable the import integration tests. For the real runner test,
 build the repository's `benchmark` preset and set HUB_TEST_RUNNER_IMPORT to the
 native import executable and HUB_TEST_RUNNER_CASES to a JSON array of full case
 names listed by `GraphicsEngineBenchmarks --benchmark_list_tests`.
+
+
+## Run History API version 2
+
+The additive history API is mounted at /api/v2/runs; the existing /api/v1/runs and /api/v1/runs/{run_id} contract remains separate and unchanged. V2 lists only terminal measurement Runs (completed, failed, interrupted, cancelled); queued/active jobs remain in the Jobs API, and build/unsupported jobs do not create Runs.
+
+GET /api/v2/runs?limit=50&sort=-started_at&filters={...}&cursor=... accepts a JSON filter object. Supported fields are started_at (from/to, inclusive RFC3339 timestamps), source, status, preset_id with optional preset_revision, exact canonical case, git_branch, git_revision, nullable git_dirty, build_profile, and tags. Tag predicates are ANDed between keys and ORed across values of the same key. Unknown filter fields, duplicate JSON keys, invalid ranges, and unsupported sorts are rejected.
+
+Sorts are allowlisted (started_at, ended_at, status, source, optionally prefixed with - for descending); history_seq and run_id provide stable tie-breakers and unknown timestamps sort last. History pages are bounded to 1–100 items. Continuation cursors are HMAC-SHA256 signed, bind the canonical filter digest, sort and page size, and carry a high-water history_seq captured with the first page. Later Runs cannot enter an existing traversal.
+
+GET /api/v2/runs/{run_id} returns the immutable stored config snapshot, recorded provenance and terminal outcome. Case inventory, metric overview, aggregates and artifact inventory are four independent pages: case_limit (1–100, default 50), metric_limit (1–100, default 100), aggregate_limit (1–100, default 100), and artifact_limit (1–25, default 10). Each has its own *_cursor query parameter and returns {items, next_cursor, availability}. Case items carry case identity, outcome and observed sample count. Metric and aggregate items include case_key, so pages can be joined to the case inventory without embedding unbounded nested arrays. A non-null next_cursor is the only continuation signal; no collection is silently truncated. Every cursor is signed and bound to API version, collection kind, RunId, page size and (for sample collections) case identity. Its continuation position is an explicit native identity plus a SHA-256 fingerprint of the logical natural key; sample cursors bind the full case identity by a fixed-size digest. Missing or changed anchors return typed HTTP 409 `cursor_anchor_missing`. Valid long identities are returned unchanged and do not inflate cursor tokens.
+
+GET /api/v2/runs/{run_id}/cases/{case_id}/samples returns raw repetitions ordered by (repetition, metric_id) and original metric units. Sample pages accept limit (1–1000, default 200) and a signed cursor. Stored aggregates have their own independent aggregate_limit (1–100, default 100) and aggregate_cursor. Both collections return an explicit availability state and continuation cursor; absent samples remain absent and are never zero-filled.
+
+GET /api/v2/runs/{run_id}/artifacts lists only native-registered artifacts in pages of 1–25 (default 10), with a signed cursor. Availability is available, missing, partial, corrupt, or unsupported. The opaque artifact ID signs the API version, RunId, explicit artifact identity and a SHA-256 fingerprint of the stored RunId, relative path, content digest, byte size and type. It contains no relative path and cannot select a client-supplied path. Before reading a file, the download route checks the registered metadata fingerprint, then applies no-follow path traversal checks, regular-file and recorded-size validation, a 64 MiB ceiling and FNV-1a-64 checksum verification. The response identifies the checksum algorithm explicitly; FNV-1a-64 is not cryptographic. Unknown IDs, missing files, unsafe paths and corrupt content return typed errors.
+
+All JSON collection responses are capped at 1 MiB and fail with a typed response_too_large error rather than truncating. Artifact inventory verifies at most 64 MiB of registered content per page; if the requested page exceeds that verification budget, it returns a typed error and the caller can request a smaller page. Each downloaded artifact remains capped at 64 MiB. The signing key is created once in the configured data root as .run-history-cursor.key with private file permissions; do not copy it between data roots or delete it while clients hold cursors.
+
+The v2 API is a read-only projection of the native-owned Run database. It does not modify native schema, infer missing provenance, or synthesize timestamps, tags, samples, aggregates or artifacts. Failed, interrupted and cancelled Runs retain their terminal status; only validated cases with outcome measured contribute to metric overviews and aggregates. Unknown provenance remains null. The backend opens this database read-only; native C++ Storage::Open remains the sole owner of schema migration and Run writes.
+
+Native schema v3 adds durable `INTEGER PRIMARY KEY AUTOINCREMENT` identities to cases, metric descriptors, samples, aggregates and artifacts. Their existing natural keys remain unique and keep the same lookup semantics. Native startup migrates v1 through v2 to v3 in one transaction, or migrates v2 to v3 directly. Backups must include the five explicit identity columns and `sqlite_sequence`; a logical restore must keep each sequence at least as high as its largest imported identity before accepting new writes. `VACUUM` and SQLite logical dumps preserve these identities and sequence high-water marks.
+
+## Job and native Run lifecycle
+
+Every measurement Job reserves a stable `run_link_id` when the JobStore row is
+created. The reservation is not itself a Run and is never exposed as a published
+`run_id` until native Storage has committed the matching Run. JobStore schema
+v4 permits a terminal measurement Job to publish that reserved RunId for
+`completed`, `failed`, `interrupted` and `cancelled`; build and unsupported Jobs
+do not acquire synthetic Runs.
+
+Native Storage owns the Run lifecycle. A normal import creates or resumes the
+reserved staged Run and commits the report, samples, aggregates, registered
+artifact and terminal `completed` status in the native transaction. A failure
+before import, a queued cancellation, or recovery of abandoned work uses the
+native terminal operation to ensure the same reservation and finalize it as
+`failed`, `cancelled` or `interrupted`. These terminal Runs contain no invented
+cases, samples, aggregates or artifacts. Missing provenance remains SQL NULL;
+a terminal Run records only its immutable Job snapshot and provenance actually
+known from that snapshot.
+
+The cross-database order is deliberate:
+
+1. JobStore commits the reservation.
+2. Native Storage ensures the reserved Run and commits its terminal/import
+   state.
+3. JobStore atomically publishes the same RunId with the observed terminal
+   Job state.
+
+A crash after step 1 leaves an unpublished reservation that startup can safely
+reconcile. A crash after native Run creation but before finalization leaves a
+staged Run; startup finalizes it according to the observed Job outcome. A crash
+after native terminal/import commit but before step 3 is recovered from the
+native Run's canonical JobId, RunId, immutable runner snapshot and terminal
+status. A completed native Run is never downgraded or rewritten. `importing`
+Jobs replay the same immutable import and reservation; native idempotency
+prevents a second Run.
+
+Startup opens native Storage first, so native schema migration and integrity
+checks remain authoritative. Import, ensure, reconcile and terminal commands
+use the bounded NUL-delimited native protocol v2; the native CLI rejects an
+unknown protocol version before opening or mutating storage. Startup then
+reconciles JobStore reservations against native Run metadata before admitting
+new work. A legacy import Run is promoted
+to a canonical Job link only when JobId, RunId, source, terminal state and the
+entire immutable runner snapshot agree. Orphaned, duplicated or ambiguous
+runner-backed links fail closed. Offline imports without runner evidence remain
+offline imports and are not guessed to be Jobs. The JobStore v3-to-v4 table
+rebuild is transactional, preserves row identities and reservations, and
+allows RunId publication for terminal measurement outcomes without changing
+historical timestamps.
+
+Native Run creation writes provenance and normalized tags together with the
+Run row. Report context supplies git revision/branch/dirty state and available
+machine, OS, architecture, compiler, CPU and GPU metadata; the immutable
+RunConfig supplies preset identity, revision and build profile. The import
+protocol trims and NFC-normalizes tag values; native Storage trims and
+lowercases ASCII keys, validates the bounded UTF-8 keys/values, collapses
+duplicate normalized pairs, and derives canonical JSON mapping each key to a
+sorted value array. It inserts the normalized `run_tags` rows in the same
+transaction as the Run. The v2 history filters consume those native tag rows.
+A SQL NULL tag projection means unknown; an explicit empty tag set is stored as
+`[]`, while non-empty tags use the canonical key-to-sorted-values object.
+Unknown values are left null; no host, compiler, git state or tag is inferred.
+
+The v2 history/detail/sample/artifact reads remain read-only projections.
+The legacy v1 Runs projection remains unchanged; Job lifecycle publication does
+not backfill or synthesize fields in old Runs.
