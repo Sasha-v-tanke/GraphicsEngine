@@ -1,3 +1,5 @@
+#include "external/vma/detail/vma_config.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -15,7 +17,11 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// clang-format off
 #include <vulkan.h>
+#include <vk_mem_alloc.h>
+// clang-format on
 
 #include <graphics/backend/factory.h>
 #include <graphics/memory_budget.h>

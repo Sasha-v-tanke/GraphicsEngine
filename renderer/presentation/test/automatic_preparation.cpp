@@ -4,6 +4,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -11,18 +13,27 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <vulkan.h>
 
+#include <application/runtime/game_output.h>
+#include <application/runtime/presentation_runtime.h>
+#include <application/runtime/scene_runtime.h>
 #include <engine/controller/frame_scheduler.h>
+#include <engine/runtime/frame_runtime.h>
+#include <graphics/vulkan/memory.h>
 #include <graphics/vulkan/test/wsi_result_override.h>
 #include <gtest/gtest.h>
 #include <lib/common/error/exception.h>
 #include <renderer/extraction.h>
+#include <renderer/presentation/completion_access.h>
 #include <renderer/presentation/presentation.h>
 #include <samples/sample_6_textured/scenario.h>
+#include <scene/scene_manager.h>
 
 namespace {
 
@@ -30,13 +41,239 @@ using EStatus = NRenderer::EGraphPreparationStatus;
 using ESubmissionStatus = NGraphics::EFrameSubmissionStatus;
 using NResources::EResourceState;
 
+template<typename T>
+T MakeVulkanHandle(std::uintptr_t value) {
+    if constexpr (std::is_pointer_v<T>) {
+        return reinterpret_cast<T>(value);
+    } else {
+        return static_cast<T>(value);
+    }
+}
+
+std::atomic_size_t g_observerTestDestroyCalls{0};
+std::atomic_size_t g_observerTestResolverCalls{0};
+std::atomic_bool g_observerTestFirstOriginalCall{false};
+std::atomic_bool g_observerTestOriginalSawUnrecordedBuffer{false};
+NVulkan::NInternal::VulkanBufferDestructionObserver* g_observerTestObserver = nullptr;
+
+struct ObserverTestPointerReset {
+    ~ObserverTestPointerReset() {
+        g_observerTestObserver = nullptr;
+    }
+};
+
+VKAPI_ATTR void VKAPI_CALL ObserverTestDestroyBuffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
+    if (!g_observerTestFirstOriginalCall.exchange(true)) {
+        g_observerTestOriginalSawUnrecordedBuffer =
+                g_observerTestObserver != nullptr && g_observerTestObserver->GetDestroyCount(buffer) == 0U;
+    }
+    ++g_observerTestDestroyCalls;
+}
+
+VKAPI_ATTR void VKAPI_CALL ObserverTestOtherFunction() {
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ObserverTestResolver(VkDevice device, const char* name) {
+    ++g_observerTestResolverCalls;
+    if (device == VK_NULL_HANDLE || name == nullptr) {
+        return nullptr;
+    }
+    if (std::string_view{name} == "vkDestroyBuffer") {
+        return reinterpret_cast<PFN_vkVoidFunction>(ObserverTestDestroyBuffer);
+    }
+    return reinterpret_cast<PFN_vkVoidFunction>(ObserverTestOtherFunction);
+}
+
+TEST(VulkanMemoryAllocator, ScopedBufferDestructionObserverIsolatedAndConcurrent) {
+    using NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver;
+    using NVulkan::NInternal::VulkanBufferDestructionObserver;
+
+    g_observerTestDestroyCalls = 0;
+    g_observerTestResolverCalls = 0;
+    g_observerTestFirstOriginalCall = false;
+    g_observerTestOriginalSawUnrecordedBuffer = false;
+    const PFN_vkGetDeviceProcAddr globalResolver = vkGetDeviceProcAddr;
+    const PFN_vkDestroyBuffer globalDestroyBuffer = vkDestroyBuffer;
+    VulkanBufferDestructionObserver observer;
+    const VkDevice device = MakeVulkanHandle<VkDevice>(1U);
+    const VkDevice wrongDevice = MakeVulkanHandle<VkDevice>(2U);
+    const VkBuffer first = MakeVulkanHandle<VkBuffer>(0x101U);
+    const VkBuffer second = MakeVulkanHandle<VkBuffer>(0x102U);
+    PFN_vkDestroyBuffer destroyBuffer = nullptr;
+
+    {
+        ScopedVulkanDeviceFunctionResolver scope{observer, ObserverTestResolver};
+        const PFN_vkGetDeviceProcAddr resolver = ScopedVulkanDeviceFunctionResolver::GetResolver();
+        ASSERT_NE(resolver, nullptr);
+        destroyBuffer = ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device);
+        ASSERT_NE(destroyBuffer, nullptr);
+        EXPECT_EQ(resolver(device, "vkCreateBuffer"), reinterpret_cast<PFN_vkVoidFunction>(ObserverTestOtherFunction));
+        EXPECT_EQ(g_observerTestResolverCalls.load(), 2U);
+
+        std::atomic_bool workerUsesOriginalResolver{false};
+        std::thread worker{[&] {
+            workerUsesOriginalResolver = ScopedVulkanDeviceFunctionResolver::GetResolver() == vkGetDeviceProcAddr;
+        }};
+        worker.join();
+        EXPECT_TRUE(workerUsesOriginalResolver.load());
+    }
+
+    EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetResolver(), vkGetDeviceProcAddr);
+    EXPECT_EQ(vkGetDeviceProcAddr, globalResolver);
+    EXPECT_EQ(vkDestroyBuffer, globalDestroyBuffer);
+    ASSERT_TRUE(observer.IsRegistered());
+    ASSERT_TRUE(observer.Observe(first));
+    ASSERT_TRUE(observer.Observe(second));
+    const VkBuffer ordering = MakeVulkanHandle<VkBuffer>(0x103U);
+    ASSERT_TRUE(observer.Observe(ordering));
+    g_observerTestObserver = &observer;
+    ObserverTestPointerReset observerPointerReset;
+    destroyBuffer(device, ordering, nullptr);
+    EXPECT_EQ(observer.GetDestroyCount(ordering), 1U);
+    EXPECT_TRUE(g_observerTestOriginalSawUnrecordedBuffer.load());
+
+    constexpr std::size_t workerCount = 8U;
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t index = 0; index < workerCount; ++index) {
+        const VkBuffer buffer = index % 2U == 0U ? first : second;
+        workers.emplace_back([destroyBuffer, device, buffer] { destroyBuffer(device, buffer, nullptr); });
+    }
+    for (std::thread& worker: workers) {
+        worker.join();
+    }
+
+    EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U);
+    EXPECT_EQ(observer.GetDestroyCount(second), workerCount / 2U);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 1U);
+    EXPECT_FALSE(observer.HasFailure());
+
+    destroyBuffer(device, first, nullptr);
+    EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U + 1U);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 2U);
+
+    destroyBuffer(wrongDevice, first, nullptr);
+    EXPECT_TRUE(observer.HasFailure());
+    EXPECT_EQ(observer.GetDestroyCount(first), workerCount / 2U + 1U);
+    EXPECT_EQ(g_observerTestDestroyCalls.load(), workerCount + 3U);
+
+    VulkanBufferDestructionObserver invalidObserver;
+    {
+        ScopedVulkanDeviceFunctionResolver invalidScope{invalidObserver, nullptr};
+        EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetResolver(), vkGetDeviceProcAddr);
+    }
+    EXPECT_TRUE(invalidObserver.HasFailure());
+    EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetResolver(), vkGetDeviceProcAddr);
+    EXPECT_EQ(ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device), nullptr);
+    EXPECT_EQ(vkGetDeviceProcAddr, globalResolver);
+    EXPECT_EQ(vkDestroyBuffer, globalDestroyBuffer);
+}
+
+struct ObserverTeardownGate {
+    std::mutex Mutex;
+    std::condition_variable Condition;
+    bool Entered = false;
+    bool Released = false;
+};
+
+ObserverTeardownGate* g_observerTeardownGate = nullptr;
+std::atomic_size_t g_observerTeardownDestroyCalls{0};
+
+struct ObserverTeardownGateRegistration {
+    explicit ObserverTeardownGateRegistration(ObserverTeardownGate& gate) {
+        g_observerTeardownGate = &gate;
+    }
+
+    ~ObserverTeardownGateRegistration() {
+        g_observerTeardownGate = nullptr;
+    }
+};
+
+VKAPI_ATTR void VKAPI_CALL ObserverTestBlockingDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {
+    ++g_observerTeardownDestroyCalls;
+    ObserverTeardownGate* gate = g_observerTeardownGate;
+    if (gate == nullptr) {
+        return;
+    }
+
+    std::unique_lock lock{gate->Mutex};
+    gate->Entered = true;
+    gate->Condition.notify_all();
+    gate->Condition.wait_for(lock, std::chrono::seconds{5}, [&] { return gate->Released; });
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ObserverTestBlockingResolver(VkDevice device, const char* name) {
+    if (device == VK_NULL_HANDLE || name == nullptr) {
+        return nullptr;
+    }
+    if (std::string_view{name} == "vkDestroyBuffer") {
+        return reinterpret_cast<PFN_vkVoidFunction>(ObserverTestBlockingDestroyBuffer);
+    }
+    return reinterpret_cast<PFN_vkVoidFunction>(ObserverTestOtherFunction);
+}
+
+TEST(VulkanMemoryAllocator, ObserverCallbackStateSurvivesConcurrentTeardown) {
+    using NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver;
+    using NVulkan::NInternal::VulkanBufferDestructionObserver;
+
+    g_observerTeardownDestroyCalls = 0;
+    ObserverTeardownGate gate;
+    auto observer = std::make_unique<VulkanBufferDestructionObserver>();
+    const VkDevice device = MakeVulkanHandle<VkDevice>(3U);
+    const VkBuffer buffer = MakeVulkanHandle<VkBuffer>(0x104U);
+    PFN_vkDestroyBuffer destroyBuffer = nullptr;
+    {
+        ScopedVulkanDeviceFunctionResolver scope{*observer, ObserverTestBlockingResolver};
+        destroyBuffer = ScopedVulkanDeviceFunctionResolver::GetDestroyBuffer(device);
+    }
+
+    ASSERT_NE(destroyBuffer, nullptr);
+    ASSERT_TRUE(observer->IsRegistered());
+    ASSERT_TRUE(observer->Observe(buffer));
+    ObserverTeardownGateRegistration gateRegistration{gate};
+    std::jthread worker{[destroyBuffer, device, buffer] { destroyBuffer(device, buffer, nullptr); }};
+    bool callbackEntered = false;
+    {
+        std::unique_lock lock{gate.Mutex};
+        callbackEntered = gate.Condition.wait_for(lock, std::chrono::seconds{5}, [&] { return gate.Entered; });
+    }
+
+    if (callbackEntered) {
+        observer.reset();
+    }
+    {
+        std::scoped_lock lock{gate.Mutex};
+        gate.Released = true;
+    }
+    gate.Condition.notify_all();
+    worker.join();
+    if (!callbackEntered) {
+        observer.reset();
+    }
+
+    EXPECT_TRUE(callbackEntered);
+    EXPECT_EQ(g_observerTeardownDestroyCalls.load(), 1U);
+}
+
 class SubmissionProbe final {
 public:
-    SubmissionProbe() {
+    enum class Attachment {
+        Eager,
+        AfterDeviceCreation
+    };
+
+    explicit SubmissionProbe(Attachment attachment = Attachment::Eager)
+        : m_deferred(attachment == Attachment::AfterDeviceCreation) {
+        if (m_deferred) {
+            return;
+        }
         m_active = this;
         vkGetSemaphoreCounterValue = ReadCounter;
+        m_createSemaphore = vkCreateSemaphore;
+        vkCreateSemaphore = CreateSemaphore;
         vkQueueSubmit2 = Submit;
         vkCmdBindVertexBuffers = BindVertex;
+        vkDestroyBuffer = DestroyBuffer;
         vkCmdBindDescriptorSets = BindDescriptor;
         vkFreeDescriptorSets = FreeDescriptors;
         vkBeginCommandBuffer = BeginCommands;
@@ -49,6 +286,10 @@ public:
     }
 
     ~SubmissionProbe() {
+        if (m_deferred) {
+            Detach();
+            return;
+        }
         if (m_gate != VK_NULL_HANDLE && m_gatedValue == 0) {
             vkDestroySemaphore(Device, m_gate, nullptr);
             m_gate = VK_NULL_HANDLE;
@@ -62,8 +303,10 @@ public:
             vkDestroyQueryPool(Device, m_queries, nullptr);
         }
         vkGetSemaphoreCounterValue = m_readCounter;
+        vkCreateSemaphore = m_createSemaphore;
         vkQueueSubmit2 = m_submit;
         vkCmdBindVertexBuffers = m_bindVertex;
+        vkDestroyBuffer = m_destroyBuffer;
         vkCmdBindDescriptorSets = m_bindDescriptor;
         vkFreeDescriptorSets = m_freeDescriptors;
         vkBeginCommandBuffer = m_begin;
@@ -74,6 +317,151 @@ public:
         vkCreateImageView = m_createView;
         vkUpdateDescriptorSets = m_updateDescriptors;
         m_active = nullptr;
+    }
+
+    [[nodiscard]] bool AttachAfterDeviceCreation(const NVulkan::NInternal::VulkanBufferDestructionObserver& observer) {
+        if (!m_deferred || m_attached || m_active != nullptr || !observer.IsRegistered()) {
+            return false;
+        }
+
+        const auto readCounter = vkGetSemaphoreCounterValue;
+        const auto createSemaphore = vkCreateSemaphore;
+        const auto submit = vkQueueSubmit2;
+        const auto bindVertex = vkCmdBindVertexBuffers;
+        const auto destroyBuffer = vkDestroyBuffer;
+        const auto bindDescriptor = vkCmdBindDescriptorSets;
+        const auto freeDescriptors = vkFreeDescriptorSets;
+        const auto begin = vkBeginCommandBuffer;
+        const auto execute = vkCmdExecuteCommands;
+        const auto draw = vkCmdDrawIndexed;
+        const auto present = vkQueuePresentKHR;
+        const auto waitIdle = vkDeviceWaitIdle;
+        const auto createView = vkCreateImageView;
+        const auto updateDescriptors = vkUpdateDescriptorSets;
+        if (readCounter == nullptr || readCounter == ReadCounter || createSemaphore == nullptr ||
+            createSemaphore == CreateSemaphore || submit == nullptr || submit == Submit || bindVertex == nullptr ||
+            bindVertex == BindVertex || destroyBuffer == nullptr || destroyBuffer == DestroyBuffer ||
+            bindDescriptor == nullptr || bindDescriptor == BindDescriptor || freeDescriptors == nullptr ||
+            freeDescriptors == FreeDescriptors || begin == nullptr || begin == BeginCommands || execute == nullptr ||
+            execute == ExecuteCommands || draw == nullptr || draw == DrawIndexed || present == nullptr ||
+            present == Present || waitIdle == nullptr || waitIdle == Drain || createView == nullptr ||
+            createView == CreateImageView || updateDescriptors == nullptr || updateDescriptors == UpdateDescriptors) {
+            return false;
+        }
+
+        m_readCounter = readCounter;
+        m_createSemaphore = createSemaphore;
+        m_submit = submit;
+        m_bindVertex = bindVertex;
+        m_destroyBuffer = destroyBuffer;
+        m_bindDescriptor = bindDescriptor;
+        m_freeDescriptors = freeDescriptors;
+        m_begin = begin;
+        m_execute = execute;
+        m_draw = draw;
+        m_present = present;
+        m_waitIdle = waitIdle;
+        m_createView = createView;
+        m_updateDescriptors = updateDescriptors;
+
+        m_active = this;
+        vkGetSemaphoreCounterValue = ReadCounter;
+        vkCreateSemaphore = CreateSemaphore;
+        vkQueueSubmit2 = Submit;
+        vkCmdBindVertexBuffers = BindVertex;
+        vkDestroyBuffer = DestroyBuffer;
+        vkCmdBindDescriptorSets = BindDescriptor;
+        vkFreeDescriptorSets = FreeDescriptors;
+        vkBeginCommandBuffer = BeginCommands;
+        vkCmdExecuteCommands = ExecuteCommands;
+        vkCmdDrawIndexed = DrawIndexed;
+        vkQueuePresentKHR = Present;
+        vkDeviceWaitIdle = Drain;
+        vkCreateImageView = CreateImageView;
+        vkUpdateDescriptorSets = UpdateDescriptors;
+        m_attached = true;
+        return true;
+    }
+
+    void Detach() {
+        if (!m_deferred || !m_attached) {
+            return;
+        }
+        if (m_gate != VK_NULL_HANDLE || !m_deferredPresents.empty() ||
+            (!m_idleConfirmed && !m_deviceLost &&
+             (Device != VK_NULL_HANDLE || FrameSubmissions != 0 || !UploadTimelines.empty()))) {
+            ADD_FAILURE() << "SubmissionProbe detach without confirmed native drain or device loss";
+            std::abort();
+        }
+        if (m_queries != VK_NULL_HANDLE) {
+            if (Device != VK_NULL_HANDLE) {
+                if (!m_deviceLost) {
+                    WaitIdle();
+                }
+                vkDestroyQueryPool(Device, m_queries, nullptr);
+            } else {
+                ADD_FAILURE() << "SubmissionProbe query pool has no callback-provided device";
+            }
+            m_queries = VK_NULL_HANDLE;
+        }
+        if (m_active != this) {
+            ADD_FAILURE() << "SubmissionProbe active instance changed before detach";
+        }
+#define RESTORE_PROBE_SLOT(slot, wrapper, original)                                                                    \
+    if (slot == wrapper) {                                                                                             \
+        slot = original;                                                                                               \
+    } else {                                                                                                           \
+        ADD_FAILURE() << "SubmissionProbe dispatch replaced before detach: " #slot;                                    \
+    }
+        RESTORE_PROBE_SLOT(vkGetSemaphoreCounterValue, ReadCounter, m_readCounter);
+        RESTORE_PROBE_SLOT(vkCreateSemaphore, CreateSemaphore, m_createSemaphore);
+        RESTORE_PROBE_SLOT(vkQueueSubmit2, Submit, m_submit);
+        RESTORE_PROBE_SLOT(vkCmdBindVertexBuffers, BindVertex, m_bindVertex);
+        RESTORE_PROBE_SLOT(vkDestroyBuffer, DestroyBuffer, m_destroyBuffer);
+        RESTORE_PROBE_SLOT(vkCmdBindDescriptorSets, BindDescriptor, m_bindDescriptor);
+        RESTORE_PROBE_SLOT(vkFreeDescriptorSets, FreeDescriptors, m_freeDescriptors);
+        RESTORE_PROBE_SLOT(vkBeginCommandBuffer, BeginCommands, m_begin);
+        RESTORE_PROBE_SLOT(vkCmdExecuteCommands, ExecuteCommands, m_execute);
+        RESTORE_PROBE_SLOT(vkCmdDrawIndexed, DrawIndexed, m_draw);
+        RESTORE_PROBE_SLOT(vkQueuePresentKHR, Present, m_present);
+        RESTORE_PROBE_SLOT(vkDeviceWaitIdle, Drain, m_waitIdle);
+        RESTORE_PROBE_SLOT(vkCreateImageView, CreateImageView, m_createView);
+        RESTORE_PROBE_SLOT(vkUpdateDescriptorSets, UpdateDescriptors, m_updateDescriptors);
+#undef RESTORE_PROBE_SLOT
+        if (m_active == this) {
+            m_active = nullptr;
+        }
+        m_attached = false;
+    }
+
+    [[nodiscard]] bool IsDeviceLost() const noexcept {
+        return m_deviceLost;
+    }
+
+    void ConfirmIdle(VkResult result) {
+        if (result == VK_SUCCESS) {
+            m_idleConfirmed = true;
+        } else if (result == VK_ERROR_DEVICE_LOST) {
+            m_deviceLost = true;
+        } else {
+            ADD_FAILURE() << "SubmissionProbe native idle could not be confirmed: " << result;
+            std::abort();
+        }
+    }
+
+    void AbandonAfterDeviceLoss() {
+        if (!m_deviceLost) {
+            ADD_FAILURE() << "SubmissionProbe cannot abandon live native work";
+            std::abort();
+        }
+        if (m_gate != VK_NULL_HANDLE) {
+            vkDestroySemaphore(Device, m_gate, nullptr);
+            m_gate = VK_NULL_HANDLE;
+            m_gateSignaled = false;
+            m_gatedTimeline = VK_NULL_HANDLE;
+            m_gatedValue = 0;
+        }
+        m_deferredPresents.clear();
     }
 
     void WaitIdle() const {
@@ -114,6 +502,10 @@ public:
         m_drainOnDestruction = drainOnDestruction;
         ASSERT_EQ(m_gate, VK_NULL_HANDLE);
         m_gatedValue = 0;
+        m_gatedTimeline = VK_NULL_HANDLE;
+        m_gatedVertexBuffer = VK_NULL_HANDLE;
+        m_gateSignaled = false;
+        FreedGatedBufferBeforeCompletion = false;
         const VkSemaphoreTypeCreateInfo timeline{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                                  .pNext = nullptr,
                                                  .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
@@ -123,6 +515,64 @@ public:
                                          .flags = 0};
         ASSERT_NE(Device, VK_NULL_HANDLE);
         ASSERT_EQ(vkCreateSemaphore(Device, &info, nullptr, &m_gate), VK_SUCCESS);
+    }
+
+    [[nodiscard]] bool HasGate() const noexcept {
+        return m_gate != VK_NULL_HANDLE;
+    }
+
+    [[nodiscard]] VkBuffer GetGatedVertexBuffer() const noexcept {
+        return m_gatedVertexBuffer;
+    }
+
+    [[nodiscard]] bool IsGatedCompletionPending() const {
+        if (m_gatedTimeline == VK_NULL_HANDLE || m_gatedValue == 0) {
+            return false;
+        }
+        std::uint64_t value = 0;
+        EXPECT_EQ(m_readCounter(Device, m_gatedTimeline, &value), VK_SUCCESS);
+        return value < m_gatedValue;
+    }
+
+    [[nodiscard]] bool ReleaseGateAndWait(std::chrono::nanoseconds timeout) {
+        if (m_gate == VK_NULL_HANDLE) {
+            return true;
+        }
+        if (!m_gateSignaled) {
+            const VkSemaphoreSignalInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                                               .pNext = nullptr,
+                                               .semaphore = m_gate,
+                                               .value = 1};
+            const VkResult signaled = vkSignalSemaphore(Device, &signal);
+            if (signaled != VK_SUCCESS) {
+                m_deviceLost = signaled == VK_ERROR_DEVICE_LOST;
+                return false;
+            }
+            m_gateSignaled = true;
+        }
+        if (m_gatedTimeline == VK_NULL_HANDLE) {
+            vkDestroySemaphore(Device, m_gate, nullptr);
+            m_gate = VK_NULL_HANDLE;
+            m_gateSignaled = false;
+            return true;
+        }
+        const VkSemaphoreWaitInfo wait{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                                       .pNext = nullptr,
+                                       .flags = 0,
+                                       .semaphoreCount = 1,
+                                       .pSemaphores = &m_gatedTimeline,
+                                       .pValues = &m_gatedValue};
+        const VkResult result = vkWaitSemaphores(Device, &wait, static_cast<std::uint64_t>(timeout.count()));
+        if (result != VK_SUCCESS) {
+            m_deviceLost = result == VK_ERROR_DEVICE_LOST;
+            return false;
+        }
+        vkDestroySemaphore(Device, m_gate, nullptr);
+        m_gate = VK_NULL_HANDLE;
+        m_gateSignaled = false;
+        m_gatedTimeline = VK_NULL_HANDLE;
+        m_gatedValue = 0;
+        return true;
     }
 
     void PresentDrainedFrames() {
@@ -154,6 +604,7 @@ public:
     bool DelayUploads = false;
     bool LoseDevice = false;
     std::vector<VkBuffer> VertexBuffers;
+    std::vector<VkBuffer> FreedBuffers;
     std::vector<VkDescriptorSet> Sets;
     std::vector<VkDescriptorSet> FreedSets;
     std::vector<std::uint32_t> IndexCounts;
@@ -168,6 +619,7 @@ public:
     std::size_t DeviceIdleCalls = 0;
     std::size_t FrameSubmissions = 0;
     bool FreedBeforeDrain = false;
+    bool FreedGatedBufferBeforeCompletion = false;
 
 private:
     static VKAPI_ATTR VkResult VKAPI_CALL ReadCounter(VkDevice device, VkSemaphore semaphore, std::uint64_t* value) {
@@ -202,6 +654,7 @@ private:
                     m_active->FrameTimeline = signalInfo.semaphore;
                     if (m_active->m_gate != VK_NULL_HANDLE && m_active->m_gatedValue == 0) {
                         shouldGate = true;
+                        m_active->m_gatedTimeline = signalInfo.semaphore;
                         m_active->m_gatedValue = signalInfo.value;
                     }
                 }
@@ -239,8 +692,24 @@ private:
         {
             const std::scoped_lock lock{m_active->m_recordingMutex};
             m_active->VertexBuffers.push_back(buffers[0]);
+            if (m_active->m_gate != VK_NULL_HANDLE && m_active->m_gatedValue == 0) {
+                m_active->m_gatedVertexBuffer = buffers[0];
+            }
         }
         m_active->m_bindVertex(command, first, count, buffers, offsets);
+    }
+
+    static VKAPI_ATTR void VKAPI_CALL DestroyBuffer(VkDevice device,
+                                                    VkBuffer buffer,
+                                                    const VkAllocationCallbacks* allocator) {
+        {
+            const std::scoped_lock lock{m_active->m_recordingMutex};
+            m_active->FreedBuffers.push_back(buffer);
+            if (m_active->m_gate != VK_NULL_HANDLE && buffer == m_active->m_gatedVertexBuffer) {
+                m_active->FreedGatedBufferBeforeCompletion = true;
+            }
+        }
+        m_active->m_destroyBuffer(device, buffer, allocator);
     }
 
     static VKAPI_ATTR void VKAPI_CALL BindDescriptor(VkCommandBuffer command,
@@ -342,6 +811,14 @@ private:
         return m_active->m_present(queue, info);
     }
 
+    static VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice device,
+                                                          const VkSemaphoreCreateInfo* info,
+                                                          const VkAllocationCallbacks* callbacks,
+                                                          VkSemaphore* semaphore) {
+        m_active->Device = device;
+        return m_active->m_createSemaphore(device, info, callbacks, semaphore);
+    }
+
     static VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice device,
                                                           const VkImageViewCreateInfo* info,
                                                           const VkAllocationCallbacks* callbacks,
@@ -373,16 +850,22 @@ private:
             return m_active->m_waitIdle(device);
         }
         EXPECT_TRUE(m_active->IsFramePending());
-        const VkSemaphoreSignalInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
-                                           .pNext = nullptr,
-                                           .semaphore = m_active->m_gate,
-                                           .value = 1};
-        EXPECT_EQ(vkSignalSemaphore(device, &signal), VK_SUCCESS);
+        if (!m_active->m_gateSignaled) {
+            const VkSemaphoreSignalInfo signal{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                                               .pNext = nullptr,
+                                               .semaphore = m_active->m_gate,
+                                               .value = 1};
+            EXPECT_EQ(vkSignalSemaphore(device, &signal), VK_SUCCESS);
+            m_active->m_gateSignaled = true;
+        }
         const VkResult result = m_active->m_waitIdle(device);
         EXPECT_EQ(result, VK_SUCCESS);
         EXPECT_FALSE(m_active->IsFramePending());
         vkDestroySemaphore(device, m_active->m_gate, nullptr);
         m_active->m_gate = VK_NULL_HANDLE;
+        m_active->m_gatedTimeline = VK_NULL_HANDLE;
+        m_active->m_gatedValue = 0;
+        m_active->m_gateSignaled = false;
         ++m_active->DrainedPendingFrames;
         return result;
     }
@@ -396,18 +879,24 @@ private:
     };
 
     inline static SubmissionProbe* m_active = nullptr;
-    PFN_vkGetSemaphoreCounterValue m_readCounter = vkGetSemaphoreCounterValue;
-    PFN_vkQueueSubmit2 m_submit = vkQueueSubmit2;
-    PFN_vkCmdBindVertexBuffers m_bindVertex = vkCmdBindVertexBuffers;
-    PFN_vkCmdBindDescriptorSets m_bindDescriptor = vkCmdBindDescriptorSets;
-    PFN_vkFreeDescriptorSets m_freeDescriptors = vkFreeDescriptorSets;
-    PFN_vkBeginCommandBuffer m_begin = vkBeginCommandBuffer;
-    PFN_vkCmdExecuteCommands m_execute = vkCmdExecuteCommands;
-    PFN_vkCmdDrawIndexed m_draw = vkCmdDrawIndexed;
-    PFN_vkQueuePresentKHR m_present = vkQueuePresentKHR;
-    PFN_vkDeviceWaitIdle m_waitIdle = vkDeviceWaitIdle;
-    PFN_vkCreateImageView m_createView = vkCreateImageView;
-    PFN_vkUpdateDescriptorSets m_updateDescriptors = vkUpdateDescriptorSets;
+    bool m_deferred = false;
+    bool m_attached = false;
+    bool m_idleConfirmed = false;
+    bool m_deviceLost = false;
+    PFN_vkGetSemaphoreCounterValue m_readCounter = m_deferred ? nullptr : vkGetSemaphoreCounterValue;
+    PFN_vkCreateSemaphore m_createSemaphore = nullptr;
+    PFN_vkQueueSubmit2 m_submit = m_deferred ? nullptr : vkQueueSubmit2;
+    PFN_vkCmdBindVertexBuffers m_bindVertex = m_deferred ? nullptr : vkCmdBindVertexBuffers;
+    PFN_vkDestroyBuffer m_destroyBuffer = m_deferred ? nullptr : vkDestroyBuffer;
+    PFN_vkCmdBindDescriptorSets m_bindDescriptor = m_deferred ? nullptr : vkCmdBindDescriptorSets;
+    PFN_vkFreeDescriptorSets m_freeDescriptors = m_deferred ? nullptr : vkFreeDescriptorSets;
+    PFN_vkBeginCommandBuffer m_begin = m_deferred ? nullptr : vkBeginCommandBuffer;
+    PFN_vkCmdExecuteCommands m_execute = m_deferred ? nullptr : vkCmdExecuteCommands;
+    PFN_vkCmdDrawIndexed m_draw = m_deferred ? nullptr : vkCmdDrawIndexed;
+    PFN_vkQueuePresentKHR m_present = m_deferred ? nullptr : vkQueuePresentKHR;
+    PFN_vkDeviceWaitIdle m_waitIdle = m_deferred ? nullptr : vkDeviceWaitIdle;
+    PFN_vkCreateImageView m_createView = m_deferred ? nullptr : vkCreateImageView;
+    PFN_vkUpdateDescriptorSets m_updateDescriptors = m_deferred ? nullptr : vkUpdateDescriptorSets;
     std::mutex m_recordingMutex;
     std::condition_variable m_secondaryReady;
     std::size_t m_secondaryArrivals = 0;
@@ -415,7 +904,10 @@ private:
     VkQueryPool m_queries = VK_NULL_HANDLE;
     std::uint32_t m_queryIndex = 0;
     VkSemaphore m_gate = VK_NULL_HANDLE;
+    VkSemaphore m_gatedTimeline = VK_NULL_HANDLE;
+    VkBuffer m_gatedVertexBuffer = VK_NULL_HANDLE;
     std::uint64_t m_gatedValue = 0;
+    bool m_gateSignaled = false;
     bool m_drainOnDestruction = false;
 };
 
@@ -1434,6 +1926,501 @@ TEST(GraphPresentation, AutomaticAndExplicitPreparationShareStagingAndDrainAnUnf
     EXPECT_TRUE(materialUse.expired());
     EXPECT_TRUE(imageUse.expired());
     EXPECT_EQ(validationErrors, 0U);
+}
+
+// Keep SceneRuntime's immutable publication and PresentationRuntime's registered completion,
+// while using this file's deterministic test-only pipeline provider for real GraphPresentation submits.
+class ProbeGameOutput final: public NApplication::NRuntime::IGameOutput {
+public:
+    ProbeGameOutput(NWindow::Window& window, const NGraphics::PresentationConfig& config, AutomaticScene& scene)
+        : m_presentation(window, config)
+        , m_scene(scene) {
+    }
+
+    void Start() override {
+    }
+
+    void SetPresentationSize(int width, int height) override {
+        m_presentation.SetPresentationSize(width, height);
+    }
+
+    NGraphics::FrameSubmissionSetResult TrySubmit(const NRenderer::RenderWorld& world,
+                                                  const NRenderer::RenderPlan& plan) override {
+        m_submittedWorlds.push_back(&world);
+        EXPECT_EQ(world.GetFrame(), plan.GetFrame());
+        const NRenderer::GraphRenderResult result =
+                m_presentation.Render(world, m_scene.Shared.Resources, m_scene.GetProvider(), [&](const auto& target) {
+                    return BuildColor(world, target, false);
+                });
+        return {.Status = result.Submission.Status,
+                .Completion = NGraphics::CompletionSet{result.Submission.Completion},
+                .Failure = result.Submission.Failure};
+    }
+
+    [[nodiscard]] NGraphics::ECompletionStatus
+    GetCompletionStatus(const NGraphics::CompletionSet& completion) const override {
+        return NRenderer::NInternal::GraphCompletionAccess::GetStatus(m_presentation, completion);
+    }
+
+    [[nodiscard]] NGraphics::ESubmissionDrainStatus
+    DrainSubmissions(const NGraphics::CompletionSet& completion) override {
+        return NRenderer::NInternal::GraphCompletionAccess::Drain(m_presentation, completion);
+    }
+
+    void Stop() noexcept override {
+    }
+
+    [[nodiscard]] const std::vector<const NRenderer::RenderWorld*>& GetSubmittedWorlds() const noexcept {
+        return m_submittedWorlds;
+    }
+
+private:
+    NRenderer::GraphPresentation m_presentation;
+    AutomaticScene& m_scene;
+    std::vector<const NRenderer::RenderWorld*> m_submittedWorlds;
+};
+
+class ScopeExit final {
+public:
+    explicit ScopeExit(std::function<void()> callback)
+        : m_callback(std::move(callback)) {
+    }
+
+    ~ScopeExit() {
+        if (m_callback) {
+            m_callback();
+        }
+    }
+
+    void Dismiss() noexcept {
+        m_callback = {};
+    }
+
+private:
+    std::function<void()> m_callback;
+};
+
+void CleanupDeferredProbe(SubmissionProbe& probe,
+                          NApplication::NRuntime::PresentationRuntime& presentation,
+                          NEngine::Engine* engine) {
+    if (probe.HasGate()) {
+        const bool released = probe.ReleaseGateAndWait(std::chrono::seconds{5});
+        EXPECT_TRUE(released);
+        if (!released) {
+            if (probe.IsDeviceLost()) {
+                probe.AbandonAfterDeviceLoss();
+            } else {
+                ADD_FAILURE() << "SubmissionProbe gate release was not confirmed; refusing blocking shutdown";
+                std::abort();
+            }
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (presentation.GetDiagnostics().Completed < presentation.GetDiagnostics().Submitted &&
+           std::chrono::steady_clock::now() < deadline) {
+        try {
+            presentation.Pump(160, 120);
+        } catch (...) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    if (engine != nullptr) {
+        engine->Stop();
+    }
+    if (probe.Device != VK_NULL_HANDLE && !probe.IsDeviceLost()) {
+        probe.ConfirmIdle(vkDeviceWaitIdle(probe.Device));
+    }
+    if (probe.IsDeviceLost()) {
+        probe.AbandonAfterDeviceLoss();
+    } else if (!probe.HasGate()) {
+        probe.PresentDrainedFrames();
+        if (probe.Device != VK_NULL_HANDLE) {
+            probe.ConfirmIdle(vkDeviceWaitIdle(probe.Device));
+        }
+    }
+    probe.Detach();
+}
+
+template<typename Predicate>
+bool WaitUntil(Predicate predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+TEST(GraphPresentation, SceneUnloadRetainsSnapshotUntilNativeCompletion) {
+    std::atomic_uint validationErrors{0};
+    try {
+        NWindow::WindowRuntime runtime;
+        NWindow::WindowConfig windowConfig{NWindow::EWindowType::GLFW};
+        windowConfig.Title = "Scene unload native GPU lifetime";
+        windowConfig.Size = {.Width = 160, .Height = 120};
+        NWindow::Window window{windowConfig};
+        AutomaticScene scene;
+        NGraphics::PresentationConfig config{.MaxActiveFrames = 2,
+                                             .RequireValidation = true,
+                                             .ValidationErrorHandler = [&](std::string_view message) {
+                                                 ++validationErrors;
+                                                 std::cerr << message << '\n';
+                                             }};
+        SubmissionProbe probe{SubmissionProbe::Attachment::AfterDeviceCreation};
+        NVulkan::NInternal::VulkanBufferDestructionObserver bufferObserver;
+        std::unique_ptr<ProbeGameOutput> output;
+        {
+            NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver resolverScope{bufferObserver, vkGetDeviceProcAddr};
+            output = std::make_unique<ProbeGameOutput>(window, config, scene);
+        }
+        ProbeGameOutput* outputProbe = output.get();
+        NApplication::NRuntime::PresentationRuntime presentation{std::move(output)};
+        std::unique_ptr<NEngine::Engine> engine;
+        ScopeExit cleanup{[&] { CleanupDeferredProbe(probe, presentation, engine.get()); }};
+        ASSERT_TRUE(probe.AttachAfterDeviceCreation(bufferObserver));
+        presentation.Start();
+
+        NScene::SceneManager scenes;
+        const auto createMesh = [&](const char* key) {
+            const auto handle = scene.Shared.Resources.Request<NResources::MeshData>({"mesh", key});
+            const auto source = scene.Shared.Resources.GetCpuResource(scene.Shared.Mesh);
+            std::vector<NResources::MeshVertex> vertices(source->GetVertices().begin(), source->GetVertices().end());
+            std::vector<std::uint32_t> indices(source->GetIndices().begin(), source->GetIndices().end());
+            std::vector<std::uint8_t> masks(source->GetAttributeMasks().begin(), source->GetAttributeMasks().end());
+            scene.Shared.Resources.PublishReady(
+                    scene.Shared.Resources.BeginLoading(handle),
+                    std::make_shared<NResources::MeshData>(std::move(vertices), std::move(indices), std::move(masks)));
+            return handle;
+        };
+        const auto createMaterial = [&](const char* key) {
+            const auto handle = scene.Shared.Resources.Request<NGraphics::Material>({"material", key});
+            scene.Shared.Resources.PublishReady(scene.Shared.Resources.BeginLoading(handle),
+                                                std::make_shared<NGraphics::Material>(
+                                                        *scene.Shared.Resources.GetCpuResource(scene.Shared.Material)));
+            return handle;
+        };
+
+        const auto meshA = createMesh("scene-a-native-lifetime");
+        const auto materialA = createMaterial("scene-a-native-lifetime");
+        const auto meshB = createMesh("scene-b-native-lifetime");
+        const auto materialB = createMaterial("scene-b-native-lifetime");
+        const std::weak_ptr<const NResources::MeshData> oldMesh = scene.Shared.Resources.GetCpuResource(meshA);
+        const std::weak_ptr<const NGraphics::Material> oldMaterial = scene.Shared.Resources.GetCpuResource(materialA);
+
+        const NScene::SceneHandle sceneA = scenes.CreateScene("native-lifetime-A");
+        std::shared_ptr<NScene::Scene> sourceA = scenes.Acquire(sceneA);
+        const std::uint64_t worldAId = sourceA->GetWorld().GetEntityReference({}).WorldId;
+        const NEcs::Entity objectA = sourceA->GetWorld().CreateEntity();
+        sourceA->GetWorld().AddComponent<NRenderer::TransformComponent>(objectA);
+        sourceA->GetWorld().AddComponent<NRenderer::RenderableComponent>(
+                objectA,
+                NRenderer::RenderableComponent{meshA, materialA});
+        const std::weak_ptr<const NScene::Scene> sceneALifetime = sourceA;
+
+        const NScene::SceneHandle sceneB = scenes.CreateScene("native-lifetime-B");
+        const std::shared_ptr<NScene::Scene> sourceB = scenes.Acquire(sceneB);
+        const std::uint64_t worldBId = sourceB->GetWorld().GetEntityReference({}).WorldId;
+        EXPECT_NE(worldBId, worldAId);
+        const NEcs::Entity objectB = sourceB->GetWorld().CreateEntity();
+        sourceB->GetWorld().AddComponent<NRenderer::TransformComponent>(objectB);
+        sourceB->GetWorld().AddComponent<NRenderer::RenderableComponent>(
+                objectB,
+                NRenderer::RenderableComponent{meshB, materialB});
+
+        auto frameRuntime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                scene.Shared.Resources,
+                [&](const auto& frame, const auto&, const auto& snapshot, const auto& plan) {
+                    presentation.Consume(frame, snapshot, plan);
+                },
+                [&] { presentation.Drain(); });
+        NApplication::NRuntime::SceneRuntime* host = frameRuntime.get();
+        engine = NEngine::NRuntime::EngineFactory::Create({.MaxActiveFrames = 2, .WorkerCount = 2},
+                                                          std::move(frameRuntime));
+        engine->Start();
+
+        const auto pumpUntilSubmitted = [&](std::uint64_t expected) {
+            return WaitUntil(
+                           [&] {
+                               presentation.Pump(160, 120);
+                               return presentation.GetDiagnostics().Submitted >= expected ||
+                                      engine->GetLastError().has_value();
+                           },
+                           std::chrono::seconds{5}) &&
+                   presentation.GetDiagnostics().Submitted >= expected && !engine->GetLastError();
+        };
+        const auto submitFrame = [&](std::function<void(NScene::SceneManager&)> publish, std::uint64_t expected) {
+            const auto frame = host->TryBeginFrame(*engine, scenes, publish);
+            if (!frame || !engine->CompleteUserUpdate(*frame)) {
+                return false;
+            }
+            const bool drawn = WaitUntil(
+                    [&] {
+                        const bool accepted = engine->Draw();
+                        presentation.Pump(160, 120);
+                        return accepted || engine->GetLastError().has_value();
+                    },
+                    std::chrono::seconds{5});
+            return drawn && !engine->GetLastError() && pumpUntilSubmitted(expected);
+        };
+        const auto waitForCompletion = [&](std::uint64_t expected) {
+            return WaitUntil(
+                           [&] {
+                               presentation.Pump(160, 120);
+                               return presentation.GetDiagnostics().Completed >= expected ||
+                                      engine->GetLastError().has_value();
+                           },
+                           std::chrono::seconds{5}) &&
+                   presentation.GetDiagnostics().Completed >= expected && !engine->GetLastError();
+        };
+
+        ASSERT_TRUE(submitFrame([&](NScene::SceneManager& registry) { registry.Activate(sceneA); }, 1U));
+        ASSERT_TRUE(waitForCompletion(1U));
+        ASSERT_TRUE(WaitUntil(
+                [&] {
+                    (void)engine->CanAcceptUpdate();
+                    return engine->GetGpuRecycledFrameCount() >= 1U;
+                },
+                std::chrono::seconds{5}));
+
+        probe.GateNextFrame();
+        ASSERT_TRUE(submitFrame({}, 2U));
+        ASSERT_TRUE(probe.IsGatedCompletionPending());
+        ASSERT_FALSE(probe.VertexBuffers.empty());
+        ASSERT_FALSE(probe.Sets.empty());
+        const VkBuffer oldBuffer = probe.VertexBuffers.back();
+        const VkDescriptorSet oldSet = probe.Sets.back();
+        EXPECT_EQ(probe.GetGatedVertexBuffer(), oldBuffer);
+        ASSERT_TRUE(bufferObserver.IsRegistered());
+        ASSERT_TRUE(bufferObserver.Observe(oldBuffer));
+        EXPECT_FALSE(bufferObserver.HasFailure());
+        EXPECT_EQ(bufferObserver.GetDestroyCount(oldBuffer), 0U);
+
+        sourceA.reset();
+        const auto frameB = host->TryBeginFrame(*engine, scenes, [&](NScene::SceneManager& registry) {
+            registry.Activate(sceneB);
+            registry.Unload(sceneA);
+        });
+        ASSERT_TRUE(frameB);
+        EXPECT_FALSE(scenes.IsRegistered(sceneA));
+        ASSERT_TRUE(WaitUntil([&] { return sceneALifetime.expired(); }, std::chrono::seconds{5}));
+        ASSERT_TRUE(engine->CompleteUserUpdate(*frameB));
+        const bool drawnB = WaitUntil(
+                [&] {
+                    const bool accepted = engine->Draw();
+                    presentation.Pump(160, 120);
+                    return accepted || engine->GetLastError().has_value();
+                },
+                std::chrono::seconds{5});
+        ASSERT_TRUE(drawnB);
+        ASSERT_TRUE(pumpUntilSubmitted(3U));
+
+        Unload(scene.Shared.Resources, meshA);
+        Unload(scene.Shared.Resources, materialA);
+        EXPECT_FALSE(oldMesh.expired());
+        EXPECT_FALSE(oldMaterial.expired());
+        ASSERT_GE(outputProbe->GetSubmittedWorlds().size(), 3U);
+        const NRenderer::RenderWorld* oldSnapshot = outputProbe->GetSubmittedWorlds()[1];
+        ASSERT_NE(oldSnapshot, nullptr);
+        EXPECT_EQ(oldSnapshot->GetFrame().ApplicationFrameIndex, 1U);
+        EXPECT_EQ(oldSnapshot->GetDelta().WorldId, worldAId);
+        ASSERT_EQ(oldSnapshot->GetObjects().size(), 1U);
+        EXPECT_TRUE(oldSnapshot->GetObjects()[0].Mesh.IsValid());
+
+        const NRenderer::RenderWorld* newSnapshot = outputProbe->GetSubmittedWorlds()[2];
+        ASSERT_NE(newSnapshot, nullptr);
+        EXPECT_EQ(newSnapshot->GetFrame().ApplicationFrameIndex, 2U);
+        EXPECT_EQ(newSnapshot->GetDelta().WorldId, worldBId);
+        ASSERT_EQ(newSnapshot->GetObjects().size(), 1U);
+        const NRenderer::RenderObject& newObject = newSnapshot->GetObjects()[0];
+        EXPECT_TRUE(newObject.Mesh.IsValid());
+        EXPECT_TRUE(newObject.Material.IsValid());
+        EXPECT_EQ(newObject.Mesh.GetResource(), meshB);
+        EXPECT_EQ(newObject.Material.GetResource(), materialB);
+        EXPECT_EQ(newObject.MeshIdentity, scene.Shared.Resources.GetIdentity(meshB));
+        EXPECT_EQ(newObject.MaterialIdentity, scene.Shared.Resources.GetIdentity(materialB));
+        EXPECT_TRUE(probe.IsGatedCompletionPending());
+        EXPECT_FALSE(probe.FreedBeforeDrain);
+        EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);
+        EXPECT_EQ(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer), probe.FreedBuffers.end());
+        EXPECT_EQ(bufferObserver.GetDestroyCount(oldBuffer), 0U);
+        EXPECT_FALSE(bufferObserver.HasFailure());
+        EXPECT_EQ(std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet), probe.FreedSets.end());
+        EXPECT_NE(probe.VertexBuffers.back(), oldBuffer);
+        (void)engine->CanAcceptUpdate();
+        EXPECT_EQ(engine->GetGpuRecycledFrameCount(), 1U);
+        EXPECT_FALSE(host->TryBeginFrame(*engine, scenes).has_value());
+
+        ASSERT_TRUE(probe.ReleaseGateAndWait(std::chrono::seconds{5}));
+        EXPECT_FALSE(probe.IsGatedCompletionPending());
+        ASSERT_TRUE(waitForCompletion(3U));
+        probe.PresentDrainedFrames();
+        ASSERT_TRUE(WaitUntil(
+                [&] {
+                    (void)engine->CanAcceptUpdate();
+                    return engine->GetGpuRecycledFrameCount() >= 3U;
+                },
+                std::chrono::seconds{5}));
+
+        ASSERT_TRUE(submitFrame({}, 4U));
+        ASSERT_TRUE(waitForCompletion(4U));
+        probe.PresentDrainedFrames();
+        ASSERT_TRUE(WaitUntil(
+                [&] {
+                    (void)engine->CanAcceptUpdate();
+                    return engine->GetGpuRecycledFrameCount() >= 4U;
+                },
+                std::chrono::seconds{5}));
+        EXPECT_FALSE(oldMesh.expired());
+        EXPECT_FALSE(oldMaterial.expired());
+        EXPECT_EQ(std::find(probe.FreedBuffers.begin(), probe.FreedBuffers.end(), oldBuffer), probe.FreedBuffers.end());
+        EXPECT_EQ(bufferObserver.GetDestroyCount(oldBuffer), 0U);
+        EXPECT_FALSE(bufferObserver.HasFailure());
+        EXPECT_EQ(std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet), probe.FreedSets.end());
+
+        const auto oldBufferRetired = [&] { return bufferObserver.GetDestroyCount(oldBuffer) != 0U; };
+        const auto oldSetRetired = [&] {
+            return std::find(probe.FreedSets.begin(), probe.FreedSets.end(), oldSet) != probe.FreedSets.end();
+        };
+        constexpr std::uint64_t cacheIdleFrames = 120U;
+        constexpr std::uint64_t retirementFrameBudget = cacheIdleFrames + 2U;
+        std::uint64_t submittedFrames = 4U;
+        std::uint64_t retirementFrames = 0;
+        // Prepared graph assets stay warm after logical unload and retire after the bounded idle-cache window.
+        while ((!oldMesh.expired() || !oldMaterial.expired() || !oldBufferRetired() || !oldSetRetired()) &&
+               retirementFrames < retirementFrameBudget) {
+            ++submittedFrames;
+            ASSERT_TRUE(submitFrame({}, submittedFrames));
+            ASSERT_TRUE(waitForCompletion(submittedFrames));
+            ASSERT_TRUE(WaitUntil(
+                    [&] {
+                        (void)engine->CanAcceptUpdate();
+                        return engine->GetGpuRecycledFrameCount() >= submittedFrames;
+                    },
+                    std::chrono::seconds{5}));
+            ++retirementFrames;
+        }
+        EXPECT_GT(retirementFrames, 0U);
+        EXPECT_TRUE(oldMesh.expired());
+        EXPECT_TRUE(oldMaterial.expired());
+        EXPECT_TRUE(oldBufferRetired());
+        EXPECT_EQ(bufferObserver.GetDestroyCount(oldBuffer), 1U);
+        EXPECT_FALSE(bufferObserver.HasFailure());
+        EXPECT_TRUE(oldSetRetired());
+        EXPECT_FALSE(probe.FreedBeforeDrain);
+        EXPECT_FALSE(probe.FreedGatedBufferBeforeCompletion);
+        EXPECT_EQ(validationErrors.load(), 0U);
+    } catch (const NCommon::Exception& error) {
+        if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors.load() == 0U) {
+            GTEST_SKIP() << error.GetMessage();
+        }
+        throw;
+    }
+}
+
+TEST(SubmissionProbeCleanup, ExceptionAfterGatedFrameDrainsBeforeDetach) {
+    std::atomic_uint validationErrors{0};
+    bool cleaned = false;
+    const auto leaveAfterGate = [&] {
+        NWindow::WindowRuntime runtime;
+        NWindow::WindowConfig windowConfig{NWindow::EWindowType::GLFW};
+        windowConfig.Size = {.Width = 160, .Height = 120};
+        NWindow::Window window{windowConfig};
+        AutomaticScene scene;
+        NGraphics::PresentationConfig config{.MaxActiveFrames = 2,
+                                             .RequireValidation = true,
+                                             .ValidationErrorHandler = [&](std::string_view message) {
+                                                 ++validationErrors;
+                                                 std::cerr << message << '\n';
+                                             }};
+        SubmissionProbe probe{SubmissionProbe::Attachment::AfterDeviceCreation};
+        NVulkan::NInternal::VulkanBufferDestructionObserver bufferObserver;
+        std::unique_ptr<ProbeGameOutput> output;
+        {
+            NVulkan::NInternal::ScopedVulkanDeviceFunctionResolver resolverScope{bufferObserver, vkGetDeviceProcAddr};
+            output = std::make_unique<ProbeGameOutput>(window, config, scene);
+        }
+        NApplication::NRuntime::PresentationRuntime presentation{std::move(output)};
+        std::unique_ptr<NEngine::Engine> engine;
+        ScopeExit cleanup{[&] {
+            CleanupDeferredProbe(probe, presentation, engine.get());
+            cleaned = true;
+        }};
+        ASSERT_TRUE(probe.AttachAfterDeviceCreation(bufferObserver));
+        presentation.Start();
+
+        NScene::SceneManager scenes;
+        const NScene::SceneHandle sceneHandle = scenes.CreateScene("probe-exception-cleanup");
+        const std::shared_ptr<NScene::Scene> source = scenes.Acquire(sceneHandle);
+        const NEcs::Entity object = source->GetWorld().CreateEntity();
+        source->GetWorld().AddComponent<NRenderer::TransformComponent>(object);
+        source->GetWorld().AddComponent<NRenderer::RenderableComponent>(
+                object,
+                NRenderer::RenderableComponent{scene.Shared.Mesh, scene.Shared.Material});
+
+        auto frameRuntime = std::make_unique<NApplication::NRuntime::SceneRuntime>(
+                scene.Shared.Resources,
+                [&](const auto& frame, const auto&, const auto& snapshot, const auto& plan) {
+                    presentation.Consume(frame, snapshot, plan);
+                },
+                [&] { presentation.Drain(); });
+        NApplication::NRuntime::SceneRuntime* host = frameRuntime.get();
+        engine = NEngine::NRuntime::EngineFactory::Create({.MaxActiveFrames = 2, .WorkerCount = 2},
+                                                          std::move(frameRuntime));
+        engine->Start();
+        const auto submitFrame = [&](std::function<void(NScene::SceneManager&)> publish, std::uint64_t expected) {
+            const auto frame = host->TryBeginFrame(*engine, scenes, publish);
+            if (!frame || !engine->CompleteUserUpdate(*frame)) {
+                return false;
+            }
+            const bool drawn = WaitUntil(
+                    [&] {
+                        const bool accepted = engine->Draw();
+                        presentation.Pump(160, 120);
+                        return accepted || engine->GetLastError().has_value();
+                    },
+                    std::chrono::seconds{5});
+            return drawn && !engine->GetLastError() &&
+                   WaitUntil(
+                           [&] {
+                               presentation.Pump(160, 120);
+                               return presentation.GetDiagnostics().Submitted >= expected ||
+                                      engine->GetLastError().has_value();
+                           },
+                           std::chrono::seconds{5}) &&
+                   presentation.GetDiagnostics().Submitted >= expected && !engine->GetLastError();
+        };
+
+        ASSERT_TRUE(submitFrame([&](NScene::SceneManager& registry) { registry.Activate(sceneHandle); }, 1U));
+        ASSERT_TRUE(WaitUntil(
+                [&] {
+                    presentation.Pump(160, 120);
+                    (void)engine->CanAcceptUpdate();
+                    return presentation.GetDiagnostics().Completed >= 1U && engine->GetGpuRecycledFrameCount() >= 1U;
+                },
+                std::chrono::seconds{5}));
+        probe.GateNextFrame();
+        ASSERT_TRUE(submitFrame({}, 2U));
+        ASSERT_TRUE(probe.IsGatedCompletionPending());
+        throw std::runtime_error("leave after native gate for cleanup regression");
+    };
+    bool caughtGateExit = false;
+    try {
+        leaveAfterGate();
+    } catch (const NCommon::Exception& error) {
+        if (error.code() == NCommon::EError::UNSUPPORTED && validationErrors.load() == 0U) {
+            GTEST_SKIP() << error.GetMessage();
+        }
+        throw;
+    } catch (const std::runtime_error& error) {
+        EXPECT_STREQ(error.what(), "leave after native gate for cleanup regression");
+        caughtGateExit = true;
+    }
+    EXPECT_TRUE(caughtGateExit);
+    EXPECT_TRUE(cleaned);
+    EXPECT_EQ(validationErrors.load(), 0U);
 }
 
 } // namespace

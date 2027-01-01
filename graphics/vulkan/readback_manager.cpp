@@ -1,4 +1,7 @@
+// clang-format off
 #include "readback_manager.h"
+#include "external/vma/detail/vma_config.h"
+// clang-format on
 
 #include <algorithm>
 #include <cstddef>
@@ -8,7 +11,11 @@
 #include <optional>
 #include <utility>
 #include <vector>
+
+// clang-format off
 #include <vulkan.h>
+#include <vk_mem_alloc.h>
+// clang-format on
 
 #include <graphics/backend/completion_access.h>
 #include <graphics/backend/readback_access.h>

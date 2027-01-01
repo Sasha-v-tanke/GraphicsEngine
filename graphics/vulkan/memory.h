@@ -6,6 +6,9 @@
 #include <vector>
 #include <vulkan.h>
 
+VK_DEFINE_HANDLE(VmaAllocator)
+VK_DEFINE_HANDLE(VmaAllocation)
+
 #include <GraphicsEngine/graphics/buffer.h>
 #include <GraphicsEngine/graphics/image.h>
 #include <GraphicsEngine/graphics/memory_budget.h>
@@ -13,18 +16,54 @@
 #include <GraphicsEngine/lib/common/wrapper/non_copyable.h>
 #include <GraphicsEngine/lib/common/wrapper/non_transferable.h>
 
-#define VMA_KHR_EXTENDED_FLAGS 0
-#define VMA_EXTERNAL_MEMORY_WIN32 0
-#define VMA_NULLABLE
-#define VMA_NOT_NULL
-#define VMA_NOT_NULL_NON_DISPATCHABLE
-#define VMA_NULLABLE_NON_DISPATCHABLE
-
-#include <vk_mem_alloc.h>
-
 namespace NVulkan {
 
 class VulkanDevice;
+
+namespace NInternal {
+
+struct VulkanBufferDestructionObserverState;
+
+class VulkanBufferDestructionObserver final: public NCommon::NonCopyable {
+public:
+    VulkanBufferDestructionObserver();
+    ~VulkanBufferDestructionObserver();
+
+    [[nodiscard]] bool Observe(VkBuffer buffer);
+    [[nodiscard]] std::uint64_t GetDestroyCount(VkBuffer buffer) const;
+    [[nodiscard]] bool HasFailure() const;
+    [[nodiscard]] bool IsRegistered() const;
+
+private:
+    friend class ScopedVulkanDeviceFunctionResolver;
+
+    void Register(VkDevice device, PFN_vkDestroyBuffer original, PFN_vkGetDeviceProcAddr resolver);
+    void Fail();
+
+private:
+    std::shared_ptr<VulkanBufferDestructionObserverState> m_state;
+};
+
+class ScopedVulkanDeviceFunctionResolver final: public NCommon::NonTransferable {
+public:
+    ScopedVulkanDeviceFunctionResolver(VulkanBufferDestructionObserver& observer,
+                                       PFN_vkGetDeviceProcAddr originalResolver);
+    ~ScopedVulkanDeviceFunctionResolver();
+
+    [[nodiscard]] static PFN_vkGetDeviceProcAddr GetResolver() noexcept;
+    [[nodiscard]] static PFN_vkDestroyBuffer GetDestroyBuffer(VkDevice device);
+
+private:
+    static PFN_vkVoidFunction VKAPI_CALL ResolveDeviceFunction(VkDevice device, const char* name);
+    static void VKAPI_CALL DestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator);
+
+private:
+    VulkanBufferDestructionObserver* m_observer = nullptr;
+    PFN_vkGetDeviceProcAddr m_originalResolver = nullptr;
+    ScopedVulkanDeviceFunctionResolver* m_previous = nullptr;
+};
+
+} // namespace NInternal
 
 class VulkanMemoryAllocator final: public NCommon::NonTransferable {
 public:
