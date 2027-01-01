@@ -1,6 +1,9 @@
 import asyncio
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -14,6 +17,7 @@ from fastapi.testclient import TestClient
 from performance_hub.api.dependencies import get_jobs
 from performance_hub.api.errors import ApiError
 from performance_hub.application import run_history
+from performance_hub.application.import_service import import_report
 from performance_hub.application.presets import PresetInput, PresetsService
 from performance_hub.application.run_read import list_runs, read_run
 from performance_hub.config import Settings
@@ -730,32 +734,143 @@ def test_v3_explicit_ids_survive_vacuum_and_logical_restore(tmp_path: Path) -> N
     }
     with closing(sqlite3.connect(source)) as db, db:
         before = {
-            table: db.execute(f"SELECT {column} FROM {table} ORDER BY {column}").fetchall()
+            table: db.execute(f"SELECT * FROM {table} ORDER BY {column}").fetchall()
             for table, column in identities.items()
         }
+        deleted_id = before["metric_samples"][-1][0]
         db.execute(
             "DELETE FROM metric_samples WHERE sample_row_id="
             "(SELECT MAX(sample_row_id) FROM metric_samples)"
         )
+        retained = dict(before, metric_samples=before["metric_samples"][:-1])
         high_water = dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
         db.commit()
         db.execute("VACUUM")
         for table, column in identities.items():
-            current = db.execute(f"SELECT {column} FROM {table} ORDER BY {column}").fetchall()
-            expected = before[table][:-1] if table == "metric_samples" else before[table]
-            assert current == expected
+            assert (
+                db.execute(f"SELECT * FROM {table} ORDER BY {column}").fetchall() == retained[table]
+            )
+        assert dict(db.execute("SELECT name,seq FROM sqlite_sequence")) == high_water
         dump = "\n".join(db.iterdump())
     restored = tmp_path / "restored.sqlite3"
     with closing(sqlite3.connect(restored)) as db, db:
         db.executescript(dump)
         assert dict(db.execute("SELECT name,seq FROM sqlite_sequence")) == high_water
-        db.execute(
-            "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
-            "VALUES (?, ?, 'frame_time', 9, 1)",
-            (run_id, json.dumps(["Scene", "cpu"], separators=(",", ":"))),
+        for table, column in identities.items():
+            assert (
+                db.execute(f"SELECT * FROM {table} ORDER BY {column}").fetchall() == retained[table]
+            )
+        assert deleted_id not in {row[0] for row in retained["metric_samples"]}
+        case_id = json.dumps(["Scene", "cpu"], separators=(",", ":"))
+        inserts = {
+            "run_cases": (
+                "INSERT INTO run_cases(run_id,case_key,outcome) VALUES(?, ?, 'measured')",
+                (run_id, '["Restored","cpu"]'),
+            ),
+            "metric_descriptors": (
+                "INSERT INTO metric_descriptors(metric_id,group_path,unit,optimization,"
+                "allowed_aggregates) VALUES('restored_metric','render','ns','neutral','mean')",
+                (),
+            ),
+            "metric_samples": (
+                "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
+                "VALUES (?, ?, 'frame_time', 9, 1)",
+                (run_id, case_id),
+            ),
+            "metric_aggregates": (
+                "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+                "VALUES (?, ?, 'frame_time', 'restored', 1)",
+                (run_id, case_id),
+            ),
+            "artifacts": (
+                "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+                "VALUES (?, 'reports/restored.json', 'fnv1a64:cbf29ce484222325', 0, 'json')",
+                (run_id,),
+            ),
+        }
+        for table, column in identities.items():
+            db.execute(*inserts[table])
+            new_id = db.execute(f"SELECT MAX({column}) FROM {table}").fetchone()[0]
+            assert new_id > high_water[table]
+        assert deleted_id not in {
+            row[0] for row in db.execute("SELECT sample_row_id FROM metric_samples")
+        }
+
+
+def test_native_storage_accepts_logical_restore_with_retained_ids(tmp_path: Path) -> None:
+    importer = os.environ.get("HUB_TEST_BENCHMARK_IMPORT")
+    probe = os.environ.get("HUB_TEST_STORAGE_PROBE")
+    if not importer or not probe:
+        pytest.skip("Native importer and storage probe are required for logical restore")
+    source = tmp_path / "report.json"
+    source.write_text(
+        json.dumps(
+            {
+                "context": {"date": "2026-12-04", "host_name": "cpu"},
+                "benchmarks": [
+                    {
+                        "name": "BM_Restore",
+                        "iterations": 10,
+                        "cpu_time": 1,
+                        "real_time": 2,
+                        "time_unit": "us",
+                        "counters": {"calls": 3},
+                    },
+                    {
+                        "name": "BM_Restore",
+                        "run_type": "aggregate",
+                        "aggregate_name": "mean",
+                        "iterations": 10,
+                        "cpu_time": 1,
+                        "real_time": 2,
+                        "time_unit": "us",
+                    },
+                ],
+            }
         )
-        new_id = db.execute("SELECT MAX(sample_row_id) FROM metric_samples").fetchone()[0]
-        assert new_id > high_water["metric_samples"]
+    )
+    root = tmp_path / "native"
+    outcome = import_report(source, root, Path(importer))
+    tables = {
+        "run_cases": "case_row_id",
+        "metric_descriptors": "descriptor_row_id",
+        "metric_samples": "sample_row_id",
+        "metric_aggregates": "aggregate_row_id",
+        "artifacts": "artifact_row_id",
+    }
+    with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db, db:
+        db.execute(
+            "DELETE FROM metric_samples WHERE sample_row_id="
+            "(SELECT MAX(sample_row_id) FROM metric_samples)"
+        )
+        db.commit()
+        db.execute("VACUUM")
+        retained = {
+            table: db.execute(f"SELECT * FROM {table} ORDER BY {column}").fetchall()
+            for table, column in tables.items()
+        }
+        assert all(retained.values())
+        high_water = dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
+        assert high_water["metric_samples"] > retained["metric_samples"][-1][0]
+        dump = "\n".join(db.iterdump())
+    restored_root = tmp_path / "native-restored"
+    restored_root.mkdir()
+    with closing(sqlite3.connect(restored_root / "performance-hub.sqlite3")) as db:
+        db.executescript(dump)
+    shutil.copytree(root / "runs", restored_root / "runs")
+    opened = subprocess.run(
+        [probe, str(restored_root)], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert opened.returncode == 0, opened.stderr
+    with closing(sqlite3.connect(restored_root / "performance-hub.sqlite3")) as db:
+        assert db.execute(
+            "SELECT status FROM runs WHERE run_id=?", (outcome.run_id,)
+        ).fetchone() == ("completed",)
+        assert dict(db.execute("SELECT name,seq FROM sqlite_sequence")) == high_water
+        for table, column in tables.items():
+            assert (
+                db.execute(f"SELECT * FROM {table} ORDER BY {column}").fetchall() == retained[table]
+            )
 
 
 def test_v3_anchor_and_collection_queries_use_indexes(tmp_path: Path) -> None:

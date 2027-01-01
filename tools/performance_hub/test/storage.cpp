@@ -28,6 +28,31 @@ int failures = 0;
         }                                                                                                              \
     } while (false)
 
+std::vector<std::vector<std::string>> Rows(sqlite3* database, const char* query) {
+    sqlite3_stmt* statement = nullptr;
+    const auto prepared = sqlite3_prepare_v2(database, query, -1, &statement, nullptr);
+    CHECK(prepared == SQLITE_OK);
+    if (prepared != SQLITE_OK)
+        return {};
+    std::vector<std::vector<std::string>> rows;
+    int step = SQLITE_DONE;
+    while ((step = sqlite3_step(statement)) == SQLITE_ROW) {
+        auto& row = rows.emplace_back();
+        for (int column = 0; column < sqlite3_column_count(statement); ++column) {
+            if (sqlite3_column_type(statement, column) == SQLITE_NULL) {
+                row.emplace_back("<sql-null>");
+            } else {
+                const auto* value = sqlite3_column_text(statement, column);
+                row.emplace_back(reinterpret_cast<const char*>(value),
+                                 static_cast<std::size_t>(sqlite3_column_bytes(statement, column)));
+            }
+        }
+    }
+    CHECK(step == SQLITE_DONE);
+    CHECK(sqlite3_finalize(statement) == SQLITE_OK);
+    return rows;
+}
+
 std::filesystem::path TemporaryRoot() {
     const auto root = std::filesystem::temp_directory_path() / "graphics-engine-performance-hub-tests";
     std::error_code error;
@@ -772,6 +797,96 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
     CHECK(sqlite3_close(raw) == SQLITE_OK);
 
     CHECK(sqlite3_open(database.c_str(), &raw) == SQLITE_OK);
+    const auto expected_runs = std::vector{
+            std::vector<std::string>{"legacy-failed",
+                                     "failed",
+                                     "runner",
+                                     "2026-01-04T03:04:05Z",
+                                     "2026-01-04T03:05:05Z",
+                                     "legacy-failed-job",
+                                     "<sql-null>",
+                                     "failed-revision",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "failed-env",
+                                     "failed-build",
+                                     R"({"snapshot":"failed"})",
+                                     "legacy failure reason",
+                                     "<sql-null>",
+                                     "3",
+                                     "legacy-failed-job",
+                                     "legacy-failed-job"},
+            std::vector<std::string>{"legacy-staged",
+                                     "staged",
+                                     "runner",
+                                     "2026-01-03T03:04:05Z",
+                                     "<sql-null>",
+                                     "legacy-staged-job",
+                                     "<sql-null>",
+                                     "staged-revision",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "staged-env",
+                                     "staged-build",
+                                     R"({"snapshot":"staged"})",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "2",
+                                     "legacy-staged-job",
+                                     "legacy-staged-job"},
+    };
+    CHECK(Rows(raw,
+               "SELECT run_id,status,source,started_at_utc,ended_at_utc,job_id,canonical_job_id,git_revision,"
+               "git_branch,git_dirty,tags_json,environment_fingerprint,build_fingerprint,run_config_json,"
+               "failure_reason,created_at_utc,history_seq,import_key,legacy_import_key FROM runs "
+               "WHERE run_id IN('legacy-staged','legacy-failed') ORDER BY run_id") == expected_runs);
+    const auto expected_cases = std::vector{
+            std::vector<std::string>{"legacy-failed", R"(["Failed","cpu"])", "measured"},
+            std::vector<std::string>{"legacy-staged", R"(["Stage","cpu"])", "measured"},
+    };
+    CHECK(Rows(raw,
+               "SELECT run_id,case_key,outcome FROM run_cases "
+               "WHERE run_id IN('legacy-staged','legacy-failed') ORDER BY run_id") == expected_cases);
+    const auto expected_descriptors =
+            std::vector<std::vector<std::string>>{{"frame_time", "render", "ns", "minimize", "mean"}};
+    CHECK(Rows(raw, "SELECT metric_id,group_path,unit,optimization,allowed_aggregates FROM metric_descriptors") ==
+          expected_descriptors);
+    const auto expected_samples = std::vector{
+            std::vector<std::string>{"legacy-failed", R"(["Failed","cpu"])", "frame_time", "2", "23", "real"},
+            std::vector<std::string>{"legacy-staged", R"(["Stage","cpu"])", "frame_time", "1", "17", "real"},
+    };
+    CHECK(Rows(raw,
+               "SELECT run_id,case_key,metric_id,repetition,CAST(value AS INTEGER),typeof(value) "
+               "FROM metric_samples WHERE run_id IN('legacy-staged','legacy-failed') ORDER BY run_id") ==
+          expected_samples);
+    const auto expected_aggregates = std::vector{
+            std::vector<std::string>{"legacy-failed", R"(["Failed","cpu"])", "frame_time", "max", "23", "real"},
+            std::vector<std::string>{"legacy-staged", R"(["Stage","cpu"])", "frame_time", "mean", "17", "real"},
+    };
+    CHECK(Rows(raw,
+               "SELECT run_id,case_key,metric_id,aggregate_name,CAST(value AS INTEGER),typeof(value) "
+               "FROM metric_aggregates WHERE run_id IN('legacy-staged','legacy-failed') ORDER BY run_id") ==
+          expected_aggregates);
+    const auto expected_artifacts = std::vector{
+            std::vector<std::string>{"legacy-failed", "legacy.txt", "fnv1a64:failed", "12", "text"},
+            std::vector<std::string>{"legacy-staged", "legacy.txt", "fnv1a64:staged", "12", "text"},
+    };
+    CHECK(Rows(raw,
+               "SELECT run_id,relative_path,content_hash,byte_size,type FROM artifacts "
+               "WHERE run_id IN('legacy-staged','legacy-failed') ORDER BY run_id") == expected_artifacts);
+    const auto expected_metadata = std::vector{
+            std::vector<std::string>{"legacy-failed-job", R"({"state":"failed"})"},
+            std::vector<std::string>{"legacy-staged-job", R"({"state":"staged"})"},
+    };
+    CHECK(Rows(raw,
+               "SELECT job_id,metadata_json FROM job_metadata "
+               "WHERE job_id IN('legacy-staged-job','legacy-failed-job') ORDER BY job_id") == expected_metadata);
+    // Open also recovers unpublished directories for noncompleted runs. Their
+    // legacy rows survive migration, while the stale files are removed.
+    CHECK(!std::filesystem::exists(staged_artifact));
+    CHECK(!std::filesystem::exists(failed_artifact));
     constexpr std::array<std::pair<std::string_view, std::string_view>, 5> identity_columns{{
             {"run_cases", "case_row_id"},
             {"metric_descriptors", "descriptor_row_id"},
@@ -798,27 +913,67 @@ void LegacyV1MigrationPreservesImportKeyAndRollsBack(const std::filesystem::path
     }
     CHECK(sqlite3_exec(raw, "VACUUM", nullptr, nullptr, nullptr) == SQLITE_OK);
     CHECK(sqlite3_exec(raw, "DELETE FROM artifacts WHERE artifact_row_id=3", nullptr, nullptr, nullptr) == SQLITE_OK);
+    constexpr std::array identity_queries{
+            "SELECT * FROM run_cases ORDER BY case_row_id",
+            "SELECT * FROM metric_descriptors ORDER BY descriptor_row_id",
+            "SELECT * FROM metric_samples ORDER BY sample_row_id",
+            "SELECT * FROM metric_aggregates ORDER BY aggregate_row_id",
+            "SELECT * FROM artifacts ORDER BY artifact_row_id",
+    };
+    std::array<std::vector<std::vector<std::string>>, identity_queries.size()> retained_rows;
+    for (std::size_t index = 0; index < identity_queries.size(); ++index)
+        retained_rows[index] = Rows(raw, identity_queries[index]);
+    constexpr auto sequences = "SELECT name,seq FROM sqlite_sequence WHERE name IN "
+                               "('run_cases','metric_descriptors','metric_samples','metric_aggregates','artifacts') "
+                               "ORDER BY name";
+    const auto retained_sequences = Rows(raw, sequences);
+    CHECK(retained_sequences.size() == identity_queries.size());
+    CHECK(Rows(raw, "SELECT artifact_row_id FROM artifacts WHERE artifact_row_id=3").empty());
     sqlite3* restored = nullptr;
-    const auto restored_path = root / "logical-restore.sqlite3";
+    const auto restored_root = root / "backup-restore";
+    std::filesystem::create_directories(restored_root);
+    const auto restored_path = restored_root / "performance-hub.sqlite3";
     CHECK(sqlite3_open(restored_path.c_str(), &restored) == SQLITE_OK);
     sqlite3_backup* backup = sqlite3_backup_init(restored, "main", raw, "main");
     CHECK(backup != nullptr);
     CHECK(sqlite3_backup_step(backup, -1) == SQLITE_DONE);
     CHECK(sqlite3_backup_finish(backup) == SQLITE_OK);
-    CHECK(sqlite3_exec(restored,
-                       "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
-                       "VALUES('legacy-run','new.txt','fnv1a64:0',0,'text')",
-                       nullptr,
-                       nullptr,
-                       nullptr) == SQLITE_OK);
-    CHECK(sqlite3_prepare_v2(restored,
-                             "SELECT artifact_row_id FROM artifacts WHERE relative_path='new.txt'",
-                             -1,
-                             &statement,
-                             nullptr) == SQLITE_OK);
-    CHECK(sqlite3_step(statement) == SQLITE_ROW);
-    CHECK(sqlite3_column_int(statement, 0) > 3);
-    sqlite3_finalize(statement);
+    std::filesystem::copy(root / "runs", restored_root / "runs", std::filesystem::copy_options::recursive);
+    CHECK(ph::Storage::Open(restored_root).has_value());
+    CHECK(Rows(restored, sequences) == retained_sequences);
+    for (std::size_t index = 0; index < identity_queries.size(); ++index)
+        CHECK(Rows(restored, identity_queries[index]) == retained_rows[index]);
+    constexpr std::array inserts{
+            "INSERT INTO run_cases(run_id,case_key,outcome) VALUES('legacy-run','[\"Restored\",\"cpu\"]','measured')",
+            "INSERT INTO metric_descriptors(metric_id,group_path,unit,optimization,allowed_aggregates) "
+            "VALUES('restored-metric','render','ns','neutral','mean')",
+            "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
+            "VALUES('legacy-run','[\"Scene\",\"cpu\"]','frame_time',99,1)",
+            "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+            "VALUES('legacy-run','[\"Scene\",\"cpu\"]','frame_time','restored',1)",
+            "INSERT INTO artifacts(run_id,relative_path,content_hash,byte_size,type) "
+            "VALUES('legacy-run','new.txt','fnv1a64:cbf29ce484222325',0,'text')",
+    };
+    constexpr std::array new_id_queries{
+            "SELECT MAX(case_row_id) FROM run_cases",
+            "SELECT MAX(descriptor_row_id) FROM metric_descriptors",
+            "SELECT MAX(sample_row_id) FROM metric_samples",
+            "SELECT MAX(aggregate_row_id) FROM metric_aggregates",
+            "SELECT MAX(artifact_row_id) FROM artifacts",
+    };
+    constexpr std::array sequence_names{"run_cases",
+                                        "metric_descriptors",
+                                        "metric_samples",
+                                        "metric_aggregates",
+                                        "artifacts"};
+    for (std::size_t index = 0; index < inserts.size(); ++index) {
+        CHECK(sqlite3_exec(restored, inserts[index], nullptr, nullptr, nullptr) == SQLITE_OK);
+        const auto new_id = std::stoll(Rows(restored, new_id_queries[index]).at(0).at(0));
+        for (const auto& sequence: retained_sequences) {
+            if (sequence.at(0) == sequence_names[index])
+                CHECK(new_id > std::stoll(sequence.at(1)));
+        }
+    }
     CHECK(sqlite3_close(restored) == SQLITE_OK);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
 }
@@ -1180,31 +1335,49 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
         CREATE INDEX run_cases_history_idx ON run_cases(run_id,case_key);
         CREATE INDEX metric_samples_lookup_idx ON metric_samples(run_id,case_key,metric_id);
         DELETE FROM schema_migrations WHERE version=3;
+        INSERT INTO runs(run_id,status,source,started_at_utc,ended_at_utc,job_id,git_revision,
+            environment_fingerprint,build_fingerprint,run_config_json,failure_reason,history_seq,
+            git_branch,git_dirty,tags_json,build_profile,machine_name,created_at_utc)
+            VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','failed','runner',
+                '2026-02-04T03:04:05Z','2026-02-04T03:05:05Z','job-a','rev-a',
+                'env-a','build-a','{"snapshot":"failed-v2"}','v2 failure',1,
+                'main',1,'[]','benchmark','worker-a','2026-02-04T03:00:00Z');
         INSERT INTO runs(run_id,status,source,started_at_utc,job_id,git_revision,
-            environment_fingerprint,build_fingerprint,run_config_json,history_seq)
-            VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','failed','runner',NULL,'job-a','rev',
-                'env','build','{}',1);
-        INSERT INTO runs(run_id,status,source,started_at_utc,job_id,git_revision,
-            environment_fingerprint,build_fingerprint,run_config_json,history_seq)
-            VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','staged','runner',NULL,'job-b','rev',
-                'env','build','{}',2);
+            environment_fingerprint,build_fingerprint,run_config_json,history_seq,created_at_utc)
+            VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','staged','runner',NULL,'job-b','rev-b',
+                'env-b','build-b','{"snapshot":"staged-v2"}',2,'2026-02-05T03:00:00Z');
         INSERT INTO run_cases VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','["Scene","cpu"]','measured');
         INSERT INTO run_cases VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','["Scene","cpu"]','measured');
         INSERT INTO metric_descriptors VALUES('frame_time','render','ns','minimize','mean');
         INSERT INTO metric_samples VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','["Scene","cpu"]',
             'frame_time',0,42);
+        INSERT INTO metric_samples VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','["Scene","cpu"]',
+            'frame_time',1,17);
         INSERT INTO metric_aggregates VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','["Scene","cpu"]',
             'frame_time','mean',42);
+        INSERT INTO metric_aggregates VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','["Scene","cpu"]',
+            'frame_time','mean',17);
         INSERT INTO artifacts VALUES('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','report.txt',
-            'fnv1a64:cbf29ce484222325',0,'text');
+            'fnv1a64:a41dbb7831756ebd',15,'text');
+        INSERT INTO artifacts VALUES('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','report.txt',
+            'fnv1a64:a48a7451fdfd09b4',15,'text');
         COMMIT;
     )sql";
     CHECK(sqlite3_exec(raw, downgrade, nullptr, nullptr, nullptr) == SQLITE_OK);
     CHECK(sqlite3_exec(raw, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr) == SQLITE_OK);
     CHECK(sqlite3_close(raw) == SQLITE_OK);
     const auto artifact = root / "runs" / "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" / "report.txt";
+    const auto staged_artifact = root / "runs" / "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" / "report.txt";
     std::filesystem::create_directories(artifact.parent_path());
-    std::ofstream(artifact, std::ios::binary).close();
+    std::filesystem::create_directories(staged_artifact.parent_path());
+    {
+        std::ofstream file(artifact, std::ios::binary);
+        file << "failed-v2-bytes";
+    }
+    {
+        std::ofstream file(staged_artifact, std::ios::binary);
+        file << "staged-v2-bytes";
+    }
     const auto read_bytes = [&] {
         std::ifstream file(database, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
@@ -1224,7 +1397,18 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
         CHECK(!ph::Storage::Open(root).has_value());
         ClearMigrationFailpoint();
         CHECK(read_bytes() == before);
-        CHECK(std::filesystem::file_size(artifact) == 0);
+        CHECK(std::filesystem::file_size(artifact) == 15);
+        CHECK(std::filesystem::file_size(staged_artifact) == 15);
+        {
+            std::ifstream file(artifact, std::ios::binary);
+            CHECK(std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()) ==
+                  "failed-v2-bytes");
+        }
+        {
+            std::ifstream file(staged_artifact, std::ios::binary);
+            CHECK(std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()) ==
+                  "staged-v2-bytes");
+        }
     }
     auto migrated = ph::Storage::Open(root);
     CHECK(migrated.has_value());
@@ -1242,10 +1426,120 @@ void ExistingV2IdentityMigrationRollsBack(const std::filesystem::path& root) {
     CHECK(sqlite3_step(check) == SQLITE_ROW);
     CHECK(sqlite3_column_int(check, 0) == 3);
     CHECK(sqlite3_column_int(check, 1) == 2);
-    CHECK(sqlite3_column_int(check, 2) == 1);
-    CHECK(sqlite3_column_int(check, 3) == 1);
-    CHECK(sqlite3_column_int(check, 4) == 1);
+    CHECK(sqlite3_column_int(check, 2) == 2);
+    CHECK(sqlite3_column_int(check, 3) == 2);
+    CHECK(sqlite3_column_int(check, 4) == 2);
     sqlite3_finalize(check);
+    const auto expected_runs = std::vector{
+            std::vector<std::string>{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                                     "failed",
+                                     "runner",
+                                     "2026-02-04T03:04:05Z",
+                                     "2026-02-04T03:05:05Z",
+                                     "job-a",
+                                     "<sql-null>",
+                                     "rev-a",
+                                     "main",
+                                     "1",
+                                     "[]",
+                                     "benchmark",
+                                     "worker-a",
+                                     "2026-02-04T03:00:00Z",
+                                     "env-a",
+                                     "build-a",
+                                     R"({"snapshot":"failed-v2"})",
+                                     "v2 failure",
+                                     "1",
+                                     "<sql-null>",
+                                     "<sql-null>"},
+            std::vector<std::string>{"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                                     "staged",
+                                     "runner",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "job-b",
+                                     "<sql-null>",
+                                     "rev-b",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "<sql-null>",
+                                     "2026-02-05T03:00:00Z",
+                                     "env-b",
+                                     "build-b",
+                                     R"({"snapshot":"staged-v2"})",
+                                     "<sql-null>",
+                                     "2",
+                                     "<sql-null>",
+                                     "<sql-null>"},
+    };
+    CHECK(Rows(raw,
+               "SELECT run_id,status,source,started_at_utc,ended_at_utc,job_id,canonical_job_id,git_revision,"
+               "git_branch,git_dirty,tags_json,build_profile,machine_name,created_at_utc,"
+               "environment_fingerprint,build_fingerprint,run_config_json,failure_reason,history_seq,"
+               "import_key,legacy_import_key FROM runs WHERE run_id IN("
+               "'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb') ORDER BY run_id") ==
+          expected_runs);
+    const auto expected_cases = std::vector{
+            std::vector<std::string>{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", R"(["Scene","cpu"])", "measured"},
+            std::vector<std::string>{"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", R"(["Scene","cpu"])", "measured"},
+    };
+    CHECK(Rows(raw, "SELECT run_id,case_key,outcome FROM run_cases ORDER BY run_id") == expected_cases);
+    const auto expected_descriptor =
+            std::vector<std::vector<std::string>>{{"frame_time", "render", "ns", "minimize", "mean"}};
+    CHECK(Rows(raw, "SELECT metric_id,group_path,unit,optimization,allowed_aggregates FROM metric_descriptors") ==
+          expected_descriptor);
+    const auto expected_samples = std::vector{
+            std::vector<std::string>{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                                     R"(["Scene","cpu"])",
+                                     "frame_time",
+                                     "0",
+                                     "42",
+                                     "real"},
+            std::vector<std::string>{"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                                     R"(["Scene","cpu"])",
+                                     "frame_time",
+                                     "1",
+                                     "17",
+                                     "real"},
+    };
+    CHECK(Rows(raw,
+               "SELECT run_id,case_key,metric_id,repetition,CAST(value AS INTEGER),typeof(value) "
+               "FROM metric_samples ORDER BY run_id") == expected_samples);
+    const auto expected_aggregates = std::vector{
+            std::vector<std::string>{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                                     R"(["Scene","cpu"])",
+                                     "frame_time",
+                                     "mean",
+                                     "42",
+                                     "real"},
+            std::vector<std::string>{"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                                     R"(["Scene","cpu"])",
+                                     "frame_time",
+                                     "mean",
+                                     "17",
+                                     "real"},
+    };
+    CHECK(Rows(raw,
+               "SELECT run_id,case_key,metric_id,aggregate_name,CAST(value AS INTEGER),typeof(value) "
+               "FROM metric_aggregates ORDER BY run_id") == expected_aggregates);
+    const auto expected_artifacts = std::vector{
+            std::vector<std::string>{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                                     "report.txt",
+                                     "fnv1a64:a41dbb7831756ebd",
+                                     "15",
+                                     "text"},
+            std::vector<std::string>{"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                                     "report.txt",
+                                     "fnv1a64:a48a7451fdfd09b4",
+                                     "15",
+                                     "text"},
+    };
+    CHECK(Rows(raw, "SELECT run_id,relative_path,content_hash,byte_size,type FROM artifacts ORDER BY run_id") ==
+          expected_artifacts);
+    CHECK(!std::filesystem::exists(artifact));
+    CHECK(!std::filesystem::exists(staged_artifact));
     CHECK(sqlite3_exec(raw, "UPDATE sqlite_sequence SET seq=0 WHERE name='artifacts'", nullptr, nullptr, nullptr) ==
           SQLITE_OK);
     CHECK(sqlite3_close(raw) == SQLITE_OK);

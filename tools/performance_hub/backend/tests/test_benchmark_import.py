@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -354,10 +355,8 @@ def test_metric_snapshot_reopens_with_exact_units_and_case_filter(
         assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (3,)
 
 
-def _reserved_job(root: Path, status: str) -> tuple[JobStore, JobImport]:
-    root.mkdir(parents=True, exist_ok=True)
-    store = JobStore(root)
-    snapshot = RunConfig(
+def _reservation_snapshot() -> RunConfig:
+    return RunConfig(
         preset_id=uuid4(),
         revision=1,
         build_profile="benchmark",
@@ -369,7 +368,12 @@ def _reserved_job(root: Path, status: str) -> tuple[JobStore, JobImport]:
         build_if_needed=False,
         workload=None,
     )
-    record = store.create(snapshot)
+
+
+def _reserved_job(root: Path, status: str) -> tuple[JobStore, JobImport]:
+    root.mkdir(parents=True, exist_ok=True)
+    store = JobStore(root)
+    record = store.create(_reservation_snapshot())
     store.update(record.id, JobState(status), None)
     row = store.get(record.id)
     assert row is not None
@@ -381,6 +385,73 @@ def _reserved_job(root: Path, status: str) -> tuple[JobStore, JobImport]:
         row["started_at"],
     )
     return store, job
+
+
+_RESERVATION_PROCESS = """
+import json
+import os
+import sys
+from pathlib import Path
+from uuid import UUID
+
+from performance_hub.application.import_service import JobImport, finalize_job_run
+from performance_hub.application.job_state import FailureStep, JobFailure, JobState
+from performance_hub.application.job_store import JobStore
+from performance_hub.application.presets import RunConfig
+
+phase, root, native_import, job_id, snapshot, reason = sys.argv[1:]
+root = Path(root)
+root.mkdir(parents=True, exist_ok=True)
+store = JobStore(root)
+if phase == 'reserve':
+    record = store.create(RunConfig.model_validate_json(snapshot))
+    store.update(record.id, JobState('running'), None)
+    row = store.get(record.id)
+    assert row is not None and row['run_link_id'] and row['run_id'] is None
+    print(json.dumps({'job_id': str(record.id), 'run_id': row['run_link_id']}), flush=True)
+    os._exit(86)
+
+row = store.get(UUID(job_id))
+assert row is not None and row['run_id'] is None
+job = JobImport(
+    UUID(job_id), json.loads(row['snapshot']), UUID(row['run_link_id']),
+    row['created_at'], row['started_at'],
+)
+outcome = finalize_job_run(root, Path(native_import), job, 'failed', reason)
+store.update(job.job_id, JobState('failed', JobFailure(FailureStep.EXECUTION, reason)), None)
+store.publish_run(job.job_id, outcome.run_id)
+print(json.dumps({'run_id': outcome.run_id, 'status': outcome.status,
+                  'failure_reason': outcome.failure_reason}), flush=True)
+store.close()
+"""
+
+
+def _reservation_child(
+    phase: str, root: Path, native_import: Path, job_id: str, reason: str
+) -> subprocess.CompletedProcess[str]:
+    environment = os.environ.copy()
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    environment["PYTHONPATH"] = os.pathsep.join(
+        part for part in (source, environment.get("PYTHONPATH", "")) if part
+    )
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _RESERVATION_PROCESS,
+            phase,
+            str(root),
+            str(native_import),
+            job_id,
+            _reservation_snapshot().model_dump_json(),
+            reason,
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -395,26 +466,35 @@ def test_real_native_terminal_lifecycle_recovers_each_crash_window(
     )
     assert native_import.is_file()
     root = tmp_path / "storage"
-    store, job = _reserved_job(root, "running")
     reason = "execution: process exited during native lifecycle test"
 
     if crash_point == "reservation-before-ensure":
-        store.close()
-        store = JobStore(root)
-        row = store.get(job.job_id)
-        assert row is not None
-        job = JobImport(
-            job.job_id,
-            json.loads(row["snapshot"]),
-            UUID(row["run_link_id"]),
-            row["created_at"],
-            row["started_at"],
-        )
-    else:
-        monkeypatch.setenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER", crash_point)
-        with pytest.raises(ImportServiceError):
-            finalize_job_run(root, native_import, job, "failed", reason)
-        monkeypatch.delenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER")
+        reserved = _reservation_child("reserve", root, native_import, "", reason)
+        assert reserved.returncode == 86, reserved.stderr
+        identity = json.loads(reserved.stdout)
+        assert not (root / "performance-hub.sqlite3").exists()
+        recovered = _reservation_child("recover", root, native_import, identity["job_id"], reason)
+        assert recovered.returncode == 0, recovered.stderr
+        assert json.loads(recovered.stdout) == {
+            "run_id": identity["run_id"],
+            "status": "failed",
+            "failure_reason": reason,
+        }
+        with closing(sqlite3.connect(root / "jobs.sqlite3")) as db:
+            assert db.execute(
+                "SELECT run_link_id,run_id,status FROM jobs WHERE id=?", (identity["job_id"],)
+            ).fetchone() == (identity["run_id"], identity["run_id"], "failed")
+        with closing(sqlite3.connect(root / "performance-hub.sqlite3")) as db:
+            assert db.execute(
+                "SELECT run_id,status,failure_reason,canonical_job_id FROM runs"
+            ).fetchall() == [(identity["run_id"], "failed", reason, identity["job_id"])]
+        return
+
+    store, job = _reserved_job(root, "running")
+    monkeypatch.setenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER", crash_point)
+    with pytest.raises(ImportServiceError):
+        finalize_job_run(root, native_import, job, "failed", reason)
+    monkeypatch.delenv("GRAPHICS_ENGINE_PERFORMANCE_HUB_TEST_CRASH_AFTER")
 
     outcome = finalize_job_run(root, native_import, job, "failed", reason)
     assert (outcome.run_id, outcome.status, outcome.failure_reason) == (
