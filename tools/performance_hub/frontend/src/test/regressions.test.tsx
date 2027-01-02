@@ -162,12 +162,12 @@ it('preserves the preset configuration diagnostic when a build is required', asy
 })
 
 
-it('keeps ordered Run selection across pagination and hands it off without numeric results', async () => {
+it('keeps ordered Run selection across two pages and hands it off without numeric results', async () => {
   const first = 'bc8e9ca9-597d-4c7c-a04b-c5dd851d6827'
   const second = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
   const third = 'f7a10f55-1f30-4c84-9d85-21ed6b77d8a1'
-  window.history.replaceState({}, '', '/runs?runId=' + first + '&runId=' + second)
-  vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({
+  window.history.replaceState({}, '', '/runs?cursor=cursor-prev&runId=' + first + '&runId=' + second)
+  const request = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({
     items: [{ run_id: third, job_id: null, source: 'runner', status: 'completed', created_at: null,
       started_at: '2027-01-01T00:00:00Z', ended_at: null, preset_id: null, revision: null,
       git_branch: 'main', git_revision: 'abc', git_dirty: false, build_profile: 'benchmark',
@@ -176,14 +176,20 @@ it('keeps ordered Run selection across pagination and hands it off without numer
     next_cursor: 'cursor-next',
   })
   await mount(<Runs id="" search={window.location.search} />)
+  expect(request).toHaveBeenCalledWith({}, '-started_at', 'cursor-prev', expect.any(AbortSignal))
   const checkbox = host.querySelector('input[type="checkbox"]') as HTMLInputElement
   await act(async () => checkbox.click())
   await act(async () => root.render(<Runs id="" search={window.location.search} />))
-  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([first, second, third])
+  const ids = [first, second, third]
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(ids)
   expect(host.textContent).toContain('Выбрано запусков: 3')
-  const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Следующая страница')!
-  await act(async () => next.click())
-  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([first, second, third])
+  const compare = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Сравнить выбранные')!
+  await act(async () => compare.click())
+  expect(window.location.pathname).toBe('/compare')
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(ids)
+  await act(async () => root.render(<CompareHandoff search={window.location.search} />))
+  expect([...host.querySelectorAll('ol li')].map((item) => item.textContent)).toEqual(ids)
+  expect(host.textContent).toContain('Числовые результаты здесь не вычисляются')
 })
 
 it('shows ordered Compare handoff IDs without calculating numeric results', async () => {

@@ -1941,3 +1941,22 @@ def test_v2_machine_name_filter_rejects_empty_or_oversized_values(
         )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_filter"
+
+
+def test_v2_machine_name_filter_accepts_256_character_value(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    machine_name = "x" * 256
+
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        response = client.get(
+            "/api/v2/runs",
+            params={"filters": json.dumps({"machine_name": machine_name})},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["items"] == []

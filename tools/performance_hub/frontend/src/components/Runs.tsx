@@ -307,6 +307,6 @@ export function CompareHandoff({ search }: { search: string }) {
     <p>Переданы упорядоченные идентификаторы запусков. Числовые результаты здесь не вычисляются.</p>
     {ids.length < 2 && <Notice>Для сравнения выберите минимум два различных Run.</Notice>}
     <ol>{ids.map((id) => <li key={id}><a href={(() => { const params = new URLSearchParams(search); params.set('run', id); return '/runs?' + params })()}>{id}</a></li>)}</ol>
-    <div className="panel-actions"><a href="/runs">Вернуться к истории запусков</a></div>
+    <div className="panel-actions"><a href={'/runs?' + new URLSearchParams(search)}>Вернуться к истории запусков</a></div>
   </section>
 }
