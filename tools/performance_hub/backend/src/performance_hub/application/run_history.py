@@ -118,6 +118,7 @@ def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
         "git_revision",
         "git_dirty",
         "build_profile",
+        "machine_name",
         "tags",
     }
     unknown = set(filters) - allowed
@@ -132,7 +133,14 @@ def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
         if "from" in normalized and "to" in normalized and normalized["from"] > normalized["to"]:
             raise ApiError(422, "invalid_filter", "started_at.from must not exceed started_at.to")
         result["started_at"] = normalized
-    for field in ("source", "status", "git_branch", "git_revision", "build_profile"):
+    for field in (
+        "source",
+        "status",
+        "git_branch",
+        "git_revision",
+        "build_profile",
+        "machine_name",
+    ):
         value = filters.get(field)
         if value is not None:
             if not isinstance(value, str) or not value or len(value) > 256:
@@ -621,6 +629,7 @@ def list_runs_v2(
         ("git_revision", "git_revision"),
         ("git_dirty", "git_dirty"),
         ("build_profile", "build_profile"),
+        ("machine_name", "machine_name"),
     ):
         if key in canonical:
             if key == "git_dirty" and canonical[key] is None:

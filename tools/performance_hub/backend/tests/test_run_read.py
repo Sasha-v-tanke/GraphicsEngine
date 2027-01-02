@@ -1851,3 +1851,93 @@ def test_v2_long_immutable_identifiers_use_compact_collection_cursors(tmp_path: 
             ).status_code
             == 404
         )
+
+
+def test_v2_machine_name_filter_is_exact_optional_and_cursor_scoped(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        unfiltered = client.get("/api/v2/runs", params={"limit": 10})
+        assert unfiltered.status_code == 200, unfiltered.text
+        assert [item["run_id"] for item in unfiltered.json()["items"]] == list(reversed(run_ids))
+
+        filters = json.dumps({"machine_name": "machine-a"}, separators=(",", ":"))
+        first = client.get("/api/v2/runs", params={"limit": 1, "filters": filters})
+        assert first.status_code == 200, first.text
+        page = first.json()
+        assert page["items"][0]["machine_name"] == "machine-a"
+        assert page["items"][0]["run_id"] == run_ids[4]
+        assert page["next_cursor"]
+
+        second = client.get(
+            "/api/v2/runs",
+            params={"limit": 1, "filters": filters, "cursor": page["next_cursor"]},
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["items"][0]["run_id"] == run_ids[2]
+        assert second.json()["items"][0]["machine_name"] == "machine-a"
+
+        mismatched = client.get(
+            "/api/v2/runs",
+            params={
+                "limit": 1,
+                "filters": json.dumps({"machine_name": "other-machine"}),
+                "cursor": page["next_cursor"],
+            },
+        )
+        assert mismatched.status_code == 422
+        assert mismatched.json()["error"]["code"] == "cursor_mismatch"
+
+        combined = client.get(
+            "/api/v2/runs",
+            params={
+                "limit": 10,
+                "filters": json.dumps(
+                    {"machine_name": "machine-a", "git_branch": "main"},
+                    separators=(",", ":"),
+                ),
+            },
+        )
+        assert combined.status_code == 200, combined.text
+        assert [item["run_id"] for item in combined.json()["items"]] == [
+            run_ids[4],
+            run_ids[2],
+            run_ids[0],
+        ]
+
+        injection_like = client.get(
+            "/api/v2/runs",
+            params={
+                "limit": 10,
+                "filters": json.dumps({"machine_name": "machine-a' OR 1=1 --"}),
+            },
+        )
+        assert injection_like.status_code == 200, injection_like.text
+        assert injection_like.json()["items"] == []
+
+
+@pytest.mark.parametrize("machine_name", ["", "x" * 257])
+def test_v2_machine_name_filter_rejects_empty_or_oversized_values(
+    tmp_path: Path, machine_name: str
+) -> None:
+    data_root = tmp_path / "data"
+    _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        response = client.get(
+            "/api/v2/runs",
+            params={"filters": json.dumps({"machine_name": machine_name})},
+        )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_filter"
