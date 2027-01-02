@@ -1031,7 +1031,6 @@ def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -
         assert client.get("/api/v2/runs?filters=%7B%22unknown%22%3A1%7D").status_code == 422
 
 
-
 @pytest.mark.parametrize(
     ("field", "value"),
     [
