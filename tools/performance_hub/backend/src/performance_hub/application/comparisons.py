@@ -46,13 +46,30 @@ def _group_path(raw: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+_MAX_CASE_ROWS = 50_000
+_SQLITE_PROGRESS_INTERVAL = 1_000
+_MAX_SQLITE_VM_OPS = 5_000_000
+
+
+def _bounded_rows(
+    cursor: sqlite3.Cursor,
+    limit: int,
+    message: str,
+) -> list[sqlite3.Row]:
+    """Fetch at most limit + 1 rows so callers never materialize an unbounded result."""
+    rows = cursor.fetchmany(limit + 1)
+    if len(rows) > limit:
+        raise ApiError(413, "comparison_too_large", message)
+    return rows
+
+
 def query_comparisons(
     root: Path,
     run_ids: tuple[UUID, ...],
     case_keys: tuple[str, ...] = (),
     metric_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Compare arithmetic means of raw repetitions; persisted aggregates are never samples."""
+    """Compare raw repetitions with bounded SQLite work and deterministic projection."""
     if not 2 <= len(run_ids) <= _MAX_RUNS:
         raise ApiError(422, "invalid_run_selection", "Select between 2 and 10 Runs")
     normalized_ids = tuple(str(run_id) for run_id in run_ids)
@@ -84,10 +101,20 @@ def query_comparisons(
 
     database = _database(root)
     placeholders = ",".join("?" for _ in normalized_ids)
+    vm_budget = {"operations": 0, "exceeded": False}
+
+    def count_vm_operations() -> int:
+        vm_budget["operations"] += _SQLITE_PROGRESS_INTERVAL
+        if vm_budget["operations"] > _MAX_SQLITE_VM_OPS:
+            vm_budget["exceeded"] = True
+            return 1
+        return 0
+
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA query_only=ON")
+            db.set_progress_handler(count_vm_operations, _SQLITE_PROGRESS_INTERVAL)
             db.execute("BEGIN")
             runs = {
                 row["run_id"]: row
@@ -106,50 +133,67 @@ def query_comparisons(
                 marks = ",".join("?" for _ in case_keys)
                 case_filter = f" AND case_key IN ({marks})"
                 case_params.extend(case_keys)
-            cases: dict[tuple[str, str], str] = {}
-            for row in db.execute(
-                f"SELECT run_id,case_key,outcome FROM run_cases "
-                f"WHERE run_id IN ({placeholders}){case_filter} ORDER BY run_id,case_key",
-                case_params,
-            ):
-                cases[(row["run_id"], row["case_key"])] = row["outcome"]
+            case_rows = _bounded_rows(
+                db.execute(
+                    f"SELECT run_id,case_key,outcome FROM run_cases INDEXED BY run_cases_lookup_idx "
+                    f"WHERE run_id IN ({placeholders}){case_filter} LIMIT ?",
+                    (*case_params, _MAX_CASE_ROWS + 1),
+                ),
+                _MAX_CASE_ROWS,
+                "Comparison case inventory exceeds 50,000 rows",
+            )
+            cases = {
+                (row["run_id"], row["case_key"]): row["outcome"]
+                for row in case_rows
+            }
 
-            metric_filter = ""
+            sample_filter = ""
+            aggregate_filter = ""
             sample_params: list[Any] = list(normalized_ids)
+            aggregate_params: list[Any] = list(normalized_ids)
             if case_keys:
                 marks = ",".join("?" for _ in case_keys)
-                metric_filter += f" AND s.case_key IN ({marks})"
+                sample_filter += f" AND s.case_key IN ({marks})"
+                aggregate_filter += f" AND a.case_key IN ({marks})"
                 sample_params.extend(case_keys)
+                aggregate_params.extend(case_keys)
             if metric_ids:
                 marks = ",".join("?" for _ in metric_ids)
-                metric_filter += f" AND s.metric_id IN ({marks})"
+                sample_filter += f" AND s.metric_id IN ({marks})"
+                aggregate_filter += f" AND a.metric_id IN ({marks})"
                 sample_params.extend(metric_ids)
-            samples = db.execute(
-                f"SELECT s.run_id,s.case_key,s.metric_id,s.repetition,s.value,"
-                f"d.group_path,d.unit,d.optimization,d.allowed_aggregates "
-                f"FROM metric_samples s JOIN run_cases c "
-                f"ON c.run_id=s.run_id AND c.case_key=s.case_key "
-                f"JOIN metric_descriptors d ON d.metric_id=s.metric_id "
-                f"WHERE s.run_id IN ({placeholders}) AND c.outcome='measured' "
-                f"{metric_filter} ORDER BY s.case_key,s.metric_id,s.run_id,s.repetition LIMIT ?",
-                (*sample_params, _MAX_SAMPLE_ROWS + 1),
-            ).fetchall()
-            if len(samples) > _MAX_SAMPLE_ROWS:
-                raise ApiError(413, "comparison_too_large", "Comparison exceeds sample scan limit")
-            aggregate_rows = db.execute(
-                f"SELECT a.run_id,a.case_key,a.metric_id,d.group_path,d.unit,"
-                f"d.optimization,d.allowed_aggregates FROM metric_aggregates a "
-                f"JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
-                f"JOIN metric_descriptors d ON d.metric_id=a.metric_id "
-                f"WHERE a.run_id IN ({placeholders}) AND c.outcome='measured' "
-                f"{metric_filter.replace('s.', 'a.')} "
-                f"ORDER BY a.case_key,a.metric_id,a.run_id LIMIT ?",
-                (*sample_params, _MAX_RESULT_ROWS + 1),
-            ).fetchall()
-            if len(aggregate_rows) > _MAX_RESULT_ROWS:
-                raise ApiError(
-                    413, "comparison_too_large", "Comparison aggregate inventory exceeds row limit"
-                )
+                aggregate_params.extend(metric_ids)
+
+            # The native lookup index is ordered by (run_id, case_key, metric_id).
+            # Do not SQL-sort: deterministic ordering is applied after bounded reads.
+            samples = _bounded_rows(
+                db.execute(
+                    f"SELECT s.run_id,s.case_key,s.metric_id,s.repetition,s.value,"
+                    f"d.group_path,d.unit,d.optimization,d.allowed_aggregates "
+                    f"FROM metric_samples AS s INDEXED BY metric_samples_lookup_idx "
+                    f"JOIN run_cases AS c ON c.run_id=s.run_id AND c.case_key=s.case_key "
+                    f"JOIN metric_descriptors AS d ON d.metric_id=s.metric_id "
+                    f"WHERE s.run_id IN ({placeholders}) AND c.outcome='measured' "
+                    f"{sample_filter} LIMIT ?",
+                    (*sample_params, _MAX_SAMPLE_ROWS + 1),
+                ),
+                _MAX_SAMPLE_ROWS,
+                "Comparison exceeds 50,000 raw repetitions",
+            )
+            aggregate_rows = _bounded_rows(
+                db.execute(
+                    f"SELECT a.run_id,a.case_key,a.metric_id,d.group_path,d.unit,"
+                    f"d.optimization,d.allowed_aggregates "
+                    f"FROM metric_aggregates AS a "
+                    f"JOIN run_cases AS c ON c.run_id=a.run_id AND c.case_key=a.case_key "
+                    f"JOIN metric_descriptors AS d ON d.metric_id=a.metric_id "
+                    f"WHERE a.run_id IN ({placeholders}) AND c.outcome='measured' "
+                    f"{aggregate_filter} LIMIT ?",
+                    (*aggregate_params, _MAX_RESULT_ROWS + 1),
+                ),
+                _MAX_RESULT_ROWS,
+                "Comparison aggregate inventory exceeds 5,000 rows",
+            )
 
             metadata_by_run: dict[str, dict[str, tuple[str, str]]] = {}
             for run_id, run in runs.items():
@@ -171,7 +215,9 @@ def query_comparisons(
                 lambda: defaultdict(list)
             )
             descriptors_by_identity: dict[tuple[Any, ...], dict[str, Any]] = {}
+            sample_presence: set[tuple[tuple[Any, ...], str]] = set()
             aggregate_presence: set[tuple[tuple[Any, ...], str]] = set()
+
             for sample in samples:
                 run_id = sample["run_id"]
                 metadata = metadata_by_run[run_id].get(sample["metric_id"])
@@ -187,6 +233,7 @@ def query_comparisons(
                 if not math.isfinite(value):
                     raise ApiError(503, "invalid_metric_value", "Stored metric value is not finite")
                 accumulators[identity][run_id].append(value)
+                sample_presence.add((identity, run_id))
                 descriptors_by_identity[identity] = {
                     "case_key": sample["case_key"],
                     "metric_id": sample["metric_id"],
@@ -199,6 +246,7 @@ def query_comparisons(
                     "source": source,
                     "dimension": dimension,
                 }
+
             for aggregate in aggregate_rows:
                 run_id = aggregate["run_id"]
                 metadata = metadata_by_run[run_id].get(aggregate["metric_id"])
@@ -230,7 +278,7 @@ def query_comparisons(
                 key=lambda item: (descriptors_by_identity[item]["group_path"], *item),
             )
             if len(identities) > _MAX_RESULT_ROWS:
-                raise ApiError(413, "comparison_too_large", "Comparison exceeds row limit")
+                raise ApiError(413, "comparison_too_large", "Comparison exceeds 5,000 result rows")
 
             result_rows: list[dict[str, Any]] = []
             for identity in identities:
@@ -239,9 +287,10 @@ def query_comparisons(
                 values: dict[str, float] = {}
                 counts: dict[str, int] = {}
                 for run_id, repetitions in accumulators[identity].items():
+                    counts[run_id] = len(repetitions)
                     if supported:
-                        values[run_id] = math.fsum(repetitions) / len(repetitions)
-                        counts[run_id] = len(repetitions)
+                        values[run_id] = math.fsum(sorted(repetitions)) / len(repetitions)
+
                 direction = descriptor["direction"]
                 candidates = list(values.values())
                 best = (
@@ -254,18 +303,20 @@ def query_comparisons(
                 columns: list[dict[str, Any]] = []
                 for run_id in normalized_ids:
                     value = values.get(run_id)
-                    if value is not None:
-                        status = "measured"
-                    elif not supported:
-                        status = "unsupported_aggregation"
-                    elif (run_id, descriptor["case_key"]) not in cases:
+                    presence = (identity, run_id)
+                    if (run_id, descriptor["case_key"]) not in cases:
                         status = "missing_case"
                     elif cases[(run_id, descriptor["case_key"])] != "measured":
                         status = "case_not_measured"
-                    elif (identity, run_id) in aggregate_presence:
-                        status = "no_repetitions"
-                    else:
+                    elif presence not in sample_presence and presence not in aggregate_presence:
                         status = "missing_metric"
+                    elif presence not in sample_presence:
+                        status = "no_repetitions"
+                    elif not supported:
+                        status = "unsupported_aggregation"
+                    else:
+                        status = "measured"
+
                     winner = value is not None and best is not None and value == best
                     delta = value - best if value is not None and best is not None else None
                     columns.append(
@@ -310,7 +361,19 @@ def query_comparisons(
             return response
     except ApiError:
         raise
+    except sqlite3.OperationalError as error:
+        if vm_budget["exceeded"]:
+            raise ApiError(
+                413, "comparison_too_expensive", "Comparison exceeds the SQLite work budget"
+            ) from None
+        raise ApiError(
+            503, "comparison_storage_unavailable", "Comparison storage is unavailable"
+        ) from error
     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, OverflowError) as error:
+        if vm_budget["exceeded"]:
+            raise ApiError(
+                413, "comparison_too_expensive", "Comparison exceeds the SQLite work budget"
+            ) from None
         raise ApiError(
             503, "comparison_storage_unavailable", "Comparison storage is unavailable"
         ) from error
