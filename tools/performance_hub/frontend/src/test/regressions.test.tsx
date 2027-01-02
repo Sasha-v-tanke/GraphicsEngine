@@ -177,6 +177,7 @@ it('keeps ordered Run selection across pagination and hands it off without numer
   await mount(<Runs id="" search={window.location.search} />)
   const checkbox = host.querySelector('input[type="checkbox"]') as HTMLInputElement
   await act(async () => checkbox.click())
+  await act(async () => root.render(<Runs id="" search={window.location.search} />))
   expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([first, second, third])
   expect(host.textContent).toContain('Выбрано запусков: 3')
   const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Следующая страница')!
