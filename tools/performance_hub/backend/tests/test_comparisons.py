@@ -78,7 +78,8 @@ def _client(tmp_path, run_ids):
             [(run_id, _DEFAULT_CASE) for run_id in run_ids],
         )
         db.execute(
-            "INSERT INTO metric_descriptors(metric_id,group_path,unit,optimization,allowed_aggregates) "
+            "INSERT INTO metric_descriptors(metric_id,group_path,unit,"
+            "optimization,allowed_aggregates) "
             "VALUES ('m', ?, 'ns', 'minimize', 'mean,median')",
             (_GROUP_PATH,),
         )
@@ -284,7 +285,8 @@ def test_different_case_workload_and_metric_methodology_do_not_merge(tmp_path):
             (run_ids[1], other_case),
         )
         db.execute(
-            "INSERT INTO metric_descriptors(metric_id,group_path,unit,optimization,allowed_aggregates) "
+            "INSERT INTO metric_descriptors(metric_id,group_path,unit,"
+            "optimization,allowed_aggregates) "
             "VALUES ('cycles', ?, 'cycles', 'maximize', 'mean')",
             (_GROUP_PATH,),
         )
@@ -389,13 +391,26 @@ def test_query_plan_uses_lookup_index_without_temporary_sort(tmp_path):
             "EXPLAIN QUERY PLAN "
             "SELECT s.run_id,s.case_key,s.metric_id,s.repetition,s.value "
             "FROM metric_samples AS s INDEXED BY metric_samples_lookup_idx "
-            "JOIN run_cases AS c ON c.run_id=s.run_id AND c.case_key=s.case_key "
+            "CROSS JOIN run_cases AS c ON c.run_id=s.run_id AND c.case_key=s.case_key "
+            "CROSS JOIN metric_descriptors AS d ON d.metric_id=s.metric_id "
             "WHERE s.run_id IN (?,?) AND c.outcome='measured' LIMIT 50001",
             run_ids,
         ).fetchall()
         details = " ".join(row[3] for row in plan).upper()
         assert "METRIC_SAMPLES_LOOKUP_IDX" in details
         assert "USE TEMP B-TREE" not in details
+        aggregate_plan = db.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT a.run_id,a.case_key,a.metric_id "
+            "FROM metric_aggregates AS a "
+            "CROSS JOIN run_cases AS c ON c.run_id=a.run_id AND c.case_key=a.case_key "
+            "CROSS JOIN metric_descriptors AS d ON d.metric_id=a.metric_id "
+            "WHERE a.run_id IN (?,?) AND c.outcome='measured' LIMIT 5001",
+            run_ids,
+        ).fetchall()
+        aggregate_details = " ".join(row[3] for row in aggregate_plan).upper()
+        assert "SQLITE_AUTOINDEX_METRIC_AGGREGATES" in aggregate_details
+        assert "USE TEMP B-TREE" not in aggregate_details
         vm_operations = 0
 
         def count_vm():
@@ -502,13 +517,58 @@ def test_more_than_5000_result_rows_is_rejected(tmp_path):
     metric_ids = [f"metric-{index:04d}" for index in range(5_001)]
     with sqlite3.connect(data_root / "performance-hub.sqlite3") as db:
         db.executemany(
-            "INSERT INTO metric_descriptors(metric_id,group_path,unit,optimization,allowed_aggregates) "
+            "INSERT INTO metric_descriptors(metric_id,group_path,unit,"
+            "optimization,allowed_aggregates) "
             "VALUES (?, ?, 'ns', 'minimize', 'mean')",
             [(metric_id, _GROUP_PATH) for metric_id in metric_ids],
         )
         db.executemany(
             "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
             "VALUES (?, ?, ?, 0, 1.0)",
+            [(run_ids[0], _DEFAULT_CASE, metric_id) for metric_id in metric_ids],
+        )
+    response = _query(client, run_ids)
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "comparison_too_large"
+
+
+def test_sparse_rejected_aggregate_filter_is_limited_by_sqlite_vm_budget(tmp_path, monkeypatch):
+    run_ids = [str(uuid4()) for _ in range(2)]
+    client, data_root = _client(tmp_path, run_ids)
+    metric_ids = [f"aggregate-{index:05d}" for index in range(20_000)]
+    with sqlite3.connect(data_root / "performance-hub.sqlite3") as db:
+        db.execute("DELETE FROM metric_samples")
+        db.executemany(
+            "INSERT INTO metric_descriptors(metric_id,group_path,unit,"
+            "optimization,allowed_aggregates) "
+            "VALUES (?, ?, 'ns', 'minimize', 'median')",
+            [(metric_id, _GROUP_PATH) for metric_id in metric_ids],
+        )
+        db.executemany(
+            "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+            "VALUES (?, ?, ?, 'median', 1.0)",
+            [(run_ids[0], _DEFAULT_CASE, metric_id) for metric_id in metric_ids],
+        )
+    monkeypatch.setattr(comparisons, "_MAX_SQLITE_VM_OPS", 2_000)
+    response = _query(client, run_ids, metric_ids=["absent"])
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "comparison_too_expensive"
+
+
+def test_more_than_5000_aggregate_rows_is_rejected(tmp_path):
+    run_ids = [str(uuid4()) for _ in range(2)]
+    client, data_root = _client(tmp_path, run_ids)
+    metric_ids = [f"aggregate-{index:04d}" for index in range(5_001)]
+    with sqlite3.connect(data_root / "performance-hub.sqlite3") as db:
+        db.executemany(
+            "INSERT INTO metric_descriptors(metric_id,group_path,unit,"
+            "optimization,allowed_aggregates) "
+            "VALUES (?, ?, 'ns', 'minimize', 'median')",
+            [(metric_id, _GROUP_PATH) for metric_id in metric_ids],
+        )
+        db.executemany(
+            "INSERT INTO metric_aggregates(run_id,case_key,metric_id,aggregate_name,value) "
+            "VALUES (?, ?, ?, 'median', 1.0)",
             [(run_ids[0], _DEFAULT_CASE, metric_id) for metric_id in metric_ids],
         )
     response = _query(client, run_ids)

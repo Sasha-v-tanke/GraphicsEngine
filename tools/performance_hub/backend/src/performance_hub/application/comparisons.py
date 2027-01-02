@@ -135,7 +135,8 @@ def query_comparisons(
                 case_params.extend(case_keys)
             case_rows = _bounded_rows(
                 db.execute(
-                    f"SELECT run_id,case_key,outcome FROM run_cases INDEXED BY run_cases_lookup_idx "
+                    f"SELECT run_id,case_key,outcome FROM run_cases "
+                    f"INDEXED BY run_cases_lookup_idx "
                     f"WHERE run_id IN ({placeholders}){case_filter} LIMIT ?",
                     (*case_params, _MAX_CASE_ROWS + 1),
                 ),
@@ -164,15 +165,16 @@ def query_comparisons(
                 sample_params.extend(metric_ids)
                 aggregate_params.extend(metric_ids)
 
-            # The native lookup index is ordered by (run_id, case_key, metric_id).
+            # CROSS JOIN pins loop order to the per-Run lookup index. This prevents
+            # sparse metric filters from making SQLite scan descriptors first.
             # Do not SQL-sort: deterministic ordering is applied after bounded reads.
             samples = _bounded_rows(
                 db.execute(
                     f"SELECT s.run_id,s.case_key,s.metric_id,s.repetition,s.value,"
                     f"d.group_path,d.unit,d.optimization,d.allowed_aggregates "
                     f"FROM metric_samples AS s INDEXED BY metric_samples_lookup_idx "
-                    f"JOIN run_cases AS c ON c.run_id=s.run_id AND c.case_key=s.case_key "
-                    f"JOIN metric_descriptors AS d ON d.metric_id=s.metric_id "
+                    f"CROSS JOIN run_cases AS c ON c.run_id=s.run_id AND c.case_key=s.case_key "
+                    f"CROSS JOIN metric_descriptors AS d ON d.metric_id=s.metric_id "
                     f"WHERE s.run_id IN ({placeholders}) AND c.outcome='measured' "
                     f"{sample_filter} LIMIT ?",
                     (*sample_params, _MAX_SAMPLE_ROWS + 1),
@@ -185,8 +187,8 @@ def query_comparisons(
                     f"SELECT a.run_id,a.case_key,a.metric_id,d.group_path,d.unit,"
                     f"d.optimization,d.allowed_aggregates "
                     f"FROM metric_aggregates AS a "
-                    f"JOIN run_cases AS c ON c.run_id=a.run_id AND c.case_key=a.case_key "
-                    f"JOIN metric_descriptors AS d ON d.metric_id=a.metric_id "
+                    f"CROSS JOIN run_cases AS c ON c.run_id=a.run_id AND c.case_key=a.case_key "
+                    f"CROSS JOIN metric_descriptors AS d ON d.metric_id=a.metric_id "
                     f"WHERE a.run_id IN ({placeholders}) AND c.outcome='measured' "
                     f"{aggregate_filter} LIMIT ?",
                     (*aggregate_params, _MAX_RESULT_ROWS + 1),
