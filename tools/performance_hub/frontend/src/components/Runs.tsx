@@ -18,31 +18,117 @@ const emptyDraft: FilterDraft = {
   from: '', to: '', status: '', preset_id: '', git_branch: '', git_revision: '',
   machine_name: '', build_profile: '', source: '', case_name: '', case_source: 'cpu',
 }
-function readFilters(search: string): RunHistoryFilters {
-  try {
-    const value: unknown = JSON.parse(new URLSearchParams(search).get('filters') ?? '{}')
-    return value && typeof value === 'object' && !Array.isArray(value) ? value as RunHistoryFilters : {}
-  } catch { return {} }
+type ParsedRunFilters = { filters: RunHistoryFilters; invalid: boolean }
+type CaseFilterSource = FilterDraft['case_source']
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
-function draftFromSearch(search: string): FilterDraft {
-  const filters = readFilters(search)
-  let caseName = ''
-  let caseSource: FilterDraft['case_source'] = 'cpu'
-  if (filters.case) {
-    try {
-      const pair: unknown = JSON.parse(filters.case)
-      if (Array.isArray(pair) && typeof pair[0] === 'string' && (pair[1] === 'cpu' || pair[1] === 'real' || pair[1] === 'manual')) {
-        caseName = pair[0]; caseSource = pair[1]
-      }
-    } catch { /* malformed URL filters are normalized when applied */ }
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isDateFilter(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(value)
+    && Number.isFinite(Date.parse(value))
+}
+
+function parseCaseFilter(value: string): [string, CaseFilterSource] | null {
+  try {
+    const pair: unknown = JSON.parse(value)
+    if (!Array.isArray(pair) || pair.length !== 2 || !isNonEmptyString(pair[0])
+      || (pair[1] !== 'cpu' && pair[1] !== 'real' && pair[1] !== 'manual')) return null
+    return [pair[0], pair[1]]
+  } catch {
+    return null
   }
+}
+
+function readFilters(search: string): ParsedRunFilters {
+  const invalid = (): ParsedRunFilters => ({ filters: {}, invalid: true })
+  let value: unknown
+  try {
+    value = JSON.parse(new URLSearchParams(search).get('filters') ?? '{}')
+  } catch {
+    return invalid()
+  }
+  if (!isRecord(value)) return invalid()
+
+  const allowedKeys = new Set([
+    'started_at', 'source', 'status', 'preset_id', 'preset_revision', 'case',
+    'git_branch', 'git_revision', 'git_dirty', 'build_profile', 'machine_name',
+  ])
+  if (Object.keys(value).some((key) => !allowedKeys.has(key))) return invalid()
+
+  const filters: RunHistoryFilters = {}
+  if ('started_at' in value) {
+    const range = value.started_at
+    if (!isRecord(range) || Object.keys(range).some((key) => key !== 'from' && key !== 'to')
+      || (!('from' in range) && !('to' in range))
+      || ('from' in range && !isDateFilter(range.from))
+      || ('to' in range && !isDateFilter(range.to))) return invalid()
+    const from = 'from' in range ? range.from as string : undefined
+    const to = 'to' in range ? range.to as string : undefined
+    if (from && to && Date.parse(from) > Date.parse(to)) return invalid()
+    filters.started_at = {
+      ...(from ? { from } : {}),
+      ...(to ? { to } : {}),
+    }
+  }
+  if ('source' in value) {
+    if (!isNonEmptyString(value.source)) return invalid()
+    filters.source = value.source
+  }
+  if ('status' in value) {
+    if (value.status !== 'completed' && value.status !== 'failed'
+      && value.status !== 'interrupted' && value.status !== 'cancelled') return invalid()
+    filters.status = value.status
+  }
+  if ('preset_id' in value) {
+    if (!isNonEmptyString(value.preset_id)) return invalid()
+    filters.preset_id = value.preset_id
+  }
+  if ('preset_revision' in value) {
+    if (typeof value.preset_revision !== 'number' || !Number.isSafeInteger(value.preset_revision)
+      || value.preset_revision < 1) return invalid()
+    filters.preset_revision = value.preset_revision
+  }
+  if ('case' in value) {
+    if (typeof value.case !== 'string' || !parseCaseFilter(value.case)) return invalid()
+    filters.case = value.case
+  }
+  for (const key of ['git_branch', 'git_revision', 'build_profile', 'machine_name'] as const) {
+    if (key in value) {
+      const fieldValue = value[key]
+      if (!isNonEmptyString(fieldValue)) return invalid()
+      filters[key] = fieldValue
+    }
+  }
+  if ('git_dirty' in value) {
+    if (value.git_dirty !== null && typeof value.git_dirty !== 'boolean') return invalid()
+    filters.git_dirty = value.git_dirty
+  }
+  return { filters, invalid: false }
+}
+
+function draftFromSearch(search: string): FilterDraft {
+  const filters = readFilters(search).filters
+  const caseFilter = filters.case ? parseCaseFilter(filters.case) : null
   return {
-    ...emptyDraft, from: filters.started_at?.from?.slice(0, 10) ?? '',
-    to: filters.started_at?.to?.slice(0, 10) ?? '', status: filters.status ?? '',
-    preset_id: filters.preset_id ?? '', git_branch: filters.git_branch ?? '',
-    git_revision: filters.git_revision ?? '', machine_name: filters.machine_name ?? '',
-    build_profile: filters.build_profile ?? '', source: filters.source ?? '',
-    case_name: caseName, case_source: caseSource,
+    ...emptyDraft,
+    from: filters.started_at?.from?.slice(0, 10) ?? '',
+    to: filters.started_at?.to?.slice(0, 10) ?? '',
+    status: filters.status ?? '',
+    preset_id: filters.preset_id ?? '',
+    git_branch: filters.git_branch ?? '',
+    git_revision: filters.git_revision ?? '',
+    machine_name: filters.machine_name ?? '',
+    build_profile: filters.build_profile ?? '',
+    source: filters.source ?? '',
+    case_name: caseFilter?.[0] ?? '',
+    case_source: caseFilter?.[1] ?? 'cpu',
   }
 }
 function filtersFromDraft(draft: FilterDraft): RunHistoryFilters {
@@ -88,7 +174,8 @@ export function Runs({ id, search }: { id: string; search: string }) {
 function RunList({ search }: { search: string }) {
   const selectedIds = getSelectedRunIds(search)
   const selected = new Set(selectedIds)
-  const filters = useMemo(() => readFilters(search), [search])
+  const parsedFilters = useMemo(() => readFilters(search), [search])
+  const filters = parsedFilters.filters
   const sort = new URLSearchParams(search).get('sort') ?? '-started_at'
   const cursors = new URLSearchParams(search).getAll('cursor')
   const cursor = cursors.at(-1) ?? null
@@ -134,6 +221,7 @@ function RunList({ search }: { search: string }) {
     setDraft((current) => ({ ...current, from: date(from), to: date(today) }))
   }
   return <section aria-label="История запусков">
+    {parsedFilters.invalid && <p className="notice" role="alert">Некорректные фильтры в адресе. Используются безопасные значения; исправьте фильтры или сбросьте их.</p>}
     <form className="run-filters" onSubmit={(event) => { event.preventDefault(); applyFilters() }}>
       <h3>Фильтры истории</h3>
       <div className="filter-grid">

@@ -10,6 +10,7 @@ import { performanceApi, PerformanceApiError } from '../api/performance'
 import { CatalogPicker } from '../components/CatalogPicker'
 import { RunPresets } from '../components/RunPresets'
 import { CompareHandoff, Runs } from '../components/Runs'
+import { App } from '../main'
 
 let root: Root
 let host: HTMLDivElement
@@ -162,50 +163,6 @@ it('preserves the preset configuration diagnostic when a build is required', asy
 })
 
 
-it('selects Runs on two pages in order and opens the Compare handoff', async () => {
-  const first = 'bc8e9ca9-597d-4c7c-a04b-c5dd851d6827'
-  const second = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
-  const third = 'f7a10f55-1f30-4c84-9d85-21ed6b77d8a1'
-  const summary = (run_id: string) => ({
-    run_id, job_id: null, source: 'runner' as const, status: 'completed' as const, created_at: null,
-    started_at: '2027-01-01T00:00:00Z', ended_at: null, preset_id: null, revision: null,
-    git_branch: 'main', git_revision: 'abc', git_dirty: false, build_profile: 'benchmark',
-    machine_name: 'mac', os: 'macOS', architecture: 'arm64', compiler: 'clang', cpu: 'Apple',
-    gpu: null, tags: null, case_count: 0,
-  })
-  window.history.replaceState({}, '', '/runs')
-  const request = vi.spyOn(performanceApi, 'listRunsV2').mockImplementation(async (_filters, _sort, cursor) => ({
-    items: cursor ? [summary(third)] : [summary(first), summary(second)],
-    next_cursor: cursor ? null : 'cursor-page-two',
-  }))
-  await mount(<Runs id="" search="" />)
-
-  const firstPageChecks = host.querySelectorAll('input[type="checkbox"]')
-  await act(async () => (firstPageChecks[0] as HTMLInputElement).click())
-  await act(async () => root.render(<Runs id="" search={window.location.search} />))
-  await act(async () => (host.querySelectorAll('input[type="checkbox"]')[1] as HTMLInputElement).click())
-  await act(async () => root.render(<Runs id="" search={window.location.search} />))
-  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([first, second])
-
-  const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Следующая страница')!
-  await act(async () => next.click())
-  await act(async () => root.render(<Runs id="" search={window.location.search} />))
-  expect(request).toHaveBeenLastCalledWith({}, '-started_at', 'cursor-page-two', expect.any(AbortSignal))
-
-  await act(async () => (host.querySelector('input[type="checkbox"]') as HTMLInputElement).click())
-  await act(async () => root.render(<Runs id="" search={window.location.search} />))
-  const ids = [first, second, third]
-  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(ids)
-  expect(host.textContent).toContain('Выбрано запусков: 3')
-  const compare = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Сравнить выбранные')!
-  await act(async () => compare.click())
-  expect(window.location.pathname).toBe('/compare')
-  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(ids)
-  await act(async () => root.render(<CompareHandoff search={window.location.search} />))
-  expect([...host.querySelectorAll('ol li')].map((item) => item.textContent)).toEqual(ids)
-  expect(host.textContent).toContain('Числовые результаты здесь не вычисляются')
-})
-
 it('shows ordered Compare handoff IDs without calculating numeric results', async () => {
   const first = 'bc8e9ca9-597d-4c7c-a04b-c5dd851d6827'
   const second = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
@@ -232,4 +189,128 @@ it('restores date and branch filters from the URL without starting a benchmark j
   expect(list).toHaveBeenLastCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
   expect(build).not.toHaveBeenCalled()
   expect(start).not.toHaveBeenCalled()
+})
+
+
+function runSummary(run_id: string) {
+  return {
+    run_id, job_id: null, source: 'runner', status: 'completed' as const, created_at: null,
+    started_at: '2027-01-01T00:00:00Z', ended_at: null, preset_id: null, revision: null,
+    git_branch: 'main', git_revision: 'abc', git_dirty: false, build_profile: 'benchmark',
+    machine_name: 'mac', os: 'macOS', architecture: 'arm64', compiler: 'clang', cpu: 'Apple',
+    gpu: null, tags: null, case_count: 0,
+  }
+}
+
+async function settleApp() {
+  await act(async () => {})
+}
+
+async function navigateHistory(direction: 'back' | 'forward') {
+  await act(async () => {
+    const changed = new Promise<void>((resolve) => {
+      window.addEventListener('popstate', () => resolve(), { once: true })
+    })
+    window.history[direction]()
+    await Promise.race([changed, new Promise<void>((resolve) => window.setTimeout(resolve, 100))])
+  })
+}
+
+it('preserves ordered Run selection through deselect, reselect, filters, pages, Compare, browser history and reload', async () => {
+  const first = 'bc8e9ca9-597d-4c7c-a04b-c5dd851d6827'
+  const second = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
+  const third = 'f7a10f55-1f30-4c84-9d85-21ed6b77d8a1'
+  window.history.replaceState({}, '', '/runs')
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockImplementation(async (_filters, _sort, cursor) => ({
+    items: cursor ? [runSummary(third)] : [runSummary(first), runSummary(second)],
+    next_cursor: cursor ? null : 'cursor-page-two',
+  }))
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+
+  const choose = async (id: string) => {
+    const checkbox = host.querySelector(`input[aria-label="Выбрать запуск ${id}"]`) as HTMLInputElement
+    expect(checkbox).toBeTruthy()
+    await act(async () => checkbox.click())
+  }
+  await choose(first)
+  await choose(second)
+  await choose(first)
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([second])
+  await choose(first)
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([second, first])
+
+  const branch = [...host.querySelectorAll('label')].find((label) => label.textContent?.startsWith('Git branch'))?.querySelector('input')
+  expect(branch).toBeTruthy()
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    setter?.call(branch, 'feature/selected')
+    branch?.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const apply = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Применить фильтры') as HTMLButtonElement
+  await act(async () => apply.click())
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([second, first])
+  expect(list).toHaveBeenCalledWith({ git_branch: 'feature/selected' }, '-started_at', null, expect.any(AbortSignal))
+
+  const next = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Следующая страница') as HTMLButtonElement
+  await act(async () => next.click())
+  expect(list).toHaveBeenLastCalledWith({ git_branch: 'feature/selected' }, '-started_at', 'cursor-page-two', expect.any(AbortSignal))
+  await choose(third)
+  const selectedIds = [second, first, third]
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(selectedIds)
+  expect(host.textContent).toContain('Выбрано запусков: 3')
+
+  const compare = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Сравнить выбранные') as HTMLButtonElement
+  await act(async () => compare.click())
+  expect(window.location.pathname).toBe('/compare')
+  expect([...host.querySelectorAll('ol li')].map((item) => item.textContent)).toEqual(selectedIds)
+
+  await navigateHistory('back')
+  expect(window.location.pathname).toBe('/runs')
+  expect(new URLSearchParams(window.location.search).get('filters')).toBe(JSON.stringify({ git_branch: 'feature/selected' }))
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(selectedIds)
+
+  await act(async () => root.unmount())
+  await mount(<App api={api} />)
+  expect(window.location.pathname).toBe('/runs')
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(selectedIds)
+  expect((host.querySelector('input[aria-label="Выбрать запуск ' + third + '"]') as HTMLInputElement).checked).toBe(true)
+  expect(list).toHaveBeenLastCalledWith({ git_branch: 'feature/selected' }, '-started_at', 'cursor-page-two', expect.any(AbortSignal))
+
+  await navigateHistory('forward')
+  expect(window.location.pathname).toBe('/compare')
+  expect([...host.querySelectorAll('ol li')].map((item) => item.textContent)).toEqual(selectedIds)
+})
+
+it.each([
+  ['started_at.from number', { started_at: { from: 123 } }],
+  ['started_at.to object', { started_at: { to: { date: '2027-01-02' } } }],
+  ['started_at array', { started_at: [] }],
+  ['started_at reversed range', { started_at: { from: '2027-01-03T00:00:00Z', to: '2027-01-02T00:00:00Z' } }],
+  ['status wrong type', { status: 7 }],
+  ['unknown status', { status: 'running' }],
+  ['source wrong type', { source: 12 }],
+  ['preset_id wrong type', { preset_id: null }],
+  ['preset_revision wrong type', { preset_revision: '2' }],
+  ['case malformed JSON', { case: '{broken' }],
+  ['case wrong tuple', { case: '[1,"cpu"]' }],
+  ['git_branch wrong type', { git_branch: false }],
+  ['git_revision wrong type', { git_revision: [] }],
+  ['git_dirty wrong type', { git_dirty: 'false' }],
+  ['build_profile wrong type', { build_profile: {} }],
+  ['machine_name wrong type', { machine_name: 256 }],
+])('safely rejects malformed URL filter: %s', async (_label, filters) => {
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+  await settleApp()
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Некорректные фильтры в адресе')
+  expect(list).toHaveBeenCalledWith({}, '-started_at', null, expect.any(AbortSignal))
+  expect(host.querySelector('input[type="date"]')).toBeTruthy()
 })
