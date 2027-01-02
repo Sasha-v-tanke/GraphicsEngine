@@ -1031,6 +1031,82 @@ def test_v2_history_canonical_filters_and_tag_or_and_semantics(tmp_path: Path) -
         assert client.get("/api/v2/runs?filters=%7B%22unknown%22%3A1%7D").status_code == 422
 
 
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("from", "0001-01-01T00:00:00+23:00"),
+        ("to", "9999-12-31T23:59:59-23:00"),
+    ],
+)
+def test_v2_started_at_rejects_utc_normalization_outside_python_datetime(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    filters = {"started_at": {field: value}}
+    with pytest.raises(ApiError) as error:
+        run_history._canonical_filters(filters)
+    assert (error.value.status, error.value.code) == (422, "invalid_filter")
+
+    data_root = tmp_path / "data"
+    _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        response = client.get("/api/v2/runs", params={"filters": json.dumps(filters)})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_filter"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0000-01-01T00:00:00Z",
+        "2027-02-29T00:00:00Z",
+        "2027-02-31T00:00:00Z",
+        "2027-01-01T24:00:00Z",
+        "2027-01-01T00:00:60Z",
+        "2027-01-01T00:00:00+24:00",
+        "2027-01-01T00:00:00+01:60",
+        "2027-01-01T00:00:00+01:00:01",
+        "2027-01-01T00:00:00",
+    ],
+)
+def test_v2_started_at_rejects_invalid_calendar_and_timezone_inputs(value: str) -> None:
+    with pytest.raises(ApiError) as error:
+        run_history._canonical_filters({"started_at": {"from": value}})
+    assert (error.value.status, error.value.code) == (422, "invalid_filter")
+
+
+def test_v2_started_at_accepts_exact_python_datetime_utc_boundaries_with_offsets(
+    tmp_path: Path,
+) -> None:
+    filters = {
+        "started_at": {
+            "from": "0001-01-01T01:00:00+01:00",
+            "to": "9999-12-31T22:59:59.999999-01:00",
+        }
+    }
+    canonical, _ = run_history._canonical_filters(filters)
+    assert canonical["started_at"] == {
+        "from": "0001-01-01T00:00:00.000000Z",
+        "to": "9999-12-31T23:59:59.999999Z",
+    }
+
+    data_root = tmp_path / "data"
+    _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        response = client.get("/api/v2/runs", params={"filters": json.dumps(filters)})
+    assert response.status_code == 200, response.text
+
+
 def test_v2_run_detail_samples_and_registered_artifact_download(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     run_ids = _create_v2_database(data_root)

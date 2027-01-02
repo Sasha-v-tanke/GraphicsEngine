@@ -294,6 +294,12 @@ it.each([
   ['started_at invalid hour', { started_at: { from: '2027-01-02T24:00:00Z' } }],
   ['started_at invalid timezone hour', { started_at: { from: '2027-01-02T00:00:00+24:00' } }],
   ['started_at invalid timezone minute', { started_at: { from: '2027-01-02T00:00:00+01:60' } }],
+  ['started_at below Python UTC minimum after offset normalization', {
+    started_at: { from: '0001-01-01T00:00:00+23:00' },
+  }],
+  ['started_at above Python UTC maximum after offset normalization', {
+    started_at: { to: '9999-12-31T23:59:59-23:00' },
+  }],
   ['started_at reversed within one millisecond', {
     started_at: {
       from: '2027-01-02T00:00:00.999999Z',
@@ -351,6 +357,26 @@ it('accepts a valid leap day and equal microsecond instants across timezone offs
     started_at: {
       from: '2028-02-29T00:00:00.1234569+01:30',
       to: '2028-02-28T22:30:00.123456Z',
+    },
+  }
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+  await settleApp()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(list).toHaveBeenCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
+})
+
+
+it('accepts exact Python datetime UTC boundaries when timezone offsets normalize to them', async () => {
+  const filters = {
+    started_at: {
+      from: '0001-01-01T01:00:00+01:00',
+      to: '9999-12-31T22:59:59.999999-01:00',
     },
   }
   const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))

@@ -14,6 +14,8 @@ type FilterDraft = {
   git_revision: string; machine_name: string; build_profile: string; source: string
   case_name: string; case_source: 'cpu' | 'real' | 'manual'
 }
+const MIN_PYTHON_DATETIME_MICROSECONDS = -62_135_596_800_000_000n
+const MAX_PYTHON_DATETIME_MICROSECONDS = 253_402_300_799_999_999n
 const emptyDraft: FilterDraft = {
   from: '', to: '', status: '', preset_id: '', git_branch: '', git_revision: '',
   machine_name: '', build_profile: '', source: '', case_name: '', case_source: 'cpu',
@@ -65,11 +67,16 @@ function dateFilterMicroseconds(value: unknown): bigint | null {
   // datetime.fromisoformat truncates fractional seconds to backend microsecond precision.
   const fraction = (match[7] ?? '').slice(0, 6).padEnd(6, '0')
   const microseconds = Number(fraction || '0')
-  return (
+  const utcMicroseconds = (
     BigInt(milliseconds) * 1000n
     + BigInt(microseconds)
     - BigInt(offsetMinutes) * 60_000_000n
   )
+  if (
+    utcMicroseconds < MIN_PYTHON_DATETIME_MICROSECONDS
+    || utcMicroseconds > MAX_PYTHON_DATETIME_MICROSECONDS
+  ) return null
+  return utcMicroseconds
 }
 
 function isDateFilter(value: unknown): value is string {
