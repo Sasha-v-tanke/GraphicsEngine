@@ -25,7 +25,7 @@ function readFilters(search: string): RunHistoryFilters {
   } catch { return {} }
 }
 function draftFromSearch(search: string): FilterDraft {
-  const filters = useMemo(() => readFilters(search), [search])
+  const filters = readFilters(search)
   let caseName = ''
   let caseSource: FilterDraft['case_source'] = 'cpu'
   if (filters.case) {
@@ -88,7 +88,7 @@ export function Runs({ id, search }: { id: string; search: string }) {
 function RunList({ search }: { search: string }) {
   const selectedIds = getSelectedRunIds(search)
   const selected = new Set(selectedIds)
-  const filters = readFilters(search)
+  const filters = useMemo(() => readFilters(search), [search])
   const sort = new URLSearchParams(search).get('sort') ?? '-started_at'
   const cursors = new URLSearchParams(search).getAll('cursor')
   const cursor = cursors.at(-1) ?? null
