@@ -53,3 +53,15 @@ main :is(a, button, input, select, textarea, pre, summary, h2):focus-visible {
   outline: 3px solid #245bb8;
   outline-offset: 3px;
 }
+
+.run-filters { background: #fff; border: 1px solid #d5ddeb; border-radius: .5rem; margin: 1rem 0; padding: 1rem; }
+.filter-grid { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); }
+.filter-grid label, .selection-toolbar label { display: grid; gap: .25rem; font-weight: 600; }
+.filter-grid input, .filter-grid select { min-width: 0; width: 100%; }
+.selection-toolbar { align-items: end; }
+.selection-toolbar strong { margin-right: auto; }
+.run-case { border-top: 1px solid #d5ddeb; margin-top: 1rem; padding-top: .75rem; }
+.job-details dl { display: grid; gap: .4rem 1rem; grid-template-columns: max-content minmax(0, 1fr); }
+.job-details dt { font-weight: 700; }
+.job-details dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .job-details dl { grid-template-columns: 1fr; } }

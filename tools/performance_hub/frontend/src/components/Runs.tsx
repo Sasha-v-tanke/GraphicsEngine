@@ -1,97 +1,303 @@
-import { useCallback, useState } from 'react'
-import { performanceApi, type RunSummary } from '../api/performance'
-import { runHref } from '../routes'
+
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react'
+import { performanceApi, type RunHistoryDetail, type RunHistoryFilters, type RunHistoryStatus, type RunHistorySummary } from '../api/performance'
+import { compareHref, getSelectedRunIds, isRunId } from '../routes'
 import { useResource } from '../useResource'
 import { EmptyState, ErrorState, LoadingState, Notice } from './states'
 
-const outcomeLabels = { measured: 'Измерено', skipped: 'Пропущено', error: 'Ошибка' }
-const timeSourceLabels = { cpu: 'время ЦП', real: 'реальное время', manual: 'ручной замер' }
-
-function CursorNavigation({ next, previous, onNext }: {
-  next?: string | null
-  previous?: () => void
-  onNext(cursor: string): void
-}) {
-  if (!previous && !next) return null
-  return <nav className="panel-actions" aria-label="Навигация по страницам результатов">
-    <button type="button" disabled={!previous} onClick={previous}>Предыдущая страница</button>
-    <button type="button" disabled={!next} onClick={() => { if (next) onNext(next) }}>Следующая страница</button>
-  </nav>
+const statusLabels: Record<RunHistoryStatus, string> = {
+  completed: 'Завершён', failed: 'Ошибка', interrupted: 'Прерван', cancelled: 'Отменён',
+}
+const outcomeLabels = { measured: 'Измерено', skipped: 'Пропущено', error: 'Ошибка' } as const
+type FilterDraft = {
+  from: string; to: string; status: string; preset_id: string; git_branch: string
+  git_revision: string; machine_name: string; build_profile: string; source: string
+  case_name: string; case_source: 'cpu' | 'real' | 'manual'
+}
+const emptyDraft: FilterDraft = {
+  from: '', to: '', status: '', preset_id: '', git_branch: '', git_revision: '',
+  machine_name: '', build_profile: '', source: '', case_name: '', case_source: 'cpu',
+}
+function readFilters(search: string): RunHistoryFilters {
+  try {
+    const value: unknown = JSON.parse(new URLSearchParams(search).get('filters') ?? '{}')
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as RunHistoryFilters : {}
+  } catch { return {} }
+}
+function draftFromSearch(search: string): FilterDraft {
+  const filters = readFilters(search)
+  let caseName = ''
+  let caseSource: FilterDraft['case_source'] = 'cpu'
+  if (filters.case) {
+    try {
+      const pair: unknown = JSON.parse(filters.case)
+      if (Array.isArray(pair) && typeof pair[0] === 'string' && ['cpu', 'real', 'manual'].includes(pair[1])) {
+        caseName = pair[0]; caseSource = pair[1]
+      }
+    } catch { /* malformed URL filters are normalized when applied */ }
+  }
+  return {
+    ...emptyDraft, from: filters.started_at?.from?.slice(0, 10) ?? '',
+    to: filters.started_at?.to?.slice(0, 10) ?? '', status: filters.status ?? '',
+    preset_id: filters.preset_id ?? '', git_branch: filters.git_branch ?? '',
+    git_revision: filters.git_revision ?? '', machine_name: filters.machine_name ?? '',
+    build_profile: filters.build_profile ?? '', source: filters.source ?? '',
+    case_name: caseName, case_source: caseSource,
+  }
+}
+function filtersFromDraft(draft: FilterDraft): RunHistoryFilters {
+  const filters: RunHistoryFilters = {}
+  if (draft.from || draft.to) filters.started_at = {
+    ...(draft.from ? { from: draft.from + 'T00:00:00.000000Z' } : {}),
+    ...(draft.to ? { to: draft.to + 'T23:59:59.999999Z' } : {}),
+  }
+  if (draft.status) filters.status = draft.status as RunHistoryStatus
+  for (const key of ['preset_id', 'git_branch', 'git_revision', 'machine_name', 'build_profile', 'source'] as const) {
+    const value = draft[key].trim()
+    if (value) filters[key] = value
+  }
+  if (draft.case_name.trim()) filters.case = JSON.stringify([draft.case_name.trim(), draft.case_source])
+  return filters
+}
+function pushRunsUrl(params: URLSearchParams) {
+  window.history.pushState({}, '', '/runs' + (params.size ? '?' + params : ''))
+  window.dispatchEvent(new PopStateEvent('popstate'))
+}
+function listHref(search: string) {
+  const params = new URLSearchParams(search); params.delete('run')
+  return '/runs' + (params.size ? '?' + params : '')
+}
+function detailHref(id: string, search: string) {
+  const params = new URLSearchParams(search); params.set('run', id)
+  return '/runs?' + params
+}
+function formatDate(value: string | null) {
+  return value ? <time dateTime={value}>{new Date(value).toLocaleString('ru-RU')}</time> : '—'
+}
+function displayValue(value: number | null) {
+  return value === null ? '—' : value.toLocaleString('ru-RU', { maximumFractionDigits: 6 })
+}
+function presetRevision(run: RunHistorySummary) {
+  return run.preset_id ? <a href="/run-presets">{run.preset_id} · версия {run.revision ?? '—'}</a> : '—'
 }
 
-export function Runs({ id }: { id: string }) {
-  return id ? <RunDetails key={id} id={id} /> : <RunList />
+export function Runs({ id, search }: { id: string; search: string }) {
+  return id ? <RunDetails key={id} id={id} search={search} /> : <RunList search={search} />
 }
 
-function RunList() {
-  const [cursors, setCursors] = useState<string[]>([])
+function RunList({ search }: { search: string }) {
+  const selectedIds = getSelectedRunIds(search)
+  const selected = new Set(selectedIds)
+  const filters = readFilters(search)
+  const sort = new URLSearchParams(search).get('sort') ?? '-started_at'
+  const cursors = new URLSearchParams(search).getAll('cursor')
   const cursor = cursors.at(-1) ?? null
-  const load = useCallback((signal: AbortSignal) => performanceApi.listRuns(cursor, signal), [cursor])
-  const runs = useResource(load)
-  return <>
+  const [draft, setDraft] = useState(() => draftFromSearch(search))
+  useEffect(() => setDraft(draftFromSearch(search)), [search])
+  const load = useCallback((signal: AbortSignal) => performanceApi.listRunsV2(filters, sort, cursor, signal), [
+    JSON.stringify(filters), sort, cursor,
+  ])
+  const runs = useResource(load, 15000)
+  const updateSelection = (id: string, checked: boolean) => {
+    const next = new URLSearchParams(search)
+    const ids = getSelectedRunIds(search).filter((value) => value !== id)
+    if (checked && ids.length < 10 && isRunId(id)) ids.push(id)
+    next.delete('runId'); ids.forEach((value) => next.append('runId', value))
+    pushRunsUrl(next)
+  }
+  const applyFilters = () => {
+    const next = new URLSearchParams(search); next.delete('cursor')
+    const value = filtersFromDraft(draft)
+    if (Object.keys(value).length) next.set('filters', JSON.stringify(value))
+    else next.delete('filters')
+    pushRunsUrl(next)
+  }
+  const resetFilters = () => {
+    const next = new URLSearchParams(search)
+    next.delete('filters'); next.delete('cursor'); next.delete('sort')
+    setDraft(emptyDraft); pushRunsUrl(next)
+  }
+  const setSort = (value: string) => {
+    const next = new URLSearchParams(search); next.set('sort', value); next.delete('cursor'); pushRunsUrl(next)
+  }
+  const nextPage = (value: string) => {
+    const next = new URLSearchParams(search); next.delete('cursor')
+    cursors.forEach((item) => next.append('cursor', item)); next.append('cursor', value); pushRunsUrl(next)
+  }
+  const previousPage = () => {
+    const next = new URLSearchParams(search); const values = next.getAll('cursor')
+    next.delete('cursor'); values.slice(0, -1).forEach((item) => next.append('cursor', item)); pushRunsUrl(next)
+  }
+  const quickSevenDays = () => {
+    const today = new Date(), from = new Date(today)
+    from.setDate(today.getDate() - 6)
+    const date = (value: Date) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`
+    setDraft((current) => ({ ...current, from: date(from), to: date(today) }))
+  }
+  return <section aria-label="История запусков">
+    <form className="run-filters" onSubmit={(event) => { event.preventDefault(); applyFilters() }}>
+      <h3>Фильтры истории</h3>
+      <div className="filter-grid">
+        <label>Начало с<input type="date" value={draft.from} onChange={(event) => setDraft({ ...draft, from: event.target.value })} /></label>
+        <label>Начало по<input type="date" value={draft.to} onChange={(event) => setDraft({ ...draft, to: event.target.value })} /></label>
+        <label>Статус<select value={draft.status} onChange={(event) => setDraft({ ...draft, status: event.target.value })}>
+          <option value="">Любой</option>{Object.entries(statusLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select></label>
+        <label>RunPreset ID<input value={draft.preset_id} onChange={(event) => setDraft({ ...draft, preset_id: event.target.value })} /></label>
+        <label>Git branch<input value={draft.git_branch} onChange={(event) => setDraft({ ...draft, git_branch: event.target.value })} /></label>
+        <label>Git commit<input value={draft.git_revision} onChange={(event) => setDraft({ ...draft, git_revision: event.target.value })} /></label>
+        <label>Machine<input value={draft.machine_name} onChange={(event) => setDraft({ ...draft, machine_name: event.target.value })} /></label>
+        <label>Build profile<input value={draft.build_profile} onChange={(event) => setDraft({ ...draft, build_profile: event.target.value })} /></label>
+        <label>Source<input value={draft.source} onChange={(event) => setDraft({ ...draft, source: event.target.value })} /></label>
+        <label>Case<input value={draft.case_name} onChange={(event) => setDraft({ ...draft, case_name: event.target.value })} /></label>
+        <label>Источник времени<select value={draft.case_source} onChange={(event) => setDraft({ ...draft, case_source: event.target.value as FilterDraft['case_source'] })}>
+          <option value="cpu">CPU</option><option value="real">Real</option><option value="manual">Manual</option>
+        </select></label>
+      </div>
+      <div className="panel-actions">
+        <button type="submit">Применить фильтры</button>
+        <button type="button" onClick={quickSevenDays}>Последние 7 дней</button>
+        <button type="button" onClick={resetFilters}>Сбросить</button>
+      </div>
+    </form>
+    <div className="panel-actions selection-toolbar">
+      <strong aria-live="polite">Выбрано запусков: {selectedIds.length}</strong>
+      <button type="button" disabled={selectedIds.length < 2} onClick={() => {
+        window.history.pushState({}, '', compareHref(selectedIds)); window.dispatchEvent(new PopStateEvent('popstate'))
+      }}>Сравнить выбранные</button>
+      <button type="button" disabled={!selectedIds.length} onClick={() => {
+        const next = new URLSearchParams(search); next.delete('runId'); pushRunsUrl(next)
+      }}>Очистить выбор</button>
+      <label>Сортировка<select aria-label="Сортировка запусков" value={sort} onChange={(event) => setSort(event.target.value)}>
+        <option value="-started_at">Сначала новые</option><option value="started_at">Сначала старые</option>
+        <option value="-ended_at">Окончание: новые</option><option value="status">Статус</option><option value="source">Источник</option>
+      </select></label>
+      <button type="button" onClick={runs.refresh}>Обновить</button>
+    </div>
     {runs.loading && <LoadingState label="Загружаем историю запусков…" />}
     {runs.error && <ErrorState error={runs.error} retry={runs.refresh} />}
     {runs.value && (runs.value.items.length > 0
       ? <div className="table-scroll"><table>
         <caption>Сохранённые запуски</caption>
-        <thead><tr><th>ID запуска</th><th>Начало запуска</th><th>Статус</th><th>Коммит</th><th>Версия пресета</th><th>Кейсы</th></tr></thead>
+        <thead><tr><th scope="col">Выбор</th><th scope="col">Run ID / детали</th><th scope="col">Начало</th><th scope="col">Статус</th><th scope="col">RunPreset / revision</th><th scope="col">Git / dirty / branch</th><th scope="col">Build / source</th><th scope="col">Machine</th><th scope="col">Cases</th></tr></thead>
         <tbody>{runs.value.items.map((run) => <tr key={run.run_id}>
-          <th scope="row"><a href={runHref(run.run_id)}>{run.run_id}</a></th>
-          <td><time dateTime={run.started_at}>{new Date(run.started_at).toLocaleString('ru-RU')}</time></td>
-          <td>Завершён</td>
-          <td><code title={run.git_commit ?? undefined}>{run.git_commit?.slice(0, 12) ?? 'Недоступно'}</code></td>
-          <td>{presetRevision(run)}</td>
-          <td>{run.case_count}</td>
+          <td><input type="checkbox" aria-label={'Выбрать запуск ' + run.run_id} checked={selected.has(run.run_id)}
+            disabled={!selected.has(run.run_id) && selectedIds.length >= 10}
+            onChange={(event) => updateSelection(run.run_id, event.target.checked)} /></td>
+          <th scope="row"><a href={detailHref(run.run_id, search)}>{run.run_id}</a></th>
+          <td>{formatDate(run.started_at)}</td><td>{statusLabels[run.status]}</td><td>{presetRevision(run)}</td>
+          <td><code>{run.git_revision?.slice(0, 12) ?? '—'}</code><br />{run.git_dirty === null ? '—' : run.git_dirty ? 'dirty' : 'clean'}<br />{run.git_branch ?? '—'}</td>
+          <td>{run.build_profile ?? '—'} / {run.source}</td><td>{run.machine_name ?? '—'}</td><td>{run.case_count}</td>
         </tr>)}</tbody>
       </table></div>
-      : <EmptyState title="Нет сохранённых запусков" detail="Здесь появятся результаты завершённых замеров." />)}
-    <CursorNavigation next={runs.value?.next_cursor}
-      previous={cursors.length ? () => setCursors((current) => current.slice(0, -1)) : undefined}
-      onNext={(next) => setCursors((current) => [...current, next])} />
-  </>
+      : <EmptyState title="Нет сохранённых запусков" detail="Для выбранных фильтров нет завершённых запусков." />)}
+    <nav className="panel-actions" aria-label="Страницы истории">
+      <button type="button" disabled={!cursors.length} onClick={previousPage}>Предыдущая страница</button>
+      <button type="button" disabled={!runs.value?.next_cursor} onClick={() => { if (runs.value?.next_cursor) nextPage(runs.value.next_cursor) }}>Следующая страница</button>
+    </nav>
+  </section>
 }
 
-function presetRevision(run: RunSummary) {
-  return run.preset_id ? `${run.preset_id} · версия ${run.revision}` : 'Недоступно'
-}
-
-function RunDetails({ id }: { id: string }) {
-  const [cursors, setCursors] = useState<string[]>([])
-  const cursor = cursors.at(-1) ?? null
-  const load = useCallback((signal: AbortSignal) => performanceApi.getRun(id, cursor, signal), [id, cursor])
+function RunDetails({ id, search }: { id: string; search: string }) {
+  const [caseCursors, setCaseCursors] = useState<string[]>([])
+  const [metricCursors, setMetricCursors] = useState<string[]>([])
+  const [aggregateCursors, setAggregateCursors] = useState<string[]>([])
+  const [artifactCursors, setArtifactCursors] = useState<string[]>([])
+  const load = useCallback((signal: AbortSignal) => performanceApi.getRunV2(id, {
+    caseCursor: caseCursors.at(-1), metricCursor: metricCursors.at(-1),
+    aggregateCursor: aggregateCursors.at(-1), artifactCursor: artifactCursors.at(-1),
+  }, signal), [id, caseCursors, metricCursors, aggregateCursors, artifactCursors])
   const run = useResource(load)
+  const value = run.value as RunHistoryDetail | undefined
   return <>
-    <a href="/runs">Все сохранённые запуски</a>
+    <a href={listHref(search)}>Все сохранённые запуски</a>
     {run.loading && <LoadingState label="Загружаем детали запуска…" />}
     {run.error && <ErrorState error={run.error} retry={run.refresh} />}
-    {run.value && <section aria-label="Детали запуска">
-      <h3>Запуск <code>{run.value.summary.run_id}</code></h3>
+    {value && <section className="job-details" aria-label="Детали запуска">
+      <h3>Запуск <code>{value.run_id}</code></h3>
       <dl>
-        <dt>Статус</dt><dd>Завершён</dd>
-        <dt>Начало запуска</dt><dd><time dateTime={run.value.summary.started_at}>{new Date(run.value.summary.started_at).toLocaleString('ru-RU')}</time></dd>
-        <dt>Коммит</dt><dd><code>{run.value.summary.git_commit ?? 'Недоступно'}</code></dd>
-        <dt>Версия пресета</dt><dd>{presetRevision(run.value.summary)}</dd>
-        <dt>Профиль сборки</dt><dd>{run.value.summary.build_profile ?? 'Недоступно'}</dd>
-        <dt>Результаты</dt><dd>{run.value.summary.case_count}</dd>
+        <dt>Статус</dt><dd>{statusLabels[value.status]}</dd><dt>Источник</dt><dd>{value.source}</dd>
+        <dt>Создан</dt><dd>{formatDate(value.created_at)}</dd>
+        <dt>Начало / окончание</dt><dd>{formatDate(value.started_at)} / {formatDate(value.ended_at)}</dd>
+        <dt>RunPreset</dt><dd>{value.preset.preset_id ? <a href="/run-presets">{value.preset.preset_id} · revision {value.preset.revision ?? '—'}</a> : '—'}</dd>
       </dl>
-      {run.value.config
-        ? <details><summary>Сохранённая конфигурация запуска</summary><pre className="job-log" tabIndex={0}>{JSON.stringify(run.value.config, null, 2)}</pre></details>
-        : <Notice>Для этого запуска конфигурация не сохранена.</Notice>}
-      <h4>Результаты по кейсам</h4>
-      {run.value.cases.map((item) => <section key={item.case_key}>
-        <h5>{item.name}</h5>
-        <p>{outcomeLabels[item.outcome]} · {timeSourceLabels[item.time_source]}</p>
-        {item.metrics.length > 0 && <ul aria-label="Записанные метрики">
-          {item.metrics.map((metric) => <li key={metric.metric_id}>
-            {metric.metric_id}: {metric.value} {metric.unit} ({metric.kind === 'sample'
-              ? `замер ${metric.repetition ?? ''}`.trim() : metric.aggregate_name ?? 'агрегат'})
-          </li>)}
-        </ul>}
-        {item.metrics_truncated && <Notice>В этом обзоре показана часть метрик.</Notice>}
-      </section>)}
+      {value.failure_reason && <Notice><strong>Ошибка запуска:</strong> {value.failure_reason}</Notice>}
+      <h4>Неизменяемая конфигурация</h4>
+      <pre className="job-log" tabIndex={0}>{JSON.stringify(value.config, null, 2)}</pre>
+      <h4>Окружение и provenance</h4>
+      <dl>{Object.entries(value.provenance).map(([key, item]) => <div key={key}><dt>{key}</dt><dd>{item === null ? '—' : typeof item === 'object' ? JSON.stringify(item) : String(item)}</dd></div>)}</dl>
+      <h4>Benchmark cases</h4>
+      {value.cases.items.length ? value.cases.items.map((item) => {
+        const metrics = value.metrics.items.filter((metric) => metric.case_key === item.case_id)
+        let caseName = item.case_id
+        try { const parsed: unknown = JSON.parse(item.case_id); if (Array.isArray(parsed)) caseName = String(parsed[0]) } catch { /* retain canonical identity */ }
+        return <section key={item.case_id} className="run-case">
+          <h5>{caseName}</h5><p>{outcomeLabels[item.outcome]} · {item.sample_count} repetitions</p>
+          {metrics.length > 0 && <div className="table-scroll"><table><thead><tr><th>Metric</th><th>Min</th><th>Max</th><th>Mean</th><th>Unit</th></tr></thead>
+            <tbody>{metrics.map((metric) => <tr key={metric.metric_id}><th>{metric.metric_id}</th><td>{displayValue(metric.minimum)}</td><td>{displayValue(metric.maximum)}</td><td>{displayValue(metric.mean)}</td><td>{metric.unit}</td></tr>)}</tbody>
+          </table></div>}
+          <CaseSamples runId={id} caseId={item.case_id} enabled={item.outcome === 'measured'} />
+        </section>
+      }) : <Notice>Кейсы недоступны для этого Run.</Notice>}
+      <CursorControls label="Кейсы" next={value.cases.next_cursor} cursors={caseCursors} setCursors={setCaseCursors} />
+      <h4>Stored aggregates</h4>
+      {value.aggregates.items.length ? <ul>{value.aggregates.items.map((item, index) => <li key={item.case_key + item.metric_id + item.aggregate_name + index}>{item.metric_id} · {item.aggregate_name}: {displayValue(item.value)} {item.unit ?? ''}</li>)}</ul> : <Notice>Агрегаты отсутствуют.</Notice>}
+      <CursorControls label="Агрегаты" next={value.aggregates.next_cursor} cursors={aggregateCursors} setCursors={setAggregateCursors} />
+      <h4>Raw reports, logs and artifacts</h4>
+      {value.artifacts.items.length ? <ul>{value.artifacts.items.map((item) => <li key={item.artifact_id}>
+        {item.availability === 'available' ? <a href={'/api/v2/runs/' + encodeURIComponent(id) + '/artifacts/' + encodeURIComponent(item.artifact_id)}>{item.path}</a> : <span>{item.path} — {item.availability}</span>}
+        {' · '}{item.type} · {item.byte_size} bytes
+      </li>)}</ul> : <Notice>Артефакты отсутствуют.</Notice>}
+      <CursorControls label="Артефакты" next={value.artifacts.next_cursor} cursors={artifactCursors} setCursors={setArtifactCursors} />
+      <CursorControls label="Метрики" next={value.metrics.next_cursor} cursors={metricCursors} setCursors={setMetricCursors} />
     </section>}
-    <CursorNavigation next={run.value?.next_case_cursor}
-      previous={cursors.length ? () => setCursors((current) => current.slice(0, -1)) : undefined}
-      onNext={(next) => setCursors((current) => [...current, next])} />
   </>
+}
+
+function CursorControls({ label, next, cursors, setCursors }: {
+  label: string; next: string | null; cursors: string[]
+  setCursors: Dispatch<SetStateAction<string[]>>
+}) {
+  if (!cursors.length && !next) return null
+  return <nav className="panel-actions" aria-label={'Страницы: ' + label}>
+    <button type="button" disabled={!cursors.length} onClick={() => setCursors((current) => current.slice(0, -1))}>Предыдущая страница {label}</button>
+    <button type="button" disabled={!next} onClick={() => { if (next) setCursors((current) => [...current, next]) }}>Следующая страница {label}</button>
+  </nav>
+}
+
+function CaseSamples({ runId, caseId, enabled }: { runId: string; caseId: string; enabled: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  const [cursor, setCursor] = useState<string | null>(null)
+  const [retry, setRetry] = useState(0)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<Error>()
+  const [data, setData] = useState<Awaited<ReturnType<typeof performanceApi.getCaseSamplesV2>>>()
+  useEffect(() => {
+    if (!expanded || !enabled) return
+    const controller = new AbortController()
+    setLoading(true); setError(undefined)
+    performanceApi.getCaseSamplesV2(runId, caseId, cursor, controller.signal).then(setData).catch((reason: unknown) => {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason : new Error(String(reason)))
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [expanded, enabled, runId, caseId, cursor, retry])
+  return <div className="panel-actions">
+    <button type="button" disabled={!enabled} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>Показать повторы</button>
+    {expanded && <>
+      {loading && <LoadingState label="Загружаем повторы…" />}
+      {error && <ErrorState error={error} retry={() => setRetry((value) => value + 1)} />}
+      {data && <ul>{data.items.map((sample) => <li key={sample.metric_id + sample.repetition}>{sample.metric_id}: {displayValue(sample.value)} {sample.unit} · repetition {sample.repetition}</li>)}</ul>}
+      {data?.next_cursor && <button type="button" onClick={() => setCursor(data.next_cursor)}>Следующие повторы</button>}
+    </>}
+  </div>
+}
+
+export function CompareHandoff({ search }: { search: string }) {
+  const ids = getSelectedRunIds(search)
+  return <section aria-label="Выбранные запуски для сравнения">
+    <p>Переданы упорядоченные идентификаторы запусков. Числовые результаты здесь не вычисляются.</p>
+    {ids.length < 2 && <Notice>Для сравнения выберите минимум два различных Run.</Notice>}
+    <ol>{ids.map((id) => <li key={id}><a href={'/runs?' + new URLSearchParams([...new URLSearchParams(search).entries(), ['run', id]])}>{id}</a></li>)}</ol>
+    <div className="panel-actions"><a href="/runs">Вернуться к истории запусков</a></div>
+  </section>
 }

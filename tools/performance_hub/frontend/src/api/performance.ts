@@ -81,6 +81,42 @@ export type RunCase = {
 export type SavedRun = { summary: RunSummary; config: RunConfig | null; cases: RunCase[]; next_case_cursor: string | null }
 export type JobsPage = Page<Job> & { available: boolean }
 
+export type RunHistoryStatus = 'completed' | 'failed' | 'interrupted' | 'cancelled'
+export type RunHistoryFilters = {
+  started_at?: { from?: string; to?: string }; source?: string; status?: RunHistoryStatus
+  preset_id?: string; preset_revision?: number; case?: string; git_branch?: string
+  git_revision?: string; git_dirty?: boolean | null; build_profile?: string; machine_name?: string
+}
+export type RunHistorySummary = {
+  run_id: string; job_id: string | null; source: string; status: RunHistoryStatus
+  created_at: string | null; started_at: string | null; ended_at: string | null
+  preset_id: string | null; revision: number | null; git_branch: string | null
+  git_revision: string | null; git_dirty: boolean | null; build_profile: string | null
+  machine_name: string | null; os: string | null; architecture: string | null
+  compiler: string | null; cpu: string | null; gpu: string | null
+  tags: Record<string, string[]> | null; case_count: number
+}
+export type RunHistoryPage = { items: RunHistorySummary[]; next_cursor: string | null }
+type CursorPage<Item> = { items: Item[]; next_cursor: string | null; availability: 'available' | 'absent' }
+export type RunHistoryDetail = {
+  run_id: string; job_id: string | null; source: string; status: RunHistoryStatus
+  created_at: string | null; started_at: string | null; ended_at: string | null
+  failure_reason: string | null; config: Record<string, unknown>
+  preset: { preset_id: string | null; revision: number | null }
+  provenance: Record<string, string | boolean | Record<string, string[]> | null>
+  cases: CursorPage<{ case_id: string; outcome: 'measured' | 'skipped' | 'error'; sample_count: number }>
+  metrics: CursorPage<{ case_key: string; metric_id: string; group_path: string; unit: string; optimization: string; sample_count: number; minimum: number | null; maximum: number | null; mean: number | null }>
+  aggregates: CursorPage<{ case_key: string; metric_id: string; aggregate_name: string; value: number; unit?: string }>
+  artifacts: CursorPage<{ artifact_id: string; path: string; type: string; byte_size: number; hash_algorithm: string; content_hash: string; availability: 'available' | 'missing' | 'unsupported' | 'partial' | 'corrupt' }>
+}
+export type RunCaseSamples = {
+  run_id: string; case_id: string; outcome: 'measured' | 'skipped' | 'error'; availability: 'available' | 'absent'
+  items: { metric_id: string; group_path: string; unit: string; optimization: string; repetition: number; value: number }[]
+  next_cursor: string | null
+  aggregates: { items: { metric_id: string; unit: string; aggregate_name: string; value: number }[]; next_cursor: string | null; availability: 'available' | 'absent' }
+}
+
+
 export function jobsEventsUrl(jobId: string) {
   return '/api/v1/jobs/events?' + new URLSearchParams({ job_id: jobId })
 }
@@ -91,11 +127,11 @@ export class PerformanceApiError extends ApiError {
   }
 }
 
-async function request<Result>(path: string, options: RequestInit = {}): Promise<Result> {
+async function request<Result>(path: string, options: RequestInit = {}, version: 1 | 2 = 1): Promise<Result> {
   const headers = new Headers(options.headers)
   headers.set('Accept', 'application/json')
   if (options.body) headers.set('Content-Type', 'application/json')
-  const response = await fetch('/api/v1' + path, { ...options, headers })
+  const response = await fetch(`/api/v${version}` + path, { ...options, headers })
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null)
     if (body && typeof body === 'object' && 'error' in body && body.error &&
@@ -135,6 +171,26 @@ export const performanceApi = {
   catalog: (profile: string, signal?: AbortSignal) =>
     readCatalog<Catalog>('/catalog?' + new URLSearchParams({ build_profile: profile }), signal),
   build: (build_profile: string) => request<Job>('/builds', { method: 'POST', body: JSON.stringify({ build_profile }) }),
+
+  listRunsV2: (filters: RunHistoryFilters, sort: string, cursor: string | null, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ limit: '20', sort })
+    if (Object.keys(filters).length) params.set('filters', JSON.stringify(filters))
+    if (cursor) params.set('cursor', cursor)
+    return request<RunHistoryPage>('/runs?' + params, { signal }, 2)
+  },
+  getRunV2: (id: string, cursors: { caseCursor?: string | null; metricCursor?: string | null; aggregateCursor?: string | null; artifactCursor?: string | null } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ case_limit: '20', metric_limit: '100', aggregate_limit: '100', artifact_limit: '10' })
+    if (cursors.caseCursor) params.set('case_cursor', cursors.caseCursor)
+    if (cursors.metricCursor) params.set('metric_cursor', cursors.metricCursor)
+    if (cursors.aggregateCursor) params.set('aggregate_cursor', cursors.aggregateCursor)
+    if (cursors.artifactCursor) params.set('artifact_cursor', cursors.artifactCursor)
+    return request<RunHistoryDetail>('/runs/' + encodeURIComponent(id) + '?' + params, { signal }, 2)
+  },
+  getCaseSamplesV2: (id: string, caseId: string, cursor: string | null, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ limit: '100', aggregate_limit: '100' })
+    if (cursor) params.set('cursor', cursor)
+    return request<RunCaseSamples>('/runs/' + encodeURIComponent(id) + '/cases/' + encodeURIComponent(caseId) + '/samples?' + params, { signal }, 2)
+  },
   listRuns: (cursor: string | null, signal?: AbortSignal) => request<{ items: RunSummary[]; next_cursor: string | null }>(
     '/runs?' + new URLSearchParams(cursor === null ? { limit: '20' } : { limit: '20', cursor }), { signal }),
   getRun: (id: string, cursor: string | null, signal?: AbortSignal) => request<SavedRun>(
