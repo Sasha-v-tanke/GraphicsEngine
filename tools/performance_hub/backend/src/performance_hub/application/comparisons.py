@@ -3,6 +3,7 @@
 import json
 import math
 import sqlite3
+from fractions import Fraction
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -61,6 +62,47 @@ def _bounded_rows(
     if len(rows) > limit:
         raise ApiError(413, "comparison_too_large", message)
     return rows
+
+
+def _finite_float(value: Fraction, field: str) -> float:
+    """Convert an exact rational to binary64, rejecting values outside its finite range."""
+    try:
+        converted = float(value)
+    except OverflowError:
+        raise ApiError(
+            422,
+            "comparison_numeric_range",
+            f"Comparison {field} is outside the finite numeric range",
+        ) from None
+    if not math.isfinite(converted):
+        raise ApiError(
+            422,
+            "comparison_numeric_range",
+            f"Comparison {field} is outside the finite numeric range",
+        )
+    return converted
+
+
+def _exact_mean(values: list[float]) -> float:
+    """Return the correctly rounded binary64 mean without overflowing intermediate sums."""
+    ratios = [value.as_integer_ratio() for value in values]
+    denominator = max(item[1] for item in ratios)
+    numerator = sum(
+        item_numerator * (denominator // item_denominator)
+        for item_numerator, item_denominator in ratios
+    )
+    return _finite_float(Fraction(numerator, denominator * len(ratios)), "mean")
+
+
+def _comparison_deltas(value: float, best: float) -> tuple[float, float]:
+    """Compute signed deltas exactly before the final finite binary64 conversion."""
+    exact_delta = Fraction.from_float(value) - Fraction.from_float(best)
+    delta = _finite_float(exact_delta, "absolute delta")
+    percentage = _finite_float(
+        exact_delta * 100 / abs(Fraction.from_float(best)),
+        "percentage delta",
+    )
+    return delta, percentage
 
 
 def query_comparisons(
@@ -288,7 +330,7 @@ def query_comparisons(
                 for run_id, repetitions in accumulators[identity].items():
                     counts[run_id] = len(repetitions)
                     if supported:
-                        values[run_id] = math.fsum(sorted(repetitions)) / len(repetitions)
+                        values[run_id] = _exact_mean(repetitions)
 
                 direction = descriptor["direction"]
                 candidates = list(values.values())
@@ -317,7 +359,16 @@ def query_comparisons(
                         status = "measured"
 
                     winner = value is not None and best is not None and value == best
-                    delta = value - best if value is not None and best is not None else None
+                    delta = None
+                    delta_percent = None
+                    if value is not None and best is not None:
+                        if best == 0:
+                            delta = _finite_float(
+                                Fraction.from_float(value),
+                                "absolute delta",
+                            )
+                        else:
+                            delta, delta_percent = _comparison_deltas(value, best)
                     columns.append(
                         {
                             "run_id": run_id,
@@ -326,9 +377,7 @@ def query_comparisons(
                             "sample_count": counts.get(run_id, 0),
                             "is_winner": winner,
                             "delta_absolute": delta,
-                            "delta_percent": (
-                                delta / abs(best) * 100 if delta is not None and best != 0 else None
-                            ),
+                            "delta_percent": delta_percent,
                         }
                     )
                 result_rows.append(
@@ -352,9 +401,19 @@ def query_comparisons(
                 "run_ids": list(normalized_ids),
                 "rows": result_rows,
             }
-            encoded = json.dumps(response, separators=(",", ":"), ensure_ascii=False).encode(
-                "utf-8"
-            )
+            try:
+                encoded = json.dumps(
+                    response,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+            except ValueError:
+                raise ApiError(
+                    422,
+                    "comparison_numeric_range",
+                    "Comparison response contains a non-finite numeric value",
+                ) from None
             if len(encoded) > _MAX_RESPONSE_BYTES:
                 raise ApiError(413, "comparison_too_large", "Comparison response exceeds 1 MiB")
             return response

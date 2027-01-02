@@ -1,4 +1,5 @@
 import json
+import math
 import sqlite3
 from uuid import uuid4
 
@@ -568,3 +569,116 @@ def test_more_than_5000_aggregate_rows_is_rejected(tmp_path):
     response = _query(client, run_ids)
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "comparison_too_large"
+
+
+def _replace_samples(data_root, run_ids, values, optimization="minimize"):
+    with sqlite3.connect(data_root / "performance-hub.sqlite3") as db:
+        db.execute(
+            "UPDATE metric_descriptors SET optimization=?",
+            (optimization,),
+        )
+        db.execute("DELETE FROM metric_samples")
+        db.executemany(
+            "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
+            "VALUES (?, ?, 'm', ?, ?)",
+            [
+                (run_id, _DEFAULT_CASE, repetition, value)
+                for run_id, repetitions in zip(run_ids, values, strict=True)
+                for repetition, value in enumerate(repetitions)
+            ],
+        )
+
+
+def test_exact_mean_avoids_overflow_and_preserves_cancellation_and_subnormals(tmp_path):
+    run_ids = [str(uuid4()) for _ in range(2)]
+    client, data_root = _client(tmp_path, run_ids)
+
+    _replace_samples(data_root, run_ids, [[1e308, 1e308], [1e308]])
+    response = _query(client, run_ids)
+    assert response.status_code == 200, response.text
+    assert response.json()["rows"][0]["columns"][0]["value"] == 1e308
+
+    _replace_samples(data_root, run_ids, [[1e308, 1.0, -1e308], [0.0]])
+    response = _query(client, run_ids)
+    assert response.status_code == 200, response.text
+    mean = response.json()["rows"][0]["columns"][0]["value"]
+    assert mean == pytest.approx(1.0 / 3.0, rel=0, abs=0)
+    json.dumps(response.json(), allow_nan=False)
+
+    smallest_subnormal = math.ulp(0.0)
+    _replace_samples(
+        data_root,
+        run_ids,
+        [[smallest_subnormal, smallest_subnormal, smallest_subnormal], [0.0]],
+    )
+    response = _query(client, run_ids)
+    assert response.status_code == 200, response.text
+    result = response.json()["rows"][0]["columns"][0]
+    assert result["value"] == smallest_subnormal
+    assert result["delta_absolute"] == smallest_subnormal
+    assert result["delta_percent"] is None
+    json.dumps(response.json(), allow_nan=False)
+
+
+def test_unrepresentable_absolute_delta_returns_typed_numeric_range_error(tmp_path):
+    run_ids = [str(uuid4()) for _ in range(2)]
+    client, data_root = _client(tmp_path, run_ids)
+    _replace_samples(data_root, run_ids, [[-1e308], [1e308]])
+
+    response = _query(client, run_ids)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "comparison_numeric_range"
+    assert "absolute delta" in response.json()["error"]["message"].lower()
+    assert b"Infinity" not in response.content
+    assert b"NaN" not in response.content
+
+
+def test_unrepresentable_percentage_returns_typed_numeric_range_error(tmp_path):
+    run_ids = [str(uuid4()) for _ in range(2)]
+    client, data_root = _client(tmp_path, run_ids)
+    _replace_samples(data_root, run_ids, [[1e-300], [1e100]])
+
+    response = _query(client, run_ids)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "comparison_numeric_range"
+    assert "percentage delta" in response.json()["error"]["message"].lower()
+    assert b"Infinity" not in response.content
+    assert b"NaN" not in response.content
+
+
+def test_exact_percentage_handles_extreme_negative_and_mixed_magnitudes(tmp_path):
+    run_ids = [str(uuid4()) for _ in range(2)]
+    client, data_root = _client(tmp_path, run_ids)
+    _replace_samples(data_root, run_ids, [[-1e308], [0.0]])
+
+    response = _query(client, run_ids)
+    assert response.status_code == 200, response.text
+    columns = response.json()["rows"][0]["columns"]
+    assert columns[0]["value"] == -1e308
+    assert columns[1]["delta_absolute"] == 1e308
+    assert columns[1]["delta_percent"] == 100.0
+    json.dumps(response.json(), allow_nan=False)
+
+    adjacent = math.nextafter(1e308, math.inf)
+    _replace_samples(data_root, run_ids, [[1e308], [adjacent]])
+    response = _query(client, run_ids)
+    assert response.status_code == 200, response.text
+    columns = response.json()["rows"][0]["columns"]
+    assert columns[1]["delta_absolute"] == adjacent - 1e308
+    assert columns[1]["delta_percent"] > 0.0
+    assert math.isfinite(columns[1]["delta_percent"])
+    json.dumps(response.json(), allow_nan=False)
+
+
+def test_exact_mean_is_independent_of_physical_insertion_order(tmp_path):
+    run_ids = [str(uuid4()) for _ in range(2)]
+    client, data_root = _client(tmp_path, run_ids)
+    first_values = [1e308, 1.0, -1e308, 3.0]
+    _replace_samples(data_root, run_ids, [first_values, [0.0]])
+    first = _query(client, run_ids).json()
+
+    _replace_samples(data_root, run_ids, [list(reversed(first_values)), [0.0]])
+    second = _query(client, run_ids).json()
+    assert first == second
+    assert first["rows"][0]["columns"][0]["value"] == 1.0
+    json.dumps(first, allow_nan=False)
