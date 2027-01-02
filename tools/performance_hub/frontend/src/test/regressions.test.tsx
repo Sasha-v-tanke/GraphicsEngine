@@ -9,7 +9,8 @@ import { ErrorState } from '../components/states'
 import { performanceApi, PerformanceApiError } from '../api/performance'
 import { CatalogPicker } from '../components/CatalogPicker'
 import { RunPresets } from '../components/RunPresets'
-import { Runs } from '../components/Runs'
+import { CompareHandoff, Runs } from '../components/Runs'
+import { App } from '../main'
 
 let root: Root
 let host: HTMLDivElement
@@ -91,15 +92,16 @@ it('paginates table rows and handles a shrinking dataset and empty state', async
   expect(host.querySelector('tbody')!.textContent).toBe('Нет записей')
 })
 
-it('paginates saved Runs using the opaque cursor returned by the API', async () => {
-  const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => new Response(JSON.stringify({
-    items: [], next_cursor: String(url).includes('cursor=') ? null : 'cursor+/=',
-  })))
-  await mount(<Runs id="" />)
+it('paginates saved Runs using the opaque cursor returned by the v2 API', async () => {
+  const request = vi.spyOn(performanceApi, 'listRunsV2').mockImplementation(async (_filters, _sort, cursor) => ({
+    items: [], next_cursor: cursor ? null : 'cursor+/=',
+  }))
+  await mount(<Runs id="" search="" />)
   const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Следующая страница')!
   await act(async () => next.click())
-  expect(request.mock.calls.map(([url]) => url)).toEqual([
-    '/api/v1/runs?limit=20', '/api/v1/runs?limit=20&cursor=cursor%2B%2F%3D',
+  await act(async () => root.render(<Runs id="" search={window.location.search} />))
+  expect(request.mock.calls.map(([, sort, cursor]) => [sort, cursor])).toEqual([
+    ['-started_at', null], ['-started_at', 'cursor+/='],
   ])
 })
 
@@ -158,4 +160,233 @@ it('preserves the preset configuration diagnostic when a build is required', asy
   expect(host.textContent).toContain('Для запуска пресета сначала соберите профиль')
   expect(host.querySelector('details p')?.textContent).toBe('Raw configuration diagnostic')
   expect([...host.querySelectorAll('button')].find((item) => item.textContent === 'Проверить параметры запуска')?.disabled).toBe(true)
+})
+
+
+it('shows ordered Compare handoff IDs without calculating numeric results', async () => {
+  const first = 'bc8e9ca9-597d-4c7c-a04b-c5dd851d6827'
+  const second = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
+  await mount(<CompareHandoff search={'?runId=' + first + '&runId=' + second} />)
+  expect([...host.querySelectorAll('ol li')].map((item) => item.textContent)).toEqual([first, second])
+  expect(host.textContent).toContain('Числовые результаты здесь не вычисляются')
+})
+
+
+it('restores date and branch filters from the URL without starting a benchmark job', async () => {
+  const filters = {
+    started_at: { from: '2026-12-27T00:00:00.000000Z', to: '2027-01-02T23:59:59.999999Z' },
+    git_branch: 'main',
+  }
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const build = vi.spyOn(performanceApi, 'build')
+  const start = vi.spyOn(performanceApi, 'startJob')
+  await mount(<Runs id="" search={search} />)
+  expect(list).toHaveBeenCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
+  await act(async () => root.unmount())
+  await mount(<Runs id="" search={window.location.search} />)
+  expect(list).toHaveBeenLastCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
+  expect(build).not.toHaveBeenCalled()
+  expect(start).not.toHaveBeenCalled()
+})
+
+
+function runSummary(run_id: string) {
+  return {
+    run_id, job_id: null, source: 'runner', status: 'completed' as const, created_at: null,
+    started_at: '2027-01-01T00:00:00Z', ended_at: null, preset_id: null, revision: null,
+    git_branch: 'main', git_revision: 'abc', git_dirty: false, build_profile: 'benchmark',
+    machine_name: 'mac', os: 'macOS', architecture: 'arm64', compiler: 'clang', cpu: 'Apple',
+    gpu: null, tags: null, case_count: 0,
+  }
+}
+
+async function settleApp() {
+  await act(async () => {})
+}
+
+async function navigateHistory(direction: 'back' | 'forward') {
+  await act(async () => {
+    const changed = new Promise<void>((resolve) => {
+      window.addEventListener('popstate', () => resolve(), { once: true })
+    })
+    window.history[direction]()
+    await Promise.race([changed, new Promise<void>((resolve) => window.setTimeout(resolve, 100))])
+  })
+}
+
+it('preserves ordered Run selection through deselect, reselect, filters, pages, Compare, browser history and reload', async () => {
+  const first = 'bc8e9ca9-597d-4c7c-a04b-c5dd851d6827'
+  const second = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
+  const third = 'f7a10f55-1f30-4c84-9d85-21ed6b77d8a1'
+  window.history.replaceState({}, '', '/runs')
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockImplementation(async (_filters, _sort, cursor) => ({
+    items: cursor ? [runSummary(third)] : [runSummary(first), runSummary(second)],
+    next_cursor: cursor ? null : 'cursor-page-two',
+  }))
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+
+  const choose = async (id: string) => {
+    const checkbox = host.querySelector(`input[aria-label="Выбрать запуск ${id}"]`) as HTMLInputElement
+    expect(checkbox).toBeTruthy()
+    await act(async () => checkbox.click())
+  }
+  await choose(first)
+  await choose(second)
+  await choose(first)
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([second])
+  await choose(first)
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([second, first])
+
+  const branch = [...host.querySelectorAll('label')].find((label) => label.textContent?.startsWith('Git branch'))?.querySelector('input')
+  expect(branch).toBeTruthy()
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    setter?.call(branch, 'feature/selected')
+    branch?.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const apply = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Применить фильтры') as HTMLButtonElement
+  await act(async () => apply.click())
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([second, first])
+  expect(list).toHaveBeenCalledWith({ git_branch: 'feature/selected' }, '-started_at', null, expect.any(AbortSignal))
+
+  const next = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Следующая страница') as HTMLButtonElement
+  await act(async () => next.click())
+  expect(list).toHaveBeenLastCalledWith({ git_branch: 'feature/selected' }, '-started_at', 'cursor-page-two', expect.any(AbortSignal))
+  await choose(third)
+  const selectedIds = [second, first, third]
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(selectedIds)
+  expect(host.textContent).toContain('Выбрано запусков: 3')
+
+  const compare = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Сравнить выбранные') as HTMLButtonElement
+  await act(async () => compare.click())
+  expect(window.location.pathname).toBe('/compare')
+  expect([...host.querySelectorAll('ol li')].map((item) => item.textContent)).toEqual(selectedIds)
+
+  await navigateHistory('back')
+  expect(window.location.pathname).toBe('/runs')
+  expect(new URLSearchParams(window.location.search).get('filters')).toBe(JSON.stringify({ git_branch: 'feature/selected' }))
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(selectedIds)
+
+  await act(async () => root.unmount())
+  await mount(<App api={api} />)
+  expect(window.location.pathname).toBe('/runs')
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(selectedIds)
+  expect((host.querySelector('input[aria-label="Выбрать запуск ' + third + '"]') as HTMLInputElement).checked).toBe(true)
+  expect(list).toHaveBeenLastCalledWith({ git_branch: 'feature/selected' }, '-started_at', 'cursor-page-two', expect.any(AbortSignal))
+
+  await navigateHistory('forward')
+  expect(window.location.pathname).toBe('/compare')
+  expect([...host.querySelectorAll('ol li')].map((item) => item.textContent)).toEqual(selectedIds)
+})
+
+it.each([
+  ['started_at.from number', { started_at: { from: 123 } }],
+  ['started_at.to object', { started_at: { to: { date: '2027-01-02' } } }],
+  ['started_at array', { started_at: [] }],
+  ['started_at reversed range', { started_at: { from: '2027-01-03T00:00:00Z', to: '2027-01-02T00:00:00Z' } }],
+  ['started_at impossible day', { started_at: { from: '2027-02-31T00:00:00Z' } }],
+  ['started_at non-leap February 29', { started_at: { from: '2027-02-29T00:00:00Z' } }],
+  ['started_at invalid hour', { started_at: { from: '2027-01-02T24:00:00Z' } }],
+  ['started_at invalid timezone hour', { started_at: { from: '2027-01-02T00:00:00+24:00' } }],
+  ['started_at invalid timezone minute', { started_at: { from: '2027-01-02T00:00:00+01:60' } }],
+  ['started_at below Python UTC minimum after offset normalization', {
+    started_at: { from: '0001-01-01T00:00:00+23:00' },
+  }],
+  ['started_at above Python UTC maximum after offset normalization', {
+    started_at: { to: '9999-12-31T23:59:59-23:00' },
+  }],
+  ['started_at reversed within one millisecond', {
+    started_at: {
+      from: '2027-01-02T00:00:00.999999Z',
+      to: '2027-01-02T00:00:00.999000Z',
+    },
+  }],
+  ['status wrong type', { status: 7 }],
+  ['unknown status', { status: 'running' }],
+  ['source wrong type', { source: 12 }],
+  ['preset_id wrong type', { preset_id: null }],
+  ['preset_revision wrong type', { preset_revision: '2' }],
+  ['preset_revision without preset_id', { preset_revision: 2 }],
+  ['preset_id invalid UUID', { preset_id: 'not-a-uuid' }],
+  ['case malformed JSON', { case: '{broken' }],
+  ['case wrong tuple', { case: '[1,"cpu"]' }],
+  ['git_branch wrong type', { git_branch: false }],
+  ['git_revision wrong type', { git_revision: [] }],
+  ['git_dirty wrong type', { git_dirty: 'false' }],
+  ['build_profile wrong type', { build_profile: {} }],
+  ['machine_name wrong type', { machine_name: 256 }],
+  ['machine_name oversized', { machine_name: 'x'.repeat(257) }],
+  ['case noncanonical JSON', { case: '[ 1, 2 ]' }],
+])('safely rejects malformed URL filter: %s', async (_label, filters) => {
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+  await settleApp()
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Некорректные фильтры в адресе')
+  expect(list).toHaveBeenCalledWith({}, '-started_at', null, expect.any(AbortSignal))
+  expect(host.querySelector('input[type="date"]')).toBeTruthy()
+})
+
+it('preserves the exact 256-character machine_name filter boundary', async () => {
+  const machineName = 'x'.repeat(256)
+  const filters = { machine_name: machineName }
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+  await settleApp()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(list).toHaveBeenCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
+})
+
+
+it('accepts a valid leap day and equal microsecond instants across timezone offsets', async () => {
+  const filters = {
+    started_at: {
+      from: '2028-02-29T00:00:00.1234569+01:30',
+      to: '2028-02-28T22:30:00.123456Z',
+    },
+  }
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+  await settleApp()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(list).toHaveBeenCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
+})
+
+
+it('accepts exact Python datetime UTC boundaries when timezone offsets normalize to them', async () => {
+  const filters = {
+    started_at: {
+      from: '0001-01-01T01:00:00+01:00',
+      to: '9999-12-31T22:59:59.999999-01:00',
+    },
+  }
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+  await settleApp()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(list).toHaveBeenCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
 })

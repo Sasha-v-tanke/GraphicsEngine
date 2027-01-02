@@ -23,6 +23,10 @@ _CURSOR_VERSION = 1
 _MAX_CURSOR_BYTES = 2048
 _MAX_LIMIT = 100
 _TAG_KEY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+_DATETIME_FILTER = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])\Z"
+)
 _SORTS = {
     "started_at": "started_at_utc",
     "ended_at": "ended_at_utc",
@@ -91,15 +95,21 @@ def _cursor_key(root: Path) -> bytes:
 
 
 def _utc(value: object, field: str) -> str:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not _DATETIME_FILTER.fullmatch(value):
         raise ApiError(422, "invalid_filter", f"{field} must be an RFC3339 UTC timestamp")
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise ApiError(422, "invalid_filter", f"{field} must be an RFC3339 UTC timestamp") from None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ApiError(422, "invalid_filter", f"{field} must include a UTC offset")
-    return parsed.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        normalized_value = value[:10] + "T" + value[11:]
+        if normalized_value.endswith(("Z", "z")):
+            normalized_value = normalized_value[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(normalized_value)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("timezone offset is required")
+        normalized = parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        raise ApiError(
+            422, "invalid_filter", f"{field} is outside the supported UTC datetime range"
+        ) from None
+    return normalized.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
@@ -118,6 +128,7 @@ def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
         "git_revision",
         "git_dirty",
         "build_profile",
+        "machine_name",
         "tags",
     }
     unknown = set(filters) - allowed
@@ -132,7 +143,14 @@ def _canonical_filters(filters: object) -> tuple[dict[str, Any], str]:
         if "from" in normalized and "to" in normalized and normalized["from"] > normalized["to"]:
             raise ApiError(422, "invalid_filter", "started_at.from must not exceed started_at.to")
         result["started_at"] = normalized
-    for field in ("source", "status", "git_branch", "git_revision", "build_profile"):
+    for field in (
+        "source",
+        "status",
+        "git_branch",
+        "git_revision",
+        "build_profile",
+        "machine_name",
+    ):
         value = filters.get(field)
         if value is not None:
             if not isinstance(value, str) or not value or len(value) > 256:
@@ -621,6 +639,7 @@ def list_runs_v2(
         ("git_revision", "git_revision"),
         ("git_dirty", "git_dirty"),
         ("build_profile", "build_profile"),
+        ("machine_name", "machine_name"),
     ):
         if key in canonical:
             if key == "git_dirty" and canonical[key] is None:

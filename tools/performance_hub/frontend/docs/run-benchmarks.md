@@ -22,3 +22,20 @@ the [backend setup instructions](../../backend/README.md). Open
 5. Follow **Детали запуска** on a completed measurement job or open **История запусков** to
    find saved results. Run details show the original revision, registered
    case outcomes and recorded metrics. A standalone build does not publish a Run.
+
+
+## Run history and selection handoff
+
+Open **История запусков** to browse immutable v2 Run history. Date range, status,
+preset, case, Git branch/revision, machine, build profile and source filters are
+sent to the server and persisted in the URL. The seven-day shortcut applies a
+server-side start-time range; pagination uses opaque signed cursors.
+
+Select distinct Runs across pages (up to ten), then choose **Сравнить выбранные**.
+The Compare route preserves selection order in repeated `runId` query parameters.
+It is a handoff only and does not calculate comparison values.
+
+Open a Run ID to inspect its immutable configuration, environment provenance,
+case summaries, raw repetitions, aggregates, failure reason, and registered
+artifacts. Artifact availability is shown explicitly; available artifacts link
+to the selected Run's download endpoint.

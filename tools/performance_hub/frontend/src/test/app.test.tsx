@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../main'
 import type { PerformanceHubApi } from '../api/client'
-import { normalizeRoute } from '../routes'
+import { compareHref, getSelectedRunIds, normalizeRoute } from '../routes'
 
 const roots: Root[] = []
 
@@ -24,12 +24,12 @@ afterEach(() => {
 
 describe('Performance Hub shell', () => {
   it('does not repeat the health request after its result rerenders the app', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => new Response(JSON.stringify(
-      url === '/health'
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => String(url).startsWith('/api/v2/runs/')
+      ? new Response(JSON.stringify({ error: { code: 'run_not_found', message: 'not found' } }), { status: 404 })
+      : new Response(JSON.stringify(url === '/health'
         ? { status: 'ok', version: '0.1.0', detail: 'Storage available' }
         : url === '/api/v1/build-profiles' ? { items: [] }
-          : { items: [], available: false, total: 0, offset: 0, limit: 20 },
-    )))
+          : { items: [], available: false, total: 0, offset: 0, limit: 20 })))
     const { root } = render(<App />)
     await act(async () => { root.render(<App />) })
     expect(fetchMock.mock.calls.filter(([url]) => url === '/health')).toHaveLength(1)
@@ -53,8 +53,7 @@ describe('Performance Hub shell', () => {
     const skip = host.querySelector('.skip-link') as HTMLAnchorElement
     skip.focus()
     expect(document.activeElement).toBe(skip)
-    expect(host.querySelector('a[href="/compare"]')).toBeNull()
-    expect(host.querySelector('[aria-disabled="true"]')?.textContent).toContain('Сравнение')
+    expect(host.querySelector('a[href="/compare"]')?.textContent).toContain('Сравнение')
   })
 
   it('opens the service status page from the backend indicator', async () => {
@@ -67,8 +66,8 @@ describe('Performance Hub shell', () => {
     expect(host.querySelector('.health')?.textContent).toContain('Хранилище недоступно')
   })
 
-  it.each(['/compare', '/metrics', '/dashboards', '/profiler'])('redirects disabled direct link %s to benchmarks', async (path) => {
-    expect(normalizeRoute('/compare')).toBe('/benchmarks')
+  it.each(['/metrics', '/dashboards', '/profiler'])('redirects disabled direct link %s to benchmarks', async (path) => {
+    expect(normalizeRoute('/compare')).toBe('/compare')
     expect(normalizeRoute('/profiler')).toBe('/benchmarks')
     expect(normalizeRoute('/unknown')).toBe('/benchmarks')
     expect(normalizeRoute('/runs')).toBe('/runs')
@@ -98,4 +97,14 @@ describe('Performance Hub shell', () => {
     expect(host.querySelector('a[href="/runs"]')?.textContent).toBe('История запусков')
     expect(host.textContent).toContain('Все сохранённые запуски')
   })
+})
+
+
+it('preserves ordered unique Run IDs in Compare URLs and rejects malformed IDs', () => {
+  const first = 'bc8e9ca9-597d-4c7c-a04b-c5dd851d6827'
+  const second = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
+  const third = 'f7a10f55-1f30-4c84-9d85-21ed6b77d8a1'
+  const url = compareHref([first, second, first, third])
+  expect(getSelectedRunIds(url.slice(url.indexOf('?')))).toEqual([first, second, third])
+  expect(getSelectedRunIds('?runId=bad&runId=' + first + '&runId=' + first)).toEqual([first])
 })

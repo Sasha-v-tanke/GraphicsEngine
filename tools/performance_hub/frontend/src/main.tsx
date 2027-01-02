@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { createApi, type PerformanceHubApi } from './api/client'
 import { useHealth } from './useHealth'
 import { CatalogPicker, type CaseSelection } from './components/CatalogPicker'
-import { Runs } from './components/Runs'
+import { CompareHandoff, Runs } from './components/Runs'
 import { JobsPanel } from './components/JobsPanel'
 import { RunPresets } from './components/RunPresets'
 import { ErrorState, LoadingState } from './components/states'
@@ -98,7 +98,8 @@ function App({ api }: { api?: PerformanceHubApi }) {
       </>}
       {route === '/run-presets' && <RunPresets initial={presetSelection}
         onStarted={(id) => { if (window.location.pathname === '/run-presets') selectJob(id) }} />}
-      {route === '/runs' && <Runs id={params.get('run') ?? ''} />}
+      {route === '/runs' && <Runs id={params.get('run') ?? ''} search={urlSearch} />}
+      {route === '/compare' && <CompareHandoff search={urlSearch} />}
       {route === '/status' && <section className="health"><h2>Состояние сервера</h2>{loading && <LoadingState label="Проверяем состояние сервера…" />}{healthError && <ErrorState error={healthError} retry={loadHealth} />}{health && <p role="status"><strong>{healthStatus[health.status]}</strong>{health.version ? ` · ${health.version}` : ''}{health.detail ? ` · ${storageStatus[health.detail] ?? health.detail}` : ''}</p>}</section>}
     </main>
   </div>

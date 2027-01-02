@@ -87,3 +87,23 @@ it('retries a transient runner_busy catalog read after a build releases the exec
   await expect(performanceApi.buildProfiles()).resolves.toEqual({ items: [] })
   expect(fetcher).toHaveBeenCalledTimes(2)
 })
+
+
+it('uses v2 Run history filters, signed cursors, details and sample routes', async () => {
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}'))
+  const filters = { machine_name: 'mac-studio', git_branch: 'main' }
+  await performanceApi.listRunsV2(filters, '-started_at', 'opaque+/=')
+  await performanceApi.getRunV2('34bacf4e-6f26-4135-9d1d-ac4f4209812e', {
+    caseCursor: 'case+/=', metricCursor: 'metric+/=', aggregateCursor: 'agg+/=', artifactCursor: 'artifact+/=',
+  })
+  await performanceApi.getCaseSamplesV2('34bacf4e-6f26-4135-9d1d-ac4f4209812e', '["Scene","cpu"]', 'sample+/=')
+  const urls = fetcher.mock.calls.map(([url]) => String(url))
+  const parsed = new URL(urls[0], 'http://localhost')
+  expect(parsed.pathname).toBe('/api/v2/runs')
+  expect(JSON.parse(parsed.searchParams.get('filters')!)).toEqual(filters)
+  expect(parsed.searchParams.get('cursor')).toBe('opaque+/=')
+  expect(urls[1]).toContain('/api/v2/runs/34bacf4e-6f26-4135-9d1d-ac4f4209812e?')
+  expect(urls[1]).toContain('case_cursor=case%2B%2F%3D')
+  expect(urls[1]).toContain('artifact_cursor=artifact%2B%2F%3D')
+  expect(urls[2]).toContain('/api/v2/runs/34bacf4e-6f26-4135-9d1d-ac4f4209812e/cases/%5B%22Scene%22%2C%22cpu%22%5D/samples?')
+})
