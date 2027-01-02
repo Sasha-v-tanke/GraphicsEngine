@@ -1,5 +1,5 @@
 
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
 import { performanceApi, type RunHistoryDetail, type RunHistoryFilters, type RunHistoryStatus, type RunHistorySummary } from '../api/performance'
 import { compareHref, getSelectedRunIds, isRunId } from '../routes'
 import { useResource } from '../useResource'
@@ -25,13 +25,13 @@ function readFilters(search: string): RunHistoryFilters {
   } catch { return {} }
 }
 function draftFromSearch(search: string): FilterDraft {
-  const filters = readFilters(search)
+  const filters = useMemo(() => readFilters(search), [search])
   let caseName = ''
   let caseSource: FilterDraft['case_source'] = 'cpu'
   if (filters.case) {
     try {
       const pair: unknown = JSON.parse(filters.case)
-      if (Array.isArray(pair) && typeof pair[0] === 'string' && ['cpu', 'real', 'manual'].includes(pair[1])) {
+      if (Array.isArray(pair) && typeof pair[0] === 'string' && (pair[1] === 'cpu' || pair[1] === 'real' || pair[1] === 'manual')) {
         caseName = pair[0]; caseSource = pair[1]
       }
     } catch { /* malformed URL filters are normalized when applied */ }
@@ -95,7 +95,7 @@ function RunList({ search }: { search: string }) {
   const [draft, setDraft] = useState(() => draftFromSearch(search))
   useEffect(() => setDraft(draftFromSearch(search)), [search])
   const load = useCallback((signal: AbortSignal) => performanceApi.listRunsV2(filters, sort, cursor, signal), [
-    JSON.stringify(filters), sort, cursor,
+    filters, sort, cursor,
   ])
   const runs = useResource(load, 15000)
   const updateSelection = (id: string, checked: boolean) => {
@@ -297,7 +297,7 @@ export function CompareHandoff({ search }: { search: string }) {
   return <section aria-label="Выбранные запуски для сравнения">
     <p>Переданы упорядоченные идентификаторы запусков. Числовые результаты здесь не вычисляются.</p>
     {ids.length < 2 && <Notice>Для сравнения выберите минимум два различных Run.</Notice>}
-    <ol>{ids.map((id) => <li key={id}><a href={'/runs?' + new URLSearchParams([...new URLSearchParams(search).entries(), ['run', id]])}>{id}</a></li>)}</ol>
+    <ol>{ids.map((id) => <li key={id}><a href={(() => { const params = new URLSearchParams(search); params.set('run', id); return '/runs?' + params })()}>{id}</a></li>)}</ol>
     <div className="panel-actions"><a href="/runs">Вернуться к истории запусков</a></div>
   </section>
 }
