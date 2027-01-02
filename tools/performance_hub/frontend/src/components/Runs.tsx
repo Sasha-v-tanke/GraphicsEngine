@@ -88,7 +88,7 @@ function readFilters(search: string): ParsedRunFilters {
     filters.status = value.status
   }
   if ('preset_id' in value) {
-    if (!isRunId(value.preset_id)) return invalid()
+    if (!isBoundedString(value.preset_id) || !isRunId(value.preset_id)) return invalid()
     filters.preset_id = value.preset_id
   }
   if ('preset_revision' in value) {
