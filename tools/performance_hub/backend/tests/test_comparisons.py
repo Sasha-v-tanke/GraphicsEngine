@@ -36,14 +36,16 @@ def _client(tmp_path, run_ids):
             "INSERT INTO metric_descriptors VALUES ('m', ?, 'ns', 'minimize', 'mean,median')",
             (group_path,),
         )
+        sample_values = [
+            (run_ids[0], '["BM_Scene/100","cpu"]', 0, 4.0),
+            (run_ids[0], '["BM_Scene/100","cpu"]', 1, 6.0),
+            (run_ids[1], '["BM_Scene/100","cpu"]', 0, 5.0),
+        ]
+        if len(run_ids) > 2:
+            sample_values.append((run_ids[2], '["BM_Scene/100","cpu"]', 0, 5.0))
         db.executemany(
             "INSERT INTO metric_samples VALUES (?, ?, 'm', ?, ?)",
-            [
-                (run_ids[0], '["BM_Scene/100","cpu"]', 0, 4.0),
-                (run_ids[0], '["BM_Scene/100","cpu"]', 1, 6.0),
-                (run_ids[1], '["BM_Scene/100","cpu"]', 0, 5.0),
-                (run_ids[2], '["BM_Scene/100","cpu"]', 0, 5.0),
-            ],
+            sample_values,
         )
         db.execute(
             "INSERT INTO metric_aggregates VALUES (?, ?, 'm', 'mean', 5.0)",
