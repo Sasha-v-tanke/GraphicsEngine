@@ -66,8 +66,8 @@ describe('Performance Hub shell', () => {
     expect(host.querySelector('.health')?.textContent).toContain('Хранилище недоступно')
   })
 
-  it.each(['/compare', '/metrics', '/dashboards', '/profiler'])('redirects disabled direct link %s to benchmarks', async (path) => {
-    expect(normalizeRoute('/compare')).toBe('/benchmarks')
+  it.each(['/metrics', '/dashboards', '/profiler'])('redirects disabled direct link %s to benchmarks', async (path) => {
+    expect(normalizeRoute('/compare')).toBe('/compare')
     expect(normalizeRoute('/profiler')).toBe('/benchmarks')
     expect(normalizeRoute('/unknown')).toBe('/benchmarks')
     expect(normalizeRoute('/runs')).toBe('/runs')

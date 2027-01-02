@@ -98,6 +98,7 @@ it('paginates saved Runs using the opaque cursor returned by the v2 API', async 
   await mount(<Runs id="" search="" />)
   const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Следующая страница')!
   await act(async () => next.click())
+  await act(async () => root.render(<Runs id="" search={window.location.search} />))
   expect(request.mock.calls.map(([, sort, cursor]) => [sort, cursor])).toEqual([
     ['-started_at', null], ['-started_at', 'cursor+/='],
   ])
