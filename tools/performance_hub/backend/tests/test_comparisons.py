@@ -14,12 +14,39 @@ def _client(tmp_path, run_ids):
     with sqlite3.connect(data_root / "performance-hub.sqlite3") as db:
         db.executescript(
             """
-            CREATE TABLE runs(run_id TEXT PRIMARY KEY,status TEXT,source TEXT,run_config_json TEXT);
-            CREATE TABLE run_cases(run_id TEXT,case_key TEXT,outcome TEXT,PRIMARY KEY(run_id,case_key));
-            CREATE TABLE metric_descriptors(metric_id TEXT PRIMARY KEY,group_path TEXT,unit TEXT,
-                optimization TEXT,allowed_aggregates TEXT);
-            CREATE TABLE metric_samples(run_id TEXT,case_key TEXT,metric_id TEXT,repetition INTEGER,value REAL);
-            CREATE TABLE metric_aggregates(run_id TEXT,case_key TEXT,metric_id TEXT,aggregate_name TEXT,value REAL);
+            CREATE TABLE runs(
+                run_id TEXT PRIMARY KEY,
+                status TEXT,
+                source TEXT,
+                run_config_json TEXT
+            );
+            CREATE TABLE run_cases(
+                run_id TEXT,
+                case_key TEXT,
+                outcome TEXT,
+                PRIMARY KEY(run_id,case_key)
+            );
+            CREATE TABLE metric_descriptors(
+                metric_id TEXT PRIMARY KEY,
+                group_path TEXT,
+                unit TEXT,
+                optimization TEXT,
+                allowed_aggregates TEXT
+            );
+            CREATE TABLE metric_samples(
+                run_id TEXT,
+                case_key TEXT,
+                metric_id TEXT,
+                repetition INTEGER,
+                value REAL
+            );
+            CREATE TABLE metric_aggregates(
+                run_id TEXT,
+                case_key TEXT,
+                metric_id TEXT,
+                aggregate_name TEXT,
+                value REAL
+            );
             """
         )
         group_path = '["Ecs","BM_Scene","BM_Scene/100","cpu","cpu_time"]'

@@ -32,7 +32,9 @@ def _group_path(raw: str) -> tuple[str, ...]:
     try:
         value = json.loads(raw)
     except (TypeError, ValueError):
-        raise ApiError(503, "invalid_metric_descriptor", "Stored metric descriptor is invalid") from None
+        raise ApiError(
+            503, "invalid_metric_descriptor", "Stored metric descriptor is invalid"
+        ) from None
     if not isinstance(value, list) or len(value) < 4 or any(
         not isinstance(part, str) or not part for part in value
     ):
@@ -72,7 +74,9 @@ def query_comparisons(
         except (TypeError, ValueError):
             is_canonical = False
         if not is_canonical:
-            raise ApiError(422, "invalid_case_filter", "Case keys must be canonical benchmark identities")
+            raise ApiError(
+                422, "invalid_case_filter", "Case keys must be canonical benchmark identities"
+            )
     if any(not metric or len(metric.encode("utf-8")) > 512 for metric in metric_ids):
         raise ApiError(422, "invalid_metric_filter", "Metric IDs must be non-empty and bounded")
 
@@ -141,7 +145,9 @@ def query_comparisons(
                 (*sample_params, _MAX_RESULT_ROWS + 1),
             ).fetchall()
             if len(aggregate_rows) > _MAX_RESULT_ROWS:
-                raise ApiError(413, "comparison_too_large", "Comparison aggregate inventory exceeds row limit")
+                raise ApiError(
+                    413, "comparison_too_large", "Comparison aggregate inventory exceeds row limit"
+                )
 
             metadata_by_run: dict[str, dict[str, tuple[str, str]]] = {}
             for run_id, run in runs.items():
@@ -192,7 +198,11 @@ def query_comparisons(
                 metadata = metadata_by_run[run_id].get(aggregate["metric_id"])
                 source, dimension = metadata if metadata is not None else ("unknown", "unknown")
                 identity = (
-                    aggregate["case_key"], aggregate["metric_id"], aggregate["unit"], source, dimension
+                    aggregate["case_key"],
+                    aggregate["metric_id"],
+                    aggregate["unit"],
+                    source,
+                    dimension,
                 )
                 aggregate_presence.add((identity, run_id))
                 if identity not in descriptors_by_identity:
@@ -282,7 +292,9 @@ def query_comparisons(
                 "run_ids": list(normalized_ids),
                 "rows": result_rows,
             }
-            encoded = json.dumps(response, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            encoded = json.dumps(
+                response, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
             if len(encoded) > _MAX_RESPONSE_BYTES:
                 raise ApiError(413, "comparison_too_large", "Comparison response exceeds 1 MiB")
             return response
