@@ -5,8 +5,8 @@ import sqlite3
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Field
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter
+from pydantic import BaseModel, ConfigDict, Field
 
 from performance_hub.api.dependencies import SettingsDep
 from performance_hub.api.errors import ApiError

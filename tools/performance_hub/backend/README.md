@@ -322,13 +322,3 @@ Unknown values are left null; no host, compiler, git state or tag is inferred.
 The v2 history/detail/sample/artifact reads remain read-only projections.
 The legacy v1 Runs projection remains unchanged; Job lifecycle publication does
 not backfill or synthesize fields in old Runs.
-
-## Numeric Run Comparison API
-
-POST /api/v1/comparisons/query accepts ordered selected_run_ids (2–10 unique Run UUIDs), with optional case_keys and metric_ids filters (up to 100 values each). The result preserves selected Run order and returns the union of measured case/metric rows found in those Runs. Missing cases and metrics have null values and typed statuses, never zero. Manual comparisons do not require matching platform, build, machine or other environment provenance.
-
-Schema version 1 uses arithmetic mean over raw metric_samples repetitions for each Run/case/metric. Persisted metric_aggregates rows are never included in the sample set, so a stored mean cannot be counted twice. A descriptor that does not allow mean yields unsupported_aggregation rather than a substituted statistic. Values use the descriptor's canonical unit. The response includes sample count, optimization direction, all exact ties, absolute delta and percentage delta; percentage delta is null when the best value is zero. Neutral descriptors have no winner.
-
-Rows are aligned by canonical case key, metric ID, canonical unit and source/dimension from the immutable Run metric snapshot. Environment differences are not compatibility gates. The stored metric group path is projected to subsystem, benchmark, case (including time source), and metric.
-
-The query opens native storage read-only and uses parameterized SQL. Bounds: 10 Runs, 100 filter values per dimension, 50,000 scanned repetitions, 5,000 result rows and 1 MiB JSON response. Native schema, existing v1/v2 routes and frontend contracts are unchanged.
