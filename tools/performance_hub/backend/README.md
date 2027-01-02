@@ -325,7 +325,7 @@ not backfill or synthesize fields in old Runs.
 
 ## Numeric Run Comparison API
 
-POST /api/v1/comparisons/query accepts ordered selected_run_ids (2–10 unique Run UUIDs), with optional case_keys and metric_ids filters (up to 100 values each). The result preserves selected Run order and returns the union of measured case/metric rows found in those Runs. Missing cases and metrics have null values and typed statuses, never zero. Manual comparisons do not require matching platform, build, machine or other environment provenance.
+POST /api/v1/comparisons/query accepts ordered selected_run_ids (2–10 unique Run UUIDs), with optional case_keys and metric_ids filters (up to 100 values each). Case filters use the canonical JSON pair [benchmark name, time source]. The result preserves selected Run order and returns the union of measured case/metric rows found in those Runs. Missing cases and metrics have null values and typed statuses, never zero. Manual comparisons do not require matching platform, build, machine or other environment provenance.
 
 Schema version 1 uses arithmetic mean over raw metric_samples repetitions for each Run/case/metric. Persisted metric_aggregates rows are never included in the sample set, so a stored mean cannot be counted twice. A descriptor that does not allow mean yields unsupported_aggregation rather than a substituted statistic; an aggregate-only observation without raw repetitions is reported as no_repetitions. Values use the descriptor's canonical unit. The response includes sample count, optimization direction, all exact ties, absolute delta and percentage delta; percentage delta is null when the best value is zero. Neutral descriptors have no winner.
 
