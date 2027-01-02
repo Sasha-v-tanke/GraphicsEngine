@@ -103,7 +103,9 @@ def _utc(value: object, field: str) -> str:
             raise ValueError("timezone offset is required")
         normalized = parsed.astimezone(UTC)
     except (ValueError, OverflowError):
-        raise ApiError(422, "invalid_filter", f"{field} is outside the supported UTC datetime range") from None
+        raise ApiError(
+            422, "invalid_filter", f"{field} is outside the supported UTC datetime range"
+        ) from None
     return normalized.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
