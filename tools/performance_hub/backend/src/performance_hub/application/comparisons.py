@@ -58,8 +58,21 @@ def query_comparisons(
         raise ApiError(422, "filter_too_large", "Comparison filters are limited to 100 values")
     if len(set(case_keys)) != len(case_keys) or len(set(metric_ids)) != len(metric_ids):
         raise ApiError(422, "duplicate_filter_value", "Comparison filter values must be unique")
-    if any(not key or len(key.encode("utf-8")) > 1024 for key in case_keys):
-        raise ApiError(422, "invalid_case_filter", "Case keys must be non-empty and bounded")
+    for key in case_keys:
+        try:
+            case = json.loads(key)
+            is_canonical = (
+                isinstance(case, list)
+                and len(case) == 2
+                and isinstance(case[0], str)
+                and case[1] in ("cpu", "real", "manual")
+                and json.dumps(case, separators=(",", ":"), ensure_ascii=False) == key
+                and len(key.encode("utf-8")) <= 1024
+            )
+        except (TypeError, ValueError):
+            is_canonical = False
+        if not is_canonical:
+            raise ApiError(422, "invalid_case_filter", "Case keys must be canonical benchmark identities")
     if any(not metric or len(metric.encode("utf-8")) > 512 for metric in metric_ids):
         raise ApiError(422, "invalid_metric_filter", "Metric IDs must be non-empty and bounded")
 
