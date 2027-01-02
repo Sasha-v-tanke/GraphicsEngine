@@ -347,8 +347,7 @@ def test_source_and_dimension_snapshots_create_distinct_rows(tmp_path):
     }
     assert all(len(row["columns"]) == 2 for row in rows)
     assert all(
-        sum(column["status"] == "measured" for column in row["columns"]) == 1
-        for row in rows
+        sum(column["status"] == "measured" for column in row["columns"]) == 1 for row in rows
     )
 
 
@@ -436,10 +435,7 @@ def test_more_than_50000_raw_repetitions_is_rejected_without_full_fetch(tmp_path
         db.executemany(
             "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
             "VALUES (?, ?, 'm', ?, 1.0)",
-            [
-                (run_ids[0], _DEFAULT_CASE, repetition)
-                for repetition in range(2, 50_002)
-            ],
+            [(run_ids[0], _DEFAULT_CASE, repetition) for repetition in range(2, 50_002)],
         )
     response = _query(client, run_ids)
     assert response.status_code == 413
@@ -453,10 +449,7 @@ def test_sparse_rejected_metric_filter_is_limited_by_sqlite_vm_budget(tmp_path, 
         db.executemany(
             "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
             "VALUES (?, ?, 'm', ?, 1.0)",
-            [
-                (run_ids[0], _DEFAULT_CASE, repetition)
-                for repetition in range(2, 20_002)
-            ],
+            [(run_ids[0], _DEFAULT_CASE, repetition) for repetition in range(2, 20_002)],
         )
     monkeypatch.setattr(comparisons, "_MAX_SQLITE_VM_OPS", 2_000)
     response = _query(client, run_ids, metric_ids=["absent"])

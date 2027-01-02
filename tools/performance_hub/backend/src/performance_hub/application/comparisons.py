@@ -143,10 +143,7 @@ def query_comparisons(
                 _MAX_CASE_ROWS,
                 "Comparison case inventory exceeds 50,000 rows",
             )
-            cases = {
-                (row["run_id"], row["case_key"]): row["outcome"]
-                for row in case_rows
-            }
+            cases = {(row["run_id"], row["case_key"]): row["outcome"] for row in case_rows}
 
             sample_filter = ""
             aggregate_filter = ""
