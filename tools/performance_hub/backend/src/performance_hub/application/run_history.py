@@ -24,8 +24,8 @@ _MAX_CURSOR_BYTES = 2048
 _MAX_LIMIT = 100
 _TAG_KEY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _DATETIME_FILTER = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
-    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])\Z"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z"
 )
 _SORTS = {
     "started_at": "started_at_utc",
@@ -98,7 +98,10 @@ def _utc(value: object, field: str) -> str:
     if not isinstance(value, str) or not _DATETIME_FILTER.fullmatch(value):
         raise ApiError(422, "invalid_filter", f"{field} must be an RFC3339 UTC timestamp")
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        normalized_value = value[:10] + "T" + value[11:]
+        if normalized_value.endswith(("Z", "z")):
+            normalized_value = normalized_value[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(normalized_value)
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             raise ValueError("timezone offset is required")
         normalized = parsed.astimezone(UTC)

@@ -1070,6 +1070,8 @@ def test_v2_started_at_rejects_utc_normalization_outside_python_datetime(
         "2027-01-01T00:00:00+24:00",
         "2027-01-01T00:00:00+01:60",
         "2027-01-01T00:00:00+01:00:01",
+        "2027-01-01T00:00:00+0100",
+        "2027-01-01T00:00:00,5Z",
         "2027-01-01T00:00:00",
     ],
 )
@@ -1077,6 +1079,40 @@ def test_v2_started_at_rejects_invalid_calendar_and_timezone_inputs(value: str) 
     with pytest.raises(ApiError) as error:
         run_history._canonical_filters({"started_at": {"from": value}})
     assert (error.value.status, error.value.code) == (422, "invalid_filter")
+
+
+@pytest.mark.parametrize(
+    ("started_at_from", "started_at_to"),
+    [
+        ("2026-12-27t00:02:00Z", "2026-12-27t00:04:00Z"),
+        ("2026-12-27t01:02:00+01:00", "2026-12-27t01:04:00+01:00"),
+        ("2026-12-27t00:02:00z", "2026-12-27t00:04:00z"),
+        ("2026-12-27t00:02:00.000000Z", "2026-12-27t01:04:00.000000+01:00"),
+    ],
+)
+def test_v2_started_at_accepts_rfc3339_lowercase_separator_and_utc_designator(
+    tmp_path: Path, started_at_from: str, started_at_to: str
+) -> None:
+    data_root = tmp_path / "data"
+    run_ids = _create_v2_database(data_root)
+    repository_root = tmp_path / "repository"
+    repository_root.mkdir()
+    filters = {"started_at": {"from": started_at_from, "to": started_at_to}}
+    canonical, _ = run_history._canonical_filters(filters)
+    assert canonical["started_at"] == {
+        "from": "2026-12-27T00:02:00.000000Z",
+        "to": "2026-12-27T00:04:00.000000Z",
+    }
+
+    with TestClient(
+        create_app(Settings(repository_root=repository_root, data_root=data_root)),
+        base_url="http://localhost",
+    ) as client:
+        response = client.get(
+            "/api/v2/runs", params={"filters": json.dumps(filters), "limit": 10}
+        )
+    assert response.status_code == 200, response.text
+    assert [item["run_id"] for item in response.json()["items"]] == run_ids[1:4]
 
 
 def test_v2_started_at_accepts_exact_python_datetime_utc_boundaries_with_offsets(
