@@ -25,21 +25,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0
+function isBoundedString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && Array.from(value).length <= 256
 }
 
 function isDateFilter(value: unknown): value is string {
   return typeof value === 'string'
-    && /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(value)
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(value)
     && Number.isFinite(Date.parse(value))
 }
 
 function parseCaseFilter(value: string): [string, CaseFilterSource] | null {
   try {
     const pair: unknown = JSON.parse(value)
-    if (!Array.isArray(pair) || pair.length !== 2 || !isNonEmptyString(pair[0])
-      || (pair[1] !== 'cpu' && pair[1] !== 'real' && pair[1] !== 'manual')) return null
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string'
+      || (pair[1] !== 'cpu' && pair[1] !== 'real' && pair[1] !== 'manual')
+      || new TextEncoder().encode(value).length > 1024 || JSON.stringify(pair) !== value) return null
     return [pair[0], pair[1]]
   } catch {
     return null
@@ -78,7 +79,7 @@ function readFilters(search: string): ParsedRunFilters {
     }
   }
   if ('source' in value) {
-    if (!isNonEmptyString(value.source)) return invalid()
+    if (!isBoundedString(value.source)) return invalid()
     filters.source = value.source
   }
   if ('status' in value) {
@@ -87,12 +88,12 @@ function readFilters(search: string): ParsedRunFilters {
     filters.status = value.status
   }
   if ('preset_id' in value) {
-    if (!isNonEmptyString(value.preset_id)) return invalid()
+    if (!isRunId(value.preset_id)) return invalid()
     filters.preset_id = value.preset_id
   }
   if ('preset_revision' in value) {
     if (typeof value.preset_revision !== 'number' || !Number.isSafeInteger(value.preset_revision)
-      || value.preset_revision < 1) return invalid()
+      || value.preset_revision < 1 || !filters.preset_id) return invalid()
     filters.preset_revision = value.preset_revision
   }
   if ('case' in value) {
@@ -102,7 +103,7 @@ function readFilters(search: string): ParsedRunFilters {
   for (const key of ['git_branch', 'git_revision', 'build_profile', 'machine_name'] as const) {
     if (key in value) {
       const fieldValue = value[key]
-      if (!isNonEmptyString(fieldValue)) return invalid()
+      if (!isBoundedString(fieldValue)) return invalid()
       filters[key] = fieldValue
     }
   }

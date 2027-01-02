@@ -294,6 +294,8 @@ it.each([
   ['source wrong type', { source: 12 }],
   ['preset_id wrong type', { preset_id: null }],
   ['preset_revision wrong type', { preset_revision: '2' }],
+  ['preset_revision without preset_id', { preset_revision: 2 }],
+  ['preset_id invalid UUID', { preset_id: 'not-a-uuid' }],
   ['case malformed JSON', { case: '{broken' }],
   ['case wrong tuple', { case: '[1,"cpu"]' }],
   ['git_branch wrong type', { git_branch: false }],
@@ -301,6 +303,8 @@ it.each([
   ['git_dirty wrong type', { git_dirty: 'false' }],
   ['build_profile wrong type', { build_profile: {} }],
   ['machine_name wrong type', { machine_name: 256 }],
+  ['machine_name oversized', { machine_name: 'x'.repeat(257) }],
+  ['case noncanonical JSON', { case: '[ 1, 2 ]' }],
 ])('safely rejects malformed URL filter: %s', async (_label, filters) => {
   const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
   window.history.replaceState({}, '', '/runs' + search)
@@ -313,4 +317,19 @@ it.each([
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('Некорректные фильтры в адресе')
   expect(list).toHaveBeenCalledWith({}, '-started_at', null, expect.any(AbortSignal))
   expect(host.querySelector('input[type="date"]')).toBeTruthy()
+})
+
+it('preserves the exact 256-character machine_name filter boundary', async () => {
+  const machineName = 'x'.repeat(256)
+  const filters = { machine_name: machineName }
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+  await settleApp()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(list).toHaveBeenCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
 })
