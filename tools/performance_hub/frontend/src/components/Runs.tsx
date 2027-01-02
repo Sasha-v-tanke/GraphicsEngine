@@ -29,10 +29,51 @@ function isBoundedString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && Array.from(value).length <= 256
 }
 
+function dateFilterMicroseconds(value: unknown): bigint | null {
+  if (typeof value !== 'string') return null
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/.exec(value)
+  if (!match) return null
+
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6])
+  if (year < 1 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null
+
+  const isLeapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const daysInMonth = [31, isLeapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if (day < 1 || day > daysInMonth[month - 1]) return null
+
+  const zone = match[8]
+  let offsetMinutes = 0
+  if (zone !== 'Z') {
+    const offsetHours = Number(zone.slice(1, 3))
+    const offsetRemainder = Number(zone.slice(-2))
+    if (offsetHours > 23 || offsetRemainder > 59) return null
+    const direction = zone[0] === '+' ? 1 : -1
+    offsetMinutes = direction * (offsetHours * 60 + offsetRemainder)
+  }
+
+  const date = new Date(0)
+  date.setUTCFullYear(year, month - 1, day)
+  date.setUTCHours(hour, minute, second, 0)
+  const milliseconds = date.getTime()
+  if (!Number.isFinite(milliseconds)) return null
+
+  // datetime.fromisoformat truncates fractional seconds to backend microsecond precision.
+  const fraction = (match[7] ?? '').slice(0, 6).padEnd(6, '0')
+  const microseconds = Number(fraction || '0')
+  return (
+    BigInt(milliseconds) * 1000n
+    + BigInt(microseconds)
+    - BigInt(offsetMinutes) * 60_000_000n
+  )
+}
+
 function isDateFilter(value: unknown): value is string {
-  return typeof value === 'string'
-    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(value)
-    && Number.isFinite(Date.parse(value))
+  return dateFilterMicroseconds(value) !== null
 }
 
 function parseCaseFilter(value: string): [string, CaseFilterSource] | null {
@@ -72,7 +113,9 @@ function readFilters(search: string): ParsedRunFilters {
       || ('to' in range && !isDateFilter(range.to))) return invalid()
     const from = 'from' in range ? range.from as string : undefined
     const to = 'to' in range ? range.to as string : undefined
-    if (from && to && Date.parse(from) > Date.parse(to)) return invalid()
+    const fromInstant = from === undefined ? null : dateFilterMicroseconds(from)
+    const toInstant = to === undefined ? null : dateFilterMicroseconds(to)
+    if (fromInstant !== null && toInstant !== null && fromInstant > toInstant) return invalid()
     filters.started_at = {
       ...(from ? { from } : {}),
       ...(to ? { to } : {}),

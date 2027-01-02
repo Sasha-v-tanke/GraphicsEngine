@@ -289,6 +289,17 @@ it.each([
   ['started_at.to object', { started_at: { to: { date: '2027-01-02' } } }],
   ['started_at array', { started_at: [] }],
   ['started_at reversed range', { started_at: { from: '2027-01-03T00:00:00Z', to: '2027-01-02T00:00:00Z' } }],
+  ['started_at impossible day', { started_at: { from: '2027-02-31T00:00:00Z' } }],
+  ['started_at non-leap February 29', { started_at: { from: '2027-02-29T00:00:00Z' } }],
+  ['started_at invalid hour', { started_at: { from: '2027-01-02T24:00:00Z' } }],
+  ['started_at invalid timezone hour', { started_at: { from: '2027-01-02T00:00:00+24:00' } }],
+  ['started_at invalid timezone minute', { started_at: { from: '2027-01-02T00:00:00+01:60' } }],
+  ['started_at reversed within one millisecond', {
+    started_at: {
+      from: '2027-01-02T00:00:00.999999Z',
+      to: '2027-01-02T00:00:00.999000Z',
+    },
+  }],
   ['status wrong type', { status: 7 }],
   ['unknown status', { status: 'running' }],
   ['source wrong type', { source: 12 }],
@@ -322,6 +333,26 @@ it.each([
 it('preserves the exact 256-character machine_name filter boundary', async () => {
   const machineName = 'x'.repeat(256)
   const filters = { machine_name: machineName }
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const api: PerformanceHubApi = {
+    health: vi.fn().mockResolvedValue({ status: 'ok', version: '0.1.0', detail: 'Storage available' }),
+  }
+  await mount(<App api={api} />)
+  await settleApp()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(list).toHaveBeenCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
+})
+
+
+it('accepts a valid leap day and equal microsecond instants across timezone offsets', async () => {
+  const filters = {
+    started_at: {
+      from: '2028-02-29T00:00:00.1234569+01:30',
+      to: '2028-02-28T22:30:00.123456Z',
+    },
+  }
   const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
   window.history.replaceState({}, '', '/runs' + search)
   const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
