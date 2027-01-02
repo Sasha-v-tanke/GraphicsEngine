@@ -1108,9 +1108,7 @@ def test_v2_started_at_accepts_rfc3339_lowercase_separator_and_utc_designator(
         create_app(Settings(repository_root=repository_root, data_root=data_root)),
         base_url="http://localhost",
     ) as client:
-        response = client.get(
-            "/api/v2/runs", params={"filters": json.dumps(filters), "limit": 10}
-        )
+        response = client.get("/api/v2/runs", params={"filters": json.dumps(filters), "limit": 10})
     assert response.status_code == 200, response.text
     assert [item["run_id"] for item in response.json()["items"]] == list(reversed(run_ids[1:4]))
 
