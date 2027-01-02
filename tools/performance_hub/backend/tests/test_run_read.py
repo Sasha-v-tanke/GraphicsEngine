@@ -1070,8 +1070,6 @@ def test_v2_started_at_rejects_utc_normalization_outside_python_datetime(
         "2027-01-01T00:00:00+24:00",
         "2027-01-01T00:00:00+01:60",
         "2027-01-01T00:00:00+01:00:01",
-        "2027-01-01T00:00:00+0100",
-        "2027-01-01T00:00:00,5Z",
         "2027-01-01T00:00:00",
     ],
 )
@@ -1086,11 +1084,14 @@ def test_v2_started_at_rejects_invalid_calendar_and_timezone_inputs(value: str) 
     [
         ("2026-12-27t00:02:00Z", "2026-12-27t00:04:00Z"),
         ("2026-12-27t01:02:00+01:00", "2026-12-27t01:04:00+01:00"),
+        ("2026-12-27t01:02:00+0100", "2026-12-27t01:04:00+0100"),
+        ("2026-12-26t19:02:00-0500", "2026-12-26t19:04:00-0500"),
+        ("2026-12-27t00:02:00,000000Z", "2026-12-27t00:04:00,000000Z"),
         ("2026-12-27t00:02:00z", "2026-12-27t00:04:00z"),
         ("2026-12-27t00:02:00.000000Z", "2026-12-27t01:04:00.000000+01:00"),
     ],
 )
-def test_v2_started_at_accepts_rfc3339_lowercase_separator_and_utc_designator(
+def test_v2_started_at_accepts_legacy_rfc3339_timestamp_forms(
     tmp_path: Path, started_at_from: str, started_at_to: str
 ) -> None:
     data_root = tmp_path / "data"
