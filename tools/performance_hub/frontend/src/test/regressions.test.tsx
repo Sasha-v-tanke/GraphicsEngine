@@ -162,23 +162,37 @@ it('preserves the preset configuration diagnostic when a build is required', asy
 })
 
 
-it('keeps ordered Run selection across two pages and hands it off without numeric results', async () => {
+it('selects Runs on two pages in order and opens the Compare handoff', async () => {
   const first = 'bc8e9ca9-597d-4c7c-a04b-c5dd851d6827'
   const second = '34bacf4e-6f26-4135-9d1d-ac4f4209812e'
   const third = 'f7a10f55-1f30-4c84-9d85-21ed6b77d8a1'
-  window.history.replaceState({}, '', '/runs?cursor=cursor-prev&runId=' + first + '&runId=' + second)
-  const request = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({
-    items: [{ run_id: third, job_id: null, source: 'runner', status: 'completed', created_at: null,
-      started_at: '2027-01-01T00:00:00Z', ended_at: null, preset_id: null, revision: null,
-      git_branch: 'main', git_revision: 'abc', git_dirty: false, build_profile: 'benchmark',
-      machine_name: 'mac', os: 'macOS', architecture: 'arm64', compiler: 'clang', cpu: 'Apple',
-      gpu: null, tags: null, case_count: 0 }],
-    next_cursor: 'cursor-next',
+  const summary = (run_id: string) => ({
+    run_id, job_id: null, source: 'runner' as const, status: 'completed' as const, created_at: null,
+    started_at: '2027-01-01T00:00:00Z', ended_at: null, preset_id: null, revision: null,
+    git_branch: 'main', git_revision: 'abc', git_dirty: false, build_profile: 'benchmark',
+    machine_name: 'mac', os: 'macOS', architecture: 'arm64', compiler: 'clang', cpu: 'Apple',
+    gpu: null, tags: null, case_count: 0,
   })
-  await mount(<Runs id="" search={window.location.search} />)
-  expect(request).toHaveBeenCalledWith({}, '-started_at', 'cursor-prev', expect.any(AbortSignal))
-  const checkbox = host.querySelector('input[type="checkbox"]') as HTMLInputElement
-  await act(async () => checkbox.click())
+  window.history.replaceState({}, '', '/runs')
+  const request = vi.spyOn(performanceApi, 'listRunsV2').mockImplementation(async (_filters, _sort, cursor) => ({
+    items: cursor ? [summary(third)] : [summary(first), summary(second)],
+    next_cursor: cursor ? null : 'cursor-page-two',
+  }))
+  await mount(<Runs id="" search="" />)
+
+  const firstPageChecks = host.querySelectorAll('input[type="checkbox"]')
+  await act(async () => (firstPageChecks[0] as HTMLInputElement).click())
+  await act(async () => root.render(<Runs id="" search={window.location.search} />))
+  await act(async () => (host.querySelectorAll('input[type="checkbox"]')[1] as HTMLInputElement).click())
+  await act(async () => root.render(<Runs id="" search={window.location.search} />))
+  expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual([first, second])
+
+  const next = [...host.querySelectorAll('button')].find((item) => item.textContent === 'Следующая страница')!
+  await act(async () => next.click())
+  await act(async () => root.render(<Runs id="" search={window.location.search} />))
+  expect(request).toHaveBeenLastCalledWith({}, '-started_at', 'cursor-page-two', expect.any(AbortSignal))
+
+  await act(async () => (host.querySelector('input[type="checkbox"]') as HTMLInputElement).click())
   await act(async () => root.render(<Runs id="" search={window.location.search} />))
   const ids = [first, second, third]
   expect(new URLSearchParams(window.location.search).getAll('runId')).toEqual(ids)
@@ -198,4 +212,24 @@ it('shows ordered Compare handoff IDs without calculating numeric results', asyn
   await mount(<CompareHandoff search={'?runId=' + first + '&runId=' + second} />)
   expect([...host.querySelectorAll('ol li')].map((item) => item.textContent)).toEqual([first, second])
   expect(host.textContent).toContain('Числовые результаты здесь не вычисляются')
+})
+
+
+it('restores date and branch filters from the URL without starting a benchmark job', async () => {
+  const filters = {
+    started_at: { from: '2026-12-27T00:00:00.000000Z', to: '2027-01-02T23:59:59.999999Z' },
+    git_branch: 'main',
+  }
+  const search = '?filters=' + encodeURIComponent(JSON.stringify(filters))
+  window.history.replaceState({}, '', '/runs' + search)
+  const list = vi.spyOn(performanceApi, 'listRunsV2').mockResolvedValue({ items: [], next_cursor: null })
+  const build = vi.spyOn(performanceApi, 'build')
+  const start = vi.spyOn(performanceApi, 'startJob')
+  await mount(<Runs id="" search={search} />)
+  expect(list).toHaveBeenCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
+  await act(async () => root.unmount())
+  await mount(<Runs id="" search={window.location.search} />)
+  expect(list).toHaveBeenLastCalledWith(filters, '-started_at', null, expect.any(AbortSignal))
+  expect(build).not.toHaveBeenCalled()
+  expect(start).not.toHaveBeenCalled()
 })
