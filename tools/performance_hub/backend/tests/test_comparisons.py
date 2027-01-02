@@ -184,6 +184,7 @@ def test_zero_best_keeps_absolute_delta_and_undefined_percentage(tmp_path):
     run_ids = [str(uuid4()) for _ in range(2)]
     client, data_root = _client(tmp_path, run_ids)
     with sqlite3.connect(data_root / "performance-hub.sqlite3") as db:
+        db.execute("UPDATE metric_descriptors SET optimization='maximize'")
         db.execute("DELETE FROM metric_samples")
         db.executemany(
             "INSERT INTO metric_samples(run_id,case_key,metric_id,repetition,value) "
