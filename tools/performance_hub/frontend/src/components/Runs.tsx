@@ -1,5 +1,5 @@
 
-import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { performanceApi, type RunHistoryDetail, type RunHistoryFilters, type RunHistoryStatus, type RunHistorySummary } from '../api/performance'
 import { compareHref, getSelectedRunIds, isRunId } from '../routes'
 import { useResource } from '../useResource'
@@ -82,7 +82,7 @@ function presetRevision(run: RunHistorySummary) {
 }
 
 export function Runs({ id, search }: { id: string; search: string }) {
-  return id ? <RunDetails key={id} id={id} search={search} /> : <RunList search={search} />
+  return id ? <RunDetails key={id} id={id} search={search} /> : <RunList key={search} search={search} />
 }
 
 function RunList({ search }: { search: string }) {
@@ -93,7 +93,6 @@ function RunList({ search }: { search: string }) {
   const cursors = new URLSearchParams(search).getAll('cursor')
   const cursor = cursors.at(-1) ?? null
   const [draft, setDraft] = useState(() => draftFromSearch(search))
-  useEffect(() => setDraft(draftFromSearch(search)), [search])
   const load = useCallback((signal: AbortSignal) => performanceApi.listRunsV2(filters, sort, cursor, signal), [
     filters, sort, cursor,
   ])
@@ -268,26 +267,36 @@ function CursorControls({ label, next, cursors, setCursors }: {
 function CaseSamples({ runId, caseId, enabled }: { runId: string; caseId: string; enabled: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const [cursor, setCursor] = useState<string | null>(null)
-  const [retry, setRetry] = useState(0)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<Error>()
   const [data, setData] = useState<Awaited<ReturnType<typeof performanceApi.getCaseSamplesV2>>>()
-  useEffect(() => {
-    if (!expanded || !enabled) return
-    const controller = new AbortController()
+  const controller = useRef<AbortController | null>(null)
+  useEffect(() => () => controller.current?.abort(), [])
+  const loadSamples = async (nextCursor: string | null) => {
+    controller.current?.abort()
+    const active = new AbortController()
+    controller.current = active
     setLoading(true); setError(undefined)
-    performanceApi.getCaseSamplesV2(runId, caseId, cursor, controller.signal).then(setData).catch((reason: unknown) => {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason : new Error(String(reason)))
-    }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
-  }, [expanded, enabled, runId, caseId, cursor, retry])
+    try {
+      const result = await performanceApi.getCaseSamplesV2(runId, caseId, nextCursor, active.signal)
+      if (!active.signal.aborted) { setData(result); setCursor(nextCursor) }
+    } catch (reason) {
+      if (!active.signal.aborted) setError(reason instanceof Error ? reason : new Error(String(reason)))
+    } finally {
+      if (!active.signal.aborted) setLoading(false)
+    }
+  }
+  const toggle = () => {
+    if (expanded) { controller.current?.abort(); setExpanded(false) }
+    else { setExpanded(true); void loadSamples(null) }
+  }
   return <div className="panel-actions">
-    <button type="button" disabled={!enabled} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>Показать повторы</button>
+    <button type="button" disabled={!enabled} aria-expanded={expanded} onClick={toggle}>Показать повторы</button>
     {expanded && <>
       {loading && <LoadingState label="Загружаем повторы…" />}
-      {error && <ErrorState error={error} retry={() => setRetry((value) => value + 1)} />}
+      {error && <ErrorState error={error} retry={() => { void loadSamples(cursor) }} />}
       {data && <ul>{data.items.map((sample) => <li key={sample.metric_id + sample.repetition}>{sample.metric_id}: {displayValue(sample.value)} {sample.unit} · repetition {sample.repetition}</li>)}</ul>}
-      {data?.next_cursor && <button type="button" onClick={() => setCursor(data.next_cursor)}>Следующие повторы</button>}
+      {data?.next_cursor && <button type="button" disabled={loading} onClick={() => { void loadSamples(data.next_cursor) }}>Следующие повторы</button>}
     </>}
   </div>
 }
