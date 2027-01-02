@@ -122,3 +122,16 @@ def test_comparison_neutral_and_unsupported_aggregation(tmp_path):
     assert row["best_value"] is None
     assert all(not column["is_winner"] for column in row["columns"])
     assert all(column["status"] == "unsupported_aggregation" for column in row["columns"])
+
+
+def test_aggregate_only_metric_is_not_treated_as_a_repetition(tmp_path):
+    run_ids = [str(uuid4()) for _ in range(3)]
+    client, data_root = _client(tmp_path, run_ids)
+    with sqlite3.connect(data_root / "performance-hub.sqlite3") as db:
+        db.execute("DELETE FROM metric_samples WHERE run_id=?", (run_ids[0],))
+    response = client.post("/api/v1/comparisons/query", json={"selected_run_ids": run_ids})
+    assert response.status_code == 200, response.text
+    columns = response.json()["rows"][0]["columns"]
+    assert columns[0]["value"] is None
+    assert columns[0]["status"] == "no_repetitions"
+    assert columns[1]["value"] == 5.0

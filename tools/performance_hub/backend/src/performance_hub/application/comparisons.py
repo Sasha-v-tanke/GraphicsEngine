@@ -117,6 +117,18 @@ def query_comparisons(
             ).fetchall()
             if len(samples) > _MAX_SAMPLE_ROWS:
                 raise ApiError(413, "comparison_too_large", "Comparison exceeds sample scan limit")
+            aggregate_rows = db.execute(
+                f"SELECT a.run_id,a.case_key,a.metric_id,d.group_path,d.unit,"
+                f"d.optimization,d.allowed_aggregates FROM metric_aggregates a "
+                f"JOIN run_cases c ON c.run_id=a.run_id AND c.case_key=a.case_key "
+                f"JOIN metric_descriptors d ON d.metric_id=a.metric_id "
+                f"WHERE a.run_id IN ({placeholders}) AND c.outcome='measured' "
+                f"{metric_filter.replace('s.', 'a.')} "
+                f"ORDER BY a.case_key,a.metric_id,a.run_id LIMIT ?",
+                (*sample_params, _MAX_RESULT_ROWS + 1),
+            ).fetchall()
+            if len(aggregate_rows) > _MAX_RESULT_ROWS:
+                raise ApiError(413, "comparison_too_large", "Comparison aggregate inventory exceeds row limit")
 
             metadata_by_run: dict[str, dict[str, tuple[str, str]]] = {}
             for run_id, run in runs.items():
@@ -138,6 +150,7 @@ def query_comparisons(
                 lambda: defaultdict(list)
             )
             descriptors_by_identity: dict[tuple[Any, ...], dict[str, Any]] = {}
+            aggregate_presence: set[tuple[tuple[Any, ...], str]] = set()
             for sample in samples:
                 run_id = sample["run_id"]
                 metadata = metadata_by_run[run_id].get(sample["metric_id"])
@@ -161,6 +174,27 @@ def query_comparisons(
                     "source": source,
                     "dimension": dimension,
                 }
+            for aggregate in aggregate_rows:
+                run_id = aggregate["run_id"]
+                metadata = metadata_by_run[run_id].get(aggregate["metric_id"])
+                source, dimension = metadata if metadata is not None else ("unknown", "unknown")
+                identity = (
+                    aggregate["case_key"], aggregate["metric_id"], aggregate["unit"], source, dimension
+                )
+                aggregate_presence.add((identity, run_id))
+                if identity not in descriptors_by_identity:
+                    descriptors_by_identity[identity] = {
+                        "case_key": aggregate["case_key"],
+                        "metric_id": aggregate["metric_id"],
+                        "unit": aggregate["unit"],
+                        "direction": aggregate["optimization"],
+                        "allowed": tuple(
+                            item for item in aggregate["allowed_aggregates"].split(",") if item
+                        ),
+                        "group_path": _group_path(aggregate["group_path"]),
+                        "source": source,
+                        "dimension": dimension,
+                    }
 
             identities = sorted(
                 descriptors_by_identity,
@@ -199,6 +233,8 @@ def query_comparisons(
                         status = "missing_case"
                     elif cases[(run_id, descriptor["case_key"])] != "measured":
                         status = "case_not_measured"
+                    elif (identity, run_id) in aggregate_presence:
+                        status = "no_repetitions"
                     else:
                         status = "missing_metric"
                     winner = value is not None and best is not None and value == best
