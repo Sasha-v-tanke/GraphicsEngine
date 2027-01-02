@@ -3,9 +3,9 @@
 import json
 import math
 import sqlite3
-from fractions import Fraction
 from collections import defaultdict
 from contextlib import closing
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from uuid import UUID
