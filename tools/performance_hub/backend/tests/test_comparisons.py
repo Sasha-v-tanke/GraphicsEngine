@@ -54,7 +54,7 @@ def _client(tmp_path, run_ids):
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
     settings = Settings(repository_root=repository_root, data_root=data_root)
-    return TestClient(create_app(settings)), data_root
+    return TestClient(create_app(settings), base_url="http://localhost"), data_root
 
 
 def test_comparison_mean_uses_raw_repetitions_and_marks_all_ties(tmp_path):
