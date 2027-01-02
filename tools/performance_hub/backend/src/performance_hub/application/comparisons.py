@@ -35,8 +35,10 @@ def _group_path(raw: str) -> tuple[str, ...]:
         raise ApiError(
             503, "invalid_metric_descriptor", "Stored metric descriptor is invalid"
         ) from None
-    if not isinstance(value, list) or len(value) < 4 or any(
-        not isinstance(part, str) or not part for part in value
+    if (
+        not isinstance(value, list)
+        or len(value) < 4
+        or any(not isinstance(part, str) or not part for part in value)
     ):
         raise ApiError(503, "invalid_metric_descriptor", "Stored metric descriptor is invalid")
     if len(value) == 5:
@@ -175,7 +177,11 @@ def query_comparisons(
                 metadata = metadata_by_run[run_id].get(sample["metric_id"])
                 source, dimension = metadata if metadata is not None else ("unknown", "unknown")
                 identity = (
-                    sample["case_key"], sample["metric_id"], sample["unit"], source, dimension
+                    sample["case_key"],
+                    sample["metric_id"],
+                    sample["unit"],
+                    source,
+                    dimension,
                 )
                 value = float(sample["value"])
                 if not math.isfinite(value):
@@ -221,9 +227,7 @@ def query_comparisons(
 
             identities = sorted(
                 descriptors_by_identity,
-                key=lambda item: (
-                    descriptors_by_identity[item]["group_path"], *item
-                ),
+                key=lambda item: (descriptors_by_identity[item]["group_path"], *item),
             )
             if len(identities) > _MAX_RESULT_ROWS:
                 raise ApiError(413, "comparison_too_large", "Comparison exceeds row limit")
@@ -241,8 +245,10 @@ def query_comparisons(
                 direction = descriptor["direction"]
                 candidates = list(values.values())
                 best = (
-                    min(candidates) if candidates and direction == "minimize"
-                    else max(candidates) if candidates and direction == "maximize"
+                    min(candidates)
+                    if candidates and direction == "minimize"
+                    else max(candidates)
+                    if candidates and direction == "maximize"
                     else None
                 )
                 columns: list[dict[str, Any]] = []
@@ -262,29 +268,33 @@ def query_comparisons(
                         status = "missing_metric"
                     winner = value is not None and best is not None and value == best
                     delta = value - best if value is not None and best is not None else None
-                    columns.append({
-                        "run_id": run_id,
-                        "value": value,
-                        "status": status,
-                        "sample_count": counts.get(run_id, 0),
-                        "is_winner": winner,
-                        "delta_absolute": delta,
-                        "delta_percent": (
-                            delta / abs(best) * 100 if delta is not None and best != 0 else None
-                        ),
-                    })
-                result_rows.append({
-                    "case_key": descriptor["case_key"],
-                    "metric_id": descriptor["metric_id"],
-                    "group_path": descriptor["group_path"],
-                    "unit": descriptor["unit"],
-                    "source": descriptor["source"],
-                    "dimension": descriptor["dimension"],
-                    "direction": direction,
-                    "aggregation": "mean",
-                    "best_value": best,
-                    "columns": columns,
-                })
+                    columns.append(
+                        {
+                            "run_id": run_id,
+                            "value": value,
+                            "status": status,
+                            "sample_count": counts.get(run_id, 0),
+                            "is_winner": winner,
+                            "delta_absolute": delta,
+                            "delta_percent": (
+                                delta / abs(best) * 100 if delta is not None and best != 0 else None
+                            ),
+                        }
+                    )
+                result_rows.append(
+                    {
+                        "case_key": descriptor["case_key"],
+                        "metric_id": descriptor["metric_id"],
+                        "group_path": descriptor["group_path"],
+                        "unit": descriptor["unit"],
+                        "source": descriptor["source"],
+                        "dimension": descriptor["dimension"],
+                        "direction": direction,
+                        "aggregation": "mean",
+                        "best_value": best,
+                        "columns": columns,
+                    }
+                )
 
             response = {
                 "schema_version": 1,
@@ -292,9 +302,9 @@ def query_comparisons(
                 "run_ids": list(normalized_ids),
                 "rows": result_rows,
             }
-            encoded = json.dumps(
-                response, separators=(",", ":"), ensure_ascii=False
-            ).encode("utf-8")
+            encoded = json.dumps(response, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
             if len(encoded) > _MAX_RESPONSE_BYTES:
                 raise ApiError(413, "comparison_too_large", "Comparison response exceeds 1 MiB")
             return response
